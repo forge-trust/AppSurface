@@ -178,7 +178,8 @@ internal sealed class LocalEvidenceWorkflow
             "local source or policy changed during evidence; rerun from the new source state");
     }
 
-    private static string ResolveDotnet(string? selected)
+    /// <summary>Resolves the selected absolute .NET host or the host inherited by this repository operation.</summary>
+    internal static string ResolveDotnet(string? selected)
     {
         if (selected is not null)
         {

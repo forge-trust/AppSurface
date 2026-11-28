@@ -1,5 +1,4 @@
-using System.Collections.Immutable;
-using System.Globalization;
+using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -9,24 +8,23 @@ namespace ForgeTrust.AppSurface.Testing.Tests;
 
 public sealed class TestFixturePathPolicyTests
 {
+    private const string ValidExceptionKey = "path-policy-v1:0000000000000000000000000000000000000000000000000000000000000000";
+
     [Fact]
     public void TestSource_ShouldUseSharedHelperForDynamicUnderBasePathConstruction()
     {
         var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var allowlist = PathPolicyAllowlist.Load(TestPathUtils.PathUnder(
-            repoRoot,
-            "tests",
-            "ForgeTrust.AppSurface.Testing",
-            "path-policy-allowlist.yml"));
+        var exceptionPath = TestPathUtils.PathUnder(repoRoot, PathPolicyExceptions.RepositoryPath.Split('/'));
+        var exceptions = PathPolicyExceptions.Parse(File.ReadAllText(exceptionPath));
         var violations = TestPathPolicyScanner.ScanRepository(repoRoot);
         var unapproved = violations
-            .Where(violation => !allowlist.Contains(violation))
+            .Where(violation => !IsApproved(exceptions.Entries, violation, violations))
             .ToArray();
-        var unmatched = allowlist.UnmatchedKeys(violations);
+        var unresolved = FindUnresolvedKeys(exceptions.Entries, violations);
 
         Assert.True(
-            unapproved.Length == 0 && unmatched.Length == 0,
-            PathPolicyFailureFormatter.Format(unapproved, unmatched));
+            unapproved.Length == 0 && unresolved.Length == 0,
+            PathPolicyFailureFormatter.Format(unapproved, unresolved));
     }
 
     [Fact]
@@ -165,6 +163,210 @@ public sealed class TestFixturePathPolicyTests
     }
 
     [Fact]
+    public void ExceptionKey_ShouldIgnoreLineShiftsAndTrivia()
+    {
+        const string firstSource = """
+            public sealed class SampleTests
+            {
+                public void Test(string root, string relativePath)
+                {
+                    var path = Path.Join(root, relativePath);
+                }
+            }
+            """;
+        const string shiftedSource = """
+            public sealed class SampleTests
+            {
+
+                public void Test(string root, string relativePath)
+                {
+                    // Moving a line or adding trivia does not change occurrence identity.
+                    var path = Path.Join(root, relativePath);
+                }
+            }
+            """;
+
+        Assert.Equal(
+            CreateExceptionKey(firstSource, "Sample.Tests/SampleTests.cs"),
+            CreateExceptionKey(shiftedSource, "Sample.Tests/SampleTests.cs"));
+    }
+
+    [Fact]
+    public void Scanner_ShouldRetainAmbiguousDuplicateOccurrences()
+    {
+        const string source = """
+            public sealed class SampleTests
+            {
+                public void Test(string root, string relativePath)
+                {
+                    Path.Join(root, relativePath);
+                    Path.Join(root, relativePath);
+                }
+            }
+            """;
+
+        var violations = TestPathPolicyScanner.ScanSource("Sample.Tests/SampleTests.cs", source);
+        Assert.Equal(2, violations.Length);
+        var exceptions = PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{violations[0].Key}}
+                category: DynamicUnderBasePath
+                path: Sample.Tests/SampleTests.cs
+                reason: intentional platform behavior
+            """);
+
+        Assert.Equal(violations[0].Key, violations[1].Key);
+        Assert.False(IsApproved(exceptions.Entries, violations[0], violations));
+        Assert.Equal([violations[0].Key], FindUnresolvedKeys(exceptions.Entries, violations));
+    }
+
+    [Fact]
+    public void ExceptionKey_ShouldDistinguishIdenticalMethodsInDifferentContainingTypes()
+    {
+        const string source = """
+            namespace Sample
+            {
+                public sealed class FirstTests
+                {
+                    public void Test(string root, string relativePath)
+                    {
+                        var path = Path.Join(root, relativePath);
+                    }
+                }
+
+                public sealed class SecondTests
+                {
+                    public void Test(string root, string relativePath)
+                    {
+                        var path = Path.Join(root, relativePath);
+                    }
+                }
+            }
+            """;
+        var invocations = CSharpSyntaxTree.ParseText(source).GetRoot()
+            .DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .ToArray();
+
+        Assert.Equal(2, invocations.Length);
+        var firstKey = PathPolicyExceptions.Key(
+            "DynamicUnderBasePath",
+            "comparison.cs",
+            invocations[0]);
+        var secondKey = PathPolicyExceptions.Key(
+            "DynamicUnderBasePath",
+            "comparison.cs",
+            invocations[1]);
+
+        Assert.NotEqual(firstKey, secondKey);
+    }
+
+    [Fact]
+    public void ExceptionKey_ShouldHashDelimitedComponentsUnambiguously()
+    {
+        const string source = """
+            public sealed class SampleTests
+            {
+                public void Test(string root, string relativePath)
+                {
+                    var path = Path.Join(root, relativePath);
+                }
+            }
+            """;
+        var invocation = CSharpSyntaxTree.ParseText(source).GetRoot()
+            .DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Single();
+        var sourceExpression = invocation.ArgumentList.Arguments[1].Expression;
+        var firstKey = PathPolicyExceptions.Key(
+            "Dynamic|UnderBasePath",
+            "Sample.cs",
+            sourceExpression,
+            invocation);
+        var secondKey = PathPolicyExceptions.Key(
+            "Dynamic",
+            "UnderBasePath|Sample.cs",
+            sourceExpression,
+            invocation);
+
+        Assert.NotEqual(firstKey, secondKey);
+    }
+
+    [Fact]
+    public void Scanner_ShouldUseDirectInvocationExceptionKey()
+    {
+        const string source = """
+            public sealed class SampleTests
+            {
+                public void Test(string root, string relativePath)
+                {
+                    var path = Path.Join(root, relativePath);
+                }
+            }
+            """;
+        var violation = Assert.Single(TestPathPolicyScanner.ScanSource("Sample.Tests/SampleTests.cs", source));
+        var invocation = CSharpSyntaxTree.ParseText(source).GetRoot()
+            .DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Single();
+        var expectedKey = PathPolicyExceptions.Key(
+            "DynamicUnderBasePath",
+            "Sample.Tests/SampleTests.cs",
+            invocation);
+
+        Assert.Equal(expectedKey, violation.Key);
+    }
+
+    [Fact]
+    public void CompatibilityGuard_ShouldAcceptTheSemanticKeyAndLeaveProductionScopeToTheSemanticCheck()
+    {
+        const string source = """
+            public sealed class SampleTests
+            {
+                public string Test(string root, string child) => Path.Join(root, child);
+            }
+            """;
+        const string path = "Sample.Tests/SampleTests.cs";
+        var violation = Assert.Single(TestPathPolicyScanner.ScanSource(path, source));
+        var exceptions = PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{violation.SemanticKey}}
+                category: Path.Join
+                path: {{path}}
+                reason: intentional platform behavior
+              - key: {{ValidExceptionKey}}
+                category: HandBuiltPath.Interpolation
+                path: src/PlatformPath.cs
+                reason: dedicated semantic policy scope
+            """);
+
+        Assert.True(IsApproved(exceptions.Entries, violation, [violation]));
+        Assert.Empty(FindUnresolvedKeys(exceptions.Entries, [violation]));
+    }
+
+    [Fact]
+    public void Exceptions_ShouldExposeMigratedEntryFields()
+    {
+        const string key = ValidExceptionKey;
+        var exceptions = PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{key}}
+                category: DynamicUnderBasePath
+                path: Sample.Tests/SampleTests.cs
+                reason: intentional platform behavior
+            """);
+
+        var exception = Assert.Single(exceptions.Entries);
+        Assert.Equal(key, exception.Key);
+        Assert.Equal("DynamicUnderBasePath", exception.Category);
+        Assert.Equal("Sample.Tests/SampleTests.cs", exception.Path);
+        Assert.Equal("intentional platform behavior", exception.Reason);
+    }
+
+    [Fact]
     public void Scanner_ShouldFlagPathLikeNoArgumentWrapperCalls()
     {
         const string source = """
@@ -230,7 +432,8 @@ public sealed class TestFixturePathPolicyTests
             17,
             "Path.Join",
             "outputRelativePath",
-            "a dynamic relative path can be rooted or traverse outside the intended fixture root");
+            "a dynamic relative path can be rooted or traverse outside the intended fixture root",
+            "path-policy-v1:diagnostic");
 
         var message = PathPolicyFailureFormatter.Format([violation], []);
 
@@ -246,11 +449,12 @@ public sealed class TestFixturePathPolicyTests
     [Fact]
     public void Allowlist_ShouldRequireReasonedEntries()
     {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyAllowlist.Parse(
-            """
+        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
             entries:
-              - key: DynamicUnderBasePath|Sample.cs|1|1|Path.Join|relativePath
+              - key: {{ValidExceptionKey}}
                 category: DynamicUnderBasePath
+                path: Sample.cs
             """));
 
         Assert.Contains("reason", error.Message, StringComparison.OrdinalIgnoreCase);
@@ -259,11 +463,12 @@ public sealed class TestFixturePathPolicyTests
     [Fact]
     public void Allowlist_ShouldRejectExpiredEntries()
     {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyAllowlist.Parse(
-            """
+        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
             entries:
-              - key: DynamicUnderBasePath|Sample.cs|1|1|Path.Join|relativePath
+              - key: {{ValidExceptionKey}}
                 category: DynamicUnderBasePath
+                path: Sample.cs
                 reason: intentional platform behavior
                 expires: 2000-01-01
             """));
@@ -274,11 +479,12 @@ public sealed class TestFixturePathPolicyTests
     [Fact]
     public void Allowlist_ShouldRejectMalformedExpiresEntries()
     {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyAllowlist.Parse(
-            """
+        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
             entries:
-              - key: DynamicUnderBasePath|Sample.cs|1|1|Path.Join|relativePath
+              - key: {{ValidExceptionKey}}
                 category: DynamicUnderBasePath
+                path: Sample.cs
                 reason: intentional platform behavior
                 expires: 2026-13-40
             """));
@@ -288,19 +494,136 @@ public sealed class TestFixturePathPolicyTests
     }
 
     [Fact]
-    public void Allowlist_ShouldReportUnmatchedEntries()
+    public void Allowlist_ShouldReportStaleEntries()
     {
-        var allowlist = PathPolicyAllowlist.Parse(
-            """
+        var exceptions = PathPolicyExceptions.Parse(
+            $$"""
             entries:
-              - key: DynamicUnderBasePath|Sample.cs|1|1|Path.Join|relativePath
+              - key: {{ValidExceptionKey}}
                 category: DynamicUnderBasePath
+                path: Sample.cs
                 reason: intentional platform behavior
             """);
 
         Assert.Equal(
-            ["DynamicUnderBasePath|Sample.cs|1|1|Path.Join|relativePath"],
-            allowlist.UnmatchedKeys([]));
+            [ValidExceptionKey],
+            FindUnresolvedKeys(exceptions.Entries, []));
+    }
+
+    [Fact]
+    public void Exceptions_ShouldRejectDuplicateKeys()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{ValidExceptionKey}}
+                category: DynamicUnderBasePath
+                path: Sample.cs
+                reason: first reason
+              - key: {{ValidExceptionKey}}
+                category: DynamicUnderBasePath
+                path: Sample.cs
+                reason: second reason
+            """));
+
+        Assert.Contains("Duplicate", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Exceptions_ShouldRejectDuplicateAndUnknownFields()
+    {
+        var duplicateFieldError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{ValidExceptionKey}}
+                key: {{ValidExceptionKey}}
+                category: DynamicUnderBasePath
+                path: Sample.cs
+                reason: intentional platform behavior
+            """));
+        var unknownFieldError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{ValidExceptionKey}}
+                category: DynamicUnderBasePath
+                path: Sample.cs
+                reason: intentional platform behavior
+                expire: 2030-01-01
+            """));
+
+        Assert.Contains("Duplicate", duplicateFieldError.Message, StringComparison.Ordinal);
+        Assert.Contains("Unknown", unknownFieldError.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Exceptions_ShouldRejectMalformedKeysAndRepositoryPaths()
+    {
+        var malformedKeyError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            """
+            entries:
+              - key: path-policy-v1:short
+                category: DynamicUnderBasePath
+                path: Sample.cs
+                reason: intentional platform behavior
+            """));
+        var invalidPathError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{ValidExceptionKey}}
+                category: DynamicUnderBasePath
+                path: ../Sample.cs
+                reason: intentional platform behavior
+            """));
+        var driveRootedPathError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
+            $$"""
+            entries:
+              - key: {{ValidExceptionKey}}
+                category: DynamicUnderBasePath
+                path: C:/Sample.cs
+                reason: intentional platform behavior
+            """));
+
+        Assert.Contains("64 lowercase hexadecimal", malformedKeyError.Message, StringComparison.Ordinal);
+        Assert.Contains("repository-relative", invalidPathError.Message, StringComparison.Ordinal);
+        Assert.Contains("repository-relative", driveRootedPathError.Message, StringComparison.Ordinal);
+    }
+
+    private static string CreateExceptionKey(string source, string repositoryPath)
+    {
+        var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+        var invocation = root.DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Single();
+        return PathPolicyExceptions.Key("DynamicUnderBasePath", repositoryPath, invocation);
+    }
+
+    private static bool IsApproved(
+        IReadOnlyList<PathPolicyException> exceptions,
+        PathPolicyViolation violation,
+        IEnumerable<PathPolicyViolation> violations)
+    {
+        return violations.Count(candidate =>
+                string.Equals(candidate.Key, violation.Key, StringComparison.Ordinal)) == 1
+            && exceptions.Count(exception =>
+                exception.Path == violation.RelativePath
+                && (exception.Category == violation.Kind && exception.Key == violation.Key
+                    || exception.Category == violation.Invocation && exception.Key == violation.SemanticKey)) == 1;
+    }
+
+    private static string[] FindUnresolvedKeys(
+        IReadOnlyList<PathPolicyException> exceptions,
+        IEnumerable<PathPolicyViolation> violations)
+    {
+        var observed = violations.ToArray();
+        return exceptions
+            .Where(exception => exception.Category == PathPolicyExceptions.CompatibilityCategory)
+            .Where(exception => observed.Count(violation =>
+                string.Equals(violation.Key, exception.Key, StringComparison.Ordinal)
+                && string.Equals(violation.Kind, exception.Category, StringComparison.Ordinal)
+                && string.Equals(violation.RelativePath, exception.Path, StringComparison.Ordinal)) != 1)
+            .Select(exception => exception.Key)
+            .OrderBy(key => key, StringComparer.Ordinal)
+            .ToArray();
     }
 }
 
@@ -314,6 +637,8 @@ public sealed class TestFixturePathPolicyTests
 /// <param name="Invocation">Path API invocation name, such as <c>Path.Join</c> or <c>Path.Combine</c>.</param>
 /// <param name="RiskyArgument">Source text for the dynamic argument that may escape the intended base path.</param>
 /// <param name="Reason">Human-readable explanation of why the pattern is blocked.</param>
+/// <param name="Key">Line-independent exception key for this source occurrence.</param>
+/// <param name="SemanticKey">The same occurrence's key for its specific bound path rule.</param>
 internal sealed record PathPolicyViolation(
     string Kind,
     string RelativePath,
@@ -321,14 +646,9 @@ internal sealed record PathPolicyViolation(
     int Column,
     string Invocation,
     string RiskyArgument,
-    string Reason)
-{
-    /// <summary>
-    /// Gets the pipe-delimited allowlist key in
-    /// <c>{Kind}|{RelativePath}|{Line}|{Column}|{Invocation}|{RiskyArgument}</c> format.
-    /// </summary>
-    internal string Key => $"{Kind}|{RelativePath}|{Line}|{Column}|{Invocation}|{RiskyArgument}";
-}
+    string Reason,
+    string Key,
+    string? SemanticKey = null);
 
 /// <summary>
 /// Scans C# test source files for dynamic path construction that can bypass a base directory.
@@ -419,14 +739,17 @@ internal static class TestPathPolicyScanner
             }
 
             var lineSpan = tree.GetLineSpan(argument.Span);
+            var rule = $"Path.{memberAccess.Name.Identifier.ValueText}";
             return new PathPolicyViolation(
-                "DynamicUnderBasePath",
+                PathPolicyExceptions.CompatibilityCategory,
                 relativePath,
                 lineSpan.StartLinePosition.Line + 1,
                 lineSpan.StartLinePosition.Character + 1,
-                $"Path.{memberAccess.Name.Identifier.ValueText}",
+                rule,
                 riskyArgument,
-                "a dynamic relative path can be rooted or traverse outside the intended fixture root");
+                "a dynamic relative path can be rooted or traverse outside the intended fixture root",
+                PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, relativePath, invocation),
+                PathPolicyExceptions.Key(rule, relativePath, invocation));
         }
 
         return null;
@@ -526,174 +849,30 @@ internal static class TestPathPolicyScanner
 }
 
 /// <summary>
-/// Parses and validates the YAML-like allowlist for intentional path policy exceptions.
-/// </summary>
-/// <remarks>
-/// Entries are written under <c>entries:</c> and must include <c>key</c>, <c>category</c>, and <c>reason</c>.
-/// They may include <c>expires</c> as an ISO date in <c>yyyy-MM-dd</c> form; invalid or expired entries fail validation.
-/// Duplicate keys are rejected by the backing immutable dictionary, missing required fields fail parsing, and
-/// unmatched keys are reported by <see cref="UnmatchedKeys(IEnumerable{PathPolicyViolation})" />.
-/// </remarks>
-internal sealed class PathPolicyAllowlist
-{
-    private readonly ImmutableDictionary<string, Entry> _entries;
-
-    private PathPolicyAllowlist(ImmutableDictionary<string, Entry> entries)
-    {
-        _entries = entries;
-    }
-
-    /// <summary>
-    /// Reads an allowlist file from disk and parses it.
-    /// </summary>
-    /// <param name="path">Allowlist file path to read.</param>
-    /// <returns>Parsed allowlist entries.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when allowlist content is invalid.</exception>
-    /// <remarks>Callers pass paths constructed with <c>TestPathUtils.PathUnder</c>.</remarks>
-    internal static PathPolicyAllowlist Load(string path)
-    {
-        return Parse(File.ReadAllText(path));
-    }
-
-    /// <summary>
-    /// Parses allowlist content and validates required fields, reasons, and expiration dates.
-    /// </summary>
-    /// <param name="content">YAML-like allowlist content.</param>
-    /// <returns>Parsed allowlist entries.</returns>
-    /// <exception cref="InvalidOperationException">
-    /// Thrown when a line is malformed, required fields are missing, reasons are blank, or an entry has expired.
-    /// </exception>
-    internal static PathPolicyAllowlist Parse(string content)
-    {
-        var entries = ImmutableDictionary.CreateBuilder<string, Entry>(StringComparer.Ordinal);
-        var current = new Dictionary<string, string>(StringComparer.Ordinal);
-        var currentStartLine = 0;
-
-        foreach (var (line, lineNumber) in content
-                     .Split('\n')
-                     .Select((rawLine, index) => (Line: rawLine.TrimEnd('\r'), LineNumber: index + 1)))
-        {
-            var trimmed = line.Trim();
-            if (trimmed.Length == 0 || trimmed.StartsWith('#'))
-            {
-                continue;
-            }
-
-            if (string.Equals(trimmed, "entries: []", StringComparison.Ordinal)
-                || string.Equals(trimmed, "entries:", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (trimmed.StartsWith("- ", StringComparison.Ordinal))
-            {
-                AddEntry(entries, current, currentStartLine);
-                current = new Dictionary<string, string>(StringComparer.Ordinal);
-                currentStartLine = lineNumber;
-                AddProperty(current, trimmed[2..]);
-                continue;
-            }
-
-            AddProperty(current, trimmed);
-        }
-
-        AddEntry(entries, current, currentStartLine);
-        return new PathPolicyAllowlist(entries.ToImmutable());
-    }
-
-    internal bool Contains(PathPolicyViolation violation)
-    {
-        return _entries.TryGetValue(violation.Key, out var entry)
-            && string.Equals(entry.Category, violation.Kind, StringComparison.Ordinal);
-    }
-
-    internal string[] UnmatchedKeys(IEnumerable<PathPolicyViolation> violations)
-    {
-        var violationKeys = violations.Select(violation => violation.Key).ToHashSet(StringComparer.Ordinal);
-        return _entries.Keys
-            .Where(key => !violationKeys.Contains(key))
-            .OrderBy(key => key, StringComparer.Ordinal)
-            .ToArray();
-    }
-
-    private static void AddProperty(Dictionary<string, string> current, string line)
-    {
-        var separatorIndex = line.IndexOf(':', StringComparison.Ordinal);
-        if (separatorIndex <= 0)
-        {
-            throw new InvalidOperationException($"Invalid allowlist line '{line}'.");
-        }
-
-        current[line[..separatorIndex].Trim()] = line[(separatorIndex + 1)..].Trim();
-    }
-
-    private static void AddEntry(ImmutableDictionary<string, Entry>.Builder entries, Dictionary<string, string> current, int lineNumber)
-    {
-        if (current.Count == 0)
-        {
-            return;
-        }
-
-        var key = Require(current, "key", lineNumber);
-        var category = Require(current, "category", lineNumber);
-        var reason = Require(current, "reason", lineNumber);
-        if (string.IsNullOrWhiteSpace(reason))
-        {
-            throw new InvalidOperationException($"Allowlist entry '{key}' must include a reason (near line {lineNumber}).");
-        }
-
-        if (current.TryGetValue("expires", out var expiresText))
-        {
-            if (!DateOnly.TryParseExact(expiresText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var expires))
-            {
-                throw new InvalidOperationException($"Allowlist entry '{key}' has malformed expires value '{expiresText}'; use yyyy-MM-dd (near line {lineNumber}).");
-            }
-
-            if (expires < DateOnly.FromDateTime(DateTime.UtcNow))
-            {
-                throw new InvalidOperationException($"Allowlist entry '{key}' expired on {expires:yyyy-MM-dd} (near line {lineNumber}).");
-            }
-        }
-
-        entries.Add(key, new Entry(category, reason));
-    }
-
-    private static string Require(Dictionary<string, string> current, string key, int lineNumber)
-    {
-        if (!current.TryGetValue(key, out var value) || string.IsNullOrWhiteSpace(value))
-        {
-            throw new InvalidOperationException($"Allowlist entry near line {lineNumber} must include {key}.");
-        }
-
-        return value;
-    }
-
-    private sealed record Entry(string Category, string Reason);
-}
-
-/// <summary>
 /// Formats test fixture path policy failures into human-readable diagnostics for test output.
 /// </summary>
 /// <remarks>
 /// The output is a multi-line string separated with <see cref="Environment.NewLine" />. It lists the shared helpers
 /// first, then emits one block per <see cref="PathPolicyViolation" /> containing the kind, file
-/// location, invocation, risky argument, reason, allowlist instructions, and allowlist key. Unmatched allowlist entries
-/// are listed in separate blocks. Callers should treat the result as a diagnostic for assertion messages and logs.
+/// location, invocation, risky argument, reason, allowlist instructions, and allowlist key. Unresolved allowlist entries
+/// are listed when their key is stale or ambiguous. Callers should treat the result as a diagnostic for assertion messages and logs.
 /// </remarks>
 internal static class PathPolicyFailureFormatter
 {
     /// <summary>
-    /// Formats violations and unmatched allowlist keys into a multi-line diagnostic string.
+    /// Formats violations and stale or ambiguous allowlist keys into a multi-line diagnostic string.
     /// </summary>
     /// <param name="violations">Detected path policy violations to describe.</param>
-    /// <param name="unmatchedKeys">Allowlist keys that no longer correspond to active violations.</param>
+    /// <param name="unresolvedKeys">Allowlist keys that do not resolve to exactly one active violation.</param>
     /// <returns>
     /// An empty string when both collections are empty; otherwise a newline-separated diagnostic containing header
-    /// guidance, per-violation details, and unmatched allowlist entries.
+    /// guidance, per-violation details, and unresolved allowlist entries.
     /// </returns>
-    internal static string Format(IReadOnlyCollection<PathPolicyViolation> violations, IReadOnlyCollection<string> unmatchedKeys)
+    internal static string Format(
+        IReadOnlyCollection<PathPolicyViolation> violations,
+        IReadOnlyCollection<string> unresolvedKeys)
     {
-        if (violations.Count == 0 && unmatchedKeys.Count == 0)
+        if (violations.Count == 0 && unresolvedKeys.Count == 0)
         {
             return string.Empty;
         }
@@ -718,10 +897,10 @@ internal static class PathPolicyFailureFormatter
             lines.Add($"Allowlist key: {violation.Key}");
         }
 
-        foreach (var unmatchedKey in unmatchedKeys)
+        foreach (var unresolvedKey in unresolvedKeys)
         {
             lines.Add(string.Empty);
-            lines.Add($"Unmatched allowlist entry: {unmatchedKey}");
+            lines.Add($"Unresolved allowlist entry (stale or ambiguous): {unresolvedKey}");
         }
 
         return string.Join(Environment.NewLine, lines);

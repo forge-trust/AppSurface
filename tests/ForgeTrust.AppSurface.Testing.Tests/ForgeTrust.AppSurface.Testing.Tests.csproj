@@ -31,4 +31,8 @@
     <ProjectReference Include="..\ForgeTrust.AppSurface.Testing\ForgeTrust.AppSurface.Testing.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\..\tools\ForgeTrust.AppSurface.Evidence.Validation\PathPolicyExceptions.cs" Link="PathPolicyExceptions.cs" />
+  </ItemGroup>
+
 </Project>

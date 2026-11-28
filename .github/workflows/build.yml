@@ -24,6 +24,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  path-policy:
+    name: Pull request filesystem path policy
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact event head with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
+      - name: Select exact coverage SDK
+        shell: pwsh
+        run: |
+          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = 'disable' } }
+          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) 'global.json')
+          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw 'Path-policy SDK selection failed' }
+      - name: Restore validator (locked)
+        run: dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
+      - name: Build validator
+        run: dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+      - name: Check pull request path policy
+        shell: bash
+        run: |
+          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
+          dotnet "$validation" --operation path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
+
   config-package-contract:
     name: Config package contract (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -877,6 +913,9 @@ jobs:
       - name: Verify Tailwind release artifact transport
         run: python3 .github/tests/tailwind_workflow_transport_tests.py
 
+      - name: Verify path-policy workflow contract
+        run: python3 .github/tests/path_policy_workflow_contract_tests.py
+
       - name: Verify Durable template release artifact transport
         run: >-
           dotnet test tools/ForgeTrust.AppSurface.PackageIndex.Tests/ForgeTrust.AppSurface.PackageIndex.Tests.csproj
@@ -1289,14 +1328,14 @@ jobs:
   coverage-manifest-gate:
     name: Coverage evidence gate
     if: ${{ always() }}
-    needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build]
+    needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build, path-policy]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless planning, selected native evidence, and the build passed
-        if: ${{ needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
+        if: ${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
         run: exit 1
       - name: Confirm the selected coverage evidence gate passed
-        if: ${{ needs.coverage-evidence-plan.result == 'success' && needs.build.result == 'success' && needs.packed-durable-consumers.result == 'success' && needs.coverage-collection.result == 'success' && (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' || needs.coverage-security-platform.result == 'success') }}
+        if: ${{ (github.event_name != 'pull_request' || needs.path-policy.result == 'success') && needs.coverage-evidence-plan.result == 'success' && needs.build.result == 'success' && needs.packed-durable-consumers.result == 'success' && needs.coverage-collection.result == 'success' && (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' || needs.coverage-security-platform.result == 'success') }}
         run: echo 'The selected coverage evidence gate passed.'
 
   export-appsurface-docs:

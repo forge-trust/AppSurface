@@ -1,0 +1,873 @@
+using System.Text.Json;
+using CliWrap.Buffered;
+using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.Testing;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace ForgeTrust.AppSurface.Aspire.Tests;
+
+public sealed class RepositoryPathPolicyTests
+{
+    [Fact]
+    public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+
+        await repository.CreateBranchAsync("safe-path-policy", SafeCandidateFiles());
+        var safe = await repository.RunLocalAsync("main");
+
+        AssertExitCode(safe, 0);
+
+        await repository.CreateBranchAsync("changed-path-policy", ViolatingCandidateFiles());
+        var violation = await repository.RunPullRequestAsync();
+
+        AssertExitCode(violation, 1);
+        Assert.Contains("src/ChangedProductionPaths.cs", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/GeneratedContextPaths.cs:13:", violation.Output, StringComparison.Ordinal);
+        Assert.True(
+            violation.Output.Contains("src/ChangedProductionPaths.cs:9:", StringComparison.Ordinal),
+            $"Expected the changed Combine call at line 9 to be reported.{Environment.NewLine}{violation.Output}");
+        Assert.Contains("src/ChangedProductionPaths.cs:17:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("Filesystem path argument at line 18.", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/ChangedProductionPaths.cs:23:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("Filesystem path argument at line 24.", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/ChangedProductionPaths.cs:27:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/ChangedProductionPaths.cs:32:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("Filesystem path argument at line 33.", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("GetFullPath", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("tests/ChangedTestPaths.cs", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("tests/ChangedTestPaths.cs:11:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("tests/ChangedTestPaths.cs:21:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("Use TestPathUtils.RelativePath, preserving every relative segment (\"fixtures\", \"report.json\").", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/ChangedAliasedPaths.cs", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/ChangedAliasedPaths.cs:7:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/ChangedAliasedPaths.cs:9:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("shared/LinkedPaths.cs", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("shared/LinkedPaths.cs:9:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("Filesystem path argument at line 10.", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("shared/LinkedPaths.cs:13:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/nested/NestedPaths.cs", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("src/nested/NestedPaths.cs:8:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("scripts/FileBased.cs", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("scripts/FileBased.cs:6:", violation.Output, StringComparison.Ordinal);
+        Assert.Contains("Filesystem path argument at line 7.", violation.Output, StringComparison.Ordinal);
+
+        var invalidBase = await repository.RunLocalAsync("missing-target");
+
+        AssertExitCode(invalidBase, 2);
+        Assert.Contains("Path policy check error:", invalidBase.StandardError, StringComparison.Ordinal);
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var cancellationExitCode = await Program.RunAsync(
+            repository.OperationArguments("--base", "main"),
+            cancelled.Token);
+
+        Assert.Equal(130, cancellationExitCode);
+    }
+
+    [Fact]
+    public async Task Operation_HelpDocumentsThePathPolicyEntryPointAndExitCodes()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+
+        var help = await repository.RunExecutableAsync([]);
+
+        AssertExitCode(help, 2);
+        Assert.Contains("--operation path-policy --repository <checkout>", help.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("--base <target-ref> OR --event-file <event.json> --event-name pull_request", help.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("Exits 0 pass, 1 violation, 2 check error, 130 cancelled.", help.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_ExceptionForShiftedOccurrenceDoesNotCoverItsCopy()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        var sourceRoot = CSharpSyntaxTree.ParseText(PathPolicyRepository.LegacyProductionSource).GetRoot();
+        var source = Assert.Single(sourceRoot.DescendantNodes().OfType<InvocationExpressionSyntax>());
+        var key = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/ExistingPaths.cs", source);
+        var candidate = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ExistingPaths.cs"] = "// shifted legacy occurrence\n" + PathPolicyRepository.LegacyProductionSource.Replace(
+                "        return existing;\n    }\n}",
+                "        return existing;\n    }\n\n    public static string Copied(string root, string child) => Path.Combine(root, child);\n}",
+                StringComparison.Ordinal),
+            ["tests/ForgeTrust.AppSurface.Testing/path-policy-allowlist.yml"] = PathPolicyRepository.Allowlist(key),
+        };
+
+        await repository.CreateBranchAsync("copied-exception", candidate);
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        Assert.Contains("src/ExistingPaths.cs:14:", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_PairsAnIdenticalLegacyOccurrenceWhenItsSiblingIsInserted()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        var source = PathPolicyRepository.LegacyProductionSource.Replace(
+            "return existing;",
+            "_ = Path.Combine(root, child);\nreturn existing + string.Empty;",
+            StringComparison.Ordinal);
+        Assert.NotEqual(PathPolicyRepository.LegacyProductionSource, source);
+
+        await repository.CreateBranchAsync("identical-legacy-sibling", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ExistingPaths.cs"] = source,
+        });
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        var findings = result.StandardError.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.StartsWith("Path policy:", StringComparison.Ordinal))
+            .ToArray();
+        var finding = Assert.Single(findings);
+        Assert.Contains("src/ExistingPaths.cs:", finding, StringComparison.Ordinal);
+        Assert.Contains("Owner: src/ForgeTrust.Production.csproj", finding, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_PreservesALegacyOccurrenceWhenItsStatementIsMutated()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        var source = PathPolicyRepository.LegacyProductionSource.Replace(
+            "existing",
+            "normalized",
+            StringComparison.Ordinal);
+        Assert.NotEqual(PathPolicyRepository.LegacyProductionSource, source);
+
+        await repository.CreateBranchAsync("mutated-legacy-occurrence", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ExistingPaths.cs"] = source,
+        });
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RejectsAnAmbiguousSplitOfALegacyOccurrence()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        const string updated = """
+            using System;
+            using System.IO;
+
+            namespace Fixture.Production;
+
+            public static class ExistingPaths
+            {
+                public static string Existing(string root, string child)
+                {
+                    if (DateTime.UtcNow.Day == 1)
+                    {
+                        var existing = Path.Combine(root, child);
+                        return existing;
+                    }
+                    else
+                    {
+                        var existing = Path.Combine(root, child);
+                        return existing;
+                    }
+                }
+            }
+            """;
+        await repository.CreateBranchAsync("ambiguous-legacy-split", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ExistingPaths.cs"] = updated,
+        });
+
+        var result = await repository.RunLocalAsync("main");
+
+        AssertExitCode(result, 2);
+        Assert.Contains("could not match repeated occurrences in 'src/ExistingPaths.cs'", result.StandardError,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_AnExceptionNamesTheBoundFilesystemUse()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        const string path = "src/PlatformPath.cs";
+        const string source = """
+            using System.IO;
+
+            internal static class PlatformPath
+            {
+                internal static bool Exists(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    return File.Exists(path);
+                }
+            }
+            """;
+        await repository.CreateBranchAsync("sink-reports-exception-key", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = source,
+        });
+        var reported = await repository.RunLocalAsync("main");
+        AssertExitCode(reported, 1);
+        var message = Assert.Single(reported.StandardError.Split('\n'), line =>
+            line.Contains("use key path-policy-v1:", StringComparison.Ordinal));
+        var key = message.Split(' ', StringSplitOptions.RemoveEmptyEntries).Single(word =>
+            word.StartsWith("path-policy-v1:", StringComparison.Ordinal));
+        var allowlist = $$"""
+            entries:
+              - key: {{key}}
+                category: HandBuiltPath.Interpolation
+                path: {{path}}
+                reason: Platform-specific input for the reviewed file lookup
+            """;
+        await repository.CreateBranchAsync("sink-approval", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = "// Harmless line shift\n" + source,
+            [PathPolicyExceptions.RepositoryPath] = allowlist,
+        });
+        AssertExitCode(await repository.RunLocalAsync("main"), 0);
+
+        await repository.CreateBranchAsync("sink-changed", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = source.Replace("File.Exists", "Directory.Exists", StringComparison.Ordinal),
+            [PathPolicyExceptions.RepositoryPath] = allowlist,
+        });
+        var changed = await repository.RunLocalAsync("main");
+
+        AssertExitCode(changed, 2);
+        Assert.Contains($"exception '{key}' is stale", changed.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RetainsOccurrenceOwnershipAcrossASourceRename()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+
+        await repository.RenameFileBranchAsync("renamed-owned-source", "src/ExistingPaths.cs", "src/RenamedPaths.cs");
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_UsesCompilerOwnershipForBroadChangesAndNewlyLinkedSources()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync(includeUnownedSources: true);
+
+        await repository.CreateBranchAsync("root-props-change", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Directory.Build.props"] = "<Project />\n",
+        });
+        var rootProps = await repository.RunPullRequestAsync();
+        AssertExitCode(rootProps, 0);
+
+        await repository.CreateBranchAsync("global-using-change", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/GlobalUsings.cs"] = PathPolicyRepository.GlobalUsingsSource.Replace(
+                "System.IO.Path", "Fixture.Shadowed.Path", StringComparison.Ordinal),
+        });
+        var globalUsings = await repository.RunPullRequestAsync();
+        AssertExitCode(globalUsings, 0);
+
+        await repository.CreateBranchAsync("changed-unowned-source", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["unowned/LoosePaths.cs"] = PathPolicyRepository.ChangedUnownedSource,
+        });
+        var changedUnowned = await repository.RunPullRequestAsync();
+        AssertExitCode(changedUnowned, 2);
+        Assert.Contains("Path policy could not obtain a C# context for 'unowned/LoosePaths.cs'.",
+            changedUnowned.StandardError, StringComparison.Ordinal);
+
+        await repository.CreateBranchAsync("new-project-owner", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ProductionProjectWithNewLink,
+        });
+        var newlyLinked = await repository.RunPullRequestAsync();
+        AssertExitCode(newlyLinked, 1);
+        Assert.Contains("unowned/NewlyLinkedPaths.cs:", newlyLinked.Output, StringComparison.Ordinal);
+        Assert.Contains("Owner: src/ForgeTrust.Production.csproj", newlyLinked.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_ReportsAnActualSdkCompilerBuildFailureAsACheckError()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        await repository.CreateBranchAsync("compiler-context-build-error", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/CompilerFailure.cs"] = """
+                namespace Fixture.Production;
+
+                public static class CompilerFailure
+                {
+                    public static void Fail() => MissingCompilerSymbol();
+                }
+                """,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 2);
+        Assert.Contains("Path policy check error:", result.StandardError, StringComparison.Ordinal);
+        Assert.Contains("SDK compiler-context acquisition failed for 'src/ForgeTrust.Production.csproj",
+            result.StandardError, StringComparison.Ordinal);
+        Assert.Contains("error CS0103", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_ReportsAnUnchangedCallReboundByRenamingAProjectType()
+    {
+        const string shadowFile = "src/FrameworkShadow.cs";
+        const string callerFile = "src/ReboundPaths.cs";
+        const string shadow = """
+            namespace Fixture.Rebinding;
+            internal static class Path
+            {
+                internal static string Combine(string root, string child) => root;
+            }
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [shadowFile] = shadow,
+                [callerFile] = """
+                    using System.IO;
+                    namespace Fixture.Rebinding;
+                    internal static class ReboundPaths
+                    {
+                        internal static string Compose(string root, string child) => Path.Combine(root, child);
+                    }
+                    """,
+            });
+        await repository.CreateBranchAsync("renamed-framework-shadow", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [shadowFile] = shadow.Replace("class Path", "class PreviousPath", StringComparison.Ordinal),
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        Assert.Contains(callerFile + ":", result.StandardError, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine", result.StandardError, StringComparison.Ordinal);
+    }
+
+    private static IReadOnlyDictionary<string, string> SafeCandidateFiles()
+    {
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ExistingPaths.cs"] = "// shifted legacy sibling\n" + PathPolicyRepository.LegacyProductionSource,
+            ["tests/ExistingTestPaths.cs"] = "// shifted test sibling\n" + PathPolicyRepository.LegacyTestSource,
+            ["src/GlobalUsings.cs"] = "global using PathAlias = Fixture.Shadowed.Path;\n",
+            ["src/SafePaths.cs"] = """
+                using ShadowPathAlias = Fixture.Shadowed.Path;
+                using static Fixture.Shadowed.Path;
+
+                namespace Fixture.Production;
+
+                public static class SafePaths
+                {
+                    public static string UsePathHelper(string root, string child) =>
+                        ForgeTrust.AppSurface.Core.PathUtils.PathUnder(root, child);
+
+                    public static string UseShadowedAliases(string root, string child) =>
+                        ShadowPathAlias.Combine(root, child) + Combine(root, child);
+
+                    public static void OverwrittenInterpolation(string root, string child)
+                    {
+                        var path = $"{root}/{child}";
+                        path = "fixed.txt";
+                        _ = File.ReadAllText(path);
+                    }
+
+                    public static void ReassignedOnBothBranches(string root, string child, bool replace)
+                    {
+                        var path = $"{root}/{child}";
+                        if (replace) path = "first.txt";
+                        else path = "second.txt";
+                        _ = File.ReadAllText(path);
+                    }
+
+                    public static void NonPathConsumers(string root, string child)
+                    {
+                        var message = $"{root}/{child}";
+                        Console.WriteLine(message);
+                        File.WriteAllText("display.txt", message);
+                    }
+                }
+                """,
+            ["src/PathHelperStub.cs"] = """
+                namespace ForgeTrust.AppSurface.Core;
+
+                public static class PathUtils
+                {
+                    public static string PathUnder(string root, params string[] segments) => root;
+                }
+                """,
+            ["tests/SafeTestPaths.cs"] = """
+                namespace Fixture.Tests;
+
+                public static class SafeTestPaths
+                {
+                    public static string LiteralChild(string root) =>
+                        ForgeTrust.AppSurface.Testing.TestPathUtils.PathUnder(root, "fixtures", "report.json");
+
+                    public static string UseTestPathHelper(string root, string child) =>
+                        ForgeTrust.AppSurface.Testing.TestPathUtils.PathUnder(root, child);
+
+                    public static string NormalizeExistingPath(string path) => System.IO.Path.GetFullPath(path);
+                }
+                """,
+            ["tests/PathHelperStub.cs"] = """
+                namespace ForgeTrust.AppSurface.Testing;
+
+                public static class TestPathUtils
+                {
+                    public static string PathUnder(string root, params string[] segments) => root;
+                }
+                """,
+        };
+    }
+
+    private static IReadOnlyDictionary<string, string> ViolatingCandidateFiles()
+    {
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/ChangedProductionPaths.cs"] = """
+                using System.IO;
+
+                namespace Fixture.Production;
+
+                public static class ChangedProductionPaths
+                {
+                    public static string ReadChangedArgument(string root, string child)
+                    {
+                        var fullPath = Path.Combine(
+                            root,
+                            child);
+                        return File.ReadAllText(fullPath);
+                    }
+
+                    public static string ReadInterpolated(string root, string child)
+                    {
+                        var fullPath = $"{root}/{child}";
+                        return File.ReadAllText(fullPath);
+                    }
+
+                    public static void CreateInterpolatedDirectory(string root, string child)
+                    {
+                        var directory = $"{root}/{child}";
+                        Directory.CreateDirectory(directory);
+                    }
+
+                    public static string ResolveRelativeChild(string root) => Path.GetFullPath("settings.json", root);
+
+                    public static string ReadBranchJoin(string root, string child, bool generated)
+                    {
+                        var path = "fixed.txt";
+                        if (generated) path = $"{root}/{child}";
+                        return File.ReadAllText(path);
+                    }
+                }
+                """,
+            ["src/GeneratedContextPaths.cs"] = """
+                using System.Text.Json.Serialization;
+
+                namespace Fixture.Production;
+
+                [JsonSerializable(typeof(string))]
+                internal partial class SampleContext : JsonSerializerContext
+                {
+                }
+
+                public static class GeneratedContextPaths
+                {
+                    public static string Existing(string root) =>
+                        Path.Join(root, SampleContext.Default.String.Type.Name);
+                }
+                """,
+            ["src/ChangedAliasedPaths.cs"] = """
+                using static System.IO.Path;
+
+                namespace Fixture.Production;
+
+                public static class ChangedAliasedPaths
+                {
+                    public static string LiteralCombine(string root) => PathAlias.Combine(root, "generated.json");
+
+                    public static string LiteralJoin(string root) => Join(root, "events.log");
+                }
+                """,
+            ["tests/ChangedTestPaths.cs"] = """
+                using static System.IO.File;
+                using static System.IO.Path;
+                using PathAlias = System.IO.Path;
+
+                namespace Fixture.Tests;
+
+                public static class ChangedTestPaths
+                {
+                    public static string ReadJoinedPath(string root, string child)
+                    {
+                        var fullPath = Join(
+                            root,
+                            child);
+                        return ReadAllText(fullPath);
+                    }
+
+                    public static string LiteralCombine(string root) => PathAlias.Combine(root, "fixture.json");
+
+                    public static string LiteralJoin(string root) => Join(root, "report.json");
+
+                    public static string RelativeLiteral() => Join("fixtures", "report.json");
+                }
+                """,
+            ["shared/LinkedPaths.cs"] = """
+                using System.IO;
+
+                namespace Fixture.Shared;
+
+                public static class LinkedPaths
+                {
+                    public static string Read(string root, string child)
+                    {
+                        var path = $"{root}/{child}";
+                        return File.ReadAllText(path);
+                    }
+
+                    public static string ExistingViaAlias(string root, string child) => PathAlias.Combine(root, child);
+                }
+                """,
+            ["src/nested/NestedPaths.cs"] = """
+                using System.IO;
+
+                namespace Fixture.Nested;
+
+                public static class NestedPaths
+                {
+                    public static string Read(string root, string child) =>
+                        File.ReadAllText(Path.Join(root, child));
+                }
+                """,
+            ["scripts/FileBased.cs"] = """
+                #:property TargetFramework=net10.0
+                using System.IO;
+
+                var root = args[0];
+                var child = args[1];
+                var path = $"{root}/{child}";
+                Console.WriteLine(File.ReadAllText(path));
+                """,
+        };
+    }
+
+    private static void AssertExitCode(PathPolicyProcessResult result, int expected)
+    {
+        Assert.True(
+            result.ExitCode == expected,
+            $"Expected path-policy exit {expected}, got {result.ExitCode}.{Environment.NewLine}"
+            + $"stdout:{Environment.NewLine}{result.StandardOutput}{Environment.NewLine}"
+            + $"stderr:{Environment.NewLine}{result.StandardError}");
+    }
+
+    private sealed record PathPolicyProcessResult(int ExitCode, string StandardOutput, string StandardError)
+    {
+        internal string Output => StandardOutput + StandardError;
+    }
+
+    private sealed class PathPolicyRepository : IAsyncDisposable
+    {
+        private readonly string _scratch;
+
+        private PathPolicyRepository(string scratch, string root, string baseCommit)
+        {
+            _scratch = scratch;
+            Root = root;
+            BaseCommit = baseCommit;
+        }
+
+        internal string Root { get; }
+        internal string BaseCommit { get; }
+
+        internal static string LegacyProductionSource => """
+            using System.IO;
+
+            namespace Fixture.Production;
+
+            public static class ExistingPaths
+            {
+                public static string Existing(string root, string child)
+                {
+                    var existing = Path.Combine(root, child);
+                    return existing;
+                }
+            }
+            """;
+
+        internal static string LegacyTestSource => """
+            using System.IO;
+
+            namespace Fixture.Tests;
+
+            public static class ExistingTestPaths
+            {
+                public static string Existing(string root, string child)
+                {
+                    var existing = Path.Join(root, child);
+                    return existing;
+                }
+            }
+            """;
+
+        internal static string LegacyLinkedSource => """
+            namespace Fixture.Shared;
+
+            public static class LinkedPaths
+            {
+                public static string Existing(string root, string child) => PathAlias.Combine(root, child);
+            }
+            """;
+
+        internal static string GlobalUsingsSource => "global using PathAlias = System.IO.Path;\n";
+
+        internal static string UnownedSource => """
+            namespace Fixture.Unowned;
+
+            public static class LoosePaths
+            {
+                public static string Existing(string root, string child) => root;
+            }
+            """;
+
+        internal static string ChangedUnownedSource => """
+            using System.IO;
+
+            namespace Fixture.Unowned;
+
+            public static class LoosePaths
+            {
+                public static string Existing(string root, string child) => Path.Combine(root, child);
+            }
+            """;
+
+        internal static string NewlyLinkedSource => """
+            using System.IO;
+
+            namespace Fixture.Unowned;
+
+            public static class NewlyLinkedPaths
+            {
+                public static string Existing(string root, string child) => Path.Combine(root, child);
+            }
+            """;
+
+        internal static string ProductionProjectWithNewLink => """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <IsTestProject>false</IsTestProject>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="../unowned/NewlyLinkedPaths.cs" Link="NewlyLinkedPaths.cs" />
+              </ItemGroup>
+            </Project>
+            """;
+
+        internal static string ShadowedPathSource => """
+            namespace Fixture.Shadowed;
+
+            public static class Path
+            {
+                public static string Combine(string root, string child) => root + child;
+                public static string Join(string root, string child) => root + child;
+            }
+            """;
+
+        internal static string FileBasedSource => """
+            #:property TargetFramework=net10.0
+            using System;
+
+            Console.WriteLine("baseline file-based source");
+            """;
+
+        internal static string Allowlist(string key) => $"""
+            entries:
+              - key: {key}
+                category: DynamicUnderBasePath
+                path: src/ExistingPaths.cs
+                reason: The fixture approves its original legacy occurrence.
+            """;
+
+        internal static async Task<PathPolicyRepository> CreateAsync(bool includeUnownedSources = false,
+            IReadOnlyDictionary<string, string>? additionalBaseFiles = null)
+        {
+            var scratch = Directory.CreateTempSubdirectory("appsurface-repository-path-policy-").FullName;
+            var root = TestPathUtils.PathUnder(scratch, "repository");
+            Directory.CreateDirectory(root);
+            var fixture = new PathPolicyRepository(scratch, root, string.Empty);
+
+            await fixture.WriteAsync("src/ForgeTrust.Production.csproj", ClassLibraryProject(
+                linkedSources: ["../shared/LinkedPaths.cs"]));
+            await fixture.WriteAsync("src/nested/ForgeTrust.Nested.csproj", ClassLibraryProject(
+                linkedSources: ["../../shared/LinkedPaths.cs", "../GlobalUsings.cs", "../ShadowedPath.cs"]));
+            await fixture.WriteAsync("tests/ForgeTrust.Tests.csproj", ClassLibraryProject(isTestProject: true));
+            await fixture.WriteAsync("src/ExistingPaths.cs", LegacyProductionSource);
+            await fixture.WriteAsync("src/GlobalUsings.cs", GlobalUsingsSource);
+            await fixture.WriteAsync("src/ShadowedPath.cs", ShadowedPathSource);
+            await fixture.WriteAsync("tests/ExistingTestPaths.cs", LegacyTestSource);
+            await fixture.WriteAsync("shared/LinkedPaths.cs", LegacyLinkedSource);
+            await fixture.WriteAsync("src/nested/NestedPaths.cs", """
+                namespace Fixture.Nested;
+
+                public static class NestedPaths
+                {
+                    public static string Existing(string root) => root;
+                }
+                """);
+            await fixture.WriteAsync("scripts/FileBased.cs", FileBasedSource);
+            await fixture.WriteAsync("tests/ForgeTrust.AppSurface.Testing/path-policy-allowlist.yml", "entries: []\n");
+            if (includeUnownedSources)
+            {
+                await fixture.WriteAsync("unowned/LoosePaths.cs", UnownedSource);
+                await fixture.WriteAsync("unowned/NewlyLinkedPaths.cs", NewlyLinkedSource);
+            }
+
+            if (additionalBaseFiles is not null)
+                foreach (var (relativePath, content) in additionalBaseFiles)
+                    await fixture.WriteAsync(relativePath, content);
+
+            await fixture.GitAsync("init", "--quiet");
+            await fixture.GitAsync("branch", "-M", "main");
+            await fixture.GitAsync("config", "user.name", "AppSurface path policy tests");
+            await fixture.GitAsync("config", "user.email", "appsurface-path-policy@example.invalid");
+            await fixture.GitAsync("config", "commit.gpgsign", "false");
+            await fixture.GitAsync("add", "--all");
+            await fixture.GitAsync("commit", "--quiet", "-m", "base path-policy repository");
+            var baseCommit = await fixture.GitAsync("rev-parse", "HEAD");
+
+            return new PathPolicyRepository(scratch, root, baseCommit);
+        }
+
+        internal async Task CreateBranchAsync(string branch, IReadOnlyDictionary<string, string> files)
+        {
+            await GitAsync("checkout", "--quiet", "-B", branch, "main");
+            foreach (var (relativePath, content) in files)
+                await WriteAsync(relativePath, content);
+            await GitAsync("add", "--all");
+            await GitAsync("commit", "--quiet", "-m", branch);
+        }
+
+        internal async Task RenameFileBranchAsync(string branch, string oldPath, string newPath)
+        {
+            await GitAsync("checkout", "--quiet", "-B", branch, "main");
+            await GitAsync("mv", oldPath, newPath);
+            await GitAsync("commit", "--quiet", "-m", branch);
+        }
+
+        internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
+            RunExecutableAsync(OperationArguments("--base", target));
+
+        internal async Task<PathPolicyProcessResult> RunPullRequestAsync()
+        {
+            var headCommit = await GitAsync("rev-parse", "HEAD");
+            var eventPath = TestPathUtils.PathUnder(_scratch, "pull-request-event.json");
+            var eventJson = JsonSerializer.Serialize(new
+            {
+                pull_request = new
+                {
+                    @base = new { sha = BaseCommit },
+                    head = new { sha = headCommit },
+                },
+            });
+            await File.WriteAllTextAsync(eventPath, eventJson);
+            return await RunExecutableAsync(OperationArguments(
+                "--event-file", eventPath,
+                "--event-name", "pull_request"));
+        }
+
+        internal string[] OperationArguments(params string[] comparisonArguments)
+        {
+            return
+            [
+                "--operation", "path-policy",
+                "--repository", Root,
+                .. comparisonArguments,
+                "--dotnet", TestDotnetHost.ResolveExisting(),
+            ];
+        }
+
+        internal Task<PathPolicyProcessResult> RunExecutableAsync(IReadOnlyList<string> arguments) =>
+            RunProcessAsync(TestDotnetHost.ResolveExisting(), [typeof(Program).Assembly.Location, .. arguments], Root);
+
+        public async ValueTask DisposeAsync()
+        {
+            await Task.Yield();
+            if (Directory.Exists(_scratch)) Directory.Delete(_scratch, recursive: true);
+        }
+
+        private async Task WriteAsync(string relativePath, string contents)
+        {
+            var path = TestPathUtils.PathUnder(Root, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, contents);
+        }
+
+        private async Task<string> GitAsync(params string[] arguments)
+        {
+            var result = await RunProcessAsync("git", arguments, Root);
+            AssertExitCode(result, 0);
+            return result.StandardOutput.Trim();
+        }
+
+        private static string ClassLibraryProject(bool isTestProject = false, params string[] linkedSources)
+        {
+            var linkedItems = linkedSources.Length == 0
+                ? string.Empty
+                : string.Join(Environment.NewLine, linkedSources.Select(source =>
+                    $"    <Compile Include=\"{source}\" Link=\"{Path.GetFileName(source)}\" />"));
+            var linkedItemGroup = linkedSources.Length == 0
+                ? string.Empty
+                : $"  <ItemGroup>{Environment.NewLine}{linkedItems}{Environment.NewLine}  </ItemGroup>";
+            return $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <Nullable>enable</Nullable>
+                    <IsTestProject>{isTestProject.ToString().ToLowerInvariant()}</IsTestProject>
+                  </PropertyGroup>
+                {linkedItemGroup}
+                </Project>
+                """;
+        }
+    }
+
+    private static async Task<PathPolicyProcessResult> RunProcessAsync(
+        string executable,
+        IReadOnlyList<string> arguments,
+        string workingDirectory)
+    {
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal)
+        {
+            ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
+            ["DOTNET_NOLOGO"] = "1",
+        };
+        var command = CliWrap.Cli.Wrap(executable)
+            .WithArguments(arguments)
+            .WithWorkingDirectory(workingDirectory)
+            .WithEnvironmentVariables(environment)
+            .WithValidation(CliWrap.CommandResultValidation.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        try
+        {
+            var result = await command.ExecuteBufferedAsync(timeout.Token);
+            return new PathPolicyProcessResult(result.ExitCode, result.StandardOutput, result.StandardError);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Process '{executable}' exceeded the five-minute test limit.");
+        }
+    }
+}

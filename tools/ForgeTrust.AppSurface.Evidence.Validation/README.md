@@ -4,6 +4,24 @@ AppSurface repository validation has two distinct evidence workflows. `--operati
 
 An empty local inventory or the direct package receipt is not a policy-backed empty-profile result. Policy-selected execution can produce the manifest and claim consumed by the repository evidence gate; `verify` checks that manifest.
 
+## Repository filesystem path policy
+
+Use the same [path policy](../../CONTRIBUTING.md#git-aware-pull-request-check) locally and in PR CI.
+
+```bash
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation path-policy --repository . --base origin/main
+```
+
+The `path-policy` operation compares committed `HEAD` with the unique merge base of the selected `--base` ref and `HEAD`. It does not include staged, unstaged, or untracked changes. Fetch the base ref when local history is incomplete. PR CI checks out the immutable event head with full history and passes `--event-file` and `--event-name pull_request` instead of `--base`. The job invokes the same built validator DLL after a locked restore and Release build.
+
+The check binds Roslyn symbols to the actual `System.IO.Path.Combine` and `Path.Join` overloads. It reports paths constructed beneath a known root, including literal-only children, aliases, static imports, generated names, and expected fixture paths. It reports two-argument `Path.GetFullPath(child, root)` when the child is statically relative or has a proven relative-path contract. It also reports interpolation or concatenation of a root and child separated by a directory separator when the value reaches a path-taking parameter on the actual `System.IO.File` or `System.IO.Directory` type. Local assignments and copies are followed within one method. A reassignment that prevents the earlier value from reaching the filesystem call ends that value’s flow.
+
+URLs, display text, and file contents pass. One-argument normalization of an arbitrary absolute destination, temporary-directory lookup, and filename extraction pass. The verifier analyzes production and test sources through their owning project contexts, including linked files, file-based programs, and nested templates. Missing history, ambiguous merge bases or occurrences, invalid source entries, unresolved required contexts, and stale or invalid exceptions fail as check errors. A docs-only PR still validates the exception entries.
+
+Existing approved exceptions apply to one uniquely identified occurrence using its file, containing member, rule, normalized expression, and occurrence anchor. Line and column are diagnostic locations rather than identity. The validator checks category, reason, optional expiry, uniqueness, and stale entries. Use the rule category printed by the command for new entries. The existing fixture-policy test continues to validate the migrated `DynamicUnderBasePath` entries and honors matching `Path.Combine` and `Path.Join` exceptions for calls in its scope. A changed expression or copied call requires a new review. A separate filesystem use cannot reuse an exception from another occurrence. See the [test helper reference](../../tests/ForgeTrust.AppSurface.Testing/README.md#policy-failures) for helper selection and exception examples.
+
+Exit code `0` means the policy passes. Exit code `1` means a path-policy violation was found. Exit code `2` means the check could not establish a valid comparison or analysis context, or exception validation failed. Exit code `130` means cancellation. For code `1`, follow the diagnostic and helper guidance, preserve every path segment, then rerun. For code `2`, restore missing Git history or required source context, simplify an ambiguous occurrence change, or correct the exact exception through review. Do not treat an analysis error as a policy exception. Rerun a cancelled check after the cause has cleared.
+
 ## Local development
 
 Run the same checked-in [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) locally before a push:
