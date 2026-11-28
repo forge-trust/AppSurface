@@ -208,7 +208,7 @@ internal static class PathPolicyRules
 
             void PropagateException(IOperation operation)
             {
-                if (handlers.Length > 0 && MayThrow(operation))
+                if (handlers.Length > 0 && MayThrow(operation, model))
                     foreach (var handler in handlers)
                         Enqueue(handler, output);
             }
@@ -329,17 +329,25 @@ internal static class PathPolicyRules
         return destination;
     }
 
-    private static bool MayThrow(IOperation operation) => operation switch
+    private static bool MayThrow(IOperation operation, SemanticModel model) => operation switch
     {
         ILiteralOperation or ILocalReferenceOperation or IParameterReferenceOperation
             or IFlowCaptureReferenceOperation or IDefaultValueOperation or ICaughtExceptionOperation => false,
-        IExpressionStatementOperation statement => MayThrow(statement.Operation),
-        IFlowCaptureOperation capture => MayThrow(capture.Value),
-        ISimpleAssignmentOperation assignment when Unwrap(assignment.Target) is ILocalReferenceOperation
-            => MayThrow(assignment.Value),
+        IExpressionStatementOperation statement => MayThrow(statement.Operation, model),
+        IFlowCaptureOperation capture => MayThrow(capture.Value, model),
+        ISimpleAssignmentOperation assignment when AssignedLocal(assignment.Target, model) is not null
+            => MayThrow(assignment.Value, model),
         IConversionOperation conversion when conversion.IsImplicit && conversion.OperatorMethod is null && !conversion.IsChecked
-            => MayThrow(conversion.Operand),
+            => MayThrow(conversion.Operand, model),
         _ => true,
+    };
+
+    private static ILocalSymbol? AssignedLocal(IOperation operation, SemanticModel model) => Unwrap(operation) switch
+    {
+        ILocalReferenceOperation local => local.Local,
+        // The graph captures a local assignment target when the right side branches.
+        IFlowCaptureReferenceOperation capture => model.GetSymbolInfo(capture.Syntax).Symbol as ILocalSymbol,
+        _ => null,
     };
 
     private static PathValue Evaluate(
@@ -365,21 +373,21 @@ internal static class PathPolicyRules
             case ISimpleAssignmentOperation assignment:
                 {
                     var value = Evaluate(assignment.Value, state, model, framework, findings, report);
-                    if (Unwrap(assignment.Target) is ILocalReferenceOperation target)
-                        state.SetLocal(target.Local, value);
+                    if (AssignedLocal(assignment.Target, model) is { } target)
+                        state.SetLocal(target, value);
                     else
                         Evaluate(assignment.Target, state, model, framework, findings, report);
                     return value;
                 }
             case ICompoundAssignmentOperation assignment when assignment.OperatorKind == BinaryOperatorKind.Add
                 && assignment.OperatorMethod is null && assignment.Type?.SpecialType == SpecialType.System_String
-                && Unwrap(assignment.Target) is ILocalReferenceOperation target:
+                && AssignedLocal(assignment.Target, model) is { } target:
                 {
-                    var left = state.GetLocal(target.Local);
+                    var left = state.GetLocal(target);
                     var right = Evaluate(assignment.Value, state, model, framework, findings, report);
                     var combined = PathValue.Merge(left, right);
                     var value = ConcatenationValue(assignment.Syntax, combined, state, model, framework);
-                    state.SetLocal(target.Local, value);
+                    state.SetLocal(target, value);
                     return value;
                 }
             case IConversionOperation conversion:

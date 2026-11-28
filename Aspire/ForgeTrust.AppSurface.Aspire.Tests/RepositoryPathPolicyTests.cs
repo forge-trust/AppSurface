@@ -280,6 +280,115 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_PairsLegacyOccurrencesAcrossControlSitesAndSourceSinkLineShifts()
+    {
+        const string path = "src/ControlSitePaths.cs";
+        const string source = """
+            using System;
+            using System.IO;
+
+            internal static class ControlSitePaths
+            {
+                internal static void Loops(string root, string child, string[] children)
+                {
+                    var count = 0;
+                    while (count < 1) { _ = Path.Combine(root, child); count++; }
+                    count = 0;
+                    do { _ = Path.Combine(root, child); count++; } while (count < 1);
+                    for (var index = 0; index < 1; index++) { _ = Path.Combine(root, child); }
+                    foreach (var item in children) { _ = Path.Combine(root, child); }
+                }
+
+                internal static string SwitchStatement(string root, string child, int selection)
+                {
+                    switch (selection)
+                    {
+                        case 0:
+                        case 1:
+                            return Path.Combine(root, child);
+                        default:
+                            return child;
+                    }
+                }
+
+                internal static string SwitchExpression(string root, string child, int selection) => selection switch
+                {
+                    0 => Path.Combine(root, child),
+                    1 => Path.Combine(root, child),
+                    _ => child,
+                };
+
+                internal static string TernaryTrue(string root, string child, bool flag) =>
+                    flag ? Path.Combine(root, child) : child;
+
+                internal static string TernaryFalse(string root, string child, bool flag) =>
+                    flag ? child : Path.Combine(root, child);
+
+                internal static string TernaryCondition(string root, string child) =>
+                    Path.Combine(root, child).Length > 0 ? child : "fallback";
+
+                internal static string Catch(string root, string child)
+                {
+                    try { _ = int.Parse(child); }
+                    catch (FormatException) { return Path.Combine(root, child); }
+                    return child;
+                }
+
+                internal static string FilteredCatch(string root, string child)
+                {
+                    try { _ = int.Parse(child); }
+                    catch (FormatException) when (child.Length > 0) { return Path.Combine(root, child); }
+                    return child;
+                }
+
+                internal static bool ExistingSink(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    return File.Exists(path);
+                }
+
+                internal static string MoveSite(string root, string child, bool flag)
+                {
+                    if (flag) { return Path.Combine(root, child); }
+                    return child;
+                }
+            }
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
+
+        var shifted = "// harmless line shift\n" + source.Replace(
+            "var path = $\"{root}/{child}\";",
+            "var path = $\"{root}/{child}\"; // tokens unchanged",
+            StringComparison.Ordinal);
+        await repository.CreateBranchAsync("shifted-control-sites", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = shifted,
+        });
+
+        var unchanged = await repository.RunLocalAsync("main");
+
+        AssertExitCode(unchanged, 0);
+        Assert.Contains("C# path policy passed.", unchanged.StandardOutput, StringComparison.Ordinal);
+
+        var moved = source.Replace(
+            "if (flag) { return Path.Combine(root, child); }\n        return child;",
+            "if (flag) { return child; }\n        return Path.Combine(root, child);",
+            StringComparison.Ordinal);
+        Assert.NotEqual(source, moved);
+        await repository.CreateBranchAsync("moved-control-site", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = moved,
+        });
+
+        var newOccurrence = await repository.RunLocalAsync("main");
+
+        AssertExitCode(newOccurrence, 1);
+        Assert.Contains(path + ":", newOccurrence.StandardError, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine", newOccurrence.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_PairsRepeatedLegacyCallsByTheirStatementsWhenTheDiffChangesBothLines()
     {
         const string path = "src/RepeatedPaths.cs";

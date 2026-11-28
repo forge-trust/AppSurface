@@ -306,6 +306,93 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     [Fact]
+    public void Scan_CarriesUpdatedPathsWhenACatchRethrowsOrAFinalizerThrows()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Rethrow(string root, string child)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        try
+                        {
+                            throw new IOException();
+                        }
+                        catch (IOException)
+                        {
+                            path = root + Path.DirectorySeparatorChar + child;
+                            throw;
+                        }
+                    }
+                    catch
+                    {
+                        _ = Directory.Exists(path);
+                    }
+                }
+
+                internal static void ThrowFromFinally(string root, string child, bool useOther)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        try
+                        {
+                            Console.WriteLine("running");
+                        }
+                        finally
+                        {
+                            path = useOther ? "other.txt" : $"{root}/{child}";
+                            throw new ArgumentException("the finalizer failed");
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                        _ = File.Exists(path);
+                    }
+                }
+            }
+            """);
+
+        Assert.Equal(["HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"], findings.Select(finding => finding.Rule));
+        Assert.Contains("Directory.Exists", findings[0].Binding, StringComparison.Ordinal);
+        Assert.Contains("File.Exists", findings[1].Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Scan_UsesTheOverwrittenValueAfterNonthrowingConversionsAndConditionalAssignments()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child, bool useFirst, int count)
+                {
+                    var path = $"{root}/{child}";
+                    try
+                    {
+                        path = useFirst ? "first.txt" : "second.txt";
+                        long widened = count;
+                        Console.WriteLine(widened);
+                    }
+                    catch (Exception)
+                    {
+                        _ = File.Exists(path);
+                    }
+                }
+            }
+            """);
+
+        Assert.Empty(findings);
+    }
+
+    [Fact]
     public void Scan_UsesTheBoundFilesystemParametersInsteadOfNonPathStrings()
     {
         var findings = Scan("""
