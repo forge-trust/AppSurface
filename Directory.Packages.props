@@ -68,6 +68,7 @@
     <PackageVersion Include="TextMateSharp.Grammars" Version="2.0.3" />
     <!-- TreeSitter.DotNet is the static multi-language parser substrate used by the opt-in Python docs harvester. -->
     <PackageVersion Include="TreeSitter.DotNet" Version="1.3.0" />
+    <PackageVersion Include="Tmds.DBus.Protocol" Version="0.95.1" />
     <PackageVersion Include="Testcontainers.PostgreSql" Version="4.13.0" />
     <PackageVersion Include="YamlDotNet" Version="18.1.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
