@@ -1141,11 +1141,7 @@ public sealed class Memo : IMemo, IDisposable
             }
             else
             {
-                receipt = staleEntry.ScopedCommitReceipt as Task<(bool Committed, TResult? Value)>;
-                if (receipt is null)
-                {
-                    receipt = Task.FromResult<(bool Committed, TResult? Value)>((false, default));
-                }
+                receipt = (Task<(bool Committed, TResult? Value)>)staleEntry.ScopedCommitReceipt!;
             }
         }
 
