@@ -174,68 +174,145 @@ internal static class PathPolicyRules
         CancellationToken cancellationToken)
     {
         var blocks = graph.Blocks;
-        var incoming = new State?[blocks.Length];
-        var pending = new Queue<int>();
-        incoming[graph.Blocks[0].Ordinal] = new State();
-        pending.Enqueue(graph.Blocks[0].Ordinal);
+        var incoming = new Dictionary<FlowPoint, State>();
+        var pending = new Queue<FlowPoint>();
+        var entry = new FlowPoint(blocks[0].Ordinal);
+        Enqueue(entry, new State());
 
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var ordinal = pending.Dequeue();
-            var block = blocks[ordinal];
-            var output = incoming[ordinal]!.Clone();
+            var point = pending.Dequeue();
+            var block = blocks[point.Ordinal];
+            var output = incoming[point].Clone();
+            var handlers = ExceptionRoutes(block.EnclosingRegion, point).ToArray();
             foreach (var operation in block.Operations)
+            {
+                PropagateException(operation);
                 Evaluate(operation, output, model, framework, findings, false);
+            }
             if (block.BranchValue is not null)
+            {
+                PropagateException(block.BranchValue);
                 Evaluate(block.BranchValue, output, model, framework, findings, false);
+            }
 
             var conditionOnFallThrough = block.ConditionKind == ControlFlowConditionKind.WhenFalse;
-            Propagate(block.FallThroughSuccessor, conditionOnFallThrough, block.BranchValue, output, incoming, pending, framework);
-            Propagate(block.ConditionalSuccessor, !conditionOnFallThrough, block.BranchValue, output, incoming, pending, framework);
+            Propagate(block.FallThroughSuccessor, conditionOnFallThrough);
+            Propagate(block.ConditionalSuccessor, !conditionOnFallThrough);
+
+            void PropagateException(IOperation operation)
+            {
+                if (handlers.Length > 0 && MayThrow(operation))
+                    foreach (var handler in handlers)
+                        Enqueue(handler, output);
+            }
+
+            void Propagate(ControlFlowBranch? branch, bool conditionIsTrue)
+            {
+                if (branch is null)
+                    return;
+                if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow)
+                {
+                    foreach (var handler in handlers)
+                        Enqueue(handler, output);
+                    return;
+                }
+                if (branch.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling
+                    && point.FinallyRegion?.LastBlockOrdinal == block.Ordinal && point.Resume is { } continuation)
+                {
+                    Enqueue(continuation, output);
+                    return;
+                }
+                if (branch.Destination is not { } destination)
+                    return;
+
+                var state = output.Clone();
+                if (block.BranchValue is { } condition)
+                    RefineRelativeLocals(condition, state, conditionIsTrue, framework);
+                Enqueue(ViaFinally(point.MoveTo(destination.Ordinal), branch.FinallyRegions), state);
+            }
         }
 
-        foreach (var block in blocks)
+        foreach (var reaching in incoming.GroupBy(item => item.Key.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (incoming[block.Ordinal] is not { } state)
-                continue;
-
-            state = state.Clone();
+            var block = blocks[reaching.Key];
+            using var states = reaching.Select(item => item.Value).GetEnumerator();
+            states.MoveNext();
+            var state = states.Current.Clone();
+            while (states.MoveNext())
+                state.MergeFrom(states.Current);
             foreach (var operation in block.Operations)
                 Evaluate(operation, state, model, framework, findings, true);
             if (block.BranchValue is not null)
                 Evaluate(block.BranchValue, state, model, framework, findings, true);
         }
+
+        void Enqueue(FlowPoint point, State state)
+        {
+            if (point.Ordinal < 0 || !blocks[point.Ordinal].IsReachable)
+                return;
+            if (incoming.TryGetValue(point, out var prior))
+            {
+                if (prior.MergeFrom(state))
+                    pending.Enqueue(point);
+            }
+            else
+            {
+                incoming.Add(point, state.Clone());
+                pending.Enqueue(point);
+            }
+        }
     }
 
-    private static void Propagate(
-        ControlFlowBranch? branch,
-        bool conditionIsTrue,
-        IOperation? condition,
-        State output,
-        State?[] incoming,
-        Queue<int> pending,
-        FrameworkSymbols framework)
+    private static IEnumerable<FlowPoint> ExceptionRoutes(ControlFlowRegion enclosing, FlowPoint source)
     {
-        if (branch?.Destination is not { } destination)
-            return;
-
-        var state = output.Clone();
-        if (condition is not null)
-            RefineRelativeLocals(condition, state, conditionIsTrue, framework);
-
-        var prior = incoming[destination.Ordinal];
-        if (prior is null)
+        // Roslyn has implicit exception edges. Follow the protected regions
+        // outward and apply any intervening finally blocks before a handler.
+        var finalizers = new List<ControlFlowRegion>();
+        for (var region = enclosing; region.EnclosingRegion is { } parent; region = parent)
         {
-            incoming[destination.Ordinal] = state;
-            pending.Enqueue(destination.Ordinal);
+            if (region.Kind != ControlFlowRegionKind.Try)
+                continue;
+            if (parent.Kind == ControlFlowRegionKind.TryAndCatch)
+            {
+                foreach (var handler in parent.NestedRegions.Skip(1))
+                    yield return ViaFinally(source.MoveTo(handler.FirstBlockOrdinal), finalizers);
+            }
+            else if (parent.Kind == ControlFlowRegionKind.TryAndFinally)
+            {
+                finalizers.Add(parent.NestedRegions[1]);
+            }
         }
-        else if (prior.MergeFrom(state))
-        {
-            pending.Enqueue(destination.Ordinal);
-        }
+
+        if (finalizers.Count > 0)
+            yield return ViaFinally(source.MoveTo(-1), finalizers);
     }
+
+    private static FlowPoint ViaFinally(FlowPoint destination, IReadOnlyList<ControlFlowRegion> finalizers)
+    {
+        for (var index = finalizers.Count - 1; index >= 0; index--)
+        {
+            var region = finalizers[index];
+            destination = new FlowPoint(region.FirstBlockOrdinal, region, destination);
+        }
+
+        return destination;
+    }
+
+    private static bool MayThrow(IOperation operation) => operation switch
+    {
+        ILiteralOperation or ILocalReferenceOperation or IParameterReferenceOperation
+            or IFlowCaptureReferenceOperation or IDefaultValueOperation or ICaughtExceptionOperation => false,
+        IExpressionStatementOperation statement => MayThrow(statement.Operation),
+        IFlowCaptureOperation capture => MayThrow(capture.Value),
+        ISimpleAssignmentOperation assignment when Unwrap(assignment.Target) is ILocalReferenceOperation
+            => MayThrow(assignment.Value),
+        IConversionOperation conversion when conversion.IsImplicit && conversion.OperatorMethod is null && !conversion.IsChecked
+            => MayThrow(conversion.Operand),
+        _ => true,
+    };
 
     private static PathValue Evaluate(
         IOperation operation,
@@ -264,6 +341,17 @@ internal static class PathPolicyRules
                         state.SetLocal(target.Local, value);
                     else
                         Evaluate(assignment.Target, state, model, framework, findings, report);
+                    return value;
+                }
+            case ICompoundAssignmentOperation assignment when assignment.OperatorKind == BinaryOperatorKind.Add
+                && assignment.OperatorMethod is null && assignment.Type?.SpecialType == SpecialType.System_String
+                && Unwrap(assignment.Target) is ILocalReferenceOperation target:
+                {
+                    var left = state.GetLocal(target.Local);
+                    var right = Evaluate(assignment.Value, state, model, framework, findings, report);
+                    var combined = PathValue.Merge(left, right);
+                    var value = ConcatenationValue(assignment.Syntax, combined, state, model, framework);
+                    state.SetLocal(target.Local, value);
                     return value;
                 }
             case IConversionOperation conversion:
@@ -342,7 +430,8 @@ internal static class PathPolicyRules
                 nestedOrigins.AddRange(Evaluate(interpolation.Expression, state, model, framework, findings, report).Origins);
         }
 
-        if (!TryGetHandBuiltShape(operation.Syntax, model, framework, out var shape))
+        if (operation.Syntax is not InterpolatedStringExpressionSyntax expression
+            || !TryParseInterpolated(expression, model, framework, out var shape))
             return new PathValue(false, nestedOrigins);
 
         var relative = shape.HasRelativePrefix
@@ -364,13 +453,20 @@ internal static class PathPolicyRules
         var right = Evaluate(operation.RightOperand, state, model, framework, findings, report);
         var combined = PathValue.Merge(left, right);
 
-        if (!TryGetHandBuiltShape(operation.Syntax, model, framework, out var shape)
-            || !IsMaximalConcatenation(operation.Syntax, model))
+        return IsMaximalConcatenation(operation.Syntax, model)
+            ? ConcatenationValue(operation.Syntax, combined, state, model, framework)
+            : combined;
+    }
+
+    private static PathValue ConcatenationValue(
+        SyntaxNode syntax, PathValue combined, State state, SemanticModel model, FrameworkSymbols framework)
+    {
+        if (!TryParseConcatenation((ExpressionSyntax)syntax, model, framework, out var shape))
             return combined;
 
         var relative = shape.HasRelativePrefix
             && shape.Components.All(component => IsRelativeExpression(component, state, model));
-        var origin = new PathOrigin(operation.Syntax, ConcatenationRule, shape.Segments);
+        var origin = new PathOrigin(syntax, ConcatenationRule, shape.Segments);
         return new PathValue(relative, combined.Origins.Append(origin));
     }
 
@@ -434,24 +530,6 @@ internal static class PathPolicyRules
         }
     }
 
-    private static bool TryGetHandBuiltShape(
-        SyntaxNode syntax,
-        SemanticModel model,
-        FrameworkSymbols framework,
-        out HandBuiltShape shape)
-    {
-        if (syntax is InterpolatedStringExpressionSyntax interpolated
-            && TryParseInterpolated(interpolated, model, framework, out shape))
-            return true;
-
-        if (syntax is ExpressionSyntax expression && IsStringConcatenationSyntax(expression, model)
-            && TryParseConcatenation(expression, model, framework, out shape))
-            return true;
-
-        shape = HandBuiltShape.Empty;
-        return false;
-    }
-
     private static bool TryParseInterpolated(
         InterpolatedStringExpressionSyntax expression,
         SemanticModel model,
@@ -462,7 +540,22 @@ internal static class PathPolicyRules
         var segments = new List<string>();
         var hasSeparator = false;
         var pendingContent = false;
+        AddInterpolationParts(expression, model, framework, components, segments, ref hasSeparator, ref pendingContent);
 
+        var relativePrefix = expression.Contents.FirstOrDefault() switch
+        {
+            InterpolatedStringTextSyntax text => IsRelativePathText(text.TextToken.ValueText),
+            InterpolationSyntax interpolation => !IsSeparatorExpression(interpolation.Expression, model, framework),
+            _ => false,
+        };
+        shape = new(components, segments, relativePrefix);
+        return hasSeparator && segments.Count >= 2;
+    }
+
+    private static void AddInterpolationParts(
+        InterpolatedStringExpressionSyntax expression, SemanticModel model, FrameworkSymbols framework,
+        List<ExpressionSyntax> components, List<string> segments, ref bool hasSeparator, ref bool pendingContent)
+    {
         foreach (var content in expression.Contents)
         {
             if (content is InterpolatedStringTextSyntax text)
@@ -484,15 +577,6 @@ internal static class PathPolicyRules
             segments.Add(interpolation.Expression.ToString());
             pendingContent = true;
         }
-
-        var relativePrefix = expression.Contents.FirstOrDefault() switch
-        {
-            InterpolatedStringTextSyntax text => IsRelativePathText(text.TextToken.ValueText),
-            InterpolationSyntax interpolation => !IsSeparatorExpression(interpolation.Expression, model, framework),
-            _ => false,
-        };
-        shape = new(components, segments, relativePrefix);
-        return hasSeparator && segments.Count >= 2;
     }
 
     private static bool TryParseConcatenation(
@@ -502,7 +586,15 @@ internal static class PathPolicyRules
         out HandBuiltShape shape)
     {
         var operands = new List<ExpressionSyntax>();
-        FlattenConcatenation(expression, model, operands);
+        if (expression is AssignmentExpressionSyntax assignment)
+        {
+            operands.Add(StripParentheses(assignment.Left));
+            FlattenConcatenation(assignment.Right, model, operands);
+        }
+        else
+        {
+            FlattenConcatenation(expression, model, operands);
+        }
 
         var components = new List<ExpressionSyntax>();
         var segments = new List<string>();
@@ -511,7 +603,11 @@ internal static class PathPolicyRules
 
         foreach (var operand in operands)
         {
-            if (TryGetStringConstant(operand, model, out var text))
+            if (expression is AssignmentExpressionSyntax && operand is InterpolatedStringExpressionSyntax interpolation)
+            {
+                AddInterpolationParts(interpolation, model, framework, components, segments, ref hasSeparator, ref pendingContent);
+            }
+            else if (TryGetStringConstant(operand, model, out var text))
             {
                 AddLiteralComponents(text, segments, ref hasSeparator, ref pendingContent);
             }
@@ -778,12 +874,18 @@ internal static class PathPolicyRules
         origins.TryAdd(new(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule), origin);
 
     private readonly record struct FindingKey(SyntaxTree Tree, int SourceStart, int SinkStart, string Rule, string Binding);
+    private sealed record FlowPoint(int Ordinal, ControlFlowRegion? FinallyRegion = null, FlowPoint? Resume = null)
+    {
+        internal FlowPoint MoveTo(int destination)
+        {
+            if (FinallyRegion is null || destination >= FinallyRegion.FirstBlockOrdinal && destination <= FinallyRegion.LastBlockOrdinal)
+                return this with { Ordinal = destination };
+            return Resume!.MoveTo(destination);
+        }
+    }
     private readonly record struct OriginKey(SyntaxTree Tree, int Start, string Rule);
     private sealed record PathOrigin(SyntaxNode Source, string Rule, IReadOnlyList<string> Segments);
-    private sealed record HandBuiltShape(IReadOnlyList<ExpressionSyntax> Components, IReadOnlyList<string> Segments, bool HasRelativePrefix)
-    {
-        internal static HandBuiltShape Empty { get; } = new([], [], false);
-    }
+    private sealed record HandBuiltShape(IReadOnlyList<ExpressionSyntax> Components, IReadOnlyList<string> Segments, bool HasRelativePrefix);
 
     private sealed class PathValue
     {
@@ -910,6 +1012,9 @@ internal static class PathPolicyRules
 
             if (name == "CreateSymbolicLink")
                 return parameterName is "path" or "pathToTarget";
+
+            if (name == "ResolveLinkTarget")
+                return parameterName == "linkPath";
 
             return parameterName == "path";
         }

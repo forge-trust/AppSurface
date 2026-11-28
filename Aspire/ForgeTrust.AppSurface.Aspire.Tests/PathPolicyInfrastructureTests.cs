@@ -258,6 +258,36 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task PathPolicyUsesTheSameRawGitObjectsForRangesAndSnapshots()
+    {
+        await InitializeRepositoryAsync();
+        Write("src/Paths.cs", "internal static class Paths { }\n");
+        var baseline = await CommitAllAsync("baseline");
+        Write("src/Paths.cs", "internal static class Paths { static string Value => \"committed\"; }\n");
+        var head = await CommitAllAsync("committed change");
+        await GitAsync("replace", head, baseline);
+        var eventFile = await WriteEventAsync("pull-request.json", new
+        {
+            pull_request = new
+            {
+                @base = new { sha = baseline },
+                head = new { sha = head },
+            },
+        });
+
+        var local = await _changes.CollectCommittedPathPolicyAsync(_root, baseline, CancellationToken.None);
+        var pullRequest = await _changes.CollectEventAsync(_root, eventFile, "pull_request", head,
+            CancellationToken.None, pathPolicy: true);
+        var source = await RepositoryGitChanges.ReadPathPolicyBlobAsync(_root, head, "src/Paths.cs", CancellationToken.None);
+
+        Assert.Equal(baseline, local.BaseCommit);
+        Assert.Equal(head, local.HeadCommit);
+        Assert.Equal(local.SourceDigest, pullRequest.SourceDigest);
+        Assert.Equal("src/Paths.cs", Assert.Single(local.Paths).Path);
+        Assert.Contains("\"committed\"", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task MaterializePathPolicyTreeAsync_PreservesCommittedBytesDespiteGitArchiveAttributes()
     {
         await InitializeRepositoryAsync();

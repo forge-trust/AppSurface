@@ -450,6 +450,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             manifestGate["needs"].AsSequence().Select(node => node.AsScalar()));
         var gateSteps = manifestGate["steps"].AsSequence();
         var failGate = FindStep(gateSteps, "Fail unless planning, selected native evidence, and the build passed");
+        Assert.Equal("exit 1", failGate["run"].AsScalar());
+        Assert.False(failGate.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         Assert.Contains("github.event_name == 'pull_request' && needs.path-policy.result != 'success'", failGate["if"].AsScalar());
         Assert.Contains("needs.build.result != 'success'", failGate["if"].AsScalar());
         Assert.Contains("needs.packed-durable-consumers.result != 'success'", failGate["if"].AsScalar());
@@ -469,6 +471,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var job = jobs["path-policy"].AsMapping();
         Assert.Equal("${{ github.event_name == 'pull_request' }}", job["if"].AsScalar());
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("needs")));
+        Assert.False(job.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var permissions = job["permissions"].AsMapping();
         Assert.Single(permissions.Children);
         Assert.Equal("read", permissions["contents"].AsScalar());

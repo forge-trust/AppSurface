@@ -81,6 +81,159 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal(["copied", "constructed"], findings.Select(finding => finding.Sink!.ToString()));
     }
 
+    [Theory]
+    [InlineData("\"/\" + child")]
+    [InlineData("Path.DirectorySeparatorChar + child")]
+    [InlineData("$\"/{child}\"")]
+    public void Scan_TracksConcatenationAssignedThroughACompoundLocal(string suffix)
+    {
+        var findings = Scan($$"""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child)
+                {
+                    var path = root;
+                    path += {{suffix}};
+                    var copy = path;
+                    Console.WriteLine(copy);
+                    _ = File.Exists(copy);
+                    path = "fixed.txt";
+                    _ = File.Exists(path);
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("HandBuiltPath.Concatenation", finding.Rule);
+        Assert.Equal("path += " + suffix, finding.Source.ToString());
+        Assert.Equal("copy", finding.Sink!.ToString());
+        Assert.Equal(["path", "child"], finding.Segments);
+    }
+
+    [Fact]
+    public void Scan_TracksLocalValuesAcrossCatchFiltersAndFinallyBlocks()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child)
+                {
+                    var original = $"{root}/{child}";
+                    var relative = "relative.txt";
+                    try
+                    {
+                        throw new IOException();
+                    }
+                    catch (IOException) when (File.Exists(original))
+                    {
+                        var copy = original;
+                        _ = Directory.Exists(copy);
+                    }
+                    finally
+                    {
+                        _ = Path.GetFullPath(relative, root);
+                        Directory.Delete($"{root}/{child}", true);
+                    }
+                }
+            }
+            """);
+
+        Assert.Equal(["HandBuiltPath.Interpolation", "HandBuiltPath.Interpolation", "Path.GetFullPath",
+            "HandBuiltPath.Interpolation"], findings.Select(finding => finding.Rule));
+        Assert.Equal(["original", "copy", null, "$\"{root}/{child}\""], findings.Select(finding => finding.Sink?.ToString()));
+    }
+
+    [Fact]
+    public void Scan_AppliesNormalFinallyAssignmentsAndKeepsExceptionalFlowsSeparate()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Overwrite(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    try
+                    {
+                        path = "safe.txt";
+                        Console.WriteLine(path);
+                    }
+                    catch (IOException)
+                    {
+                        _ = File.Exists(path);
+                    }
+                    finally
+                    {
+                        path = "safe-again.txt";
+                    }
+                    _ = File.Exists(path);
+                }
+
+                internal static void NewValue(string root, string child)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        Console.WriteLine(path);
+                    }
+                    finally
+                    {
+                        path = $"{root}/{child}";
+                    }
+                    _ = Directory.Exists(path);
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Contains("Directory.Exists", finding.Binding, StringComparison.Ordinal);
+        Assert.Equal("path", finding.Sink!.ToString());
+    }
+
+    [Fact]
+    public void Scan_TracksAssignmentsInFinallyToAnOuterCatch()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        try
+                        {
+                            throw new IOException();
+                        }
+                        finally
+                        {
+                            path = $"{root}/{child}";
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        _ = File.Exists(path);
+                    }
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("path", finding.Sink!.ToString());
+        Assert.Equal("HandBuiltPath.Interpolation", finding.Rule);
+    }
+
     [Fact]
     public void Scan_UsesTheBoundFilesystemParametersInsteadOfNonPathStrings()
     {
@@ -107,6 +260,27 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal(2, findings.Count);
         Assert.Contains("destFileName", findings[0].Binding, StringComparison.Ordinal);
         Assert.Contains("destDirName", findings[1].Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Scan_ResolvesTheLinkPathParameterForFileAndDirectory()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child)
+                {
+                    var link = $"{root}/{child}";
+                    _ = File.ResolveLinkTarget(link, false);
+                    _ = Directory.ResolveLinkTarget(linkPath: link, returnFinalTarget: true);
+                }
+            }
+            """);
+
+        Assert.Equal(2, findings.Count);
+        Assert.All(findings, finding => Assert.Contains("linkPath[0]", finding.Binding, StringComparison.Ordinal));
     }
 
     [Fact]

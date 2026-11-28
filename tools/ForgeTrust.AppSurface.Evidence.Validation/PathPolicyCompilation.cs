@@ -643,12 +643,18 @@ internal static class PathPolicyCompilation
         return entries.OrderBy(path => path, PathComparer).ToArray();
     }
 
-    private static bool HasLeadingFileBasedDirective(string sourcePath)
+    private static bool HasLeadingFileBasedDirective(string sourcePath) =>
+        HasLeadingFileBasedDirective(File.ReadLines(sourcePath));
+
+    /// <summary>Identifies a file-based SDK directive before the first C# token.</summary>
+    /// <param name="sourceLines">The committed source lines, read in order.</param>
+    /// <returns>Whether the file begins with a file-based directive or dotnet shebang after leading comments.</returns>
+    internal static bool HasLeadingFileBasedDirective(IEnumerable<string> sourceLines)
     {
         var insideBlockComment = false;
-        foreach (var rawLine in File.ReadLines(sourcePath))
+        foreach (var rawLine in sourceLines)
         {
-            var line = rawLine.AsSpan();
+            var line = rawLine.AsSpan().TrimStart('\uFEFF');
             while (true)
             {
                 line = line.TrimStart();

@@ -114,13 +114,15 @@ internal static partial class PathPolicyVerifier
                 var old = added.Contains(file.Key) ? [] : baseByPath[oldName].ToArray();
                 HashSet<Occurrence> matching = old.Length == 0
                     ? []
-                    : await PairAsync(repository, range, oldName, file.Key, old, file.ToArray(), cancellationToken);
-                violations.AddRange(file.Where(item => !matching.Contains(item) && !approved.Contains(item.Position)));
+                    : await PairAsync(repository, range, oldName, file.Key, old, file.ToArray(), renamed,
+                        baseFiles[oldName].ObjectId == headFiles[file.Key].ObjectId, cancellationToken);
+                violations.AddRange(file.Where(item => !matching.Contains(item) && !approved.Contains(item.BoundPosition)));
             }
 
-            foreach (var group in violations.GroupBy(item => item.Position)
-                .OrderBy(group => group.Key.Path, StringComparer.Ordinal).ThenBy(group => group.Key.Start)
-                .ThenBy(group => group.Key.Rule, StringComparer.Ordinal).ThenBy(group => group.Key.SinkStart))
+            foreach (var group in violations.GroupBy(item => (item.Position, item.ExceptionKey))
+                .OrderBy(group => group.Key.Position.Path, StringComparer.Ordinal).ThenBy(group => group.Key.Position.Start)
+                .ThenBy(group => group.Key.Position.Rule, StringComparer.Ordinal).ThenBy(group => group.Key.Position.SinkStart)
+                .ThenBy(group => group.Key.ExceptionKey, StringComparer.Ordinal))
             {
                 var finding = group.First();
                 var owners = string.Join(", ", group.Select(item => item.Owner).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
@@ -158,7 +160,8 @@ internal static partial class PathPolicyVerifier
 
     private static async Task VerifyHeadAsync(string repository, string head, CancellationToken cancellationToken)
     {
-        var current = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "rev-parse", "--verify", "HEAD^{commit}");
+        var current = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "--no-replace-objects",
+            "rev-parse", "--verify", "HEAD^{commit}");
         if (!string.Equals(current, head, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Checked-out HEAD changed while the path policy was running. Rerun from the new head.");
     }
@@ -196,7 +199,7 @@ internal static partial class PathPolicyVerifier
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.BaseCommit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.HeadCommit, path, cancellationToken) : "";
-            if (IsFileBasedEntry(after)) owners.Add(path);
+            if (PathPolicyCompilation.HasLeadingFileBasedDirective(after.Split('\n'))) owners.Add(path);
             if (!BindingDeclarations(before).SequenceEqual(BindingDeclarations(after), StringComparer.Ordinal))
                 paths.UnionWith(headFiles.Keys.Where(IsSource));
         }
@@ -208,18 +211,6 @@ internal static partial class PathPolicyVerifier
         || extension is ".props" or ".targets" && Path.GetFileName(path) is not
             ("Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props")
         || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
-
-    private static bool IsFileBasedEntry(string text)
-    {
-        foreach (var rawLine in text.Split('\n'))
-        {
-            var line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal)) continue;
-            return line.StartsWith("#!/usr/bin/env dotnet", StringComparison.Ordinal)
-                || line.StartsWith("#:", StringComparison.Ordinal);
-        }
-        return false;
-    }
 
     private static IEnumerable<string> BindingDeclarations(string text)
     {
@@ -271,9 +262,10 @@ internal static partial class PathPolicyVerifier
                 var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
                     ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, finding.Source) : null;
                 var anchor = PathPolicyExceptions.Key(finding.Rule, "comparison.cs", finding.Source, finding.Sink, sinkBinding);
-                var binding = string.Join("|", context.Owner, finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
+                var binding = string.Join("|", finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
                     Tokens(finding.Source), finding.Sink is null ? "" : Tokens(finding.Sink));
-                result.Add(new(context.Path, context.Owner, context.IsTest, finding.Rule, key, legacyKey, anchor, binding,
+                var site = (Site(finding.Source), finding.Sink is null ? "" : Site(finding.Sink));
+                result.Add(new(context.Path, context.Owner, context.IsTest, finding.Rule, key, legacyKey, anchor, binding, finding.Binding, site,
                     finding.Source.SpanStart, location.Line + 1, location.Character + 1,
                     finding.Sink?.SpanStart, finding.Sink?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
                     finding.RelativeFixture, finding.Segments));
@@ -302,47 +294,82 @@ internal static partial class PathPolicyVerifier
         return builder.ToString();
     }
 
-    private static HashSet<Position> ValidateExceptions(PathPolicyExceptions exceptions, IEnumerable<Occurrence> occurrences)
+    private static string Site(SyntaxNode expression)
+    {
+        var result = new StringBuilder();
+        for (var child = expression; child.Parent is { } node; child = node)
+        {
+            if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax
+                or AnonymousFunctionExpressionSyntax or GlobalStatementSyntax)
+                break;
+            if (node is not (StatementSyntax or ElseClauseSyntax or SwitchSectionSyntax or SwitchExpressionArmSyntax
+                or ConditionalExpressionSyntax or CatchClauseSyntax or FinallyClauseSyntax or ArrowExpressionClauseSyntax))
+                continue;
+
+            result.Append(node.RawKind).Append(':');
+            if (node is SwitchSectionSyntax section)
+                foreach (var label in section.Labels)
+                    result.Append(Tokens(label));
+            if (node is ConditionalExpressionSyntax ternary)
+                result.Append(ternary.WhenTrue == child ? "true:" : ternary.WhenFalse == child ? "false:" : "condition:");
+
+            SyntaxNode? context = node switch
+            {
+                IfStatementSyntax conditional => conditional.Condition,
+                WhileStatementSyntax loop => loop.Condition,
+                DoStatementSyntax loop => loop.Condition,
+                ForStatementSyntax loop => loop.Condition,
+                ForEachStatementSyntax loop => loop.Expression,
+                SwitchStatementSyntax selection => selection.Expression,
+                ConditionalExpressionSyntax conditionalExpression => conditionalExpression.Condition,
+                CatchClauseSyntax handler => (SyntaxNode?)handler.Filter ?? handler.Declaration,
+                SwitchExpressionArmSyntax arm => arm.Pattern,
+                _ => null,
+            };
+            if (context is not null)
+                result.Append(Tokens(context));
+        }
+        return result.ToString();
+    }
+
+    private static HashSet<BoundPosition> ValidateExceptions(PathPolicyExceptions exceptions, IEnumerable<Occurrence> occurrences)
     {
         var byKey = occurrences.SelectMany(item => item.ExceptionIdentities())
             .ToLookup(item => (item.Category, item.Key));
-        var approved = new HashSet<Position>();
+        var approved = new HashSet<BoundPosition>();
         foreach (var entry in exceptions.Entries)
         {
-            var matches = byKey[(entry.Category, entry.Key)].Where(item => item.Position.Path == entry.Path)
-                .Select(item => item.Position).Distinct().Take(2).ToArray();
-            if (matches.Length != 1)
+            var matches = byKey[(entry.Category, entry.Key)].Select(item => item.BoundPosition)
+                .Where(item => item.Position.Path == entry.Path).Distinct().ToArray();
+            if (matches.Select(item => item.Position).Distinct().Take(2).Count() != 1)
                 throw new InvalidOperationException($"Path policy exception '{entry.Key}' is {(matches.Length == 0 ? "stale" : "ambiguous")}. Update or remove it in {PathPolicyExceptions.RepositoryPath}.");
-            if (!approved.Add(matches[0]))
+            if (approved.Overlaps(matches))
                 throw new InvalidOperationException($"Path policy exception '{entry.Key}' duplicates another exception for the same occurrence.");
+            approved.UnionWith(matches);
         }
         return approved;
     }
 
     private static async Task<HashSet<Occurrence>> PairAsync(string repository, RepositoryChangeSet range, string oldPath,
-        string newPath, Occurrence[] before, Occurrence[] after, CancellationToken cancellationToken)
+        string newPath, Occurrence[] before, Occurrence[] after, IReadOnlyDictionary<string, string> renamed,
+        bool unchangedText, CancellationToken cancellationToken)
     {
         var result = new HashSet<Occurrence>();
-        var baseGroups = before.ToLookup(item => item.Binding, StringComparer.Ordinal);
-        IReadOnlyList<Hunk>? hunks = null;
-        foreach (var current in after.GroupBy(item => item.Binding, StringComparer.Ordinal))
+        var baseGroups = before.ToLookup(item => (item.Owner, item.Binding));
+        IReadOnlyList<Hunk>? hunks = unchangedText ? [] : null;
+        foreach (var current in after.GroupBy(item => (Owner: BaseOwner(item.Owner, renamed), item.Binding)))
         {
             var old = baseGroups[current.Key].ToList();
             if (old.Count == 0) continue;
             var pending = current.ToList();
-            if (old.Count == 1 && pending.Count == 1)
-            {
-                result.Add(pending[0]);
-                continue;
-            }
-
+            var repeated = old.Count > 1 || pending.Count > 1;
             hunks ??= await ReadHunksAsync(repository, range, oldPath, newPath, cancellationToken);
             foreach (var item in pending.ToArray())
             {
                 var mapped = MapLine(item.Line, hunks);
                 if (mapped is null) continue;
                 var sinkMapped = item.SinkLine is { } sink ? MapLine(sink, hunks) : null;
-                var sameLine = old.Where(candidate => candidate.Line == mapped && candidate.Column == item.Column &&
+                var sameLine = old.Where(candidate => candidate.Site == item.Site && candidate.Line == mapped && candidate.Column == item.Column &&
                     candidate.SinkLine == sinkMapped).Take(2).ToArray();
                 if (sameLine.Length != 1) continue;
                 old.Remove(sameLine[0]);
@@ -350,26 +377,51 @@ internal static partial class PathPolicyVerifier
                 result.Add(item);
             }
 
-            foreach (var currentAnchor in pending.GroupBy(item => item.Anchor, StringComparer.Ordinal).ToArray())
+            foreach (var currentAnchor in pending.GroupBy(item => (item.Anchor, item.Site)).ToArray())
             {
                 if (currentAnchor.Count() != 1) continue;
-                var anchored = old.Where(item => item.Anchor == currentAnchor.Key).Take(2).ToArray();
+                var anchored = old.Where(item => (item.Anchor, item.Site) == currentAnchor.Key).Take(2).ToArray();
                 if (anchored.Length != 1) continue;
-                old.Remove(anchored[0]);
                 var item = currentAnchor.Single();
+                if (!repeated && (!Corresponds(anchored[0].Line, item.Line, hunks)
+                    || !Corresponds(anchored[0].SinkLine, item.SinkLine, hunks)))
+                    continue;
+                old.Remove(anchored[0]);
                 pending.Remove(item);
                 result.Add(item);
             }
-            if (old.Count > 0 && pending.Count > 0)
+            if (!repeated && old.Count == 1 && pending.Count == 1 && old[0].Site == pending[0].Site
+                && Corresponds(old[0].Line, pending[0].Line, hunks)
+                && Corresponds(old[0].SinkLine, pending[0].SinkLine, hunks))
+                result.Add(pending[0]);
+            if (repeated && old.Count > 0 && pending.Count > 0)
                 throw new InvalidOperationException($"C# path policy could not match repeated occurrences in '{newPath}' near line {pending[0].Line}. Separate the edits or make the expression's owning statement distinct.");
         }
         return result;
     }
 
+    private static string BaseOwner(string owner, IReadOnlyDictionary<string, string> renamed)
+    {
+        // Preserve the target framework and other context dimensions across a Git-confirmed owner rename.
+        var suffix = owner.IndexOf('|');
+        return suffix > 0 && renamed.TryGetValue(owner[..suffix], out var previous) ? previous + owner[suffix..] : owner;
+    }
+
+    private static bool Corresponds(int? before, int? after, IReadOnlyList<Hunk> hunks)
+    {
+        if (after is null)
+            return before is null;
+        if (MapLine(after.Value, hunks) == before && before is not null)
+            return true;
+        return hunks.Any(hunk =>
+            before >= hunk.OldStart && before < hunk.OldStart + hunk.OldCount
+            && after >= hunk.NewStart && after < hunk.NewStart + hunk.NewCount);
+    }
+
     private static async Task<IReadOnlyList<Hunk>> ReadHunksAsync(string repository, RepositoryChangeSet range, string oldPath,
         string newPath, CancellationToken cancellationToken)
     {
-        var diff = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "diff", "--no-ext-diff",
+        var diff = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "--no-replace-objects", "diff", "--no-ext-diff",
             "--no-textconv", "--no-color", "--diff-algorithm=myers", "--unified=0",
             range.BaseCommit + ":" + oldPath, range.HeadCommit + ":" + newPath);
         return diff.Split('\n').Select(line => HunkHeader().Match(line)).Where(match => match.Success)
@@ -409,16 +461,19 @@ internal static partial class PathPolicyVerifier
 
     private readonly record struct Hunk(int OldStart, int OldCount, int NewStart, int NewCount);
     private readonly record struct Position(string Path, int Start, int? SinkStart, string Rule);
+    private readonly record struct BoundPosition(Position Position, string Binding);
     private sealed record Occurrence(string Path, string Owner, bool IsTest, string Rule, string ExceptionKey, string? CompatibilityKey, string Anchor,
-        string Binding, int Start, int Line, int Column, int? SinkStart, int? SinkLine, bool RelativeFixture, IReadOnlyList<string>? Segments)
+        string Binding, string SemanticBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
+        bool RelativeFixture, IReadOnlyList<string>? Segments)
     {
         internal Position Position => new(Path, Start, SinkStart, Rule);
+        internal BoundPosition BoundPosition => new(Position, SemanticBinding);
 
-        internal IEnumerable<(string Category, string Key, Position Position)> ExceptionIdentities()
+        internal IEnumerable<(string Category, string Key, BoundPosition BoundPosition)> ExceptionIdentities()
         {
-            yield return (Rule, ExceptionKey, Position);
+            yield return (Rule, ExceptionKey, BoundPosition);
             if (CompatibilityKey is not null)
-                yield return (PathPolicyExceptions.CompatibilityCategory, CompatibilityKey, Position);
+                yield return (PathPolicyExceptions.CompatibilityCategory, CompatibilityKey, BoundPosition);
         }
     }
 }

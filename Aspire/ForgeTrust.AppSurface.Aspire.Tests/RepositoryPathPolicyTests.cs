@@ -242,6 +242,44 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_RejectsAnIdenticalLegacyOccurrenceMovedToAnotherBranch()
+    {
+        const string path = "src/MovedPath.cs";
+        const string source = """
+            using System.IO;
+
+            internal static class MovedPath
+            {
+                internal static string Select(string root, string child, bool flag)
+                {
+                    if (flag)
+                    {
+                        return Path.Combine(root, child);
+                    }
+                    else
+                    {
+                        return child;
+                    }
+                }
+            }
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
+        var moved = source.Replace("return Path.Combine(root, child);", "return __MOVED__;", StringComparison.Ordinal)
+            .Replace("return child;", "return Path.Combine(root, child);", StringComparison.Ordinal)
+            .Replace("return __MOVED__;", "return child;", StringComparison.Ordinal);
+        await repository.CreateBranchAsync("move-call-to-else", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = moved,
+        });
+
+        var result = await repository.RunLocalAsync("main");
+
+        AssertExitCode(result, 1);
+        Assert.Contains(path + ":13:", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_PairsRepeatedLegacyCallsByTheirStatementsWhenTheDiffChangesBothLines()
     {
         const string path = "src/RepeatedPaths.cs";
@@ -367,11 +405,88 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_AnExceptionApprovesOnlyItsBindingAcrossLinkedContexts()
+    {
+        const string path = "shared/BoundSink.cs";
+        const string source = """
+            #if USE_DIRECTORY
+            using Filesystem = System.IO.Directory;
+            #else
+            using Filesystem = System.IO.File;
+            #endif
+
+            internal static class BoundSink
+            {
+                internal static bool Check(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    return Filesystem.Exists(path);
+                }
+            }
+            """;
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Include="../shared/BoundSink.cs" /></ItemGroup>
+            </Project>
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [path] = "internal static class BoundSink { }",
+                ["file-owner/FileOwner.csproj"] = project,
+                ["directory-owner/DirectoryOwner.csproj"] = project.Replace(
+                    "</PropertyGroup>", "<DefineConstants>USE_DIRECTORY</DefineConstants></PropertyGroup>", StringComparison.Ordinal),
+            });
+        await repository.CreateBranchAsync("linked-sink-diagnostics", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = source,
+        });
+        var reported = await repository.RunLocalAsync("main");
+        AssertExitCode(reported, 1);
+        var diagnosticLines = reported.StandardError.Split('\n');
+        var fileOwner = Array.FindIndex(diagnosticLines, line => line.Contains("Owner: file-owner/FileOwner.csproj", StringComparison.Ordinal));
+        Assert.True(fileOwner >= 0, reported.StandardError);
+        var key = diagnosticLines[fileOwner + 1].Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Single(word => word.StartsWith("path-policy-v1:", StringComparison.Ordinal));
+        var allowlist = $$"""
+            entries:
+              - key: {{key}}
+                category: HandBuiltPath.Interpolation
+                path: {{path}}
+                reason: Fixture approves the file lookup binding.
+            """;
+        await repository.CreateBranchAsync("linked-sink-file-approval", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = source,
+            [PathPolicyExceptions.RepositoryPath] = allowlist,
+        });
+
+        var result = await repository.RunLocalAsync("main");
+
+        AssertExitCode(result, 1);
+        Assert.Contains("Owner: directory-owner/DirectoryOwner.csproj", result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("Owner: file-owner/FileOwner.csproj", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_RetainsOccurrenceOwnershipAcrossASourceRename()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
 
         await repository.RenameFileBranchAsync("renamed-owned-source", "src/ExistingPaths.cs", "src/RenamedPaths.cs");
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RetainsOccurrenceOwnershipAcrossAProjectRename()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        await repository.RenameFileBranchAsync("renamed-project", "src/ForgeTrust.Production.csproj", "src/RenamedProduction.csproj");
+
         var result = await repository.RunPullRequestAsync();
 
         AssertExitCode(result, 0);
@@ -475,6 +590,42 @@ public sealed class RepositoryPathPolicyTests
         AssertExitCode(result, 1);
         Assert.Contains(path + ":", result.StandardError, StringComparison.Ordinal);
         Assert.Contains("Path.Combine", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_ExpandsAFileBasedOwnerAfterALeadingBlockComment()
+    {
+        const string script = "scripts/CommentedEntry.cs";
+        const string included = "scripts/lib/Included.cs";
+        const string entry = """
+            /* An authored title
+               for the file-based entry point. */
+            #:property TargetFramework=net10.0
+            System.Console.WriteLine("entry point");
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [script] = entry,
+                [included] = """
+                    using System.IO;
+                    internal static class Included
+                    {
+                        internal static string Build(string root, string child) => Path.Combine(root, child);
+                    }
+                    """,
+            });
+        var updated = entry.Replace("System.Console", "#:include lib/Included.cs\nSystem.Console", StringComparison.Ordinal);
+        await repository.CreateBranchAsync("commented-file-based-owner", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [script] = updated,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        Assert.Contains(included + ":", result.StandardError, StringComparison.Ordinal);
+        Assert.Contains("Owner: " + script, result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]

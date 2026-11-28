@@ -48,6 +48,15 @@ internal sealed class RepositoryGitChanges
         return new(head, merge, normalized, digest);
     }
 
+    /// <summary>Resolves the event's committed range and verifies that its head matches the checkout.</summary>
+    /// <param name="repository">Git checkout with the history needed by the event.</param>
+    /// <param name="eventFile">GitHub event payload file.</param>
+    /// <param name="eventName">One of pull_request, push, or workflow_dispatch.</param>
+    /// <param name="workflowSha">GitHub workflow commit used when the event omits a usable commit.</param>
+    /// <param name="ct">Cancels payload reads and Git operations.</param>
+    /// <param name="pathPolicy">Allows an empty inventory and requires a unique merge base for a pull request.</param>
+    /// <returns>The verified range, normalized files, and inventory digest.</returns>
+    /// <exception cref="InvalidOperationException">Git cannot verify the range, or the event's head differs from the checkout.</exception>
     internal async Task<RepositoryChangeSet> CollectEventAsync(string repository, string eventFile, string eventName, string? workflowSha, CancellationToken ct,
         bool pathPolicy = false)
     {
@@ -55,17 +64,18 @@ internal sealed class RepositoryGitChanges
         using var doc = ValidationProof.ReadJsonFile(eventFile, MaximumOutputBytes, ct);
         var data = doc.RootElement;
         string head, @base;
+        string[] gitOptions = pathPolicy ? ["--no-replace-objects"] : [];
         IReadOnlyList<NormalizedDiffPath> paths;
         if (eventName == "pull_request")
         {
             var pr = data.GetProperty("pull_request");
             var targetBase = Commit(pr.GetProperty("base").GetProperty("sha").GetString());
             head = Commit(pr.GetProperty("head").GetProperty("sha").GetString());
-            await GitText(root, ct, "cat-file", "-e", targetBase + "^{commit}");
+            await GitText(root, ct, [.. gitOptions, "cat-file", "-e", targetBase + "^{commit}"]);
             @base = pathPolicy
                 ? await UniqueMergeBaseAsync(root, targetBase, head, ct)
                 : await GitText(root, ct, "merge-base", targetBase, head);
-            paths = await Diff(root, @base, head, ct);
+            paths = await Diff(root, @base, head, ct, gitOptions);
         }
         else if (eventName == "push")
         {
@@ -87,7 +97,7 @@ internal sealed class RepositoryGitChanges
         }
         else throw new InvalidOperationException("Unsupported GitHub event for repository change collection.");
 
-        var actualHead = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
+        var actualHead = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", "HEAD^{commit}"]);
         if (!string.Equals(actualHead, head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Checked-out HEAD does not match the workflow event head.");
         var canonical = Canonicalize(paths);
         if (!pathPolicy && canonical.Count == 0) throw new InvalidOperationException("Workflow event produced an empty changed-path inventory.");
@@ -98,16 +108,16 @@ internal sealed class RepositoryGitChanges
     internal async Task<RepositoryChangeSet> CollectCommittedPathPolicyAsync(string repository, string targetRevision, CancellationToken ct)
     {
         ValidateBaseRevision(targetRevision);
-        var head = Commit(await GitText(repository, ct, "rev-parse", "--verify", "HEAD^{commit}"));
-        var target = Commit(await GitText(repository, ct, "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
+        var head = Commit(await GitText(repository, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"));
+        var target = Commit(await GitText(repository, ct, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
         var @base = await UniqueMergeBaseAsync(repository, target, head, ct);
-        var paths = await Diff(repository, @base, head, ct);
+        var paths = await Diff(repository, @base, head, ct, ["--no-replace-objects"]);
         return new(head, @base, paths, DigestInventory(head, @base, paths));
     }
 
     private static async Task<string> UniqueMergeBaseAsync(string repository, string target, string head, CancellationToken ct)
     {
-        var result = await GitText(repository, ct, "merge-base", "--all", target, head);
+        var result = await GitText(repository, ct, "--no-replace-objects", "merge-base", "--all", target, head);
         if (result.Contains('\n')) throw new InvalidOperationException("Path policy requires exactly one merge base. Rebase the comparison or choose an unambiguous target ref.");
         return Commit(result);
     }
@@ -414,12 +424,14 @@ internal sealed class RepositoryGitChanges
     internal static Task<string> ReadIdentityAsync(string repository, CancellationToken cancellationToken, params string[] arguments) =>
         GitText(Path.GetFullPath(repository), cancellationToken, arguments);
 
-    private static async Task<IReadOnlyList<NormalizedDiffPath>> Diff(string root, string @base, string head, CancellationToken ct)
+    private static async Task<IReadOnlyList<NormalizedDiffPath>> Diff(string root, string @base, string head, CancellationToken ct,
+        string[]? gitOptions = null)
     {
-        var actual = await GitText(root, ct, "rev-parse", "--verify", head + "^{commit}");
+        gitOptions ??= [];
+        var actual = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", head + "^{commit}"]);
         if (!actual.Equals(head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Event head cannot be resolved to the requested commit.");
-        await GitText(root, ct, "cat-file", "-e", @base + "^{commit}");
-        return ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", @base, head, "--"));
+        await GitText(root, ct, [.. gitOptions, "cat-file", "-e", @base + "^{commit}"]);
+        return ParseNameStatus(await GitBytes(root, ct, [.. gitOptions, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", @base, head, "--"]));
     }
 
     private static async Task<IReadOnlyList<NormalizedDiffPath>> Inventory(string root, string head, CancellationToken ct)
