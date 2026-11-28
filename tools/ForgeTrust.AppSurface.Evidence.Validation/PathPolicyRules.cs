@@ -185,7 +185,9 @@ internal static class PathPolicyRules
             var point = pending.Dequeue();
             var block = blocks[point.Ordinal];
             var output = incoming[point].Clone();
-            var handlers = ExceptionRoutes(block.EnclosingRegion, point).ToArray();
+            var handlers = ExceptionRoutes(graph.Root, block.EnclosingRegion, point, framework.ExceptionType, null).ToArray();
+            var thrownObject = block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.Throw
+                && block.BranchValue is { } thrownValue ? Unwrap(thrownValue) as IObjectCreationOperation : null;
             foreach (var operation in block.Operations)
             {
                 PropagateException(operation);
@@ -193,7 +195,10 @@ internal static class PathPolicyRules
             }
             if (block.BranchValue is not null)
             {
-                PropagateException(block.BranchValue);
+                // A standard exception's parameterless constructor has no user-code side effects.
+                if (thrownObject?.Constructor is not { Parameters.Length: 0 } constructor
+                    || !SymbolEqualityComparer.Default.Equals(constructor.ContainingAssembly, framework.ExceptionType.ContainingAssembly))
+                    PropagateException(block.BranchValue);
                 Evaluate(block.BranchValue, output, model, framework, findings, false);
             }
 
@@ -214,7 +219,10 @@ internal static class PathPolicyRules
                     return;
                 if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow)
                 {
-                    foreach (var handler in handlers)
+                    var exceptionHandlers = thrownObject?.Type is INamedTypeSymbol thrownType
+                        ? ExceptionRoutes(graph.Root, block.EnclosingRegion, point, framework.ExceptionType, thrownType)
+                        : handlers;
+                    foreach (var handler in exceptionHandlers)
                         Enqueue(handler, output);
                     return;
                 }
@@ -266,19 +274,31 @@ internal static class PathPolicyRules
         }
     }
 
-    private static IEnumerable<FlowPoint> ExceptionRoutes(ControlFlowRegion enclosing, FlowPoint source)
+    private static IEnumerable<FlowPoint> ExceptionRoutes(
+        ControlFlowRegion root, ControlFlowRegion enclosing, FlowPoint source,
+        INamedTypeSymbol exceptionType, INamedTypeSymbol? thrownType)
     {
         // Roslyn has implicit exception edges. Follow the protected regions
         // outward and apply any intervening finally blocks before a handler.
         var finalizers = new List<ControlFlowRegion>();
-        for (var region = enclosing; region.EnclosingRegion is { } parent; region = parent)
+        // Lambda and local-function graphs link their root to the containing
+        // graph's region. Their basic-block ordinals are independent.
+        for (var region = enclosing; region != root && region.EnclosingRegion is { } parent; region = parent)
         {
             if (region.Kind != ControlFlowRegionKind.Try)
                 continue;
             if (parent.Kind == ControlFlowRegionKind.TryAndCatch)
             {
                 foreach (var handler in parent.NestedRegions.Skip(1))
+                {
+                    var catchType = handler.ExceptionType;
+                    if (thrownType is not null && catchType is not null && !IncludesType(catchType, thrownType))
+                        continue;
                     yield return ViaFinally(source.MoveTo(handler.FirstBlockOrdinal), finalizers);
+                    if (handler.Kind == ControlFlowRegionKind.Catch
+                        && (thrownType is not null || catchType is null || IncludesType(catchType, exceptionType)))
+                        yield break;
+                }
             }
             else if (parent.Kind == ControlFlowRegionKind.TryAndFinally)
             {
@@ -288,6 +308,14 @@ internal static class PathPolicyRules
 
         if (finalizers.Count > 0)
             yield return ViaFinally(source.MoveTo(-1), finalizers);
+    }
+
+    private static bool IncludesType(ITypeSymbol possibleBase, INamedTypeSymbol type)
+    {
+        for (INamedTypeSymbol? current = type; current is not null; current = current.BaseType)
+            if (SymbolEqualityComparer.Default.Equals(possibleBase, current))
+                return true;
+        return false;
     }
 
     private static FlowPoint ViaFinally(FlowPoint destination, IReadOnlyList<ControlFlowRegion> finalizers)
@@ -979,9 +1007,11 @@ internal static class PathPolicyRules
             _path = GetExternalType(compilation, "System.IO.Path");
             _file = GetExternalType(compilation, "System.IO.File");
             _directory = GetExternalType(compilation, "System.IO.Directory");
+            ExceptionType = GetExternalType(compilation, "System.Exception");
         }
 
         internal static FrameworkSymbols Create(Compilation compilation) => new(compilation);
+        internal INamedTypeSymbol ExceptionType { get; }
 
         internal bool IsPathType(INamedTypeSymbol type) => SameType(type, _path);
 

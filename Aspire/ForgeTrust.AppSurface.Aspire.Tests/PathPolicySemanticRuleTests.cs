@@ -235,6 +235,77 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     [Fact]
+    public void Scan_KeepsANestedLambdaInItsOwnControlFlowGraph()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child)
+                {
+                    try
+                    {
+                        if (root.Length > 0)
+                            Console.WriteLine(root);
+                        if (child.Length > 0)
+                            Console.WriteLine(child);
+                        Action check = () => { _ = File.Exists($"{root}/{child}"); };
+                        GC.KeepAlive(check);
+                    }
+                    catch (Exception)
+                    {
+                        Console.WriteLine("catch in the containing graph");
+                    }
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("$\"{root}/{child}\"", finding.Sink!.ToString());
+    }
+
+    [Fact]
+    public void Scan_DoesNotRouteACaughtExplicitExceptionToAnOuterHandler()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Run(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    try
+                    {
+                        try
+                        {
+                            throw new IOException();
+                        }
+                        catch (ArgumentException)
+                        {
+                            _ = File.Exists(path);
+                        }
+                        catch (IOException)
+                        {
+                            path = "safe.txt";
+                            throw new ArgumentException();
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        _ = Directory.Exists(path);
+                    }
+                }
+            }
+            """);
+
+        Assert.Empty(findings);
+    }
+
+    [Fact]
     public void Scan_UsesTheBoundFilesystemParametersInsteadOfNonPathStrings()
     {
         var findings = Scan("""
