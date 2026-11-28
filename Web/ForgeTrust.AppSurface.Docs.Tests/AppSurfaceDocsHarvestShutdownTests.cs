@@ -235,31 +235,49 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         var aggregator = app.Services.GetRequiredService<DocAggregator>();
         var lifetime = aggregator.HarvestLifetime;
         Assert.Same(lifetime, app.Services.GetRequiredService<AppSurfaceDocsHarvestLifetime>());
+        var resource = new CountingDisposable();
+        lifetime.Own([resource]);
         var preflight = app.Services.GetServices<IHostedService>()
             .OfType<AppSurfaceDocsHarvestFailurePreflightService>()
             .Single();
+        Task? disposal = null;
 
-        var firstRead = await aggregator.GetDocsAsync();
-        Assert.Equal("Old", Assert.Single(firstRead).Title);
+        try
+        {
+            var firstRead = await aggregator.GetDocsAsync();
+            Assert.Equal("Old", Assert.Single(firstRead).Title);
 
-        clock.Advance(TimeSpan.FromMilliseconds(1_100));
-        var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-        Assert.Equal("Old", Assert.Single(staleRead).Title);
-        await refreshEntered.Task.WaitAsync(SignalTimeout);
-        var concurrentStaleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-        Assert.Equal("Old", Assert.Single(concurrentStaleRead).Title);
-        Assert.Equal(2, harvester.CallCount);
+            clock.Advance(TimeSpan.FromMilliseconds(1_100));
+            var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+            Assert.Equal("Old", Assert.Single(staleRead).Title);
+            await refreshEntered.Task.WaitAsync(SignalTimeout);
+            var concurrentStaleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+            Assert.Equal("Old", Assert.Single(concurrentStaleRead).Title);
+            Assert.Equal(2, harvester.CallCount);
 
-        await preflight.StoppingAsync(CancellationToken.None);
-        var stop = preflight.StopAsync(CancellationToken.None);
-        await cancellationObserved.Task.WaitAsync(SignalTimeout);
-        Assert.False(refreshExited.Task.IsCompleted);
-        Assert.False(stop.IsCompleted);
+            await preflight.StoppingAsync(CancellationToken.None);
+            var stop = preflight.StopAsync(CancellationToken.None);
+            await cancellationObserved.Task.WaitAsync(SignalTimeout);
+            disposal = app.DisposeAsync().AsTask();
+            Assert.False(refreshExited.Task.IsCompleted);
+            Assert.False(stop.IsCompleted);
+            Assert.False(disposal.IsCompleted);
+            Assert.Equal(0, resource.DisposeCount);
 
-        releaseRefresh.TrySetResult();
-        await refreshExited.Task.WaitAsync(SignalTimeout);
-        await stop.WaitAsync(SignalTimeout);
+            releaseRefresh.TrySetResult();
+            await refreshExited.Task.WaitAsync(SignalTimeout);
+            await stop.WaitAsync(SignalTimeout);
+        }
+        finally
+        {
+            releaseRefresh.TrySetResult();
+            if (disposal is not null)
+            {
+                await disposal.WaitAsync(SignalTimeout);
+            }
+        }
 
+        Assert.Equal(1, resource.DisposeCount);
         Assert.Equal(2, harvester.CallCount);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => aggregator.GetDocsAsync());
     }
