@@ -346,6 +346,8 @@ public class DocAggregator
     private long _cacheGeneration;
     private MarkdownDownloadSourceSnapshot? _activeMarkdownDownloadSources;
 
+    internal AppSurfaceDocsHarvestLifetime HarvestLifetime { get; }
+
     /// <summary>
     /// Gets the configured absolute lifetime for the shared docs snapshot cache.
     /// </summary>
@@ -417,7 +419,15 @@ public class DocAggregator
         DocHarvestHealthSnapshot HarvestHealth,
         MarkdownDownloadSourceSnapshot MarkdownDownloadSources,
         IReadOnlyDictionary<string, DocWayfindingSnapshot> Wayfinding,
-        DocRecommendationPolicyResult Recommendations);
+        DocRecommendationPolicyResult Recommendations,
+        string HarvestRunId)
+    {
+        private int _published;
+
+        public bool HasPublished => Volatile.Read(ref _published) != 0;
+
+        public bool TryBeginPublication() => Interlocked.Exchange(ref _published, 1) == 0;
+    }
 
     private sealed record HarvesterRunResult(
         string HarvesterType,
@@ -600,6 +610,7 @@ public class DocAggregator
     /// Optional test seam for the configured per-harvester delay. When <see langword="null"/>, the aggregator uses
     /// <see cref="Task.Delay(TimeSpan, CancellationToken)"/>.
     /// </param>
+    /// <param name="harvestLifetime">The legacy host's dependency-injected owner, when available.</param>
     /// <remarks>
     /// Contributor freshness is resolved during snapshot generation, not during Razor view rendering. Callers that inject
     /// <paramref name="resolveGitLastUpdatedUtcAsync"/> should respect the supplied <see cref="CancellationToken"/>, because
@@ -626,7 +637,8 @@ public class DocAggregator
         Func<DateTimeOffset>? utcNow = null,
         AppSurfaceDocsHarvestProgressReporter? harvestProgress = null,
         Func<TimeSpan, CancellationToken, Task>? testingPreHarvesterDelayAsync = null,
-        Func<TimeSpan, CancellationToken, Task>? testingPerHarvesterDelayAsync = null)
+        Func<TimeSpan, CancellationToken, Task>? testingPerHarvesterDelayAsync = null,
+        AppSurfaceDocsHarvestLifetime? harvestLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(harvesters);
         ArgumentNullException.ThrowIfNull(options);
@@ -667,6 +679,8 @@ public class DocAggregator
             _ => throw new NotSupportedException($"Unsupported AppSurface Docs mode '{options.Mode}'.")
         };
         _resolveGitLastUpdatedUtcAsync = resolveGitLastUpdatedUtcAsync ?? DefaultResolveGitLastUpdatedUtcAsync;
+        HarvestLifetime = harvestLifetime ?? new AppSurfaceDocsHarvestLifetime(memo, logger);
+        harvestProgress?.UseLifetime(HarvestLifetime);
 
         Task<DateTimeOffset?> DefaultResolveGitLastUpdatedUtcAsync(string sourcePath, CancellationToken cancellationToken)
         {
@@ -828,6 +842,11 @@ public class DocAggregator
         }
 
         var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        if (!snapshot.HasPublished)
+        {
+            return null;
+        }
+
         var resolution = snapshot.RouteIdentityCatalog.ResolvePublicRoute(path);
         if (resolution.Kind != DocRouteResolutionKind.Canonical
             || string.IsNullOrWhiteSpace(resolution.SourcePath)
@@ -1049,7 +1068,10 @@ public class DocAggregator
     /// <see cref="AppSurfaceDocsOptions.CacheExpirationMinutes"/>.
     /// </remarks>
     /// <returns>A cached snapshot containing both docs and search-index payload.</returns>
-    private async Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync()
+    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync() =>
+        HarvestLifetime.RunAsync(ReadCachedDocsSnapshotAsync);
+
+    private async Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync()
     {
         var generation = Interlocked.Read(ref _cacheGeneration);
         var harvesters = _harvesters.Where(IsHarvesterActive).ToArray();
@@ -1074,11 +1096,11 @@ public class DocAggregator
             0,
             _harvestOptions.TestingDelayPerDocumentMilliseconds);
 
-        return await _memo.GetAsync(
-                   _cacheScope,
+        return await ReadSnapshotAsync(
                    generation,
-                   async (_, _, _) =>
+                   async cancellationToken =>
                    {
+                       cancellationToken.ThrowIfCancellationRequested();
                        var harvesterRegistrations = CreateHarvesterRegistrations(harvesters);
                        var runId = harvestProgress is null
                            ? string.Empty
@@ -1097,7 +1119,7 @@ public class DocAggregator
 
                            await testingPreHarvesterDelayAsync(
                                TimeSpan.FromMilliseconds(testingPreHarvestDelayMilliseconds),
-                               CancellationToken.None);
+                               cancellationToken);
                        }
 
                        try
@@ -1113,10 +1135,12 @@ public class DocAggregator
                                harvesterRegistrations,
                                testingDelayPerHarvesterMilliseconds,
                                testingDelayPerDocumentMilliseconds);
+                           cancellationToken.ThrowIfCancellationRequested();
                            var allNodes = new List<DocNode>();
                            var markdownSourceOwnerIndexes = new HashSet<int>();
                            foreach (var harvesterResult in harvesterResults)
                            {
+                               cancellationToken.ThrowIfCancellationRequested();
                                foreach (var node in harvesterResult.Docs)
                                {
                                    if (harvesterResult.MarkdownDownloadSourcesByPath?.ContainsKey(node.Path) == true)
@@ -1229,7 +1253,8 @@ public class DocAggregator
                                docsByPath.Values.ToArray(), pathResolver, publicSections);
                            var contributorProvenanceByPath = await BuildContributorProvenanceByPathAsync(
                                docsByPath.Values,
-                               CancellationToken.None);
+                               cancellationToken);
+                           cancellationToken.ThrowIfCancellationRequested();
                            var (searchIndexPayload, searchRecordCount) = BuildSearchIndexPayload(
                                docsByPath.Values,
                                publicSections,
@@ -1249,11 +1274,6 @@ public class DocAggregator
                                utcNow(),
                                harvestPathPolicy.CreateVcsIgnoreHealthDiagnostics(),
                                logger);
-                           if (harvestProgress is not null)
-                           {
-                               await harvestProgress.CompleteRunAsync(runId, harvestHealth);
-                           }
-
                            sw.Stop();
                            logger.LogInformation(
                                "Generated docs snapshot in {ElapsedMs} ms with {DocCount} docs and {SearchRecordCount} search records. Cache TTL: {CacheMinutes} minutes.",
@@ -1263,7 +1283,7 @@ public class DocAggregator
                                snapshotCacheDuration.TotalMinutes);
 
                            var markdownDownloadSourceSnapshot = new MarkdownDownloadSourceSnapshot(markdownDownloadSources);
-                           var snapshot = new CachedDocsSnapshot(
+                           return new CachedDocsSnapshot(
                                docsByPath,
                                pathResolver,
                                finalRouteIdentityCatalog,
@@ -1275,36 +1295,107 @@ public class DocAggregator
                                harvestHealth,
                                markdownDownloadSourceSnapshot,
                                wayfinding,
-                               recommendations);
-                           PublishMarkdownDownloadSources(generation, markdownDownloadSourceSnapshot);
-                           return snapshot;
+                               recommendations,
+                               runId);
                        }
-                       catch (Exception ex) when (harvestProgress is not null && !IsFatalException(ex))
+                       catch (Exception ex) when (harvestProgress is not null && !HarvestLifetime.IsStopping && !IsFatalException(ex))
                        {
                            await harvestProgress.FailRunAsync(runId);
                            throw;
                        }
                    },
-                   docsCachePolicy,
-                   cancellationToken: CancellationToken.None);
+                   docsCachePolicy);
     }
 
-    private void PublishMarkdownDownloadSources(
+    private async Task<CachedDocsSnapshot> ReadSnapshotAsync(
         long generation,
-        MarkdownDownloadSourceSnapshot markdownDownloadSources)
+        Func<CancellationToken, Task<CachedDocsSnapshot>> factory,
+        CachePolicy policy)
+    {
+        Task<CachedDocsSnapshot> BuildSnapshotAsync() =>
+            HarvestLifetime.RunAsync(() => factory(HarvestLifetime.Token));
+
+        if (_memo is not Memo memo)
+        {
+            // A consumer-provided IMemo controls its own refresh queue. The returned value is the
+            // only commit evidence its interface supplies, while the Docs factory remains tracked.
+            var snapshot = await _memo.GetAsync(
+                _cacheScope, generation, (_, _, _) => BuildSnapshotAsync(), policy, HarvestLifetime.Token);
+            await PublishSnapshotAsync(generation, snapshot);
+            return snapshot;
+        }
+
+        MemoScopedRead<CachedDocsSnapshot> read;
+        try
+        {
+            read = await memo.GetScopedAsync(
+                HarvestLifetime.MemoScope, generation, (_, _) => BuildSnapshotAsync(), policy, HarvestLifetime.Token);
+        }
+        catch (ObjectDisposedException ex) when (HarvestLifetime.IsStopping)
+        {
+            throw new OperationCanceledException("The Docs runtime is stopping.", ex, HarvestLifetime.Token);
+        }
+        if (read.CommitReceipt is not { } receipt)
+        {
+            await PublishSnapshotAsync(generation, read.Value);
+        }
+        else if (receipt.IsCompletedSuccessfully && ReferenceEquals(receipt.Result.Value, read.Value))
+        {
+            await PublishCommittedSnapshotAsync(generation, receipt);
+        }
+        else
+        {
+            HarvestLifetime.TryObserve(receipt, () => PublishCommittedSnapshotAsync(generation, receipt));
+        }
+
+        return read.Value;
+    }
+
+    private async Task PublishCommittedSnapshotAsync(
+        long generation,
+        Task<(bool Committed, CachedDocsSnapshot? Value)> receipt)
+    {
+        var commit = await receipt.ConfigureAwait(false);
+        if (commit is { Committed: true, Value: { } snapshot })
+        {
+            await PublishSnapshotAsync(generation, snapshot).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask PublishSnapshotAsync(long generation, CachedDocsSnapshot snapshot)
+    {
+        if (snapshot.HasPublished)
+        {
+            return;
+        }
+
+        var published = HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot));
+        if (published && _harvestProgress is not null)
+        {
+            await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
+        }
+    }
+
+    private bool PublishMarkdownDownloadSources(long generation, CachedDocsSnapshot snapshot)
     {
         lock (_markdownDownloadSourcesGate)
         {
             if (Interlocked.Read(ref _cacheGeneration) != generation)
             {
-                markdownDownloadSources.Release();
-                return;
+                snapshot.MarkdownDownloadSources.Release();
+                return false;
+            }
+
+            if (!snapshot.TryBeginPublication())
+            {
+                return false;
             }
 
             // Same-generation stale-while-revalidate requests may still hold the previous snapshot. Let that source map
             // remain reachable through its snapshot until the memo cache replaces it; explicit invalidation releases the
             // active map before moving to a new generation.
-            _activeMarkdownDownloadSources = markdownDownloadSources;
+            _activeMarkdownDownloadSources = snapshot.MarkdownDownloadSources;
+            return true;
         }
     }
 
@@ -1368,7 +1459,7 @@ public class DocAggregator
             "Reduce the number or size of opted-in Markdown files, or raise AppSurfaceDocs:MarkdownDownload:MaxSnapshotBytes within its supported limit.");
     }
 
-    private static async Task<IReadOnlyList<HarvesterRunResult>> RunHarvestersAsync(
+    private async Task<IReadOnlyList<HarvesterRunResult>> RunHarvestersAsync(
         IReadOnlyList<IDocHarvester> harvesters,
         DocHarvestContext context,
         TimeSpan harvesterTimeout,
@@ -1419,7 +1510,7 @@ public class DocAggregator
             .ToArray();
     }
 
-    private static async Task<HarvesterRunResult> RunHarvesterAsync(
+    private async Task<HarvesterRunResult> RunHarvesterAsync(
         IDocHarvester harvester,
         DocHarvestContext context,
         TimeSpan harvesterTimeout,
@@ -1432,7 +1523,8 @@ public class DocAggregator
         int testingDelayPerDocumentMilliseconds = 0)
     {
         var harvesterType = harvester.GetType().Name;
-        using var timeoutCts = new CancellationTokenSource();
+        var lifetimeToken = HarvestLifetime.Token;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
         timeoutCts.CancelAfter(harvesterTimeout);
         try
         {
@@ -1467,7 +1559,7 @@ public class DocAggregator
             if (harvester is MarkdownHarvester markdownHarvester)
             {
                 var markdownResult = await AwaitHarvesterResultOrTimeoutAsync(
-                    markdownHarvester.HarvestWithSourceAsync(harvesterContext, timeoutCts.Token),
+                    HarvestLifetime.RunAsync(() => markdownHarvester.HarvestWithSourceAsync(harvesterContext, timeoutCts.Token)),
                     timeoutCts.Token);
                 docs = markdownResult.Nodes ?? [];
                 markdownDownloadSources = markdownResult.SourceByPath;
@@ -1476,7 +1568,8 @@ public class DocAggregator
             }
             else
             {
-                var harvestTask = HarvestWithContextAsync(harvester, harvesterContext, timeoutCts.Token);
+                var harvestTask = HarvestLifetime.RunAsync(
+                    () => HarvestWithContextAsync(harvester, harvesterContext, timeoutCts.Token));
                 docs = await AwaitHarvesterResultOrTimeoutAsync(harvestTask, timeoutCts.Token) ?? [];
             }
 
@@ -1507,6 +1600,10 @@ public class DocAggregator
                 MarkdownDownloadSourcesByPath: markdownDownloadSources,
                 MarkdownDownloadEligibleSourceBytes: markdownDownloadEligibleSourceBytes,
                 MarkdownDownloadSourceCaptureExceededBudget: markdownDownloadSourceCaptureExceededBudget);
+        }
+        catch (OperationCanceledException) when (HarvestLifetime.IsStopping)
+        {
+            throw;
         }
         catch (TimeoutException ex)
         {
@@ -1623,6 +1720,11 @@ public class DocAggregator
             return await harvesterTask;
         }
 
+        _ = harvesterTask.ContinueWith(
+            static task => { _ = task.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
         throw new OperationCanceledException(timeoutToken);
     }
 
@@ -1892,6 +1994,7 @@ public class DocAggregator
 
         foreach (var doc in docs)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var contributorProvenance = await ResolveContributorProvenanceAsync(
                 doc,
                 gitFreshnessBySourcePath,
@@ -2213,7 +2316,8 @@ public class DocAggregator
                 if (!gitFreshnessBySourcePath.TryGetValue(sourcePath, out lastUpdatedUtc))
                 {
                     lastUpdatedUtc = NormalizeContributorLastUpdatedUtc(
-                        await _resolveGitLastUpdatedUtcAsync(sourcePath, freshnessTimeoutCts.Token));
+                        await HarvestLifetime.RunAsync(
+                            () => _resolveGitLastUpdatedUtcAsync(sourcePath, freshnessTimeoutCts.Token)));
                     gitFreshnessBySourcePath[sourcePath] = lastUpdatedUtc;
                 }
             }

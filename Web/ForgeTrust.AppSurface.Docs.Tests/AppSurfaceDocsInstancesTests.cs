@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Auth;
+using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs;
 using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.AppSurface.Docs.ViewComponents;
@@ -9,11 +10,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -1356,14 +1359,19 @@ public sealed class AppSurfaceDocsInstancesTests
     }
 
     [Fact]
-    public void AppSurfaceDocsRuntimeOwnedResources_ShouldDisposeEachResourceOnlyOnce()
+    public async Task HarvestLifetime_ShouldDisposeEveryOwnedResourceOnlyOnceAfterDisposalFailure()
     {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        await using var lifetime = new AppSurfaceDocsHarvestLifetime(memo, NullLogger.Instance);
+        var failingResource = new CountingDisposable(throws: true);
         var resource = new CountingDisposable();
-        var ownedResources = new AppSurfaceDocsRuntimeOwnedResources(resource, Array.Empty<IDisposable>());
+        lifetime.Own([failingResource, resource]);
 
-        ownedResources.Dispose();
-        ownedResources.Dispose();
+        await lifetime.DisposeAsync();
+        await lifetime.DisposeAsync();
 
+        Assert.Equal(1, failingResource.DisposeCount);
         Assert.Equal(1, resource.DisposeCount);
     }
 
@@ -1709,13 +1717,17 @@ public sealed class AppSurfaceDocsInstancesTests
         }
     }
 
-    private sealed class CountingDisposable : IDisposable
+    private sealed class CountingDisposable(bool throws = false) : IDisposable
     {
         public int DisposeCount { get; private set; }
 
         public void Dispose()
         {
             DisposeCount++;
+            if (throws)
+            {
+                throw new InvalidOperationException("Test resource cleanup failed.");
+            }
         }
     }
 }

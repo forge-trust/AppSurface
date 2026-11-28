@@ -32,6 +32,7 @@ public sealed class AppSurfaceDocs920RazorController : Controller
     }
 }
 
+[Collection(AppSurfaceDocs920LifetimeCollection.Name)]
 public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
 {
     private const int GateHostCount = 385;
@@ -48,6 +49,28 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
 
     [Fact]
     public async Task Development_default_385_host_lifecycle_releases_all_service_providers()
+    {
+        var (providerReferences, peakWorkingSetBytes) = await Task.Run(RunGateCyclesOutsideTestStack);
+        var survivingProviders = CollectSurvivingProviders(providerReferences);
+        output.WriteLine(
+            $"Gate completed {providerReferences.Count}/{GateHostCount} hosts; " +
+            $"surviving service providers {survivingProviders.Length}/{GateHostCount}; " +
+            $"surviving host cycles [{string.Join(", ", survivingProviders)}]; " +
+            $"peak working set {peakWorkingSetBytes / 1024 / 1024} MiB; " +
+            $"runtime {RuntimeInformation.FrameworkDescription}; " +
+            $"TestHost {typeof(TestServer).Assembly.GetName().Version}.");
+
+        Assert.Equal(GateHostCount, providerReferences.Count);
+        Assert.Empty(survivingProviders);
+    }
+
+    // The caller can collect after this worker frame has returned. The last host's async disposal can complete
+    // inline on a continuation that still has the provider on its stack.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private (List<WeakReference> References, long PeakWorkingSetBytes) RunGateCyclesOutsideTestStack() =>
+        RunGateCyclesAsync().GetAwaiter().GetResult();
+
+    private async Task<(List<WeakReference> References, long PeakWorkingSetBytes)> RunGateCyclesAsync()
     {
         var providerReferences = new List<WeakReference>(GateHostCount);
         var peakWorkingSetBytes = ReadCurrentWorkingSetBytes();
@@ -67,16 +90,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             }
         }
 
-        var survivingProviders = CollectSurvivingProviders(providerReferences);
-        output.WriteLine(
-            $"Gate completed {providerReferences.Count}/{GateHostCount} hosts; " +
-            $"surviving service providers {survivingProviders}/{GateHostCount}; " +
-            $"peak working set {peakWorkingSetBytes / 1024 / 1024} MiB; " +
-            $"runtime {RuntimeInformation.FrameworkDescription}; " +
-            $"TestHost {typeof(TestServer).Assembly.GetName().Version}.");
-
-        Assert.Equal(GateHostCount, providerReferences.Count);
-        Assert.Equal(0, survivingProviders);
+        return (providerReferences, peakWorkingSetBytes);
     }
 
     [Fact]
@@ -112,7 +126,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         var immediateSurvivors = CollectSurvivingProviders(providerReferences);
         output.WriteLine(
             $"Diagnostic {selection}; hosts {providerReferences.Count}; " +
-            $"provider survivors after bounded GC {immediateSurvivors}; " +
+            $"provider survivors after bounded GC {immediateSurvivors.Length}; " +
             $"Timer.ActiveCount before {timerCountBefore}, immediate {immediateTimerCount}; " +
             $"runtime {RuntimeInformation.FrameworkDescription}; " +
             $"TestHost {typeof(TestServer).Assembly.GetName().Version}; " +
@@ -127,7 +141,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         var laterSurvivors = CollectSurvivingProviders(providerReferences);
         output.WriteLine(
             $"Diagnostic {selection} after {observationDelay}; " +
-            $"provider survivors {laterSurvivors}; Timer.ActiveCount {laterTimerCount}; " +
+            $"provider survivors {laterSurvivors.Length}; Timer.ActiveCount {laterTimerCount}; " +
             $"default handler lifetime {handlerLifetime?.ToString() ?? "not applicable"}.");
 
         Assert.Equal(DiagnosticHostCount, providerReferences.Count);
@@ -164,7 +178,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             $"first Docs contained usable content {evidence.FirstDocsContainedSource}; " +
             $"usable Docs content CPU {evidence.UsableDocsCpu.TotalMilliseconds:F2} ms; " +
             $"usable Docs content wall {evidence.UsableDocsWall.TotalMilliseconds:F2} ms; " +
-            $"provider survivors after bounded GC {survivors}; " +
+            $"provider survivors after bounded GC {survivors.Length}; " +
             $"runtime {RuntimeInformation.FrameworkDescription}; " +
             $"TestHost {typeof(TestServer).Assembly.GetName().Version}.");
         output.WriteLine("Compiled-only Razor comparison is unmeasured because no production opt-out is approved.");
@@ -187,7 +201,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         var host = builder.Build();
         var providerReference = new WeakReference(host.Services, trackResurrection: false);
         var started = false;
-        TimeSpan handlerLifetime = default;
+        TimeSpan? handlerLifetime = null;
         HttpStatusCode razorStatusCode = default;
         HttpStatusCode firstDocsStatusCode = default;
         HttpStatusCode usableDocsStatusCode = default;
@@ -416,18 +430,23 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         return process.WorkingSet64;
     }
 
-    private static int CollectSurvivingProviders(IReadOnlyCollection<WeakReference> providerReferences)
+    private static int[] CollectSurvivingProviders(IReadOnlyCollection<WeakReference> providerReferences)
     {
-        var survivingProviders = providerReferences.Count(reference => reference.IsAlive);
-        for (var pass = 0; pass < MaximumCollectionPasses && survivingProviders > 0; pass++)
+        var survivingProviders = GetSurvivingCycles();
+        for (var pass = 0; pass < MaximumCollectionPasses && survivingProviders.Length > 0; pass++)
         {
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
-            survivingProviders = providerReferences.Count(reference => reference.IsAlive);
+            survivingProviders = GetSurvivingCycles();
         }
 
         return survivingProviders;
+
+        int[] GetSurvivingCycles() => providerReferences
+            .Select((reference, index) => reference.IsAlive ? index + 1 : 0)
+            .Where(cycle => cycle != 0)
+            .ToArray();
     }
 
     private enum HostVariant
@@ -502,5 +521,11 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         TimeSpan UsableDocsCpu,
         TimeSpan UsableDocsWall,
         bool UsableDocsContainedSource,
-        TimeSpan HandlerLifetime);
+        TimeSpan? HandlerLifetime);
+}
+
+[CollectionDefinition(AppSurfaceDocs920LifetimeCollection.Name, DisableParallelization = true)]
+public sealed class AppSurfaceDocs920LifetimeCollection
+{
+    internal const string Name = "AppSurface #920 host lifetime";
 }

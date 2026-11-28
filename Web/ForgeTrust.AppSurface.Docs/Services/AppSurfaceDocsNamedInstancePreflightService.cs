@@ -95,19 +95,15 @@ internal sealed class AppSurfaceDocsNamedInstancePreflightService : IHostedLifec
         }
     }
 
-    /// <summary>
-    /// Completes the pre-stop lifecycle phase.
-    /// </summary>
-    /// <param name="cancellationToken">Unused cancellation token supplied by the host.</param>
-    /// <returns>A completed task because per-instance preflights own no shutdown work.</returns>
-    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <inheritdoc />
+    public Task StoppingAsync(CancellationToken cancellationToken)
+    {
+        _registry.BeginStop();
+        return Task.CompletedTask;
+    }
 
-    /// <summary>
-    /// Stops the preflight service.
-    /// </summary>
-    /// <param name="cancellationToken">Unused cancellation token supplied by the host.</param>
-    /// <returns>A completed task because per-instance preflights own no shutdown work.</returns>
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <inheritdoc />
+    public Task StopAsync(CancellationToken cancellationToken) => _registry.StopAsync(cancellationToken);
 
     /// <summary>
     /// Completes the post-stop lifecycle phase.

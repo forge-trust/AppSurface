@@ -7,6 +7,7 @@ using ForgeTrust.AppSurface.Theming;
 using ForgeTrust.AppSurface.Web;
 using ForgeTrust.RazorWire;
 using ForgeTrust.RazorWire.Streams;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -168,7 +169,28 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         TryAddPythonDocHarvester(services);
         services.TryAddSingleton<DocFeaturedPageResolver>();
         services.TryAddSingleton<AppSurfaceDocsHarvestProgressReporter>();
-        services.TryAddSingleton<DocAggregator>();
+        services.TryAddSingleton(sp =>
+        {
+            var lifetime = new AppSurfaceDocsHarvestLifetime(
+                sp.GetRequiredService<IMemo>(), sp.GetRequiredService<ILogger<DocAggregator>>());
+            if (sp.GetService<IOptions<HostOptions>>() is { } hostOptions)
+            {
+                lifetime.SetShutdownTimeout(hostOptions.Value.ShutdownTimeout);
+            }
+
+            return lifetime;
+        });
+        services.TryAddSingleton(sp => new DocAggregator(
+            sp.GetServices<IDocHarvester>(),
+            sp.GetRequiredService<AppSurfaceDocsOptions>(),
+            sp.GetRequiredService<IWebHostEnvironment>(),
+            sp.GetRequiredService<IMemo>(),
+            sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+            sp.GetRequiredService<DocsUrlBuilder>(),
+            sp.GetRequiredService<ILogger<DocAggregator>>(),
+            resolveGitLastUpdatedUtcAsync: null,
+            harvestProgress: sp.GetService<AppSurfaceDocsHarvestProgressReporter>(),
+            harvestLifetime: sp.GetRequiredService<AppSurfaceDocsHarvestLifetime>()));
         services.TryAddSingleton<AppSurfaceDocsHarvestCoordinator>();
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IHostedService, AppSurfaceDocsHarvestFailurePreflightService>());

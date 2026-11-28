@@ -147,8 +147,7 @@ internal sealed class AppSurfaceDocsRequestRuntimeAccessor : IAppSurfaceDocsRequ
 /// </remarks>
 public sealed class AppSurfaceDocsRuntime : IDisposable
 {
-    private readonly IDisposable? _ownedResources;
-    private int _disposed;
+    private readonly bool _ownsLifetime;
 
     internal AppSurfaceDocsRuntime(
         string name,
@@ -166,7 +165,7 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         AppSurfaceDocsHarvestCoordinator? harvestCoordinator,
         AppSurfaceDocsAssetVersioner assetVersioner,
         AppSurfaceDocsPublishedTreeHandler? publishedTreeHandler = null,
-        IDisposable? ownedResources = null)
+        IReadOnlyList<IDisposable>? ownedResources = null)
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         Options = options ?? throw new ArgumentNullException(nameof(options));
@@ -183,7 +182,11 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         HarvestCoordinator = harvestCoordinator;
         AssetVersioner = assetVersioner ?? throw new ArgumentNullException(nameof(assetVersioner));
         PublishedTreeHandler = publishedTreeHandler;
-        _ownedResources = ownedResources;
+        if (ownedResources is not null)
+        {
+            Aggregator.HarvestLifetime.Own(ownedResources);
+            _ownsLifetime = true;
+        }
     }
 
     /// <summary>Gets the normalized Docs product name.</summary>
@@ -230,15 +233,9 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
     internal AppSurfaceDocsPublishedTreeHandler? PublishedTreeHandler { get; }
 
     /// <inheritdoc />
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
-        _ownedResources?.Dispose();
-    }
+    internal ValueTask DisposeAsync() => _ownsLifetime ? Aggregator.HarvestLifetime.DisposeAsync() : ValueTask.CompletedTask;
 }
 
 internal sealed class AppSurfaceDocsInstanceDeclaration
@@ -399,7 +396,7 @@ internal sealed class AppSurfaceDocsDeferredConventionBuilder : IEndpointConvent
     }
 }
 
-internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
+internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDisposable
 {
     private const string LegacyDefaultName = "default";
     private const int MaxNamedInstances = 8;
@@ -411,6 +408,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
     private bool _finalized;
     private bool _finalizationFailed;
     private int _disposed;
+    private TaskCompletionSource? _disposal;
 
     public AppSurfaceDocsInstanceRegistry(IEnumerable<AppSurfaceDocsInstanceDeclaration> declarations)
     {
@@ -438,7 +436,25 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        lock (_gate)
+        var runtimes = new Dictionary<string, AppSurfaceDocsRuntime>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            lock (_gate)
+            {
+                FinalizeMappingsLocked();
+            }
+        }
+        catch
+        {
+            foreach (var runtime in runtimes.Values)
+            {
+                runtime.Dispose();
+            }
+
+            throw;
+        }
+
+        void FinalizeMappingsLocked()
         {
             ThrowIfDisposed();
 
@@ -481,10 +497,9 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
             ValidateDeclarationNames();
             ValidateMappedDeclarations(endpoints);
 
-            IReadOnlyDictionary<string, AppSurfaceDocsRuntime>? runtimes = null;
             try
             {
-                runtimes = BuildRuntimes(endpoints.ServiceProvider);
+                BuildRuntimes(endpoints.ServiceProvider, runtimes);
                 ValidateRuntimeOwnership(runtimes.Values);
                 if (runtimes.Values.Any(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
                     && !AppSurfaceDocsApplicationBuilderExtensions.IsInstalled(endpoints))
@@ -546,11 +561,6 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
             catch
             {
                 _finalizationFailed = true;
-                foreach (var runtime in runtimes?.Values ?? [])
-                {
-                    runtime.Dispose();
-                }
-
                 throw;
             }
         }
@@ -606,57 +616,94 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
         }
     }
 
-    public void Dispose()
+    internal void BeginStop()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        foreach (var runtime in SnapshotNamedRuntimes())
         {
-            return;
-        }
-
-        lock (_gate)
-        {
-            foreach (var runtime in _runtimes?.Values ?? [])
-            {
-                runtime.Dispose();
-            }
+            runtime.Aggregator.HarvestLifetime.BeginStop();
         }
     }
 
-    private IReadOnlyDictionary<string, AppSurfaceDocsRuntime> BuildRuntimes(IServiceProvider services)
+    internal Task StopAsync(CancellationToken cancellationToken)
     {
-        var runtimes = new Dictionary<string, AppSurfaceDocsRuntime>(StringComparer.OrdinalIgnoreCase);
+        var runtimes = SnapshotNamedRuntimes();
+        foreach (var runtime in runtimes)
+        {
+            runtime.Aggregator.HarvestLifetime.BeginStop();
+        }
+
+        return Task.WhenAll(runtimes.Select(runtime => runtime.Aggregator.HarvestLifetime.StopAsync(cancellationToken)));
+    }
+
+    private AppSurfaceDocsRuntime[] SnapshotNamedRuntimes()
+    {
+        lock (_gate)
+        {
+            return _hasLegacyDefault ? [] : _runtimes?.Values.ToArray() ?? [];
+        }
+    }
+
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
+    {
+        AppSurfaceDocsRuntime[] runtimes;
+        TaskCompletionSource completion;
+        lock (_gate)
+        {
+            if (_disposal is not null)
+            {
+                return new ValueTask(_disposal.Task);
+            }
+
+            Volatile.Write(ref _disposed, 1);
+            completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposal = completion;
+            runtimes = _hasLegacyDefault ? [] : _runtimes?.Values.ToArray() ?? [];
+        }
+
+        _ = DisposeRuntimesAsync(runtimes, completion);
+        return new ValueTask(completion.Task);
+    }
+
+    private static async Task DisposeRuntimesAsync(AppSurfaceDocsRuntime[] runtimes, TaskCompletionSource completion)
+    {
         try
         {
-            foreach (var declaration in _declarations)
+            foreach (var runtime in runtimes)
             {
-                var options = declaration.ConfigurationSection.Get<AppSurfaceDocsOptions>() ?? new AppSurfaceDocsOptions();
-                AppSurfaceDocsServiceCollectionExtensions.NormalizeOptions(options);
-                if (string.IsNullOrWhiteSpace(options.Source?.RepositoryRoot))
-                {
-                    throw new InvalidOperationException(
-                        $"Named AppSurface Docs instance '{declaration.Name}' requires an explicit Source:RepositoryRoot. "
-                        + "Named products cannot rely on repository-root discovery because that could join their source boundaries.");
-                }
-
-                var validation = new AppSurfaceDocsOptionsValidator().Validate(declaration.Name, options);
-                if (validation.Failed)
-                {
-                    throw new OptionsValidationException(declaration.Name, typeof(AppSurfaceDocsOptions), validation.Failures);
-                }
-
-                runtimes[declaration.Name] = CreateNamedRuntime(declaration.Name, options, services);
+                runtime.Aggregator.HarvestLifetime.BeginStop();
             }
 
-            return runtimes;
+            await Task.WhenAll(runtimes.Select(runtime => runtime.DisposeAsync().AsTask())).ConfigureAwait(false);
+            completion.SetResult();
         }
-        catch
+        catch (Exception ex)
         {
-            foreach (var runtime in runtimes.Values)
+            completion.SetException(ex);
+        }
+    }
+
+    private void BuildRuntimes(IServiceProvider services, Dictionary<string, AppSurfaceDocsRuntime> runtimes)
+    {
+        foreach (var declaration in _declarations)
+        {
+            var options = declaration.ConfigurationSection.Get<AppSurfaceDocsOptions>() ?? new AppSurfaceDocsOptions();
+            AppSurfaceDocsServiceCollectionExtensions.NormalizeOptions(options);
+            if (string.IsNullOrWhiteSpace(options.Source?.RepositoryRoot))
             {
-                runtime.Dispose();
+                throw new InvalidOperationException(
+                    $"Named AppSurface Docs instance '{declaration.Name}' requires an explicit Source:RepositoryRoot. "
+                    + "Named products cannot rely on repository-root discovery because that could join their source boundaries.");
             }
 
-            throw;
+            var validation = new AppSurfaceDocsOptionsValidator().Validate(declaration.Name, options);
+            if (validation.Failed)
+            {
+                throw new OptionsValidationException(declaration.Name, typeof(AppSurfaceDocsOptions), validation.Failures);
+            }
+
+            runtimes[declaration.Name] = CreateNamedRuntime(declaration.Name, options, services);
         }
     }
 
@@ -699,6 +746,17 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
         var pathPolicy = new AppSurfaceDocsHarvestPathPolicy(
             options,
             loggerFactory.CreateLogger<AppSurfaceDocsHarvestPathPolicy>());
+        var themeResolver = new AppSurfaceDocsThemeResolver(
+            options,
+            services.GetService<IAppSurfaceThemeResolver>(),
+            services.GetService<AppSurfaceThemePreferenceOptions>());
+        var versionCatalog = new AppSurfaceDocsVersionCatalogService(
+            options,
+            environment,
+            loggerFactory.CreateLogger<AppSurfaceDocsVersionCatalogService>())
+        { InstanceName = name };
+        var assetVersioner = services.GetRequiredService<AppSurfaceDocsAssetVersioner>();
+        var shutdownTimeout = services.GetService<IOptions<HostOptions>>()?.Value.ShutdownTimeout;
         var cache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
         var memo = new Memo(cache);
         var progress = new AppSurfaceDocsHarvestProgressReporter(
@@ -734,21 +792,12 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
             docsUrlBuilder,
             loggerFactory.CreateLogger<DocAggregator>(),
             harvestProgress: progress);
-        var themeResolver = new AppSurfaceDocsThemeResolver(
-            options,
-            services.GetService<IAppSurfaceThemeResolver>(),
-            services.GetService<AppSurfaceThemePreferenceOptions>());
-        var versionCatalog = new AppSurfaceDocsVersionCatalogService(
-            options,
-            environment,
-            loggerFactory.CreateLogger<AppSurfaceDocsVersionCatalogService>())
-        { InstanceName = name };
+        if (shutdownTimeout is { } timeout)
+        {
+            aggregator.HarvestLifetime.SetShutdownTimeout(timeout);
+        }
 
-        var publishedTree = CreateNamedPublishedTree(
-            versionCatalog,
-            docsUrlBuilder,
-            options,
-            loggerFactory.CreateLogger<AppSurfaceDocsPublishedTreeHandler>());
+        var publishedTree = BuildPublishedTree();
 
         return new AppSurfaceDocsRuntime(
             name,
@@ -764,9 +813,28 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable
             progress,
             aggregator,
             new AppSurfaceDocsHarvestCoordinator(aggregator, progress),
-            services.GetRequiredService<AppSurfaceDocsAssetVersioner>(),
+            assetVersioner,
             publishedTree.Handler,
-            ownedResources: new AppSurfaceDocsRuntimeOwnedResources(cache, publishedTree.Providers));
+            ownedResources: [memo, cache, .. publishedTree.Providers]);
+
+        (AppSurfaceDocsPublishedTreeHandler? Handler, IReadOnlyList<IDisposable> Providers) BuildPublishedTree()
+        {
+            try
+            {
+                return CreateNamedPublishedTree(
+                    versionCatalog,
+                    docsUrlBuilder,
+                    options,
+                    loggerFactory.CreateLogger<AppSurfaceDocsPublishedTreeHandler>());
+            }
+            catch
+            {
+                // Mapping has not exposed this runtime or admitted any harvests yet.
+                aggregator.HarvestLifetime.Own([memo, cache]);
+                aggregator.HarvestLifetime.Dispose();
+                throw;
+            }
+        }
     }
 
     private static (AppSurfaceDocsPublishedTreeHandler? Handler, IReadOnlyList<IDisposable> Providers) CreateNamedPublishedTree(
@@ -1061,39 +1129,5 @@ internal sealed class AppSurfaceDocsNamedHarvestStreamAuthorizationFilter : IRaz
             hostAuthorizationData,
             context.HttpContext.RequestAborted);
         return result.IsAllowed ? null : result;
-    }
-}
-
-internal sealed class AppSurfaceDocsRuntimeOwnedResources : IDisposable
-{
-    private readonly IReadOnlyList<IDisposable> _resources;
-    private int _disposed;
-
-    public AppSurfaceDocsRuntimeOwnedResources(params IDisposable[] resources)
-        : this((IReadOnlyList<IDisposable>)resources)
-    {
-    }
-
-    public AppSurfaceDocsRuntimeOwnedResources(IDisposable resource, IReadOnlyList<IDisposable> additionalResources)
-        : this([resource, .. additionalResources])
-    {
-    }
-
-    private AppSurfaceDocsRuntimeOwnedResources(IReadOnlyList<IDisposable> resources)
-    {
-        _resources = resources ?? throw new ArgumentNullException(nameof(resources));
-    }
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
-
-        foreach (var resource in _resources)
-        {
-            resource.Dispose();
-        }
     }
 }

@@ -10,6 +10,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
 {
     private readonly DocAggregator _aggregator;
     private readonly AppSurfaceDocsHarvestProgressReporter _progress;
+    private readonly AppSurfaceDocsHarvestLifetime _lifetime;
     private readonly object _gate = new();
     private Task<DocHarvestHealthSnapshot>? _activeHarvest;
     private bool _pendingRebuild;
@@ -25,6 +26,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     {
         _aggregator = aggregator ?? throw new ArgumentNullException(nameof(aggregator));
         _progress = progress ?? throw new ArgumentNullException(nameof(progress));
+        _lifetime = aggregator.HarvestLifetime;
     }
 
     /// <summary>
@@ -46,7 +48,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         {
             lock (_gate)
             {
-                return _pendingRebuild || _activeHarvest is { IsCompleted: false };
+                return (!_lifetime.IsStopping && _pendingRebuild) || _activeHarvest is { IsCompleted: false };
             }
         }
     }
@@ -59,13 +61,13 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// prior task was canceled or faulted.
     /// </returns>
     /// <remarks>
-    /// Callers share one background harvest through this coordinator. The task itself runs with
-    /// <see cref="CancellationToken.None"/> so one impatient request cannot cancel warmup for later requests.
+    /// Callers share one host-owned harvest through this coordinator. Canceling a request does not cancel warmup.
     /// </remarks>
     internal Task<DocHarvestHealthSnapshot> EnsureStarted()
     {
         lock (_gate)
         {
+            _lifetime.ThrowIfStopping();
             if (_activeHarvest is null || _activeHarvest.IsFaulted || _activeHarvest.IsCanceled)
             {
                 _activeHarvest = StartHarvestLocked();
@@ -85,7 +87,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// or <see cref="AppSurfaceDocsHarvestRebuildRequestResult.AlreadyQueued"/> when a rebuild was already pending.
     /// </returns>
     /// <remarks>
-    /// The shared harvest itself runs with <see cref="CancellationToken.None"/>. Canceling the operator request cannot
+    /// The shared harvest follows the Docs runtime lifetime. Canceling the operator request cannot
     /// cancel a harvest already visible to other docs requests. When a rebuild is queued behind an active run, the
     /// active run's completion visit is suppressed so only the superseding rebuild returns the browser to the verified
     /// docs context.
@@ -99,6 +101,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         string? supersededRunId = null;
         lock (_gate)
         {
+            _lifetime.ThrowIfStopping();
             if (_activeHarvest is null || _activeHarvest.IsCompleted)
             {
                 _pendingRebuild = false;
@@ -115,7 +118,13 @@ public sealed class AppSurfaceDocsHarvestCoordinator
             {
                 _pendingRebuild = true;
                 supersededRunId = _progress.SuppressCompletionVisitForCurrentOrNextRun();
-                _ = RunQueuedRebuildAfterAsync(_activeHarvest);
+                var active = _activeHarvest;
+                if (!_lifetime.TryStart(() => RunQueuedRebuildAfterAsync(active)))
+                {
+                    _pendingRebuild = false;
+                    _lifetime.ThrowIfStopping();
+                }
+
                 result = AppSurfaceDocsHarvestRebuildRequestResult.Queued;
             }
         }
@@ -165,9 +174,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
 
     private Task<DocHarvestHealthSnapshot> StartHarvestLocked()
     {
-        return Task.Run(
-            () => _aggregator.GetHarvestHealthAsync(CancellationToken.None),
-            CancellationToken.None);
+        return _lifetime.RunAsync(() => Task.Run(() => _aggregator.GetHarvestHealthAsync()));
     }
 
     private async Task RunQueuedRebuildAfterAsync(Task<DocHarvestHealthSnapshot> activeHarvest)
@@ -184,6 +191,12 @@ public sealed class AppSurfaceDocsHarvestCoordinator
 
         lock (_gate)
         {
+            if (_lifetime.IsStopping)
+            {
+                _pendingRebuild = false;
+                return;
+            }
+
             if (!_pendingRebuild || !ReferenceEquals(_activeHarvest, activeHarvest))
             {
                 return;

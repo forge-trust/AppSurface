@@ -12,11 +12,12 @@ namespace ForgeTrust.AppSurface.Docs.Services;
 /// await that same task, so completed warmup is immediately visible to requests even with a zero request-wait budget.
 /// Strict mode fails startup only when the aggregate snapshot is failed.
 /// </remarks>
-internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedService
+internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedLifecycleService
 {
     private readonly AppSurfaceDocsOptions _options;
     private readonly DocAggregator _aggregator;
     private readonly AppSurfaceDocsHarvestCoordinator? _coordinator;
+    private readonly AppSurfaceDocsHarvestLifetime _lifetime;
     private readonly ILogger<AppSurfaceDocsHarvestFailurePreflightService> _logger;
 
     /// <summary>
@@ -35,6 +36,7 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedServ
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _aggregator = aggregator ?? throw new ArgumentNullException(nameof(aggregator));
         _coordinator = coordinator;
+        _lifetime = aggregator.HarvestLifetime;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
@@ -64,19 +66,18 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedServ
         if (harvestOptions.StartupMode == AppSurfaceDocsHarvestStartupMode.Background
             && !harvestOptions.FailOnFailure)
         {
-            _ = Task.Run(
+            _lifetime.TryStart(
                 async () =>
                 {
                     try
                     {
                         await EnsureHarvestStarted();
                     }
-                    catch (Exception ex) when (!IsFatalException(ex))
+                    catch (Exception ex) when (!_lifetime.IsStopping && !IsFatalException(ex))
                     {
                         _logger.LogWarning(ex, "AppSurface Docs background harvest warmup failed.");
                     }
-                },
-                CancellationToken.None);
+                });
             return;
         }
 
@@ -95,15 +96,24 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedServ
         throw exception;
     }
 
-    /// <summary>
-    /// Stops the preflight service.
-    /// </summary>
-    /// <param name="cancellationToken">Unused cancellation token supplied by the host.</param>
-    /// <returns>A completed task because the preflight owns no background work.</returns>
-    public Task StopAsync(CancellationToken cancellationToken)
+    /// <inheritdoc />
+    public Task StartingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc />
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc />
+    public Task StoppingAsync(CancellationToken cancellationToken)
     {
+        _lifetime.BeginStop();
         return Task.CompletedTask;
     }
+
+    /// <inheritdoc />
+    public Task StopAsync(CancellationToken cancellationToken) => _lifetime.StopAsync(cancellationToken);
+
+    /// <inheritdoc />
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     /// <summary>Shares request readiness when available, preserving hosts that remove the optional coordinator.</summary>
     private Task<DocHarvestHealthSnapshot> EnsureHarvestStarted() =>

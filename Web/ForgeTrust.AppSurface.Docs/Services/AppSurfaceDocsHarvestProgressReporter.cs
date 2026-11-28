@@ -65,6 +65,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     private readonly ILogger<AppSurfaceDocsHarvestProgressReporter> _logger;
     private readonly string _channelName;
     private readonly TimeProvider _timeProvider;
+    private AppSurfaceDocsHarvestLifetime? _lifetime;
     private readonly object _gate = new();
     private readonly HashSet<string> _completionVisitSuppressedRunIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _progressInstrumentedHarvesterIds = new(StringComparer.Ordinal);
@@ -136,6 +137,13 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             : channelName;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
+
+    internal void UseLifetime(AppSurfaceDocsHarvestLifetime lifetime)
+    {
+        _lifetime = lifetime;
+    }
+
+    private bool IsStopping => _lifetime?.IsStopping == true;
 
     /// <summary>
     /// Gets the latest redacted harvest progress snapshot.
@@ -599,7 +607,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         var publishCompletionVisit = false;
         lock (_gate)
         {
-            if (!string.Equals(_snapshot.RunId, runId, StringComparison.Ordinal))
+            if (IsStopping || !string.Equals(_snapshot.RunId, runId, StringComparison.Ordinal))
             {
                 return ValueTask.CompletedTask;
             }
@@ -789,6 +797,11 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     {
         lock (_gate)
         {
+            if (IsStopping)
+            {
+                return;
+            }
+
             var publicationIsSuperseded = publication.Generation != _generation
                                            || publication.Revision < _revision;
             if (publicationIsSuperseded)
@@ -832,7 +845,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                 message,
                 new RazorWireStreamPublishOptions { Replay = true });
 
-            if (publishCompletionVisit && CanPublishCompletionVisit(publication.Snapshot.RunId))
+            if (publishCompletionVisit && !IsStopping && CanPublishCompletionVisit(publication.Snapshot.RunId))
             {
                 var visitMessage = new RazorWireStreamBuilder()
                     .Visit(CurrentPageVisitUrl, RazorWireVisitAction.Replace)
@@ -871,6 +884,11 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     {
         lock (_gate)
         {
+            if (IsStopping)
+            {
+                return;
+            }
+
             if (_backgroundPublicationInFlight)
             {
                 QueueBackgroundPublication_NoLock(publication, publishCompletionVisit);
@@ -880,7 +898,19 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             _backgroundPublicationInFlight = true;
         }
 
-        _ = PublishBackgroundQueueAsync(publication, publishCompletionVisit);
+        // A rejected admission means the runtime is stopping and will no longer consume this queue.
+        _ = TrySchedulePublication(() => PublishBackgroundQueueAsync(publication, publishCompletionVisit));
+    }
+
+    private bool TrySchedulePublication(Func<Task> publish)
+    {
+        if (_lifetime is { } lifetime)
+        {
+            return lifetime.TryStart(publish);
+        }
+
+        _ = publish();
+        return true;
     }
 
     private async Task PublishBackgroundQueueAsync(
@@ -895,7 +925,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
                 lock (_gate)
                 {
-                    if (_pendingBackgroundPublication is not { } pendingPublication)
+                    if (IsStopping || _pendingBackgroundPublication is not { } pendingPublication)
                     {
                         _backgroundPublicationInFlight = false;
                         return;
@@ -1094,15 +1124,19 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
     private void ScheduleOrdinaryPublish_NoLock()
     {
-        if (_ordinaryPublishCancellation is not null)
+        if (IsStopping || _ordinaryPublishCancellation is not null)
         {
             return;
         }
 
         var generation = _generation;
-        var cancellation = new CancellationTokenSource();
+        var cancellation = CreatePublicationCancellation();
         _ordinaryPublishCancellation = cancellation;
-        _ = FlushOrdinaryPublishAsync(generation, cancellation);
+        if (!TrySchedulePublication(() => FlushOrdinaryPublishAsync(generation, cancellation)))
+        {
+            _ordinaryPublishCancellation = null;
+            cancellation.Dispose();
+        }
     }
 
     private async Task FlushOrdinaryPublishAsync(long generation, CancellationTokenSource cancellation)
@@ -1138,6 +1172,16 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         {
             // The scheduled flush was superseded or the run ended before its bounded delay elapsed.
         }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_ordinaryPublishCancellation, cancellation))
+                {
+                    _ordinaryPublishCancellation = null;
+                }
+            }
+        }
     }
 
     private void CancelOrdinaryPublish_NoLock()
@@ -1149,6 +1193,11 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
     private void SchedulePublicationRetry_NoLock(ProgressPublication publication, bool publishCompletionVisit)
     {
+        if (IsStopping)
+        {
+            return;
+        }
+
         if (_pendingPublicationRetry is null || IsPublicationNewer(publication, _pendingPublicationRetry.Value))
         {
             _pendingPublicationRetry = publication;
@@ -1165,10 +1214,19 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             return;
         }
 
-        var cancellation = new CancellationTokenSource();
+        var cancellation = CreatePublicationCancellation();
         _publicationRetryCancellation = cancellation;
-        _ = RetryPendingPublicationAsync(cancellation);
+        if (!TrySchedulePublication(() => RetryPendingPublicationAsync(cancellation)))
+        {
+            _publicationRetryCancellation = null;
+            cancellation.Dispose();
+        }
     }
+
+    private CancellationTokenSource CreatePublicationCancellation() =>
+        _lifetime is { } lifetime
+            ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)
+            : new CancellationTokenSource();
 
     private async Task RetryPendingPublicationAsync(CancellationTokenSource cancellation)
     {
@@ -1202,6 +1260,18 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             // A newer run or successful publication cleared the scheduled retry.
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_publicationRetryCancellation, cancellation))
+                {
+                    _publicationRetryCancellation = null;
+                    _pendingPublicationRetry = null;
+                    _pendingCompletionVisitRetry = false;
+                }
+            }
         }
     }
 
