@@ -1,0 +1,506 @@
+using System.Diagnostics;
+using System.Net;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using ForgeTrust.AppSurface.Config;
+using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Core.Defaults;
+using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.Docs.Services;
+using ForgeTrust.AppSurface.Web;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Razor.RuntimeCompilation;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Http;
+using Microsoft.Extensions.Options;
+using Xunit.Abstractions;
+
+namespace ForgeTrust.AppSurface.Docs.Tests;
+
+[Route("_appsurface920")]
+public sealed class AppSurfaceDocs920RazorController : Controller
+{
+    [HttpGet("compiled-razor")]
+    public IActionResult CompiledRazor()
+    {
+        return View("~/Web/ForgeTrust.AppSurface.Docs.Tests/TestData/AppSurfaceDocs920Closure/compiled-razor.cshtml");
+    }
+}
+
+public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
+{
+    private const int GateHostCount = 385;
+    private const int DiagnosticHostCount = 12;
+    private const int MaximumCollectionPasses = 8;
+    private const string DiagnosticSelectionVariable = "APPSURFACE_920_DIAGNOSTIC";
+    private const string CpuModeVariable = "APPSURFACE_920_CPU_MODE";
+    private const string SourceMarker = "APP_SURFACE_920_SOURCE_RENDERED";
+    private const string RazorViewMarker = "APP_SURFACE_920_COMPILED_RAZOR_VIEW";
+    private const string ConfigValue = "config-provider-live";
+    private const string SourceFileName = "closure-proof.md";
+    private const string DetailsPath = "/docs/closure-proof";
+    private const string RazorFixturePath = "/_appsurface920/compiled-razor";
+
+    [Fact]
+    public async Task Development_default_385_host_lifecycle_releases_all_service_providers()
+    {
+        var providerReferences = new List<WeakReference>(GateHostCount);
+        var peakWorkingSetBytes = ReadCurrentWorkingSetBytes();
+
+        for (var completedCycles = 0; completedCycles < GateHostCount; completedCycles++)
+        {
+            var evidence = await RunHostCycleAsync(HostVariant.Default);
+            providerReferences.Add(evidence.ProviderReference);
+            var workingSetBytes = ReadCurrentWorkingSetBytes();
+            peakWorkingSetBytes = Math.Max(peakWorkingSetBytes, workingSetBytes);
+
+            if ((completedCycles + 1) % 50 == 0)
+            {
+                output.WriteLine(
+                    $"Completed {completedCycles + 1}/{GateHostCount} Development TestServer host cycles; " +
+                    $"working set {workingSetBytes / 1024 / 1024} MiB.");
+            }
+        }
+
+        var survivingProviders = CollectSurvivingProviders(providerReferences);
+        output.WriteLine(
+            $"Gate completed {providerReferences.Count}/{GateHostCount} hosts; " +
+            $"surviving service providers {survivingProviders}/{GateHostCount}; " +
+            $"peak working set {peakWorkingSetBytes / 1024 / 1024} MiB; " +
+            $"runtime {RuntimeInformation.FrameworkDescription}; " +
+            $"TestHost {typeof(TestServer).Assembly.GetName().Version}.");
+
+        Assert.Equal(GateHostCount, providerReferences.Count);
+        Assert.Equal(0, survivingProviders);
+    }
+
+    [Fact]
+    [Trait("Category", "AppSurface920Diagnostic")]
+    public async Task Upstream_timer_retention_diagnostic_runs_only_when_selected()
+    {
+        var selection = Environment.GetEnvironmentVariable(DiagnosticSelectionVariable);
+        if (selection is null)
+        {
+            return;
+        }
+
+        var variant = selection switch
+        {
+            "rate-limiter" => HostVariant.RateLimiter,
+            "http-client-factory" => HostVariant.HttpClientFactory,
+            _ => throw new InvalidOperationException(
+                $"Set {DiagnosticSelectionVariable} to 'rate-limiter' or 'http-client-factory'.")
+        };
+
+        var timerCountBefore = Timer.ActiveCount;
+        var providerReferences = new List<WeakReference>(DiagnosticHostCount);
+        TimeSpan? handlerLifetime = null;
+
+        for (var index = 0; index < DiagnosticHostCount; index++)
+        {
+            var evidence = await RunHostCycleAsync(variant);
+            providerReferences.Add(evidence.ProviderReference);
+            handlerLifetime ??= evidence.HandlerLifetime;
+        }
+
+        var immediateTimerCount = Timer.ActiveCount;
+        var immediateSurvivors = CollectSurvivingProviders(providerReferences);
+        output.WriteLine(
+            $"Diagnostic {selection}; hosts {providerReferences.Count}; " +
+            $"provider survivors after bounded GC {immediateSurvivors}; " +
+            $"Timer.ActiveCount before {timerCountBefore}, immediate {immediateTimerCount}; " +
+            $"runtime {RuntimeInformation.FrameworkDescription}; " +
+            $"TestHost {typeof(TestServer).Assembly.GetName().Version}; " +
+            $"HTTP assembly {typeof(HttpClientFactoryOptions).Assembly.GetName().Version}.");
+
+        var observationDelay = handlerLifetime is { } lifetime
+            ? lifetime + TimeSpan.FromSeconds(20)
+            : TimeSpan.FromSeconds(5);
+        await Task.Delay(observationDelay);
+
+        var laterTimerCount = Timer.ActiveCount;
+        var laterSurvivors = CollectSurvivingProviders(providerReferences);
+        output.WriteLine(
+            $"Diagnostic {selection} after {observationDelay}; " +
+            $"provider survivors {laterSurvivors}; Timer.ActiveCount {laterTimerCount}; " +
+            $"default handler lifetime {handlerLifetime?.ToString() ?? "not applicable"}.");
+
+        Assert.Equal(DiagnosticHostCount, providerReferences.Count);
+    }
+
+    [Fact]
+    [Trait("Category", "AppSurface920Diagnostic")]
+    public async Task Warmup_cpu_sample_runs_one_explicit_mode_per_process()
+    {
+        var selection = Environment.GetEnvironmentVariable(CpuModeVariable);
+        if (selection is null)
+        {
+            return;
+        }
+
+        var variant = selection switch
+        {
+            "background" => HostVariant.Default,
+            "disabled" => HostVariant.WarmupDisabled,
+            _ => throw new InvalidOperationException(
+                $"Set {CpuModeVariable} to 'background' or 'disabled'.")
+        };
+
+        var evidence = await RunHostCycleAsync(variant, waitForDocsBeforeRequest: false);
+        var survivors = CollectSurvivingProviders([evidence.ProviderReference]);
+        output.WriteLine(
+            $"CPU sample {selection}; build-and-start CPU {evidence.StartupCpu.TotalMilliseconds:F2} ms; " +
+            $"build-and-start wall {evidence.StartupWall.TotalMilliseconds:F2} ms; " +
+            $"independent Razor response CPU {evidence.RazorRequestCpu.TotalMilliseconds:F2} ms; " +
+            $"independent Razor response wall {evidence.RazorRequestWall.TotalMilliseconds:F2} ms; " +
+            $"first Docs response CPU {evidence.FirstDocsResponseCpu.TotalMilliseconds:F2} ms; " +
+            $"first Docs response wall {evidence.FirstDocsResponseWall.TotalMilliseconds:F2} ms; " +
+            $"first Docs status {(int)evidence.FirstDocsStatusCode}; " +
+            $"first Docs contained usable content {evidence.FirstDocsContainedSource}; " +
+            $"usable Docs content CPU {evidence.UsableDocsCpu.TotalMilliseconds:F2} ms; " +
+            $"usable Docs content wall {evidence.UsableDocsWall.TotalMilliseconds:F2} ms; " +
+            $"provider survivors after bounded GC {survivors}; " +
+            $"runtime {RuntimeInformation.FrameworkDescription}; " +
+            $"TestHost {typeof(TestServer).Assembly.GetName().Version}.");
+        output.WriteLine("Compiled-only Razor comparison is unmeasured because no production opt-out is approved.");
+
+        Assert.Equal(HttpStatusCode.OK, evidence.RazorStatusCode);
+        Assert.True(evidence.RazorContainedMarker);
+        Assert.Equal(HttpStatusCode.OK, evidence.FirstDocsStatusCode);
+        Assert.True(evidence.UsableDocsContainedSource);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<HostCycleEvidence> RunHostCycleAsync(
+        HostVariant variant,
+        bool waitForDocsBeforeRequest = true)
+    {
+        using var process = Process.GetCurrentProcess();
+        var startupCpuStart = process.TotalProcessorTime;
+        var startupWallStart = Stopwatch.GetTimestamp();
+        var builder = CreateHostBuilder(variant);
+        var host = builder.Build();
+        var providerReference = new WeakReference(host.Services, trackResurrection: false);
+        var started = false;
+        TimeSpan handlerLifetime = default;
+        HttpStatusCode razorStatusCode = default;
+        HttpStatusCode firstDocsStatusCode = default;
+        HttpStatusCode usableDocsStatusCode = default;
+        var razorResponseBody = string.Empty;
+        var firstDocsResponseBody = string.Empty;
+        var usableDocsResponseBody = string.Empty;
+        TimeSpan startupCpu;
+        TimeSpan startupWall;
+        TimeSpan razorRequestCpu = default;
+        TimeSpan razorRequestWall = default;
+        TimeSpan firstDocsResponseCpu = default;
+        TimeSpan firstDocsResponseWall = default;
+        TimeSpan usableDocsCpu = default;
+        TimeSpan usableDocsWall = default;
+
+        try
+        {
+            await host.StartAsync();
+            started = true;
+            startupCpu = process.TotalProcessorTime - startupCpuStart;
+            startupWall = Stopwatch.GetElapsedTime(startupWallStart);
+
+            var services = host.Services;
+            AssertDevelopmentEnvironment(services);
+            AssertRuntimeCompilationSources(services);
+            AssertConfigProviderResolution(services);
+            AssertDefaultWarmupMode(services, variant);
+
+            if (variant == HostVariant.HttpClientFactory)
+            {
+                var factoryOptions = services.GetRequiredService<IOptions<HttpClientFactoryOptions>>().Value;
+                handlerLifetime = factoryOptions.HandlerLifetime;
+                using var factoryClient = services.GetRequiredService<IHttpClientFactory>().CreateClient("closure-diagnostic");
+            }
+
+            using var client = host.GetTestServer().CreateClient();
+            var razorCpuStart = process.TotalProcessorTime;
+            var razorWallStart = Stopwatch.GetTimestamp();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using (var razorResponse = await client.GetAsync(RazorFixturePath, timeout.Token))
+            {
+                razorResponseBody = await razorResponse.Content.ReadAsStringAsync(timeout.Token);
+                razorStatusCode = razorResponse.StatusCode;
+            }
+
+            razorRequestCpu = process.TotalProcessorTime - razorCpuStart;
+            razorRequestWall = Stopwatch.GetElapsedTime(razorWallStart);
+            Assert.Equal(HttpStatusCode.OK, razorStatusCode);
+            Assert.Contains(RazorViewMarker, razorResponseBody, StringComparison.Ordinal);
+
+            if (waitForDocsBeforeRequest)
+            {
+                await AssertWarmedSourceAsync(services);
+            }
+
+            var docsCpuStart = process.TotalProcessorTime;
+            var docsWallStart = Stopwatch.GetTimestamp();
+            using (var firstDocsResponse = await client.GetAsync(DetailsPath, timeout.Token))
+            {
+                firstDocsResponseBody = await firstDocsResponse.Content.ReadAsStringAsync(timeout.Token);
+                firstDocsStatusCode = firstDocsResponse.StatusCode;
+            }
+
+            firstDocsResponseCpu = process.TotalProcessorTime - docsCpuStart;
+            firstDocsResponseWall = Stopwatch.GetElapsedTime(docsWallStart);
+            usableDocsResponseBody = firstDocsResponseBody;
+            usableDocsStatusCode = firstDocsStatusCode;
+
+            while (!usableDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal))
+            {
+                timeout.Token.ThrowIfCancellationRequested();
+                using var docsResponse = await client.GetAsync(DetailsPath, timeout.Token);
+                usableDocsResponseBody = await docsResponse.Content.ReadAsStringAsync(timeout.Token);
+                usableDocsStatusCode = docsResponse.StatusCode;
+                await Task.Delay(TimeSpan.FromMilliseconds(25), timeout.Token);
+            }
+
+            usableDocsCpu = process.TotalProcessorTime - docsCpuStart;
+            usableDocsWall = Stopwatch.GetElapsedTime(docsWallStart);
+
+            Assert.Equal(HttpStatusCode.OK, firstDocsStatusCode);
+            Assert.Equal(HttpStatusCode.OK, usableDocsStatusCode);
+        }
+        finally
+        {
+            try
+            {
+                if (started)
+                {
+                    await host.StopAsync();
+                }
+            }
+            finally
+            {
+                host.Dispose();
+            }
+        }
+
+        return new HostCycleEvidence(
+            providerReference,
+            startupCpu,
+            startupWall,
+            razorRequestCpu,
+            razorRequestWall,
+            razorStatusCode,
+            razorResponseBody.Contains(RazorViewMarker, StringComparison.Ordinal),
+            firstDocsResponseCpu,
+            firstDocsResponseWall,
+            firstDocsStatusCode,
+            firstDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal),
+            usableDocsCpu,
+            usableDocsWall,
+            usableDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal),
+            handlerLifetime);
+    }
+
+    private static IHostBuilder CreateHostBuilder(HostVariant variant)
+    {
+        var args = CreateHostArguments(variant);
+        var context = new StartupContext(
+            args,
+            new AppSurfaceDocs920RootModule(variant),
+            EnvironmentProvider: new DefaultEnvironmentProvider(args));
+        var builder = ((IAppSurfaceStartup)new AppSurfaceDocs920Startup()).CreateHostBuilder(context);
+        builder.UseContentRoot(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory));
+        builder.ConfigureWebHost(webBuilder =>
+        {
+            webBuilder.UseEnvironment(Environments.Development);
+            webBuilder.UseTestServer();
+        });
+
+        return builder;
+    }
+
+    private static string[] CreateHostArguments(HostVariant variant)
+    {
+        var sourceRoot = TestPathUtils.PathUnder(AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
+        var arguments = new List<string>
+        {
+            "--environment=Development",
+            $"--AppSurfaceDocs:Source:RepositoryRoot={sourceRoot}",
+            $"--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:0={SourceFileName}"
+        };
+
+        if (variant == HostVariant.WarmupDisabled)
+        {
+            arguments.Add("--AppSurfaceDocs:Harvest:StartupMode=Disabled");
+        }
+
+        return [.. arguments];
+    }
+
+    private static void AssertDevelopmentEnvironment(IServiceProvider services)
+    {
+        var hostEnvironment = services.GetRequiredService<IHostEnvironment>();
+        var webHostEnvironment = services.GetRequiredService<IWebHostEnvironment>();
+        var appSurfaceEnvironment = services.GetRequiredService<IEnvironmentProvider>();
+        var startupContext = services.GetRequiredService<StartupContext>();
+
+        Assert.Equal(Environments.Development, hostEnvironment.EnvironmentName);
+        Assert.Equal(Environments.Development, webHostEnvironment.EnvironmentName);
+        Assert.Equal(Environments.Development, appSurfaceEnvironment.Environment);
+        Assert.True(appSurfaceEnvironment.IsDevelopment);
+        Assert.Equal(Environments.Development, startupContext.EnvironmentProvider.Environment);
+        Assert.True(startupContext.IsDevelopment);
+    }
+
+#pragma warning disable ASPDEPR003 // Verify the public runtime-compilation file providers enabled by Development.
+    private static void AssertRuntimeCompilationSources(IServiceProvider services)
+    {
+        var options = services.GetRequiredService<IOptions<MvcRazorRuntimeCompilationOptions>>().Value;
+        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var detailsView = TestPathUtils.PathUnder(
+            repoRoot,
+            "Web",
+            "ForgeTrust.AppSurface.Docs",
+            "Views",
+            "Docs",
+            "Details.cshtml");
+        var fixtureView = TestPathUtils.PathUnder(
+            repoRoot,
+            "Web",
+            "ForgeTrust.AppSurface.Docs.Tests",
+            "TestData",
+            "AppSurfaceDocs920Closure",
+            "compiled-razor.cshtml");
+        var relativeViewPath = Path.GetRelativePath(repoRoot, detailsView);
+        var relativeFixtureViewPath = Path.GetRelativePath(repoRoot, fixtureView);
+
+        Assert.Contains(options.FileProviders, provider => provider.GetFileInfo(relativeViewPath).Exists);
+        Assert.Contains(options.FileProviders, provider => provider.GetFileInfo(relativeFixtureViewPath).Exists);
+    }
+#pragma warning restore ASPDEPR003
+
+    private static void AssertConfigProviderResolution(IServiceProvider services)
+    {
+        var value = services.GetRequiredService<IConfigManager>().GetValue<string>(
+            Environments.Development,
+            AppSurfaceConfigKey.Parse("AppSurface920:ResolvedValue"));
+
+        Assert.Equal(ConfigValue, value);
+    }
+
+    private static void AssertDefaultWarmupMode(IServiceProvider services, HostVariant variant)
+    {
+        var options = services.GetRequiredService<IOptions<AppSurfaceDocsOptions>>().Value;
+        var expectedMode = variant == HostVariant.WarmupDisabled
+            ? AppSurfaceDocsHarvestStartupMode.Disabled
+            : AppSurfaceDocsHarvestStartupMode.Background;
+
+        Assert.Equal(expectedMode, options.Harvest.StartupMode);
+    }
+
+    private static async Task AssertWarmedSourceAsync(IServiceProvider services)
+    {
+        var docs = await services.GetRequiredService<DocAggregator>().GetDocsAsync();
+        var source = Assert.Single(docs);
+
+        Assert.Equal(SourceFileName, source.Path);
+        Assert.Equal("AppSurface 920 closure fixture", source.Title);
+    }
+
+    private static long ReadCurrentWorkingSetBytes()
+    {
+        using var process = Process.GetCurrentProcess();
+        return process.WorkingSet64;
+    }
+
+    private static int CollectSurvivingProviders(IReadOnlyCollection<WeakReference> providerReferences)
+    {
+        var survivingProviders = providerReferences.Count(reference => reference.IsAlive);
+        for (var pass = 0; pass < MaximumCollectionPasses && survivingProviders > 0; pass++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            survivingProviders = providerReferences.Count(reference => reference.IsAlive);
+        }
+
+        return survivingProviders;
+    }
+
+    private enum HostVariant
+    {
+        Default,
+        WarmupDisabled,
+        RateLimiter,
+        HttpClientFactory
+    }
+
+    private sealed class AppSurfaceDocs920RootModule(HostVariant variant) : IAppSurfaceWebModule
+    {
+        public AppSurfaceDocs920RootModule()
+            : this(HostVariant.Default)
+        {
+        }
+
+        public bool IncludeAsApplicationPart => true;
+
+        public void ConfigureServices(StartupContext context, IServiceCollection services)
+        {
+            if (variant == HostVariant.RateLimiter)
+            {
+                services.AddRateLimiter(_ => { });
+            }
+
+            if (variant == HostVariant.HttpClientFactory)
+            {
+                services.AddHttpClient();
+            }
+        }
+
+        public void RegisterDependentModules(ModuleDependencyBuilder builder)
+        {
+            builder.AddModule<AppSurfaceDocsWebModule>();
+            builder.AddModule<AppSurfaceConfigModule>();
+        }
+
+        public void ConfigureHostBeforeServices(StartupContext context, IHostBuilder builder)
+        {
+        }
+
+        public void ConfigureHostAfterServices(StartupContext context, IHostBuilder builder)
+        {
+        }
+
+        public void ConfigureEndpointAwareMiddleware(StartupContext context, IApplicationBuilder app)
+        {
+            if (variant == HostVariant.RateLimiter)
+            {
+                app.UseRateLimiter();
+            }
+        }
+    }
+
+    private sealed class AppSurfaceDocs920Startup : WebStartup<AppSurfaceDocs920RootModule>
+    {
+    }
+
+    private sealed record HostCycleEvidence(
+        WeakReference ProviderReference,
+        TimeSpan StartupCpu,
+        TimeSpan StartupWall,
+        TimeSpan RazorRequestCpu,
+        TimeSpan RazorRequestWall,
+        HttpStatusCode RazorStatusCode,
+        bool RazorContainedMarker,
+        TimeSpan FirstDocsResponseCpu,
+        TimeSpan FirstDocsResponseWall,
+        HttpStatusCode FirstDocsStatusCode,
+        bool FirstDocsContainedSource,
+        TimeSpan UsableDocsCpu,
+        TimeSpan UsableDocsWall,
+        bool UsableDocsContainedSource,
+        TimeSpan HandlerLifetime);
+}
