@@ -477,7 +477,8 @@ public class MemoTests : IDisposable
         var calls = 0;
         var invalidPolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
             TimeSpan.FromSeconds(1),
-            TimeSpan.FromSeconds(1)) with { AbsoluteExpiration = null };
+            TimeSpan.FromSeconds(1)) with
+        { AbsoluteExpiration = null };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => memo.GetScopedAsync(
             scope,
