@@ -546,7 +546,10 @@ public sealed class PathPolicyCompilerContextTests
         internal string Root { get; } = TestPathUtils.PathUnder(PhysicalTemporaryDirectory(),
             "appsurface-path-policy-context-" + Guid.NewGuid().ToString("N"));
 
-        internal ScratchDirectory() => Directory.CreateDirectory(Root);
+        internal ScratchDirectory()
+        {
+            Directory.CreateDirectory(Root);
+        }
 
         public void Dispose() => Directory.Delete(Root, recursive: true);
     }
