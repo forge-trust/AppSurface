@@ -30,7 +30,7 @@ public sealed class PathPolicySemanticRuleTests
                 internal static string RelativeChild(string root)
                 {
                     var part = "docs";
-                    return GetFullPath(part, root);
+                    return GetFullPath(basePath: root, path: part);
                 }
 
                 internal static string SafePrimitives(string input) =>
@@ -323,6 +323,156 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal("HandBuiltPath.Concatenation", finding.Rule);
         Assert.Equal("root + '/' + child", finding.Source.ToString());
         Assert.Equal("copy", finding.Sink!.ToString());
+    }
+
+    [Fact]
+    public void Scan_TracksUninitializedLocalsThroughParenthesesAndConditionalArguments()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string child, bool useChild)
+                {
+                    string path;
+                    path = ((root + "/" + child));
+                    File.Exists((path));
+                    _ = Path.Combine(useChild ? child : "archive", "summary.txt");
+                }
+            }
+            """);
+
+        Assert.Equal(["HandBuiltPath.Concatenation", "Path.Combine"], findings.Select(finding => finding.Rule));
+        Assert.Equal("path", findings[0].Sink!.ToString());
+        Assert.Contains("useChild ? child : \"archive\"", Assert.IsAssignableFrom<IReadOnlyList<string>>(findings[1].Segments));
+    }
+
+    [Fact]
+    public void Scan_RefinesNegatedRootedGuardsAndRecognizesConstantCharacterPathParts()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string candidate, string filename)
+                {
+                    var child = Path.GetFileName(candidate);
+                    if (!Path.IsPathRooted(child))
+                        _ = Path.GetFullPath(child, root);
+
+                    const char shard = 'a';
+                    File.Exists("reports/" + shard + "/" + filename);
+                }
+            }
+            """);
+
+        Assert.Equal(["Path.GetFullPath", "HandBuiltPath.Concatenation"], findings.Select(finding => finding.Rule));
+        Assert.Equal(["reports", "shard", "filename"], findings[1].Segments);
+    }
+
+    [Fact]
+    public void Scan_DisambiguatesDeclaredFileMethodsAndBindsFilesystemOverloads()
+    {
+        var findings = Scan("""
+            using FrameworkDirectory = System.IO.Directory;
+            using FrameworkFile = System.IO.File;
+
+            namespace Product;
+
+            internal static class File
+            {
+                internal static void Copy(string sourceFileName, string destFileName, bool overwrite) { }
+            }
+
+            internal static class Source
+            {
+                internal static void Copy(string root)
+                {
+                    var source = $"{root}/source.txt";
+                    var destination = $"{root}/destination.txt";
+
+                    File.Copy(source, destination, overwrite: true);
+                    FrameworkFile.Copy(sourceFileName: source, destFileName: "backup.txt", overwrite: true);
+                    FrameworkFile.Copy(sourceFileName: "input.txt", destFileName: destination, overwrite: true);
+                    FrameworkDirectory.Move(sourceDirName: source, destDirName: "archive");
+                    FrameworkDirectory.Move(sourceDirName: "staging", destDirName: destination);
+                }
+            }
+            """);
+
+        Assert.Equal(4, findings.Count);
+        Assert.Contains(findings, finding => finding.Binding.Contains("sourceFileName[0]", StringComparison.Ordinal));
+        Assert.Contains(findings, finding => finding.Binding.Contains("destFileName[1]", StringComparison.Ordinal));
+        Assert.Contains(findings, finding => finding.Binding.Contains("sourceDirName[0]", StringComparison.Ordinal));
+        Assert.Contains(findings, finding => finding.Binding.Contains("destDirName[1]", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Scan_ClassifiesRootBoundariesAndParenthesizedFixtureLocals()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            internal static class LookalikePath
+            {
+                internal static readonly char DirectorySeparatorChar = '/';
+            }
+
+            internal static class Source
+            {
+                internal static string EmptyRoot() => Path.Join("", "report.txt");
+                internal static string UnixRoot() => Path.Join("/var", "report.txt");
+                internal static string WindowsRoot() => Path.Join(@"C:\var", "report.txt");
+
+                internal static void Check(string child)
+                {
+                    const char shard = 'a';
+                    File.Exists(shard + "/" + child);
+                    File.Exists("assets/" + LookalikePath.DirectorySeparatorChar + child);
+
+                    var local = "assets";
+                    File.Exists($"reports/{(local)}/index.md");
+                    File.Exists($"");
+                }
+            }
+            """, filePath: "tests/Sample.Tests/Fixture.cs");
+
+        Assert.Equal(
+            ["Path.Join", "Path.Join", "Path.Join", "HandBuiltPath.Concatenation", "HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"],
+            findings.Select(finding => finding.Rule));
+        Assert.Equal([true, false, false], findings.Take(3).Select(finding => finding.RelativeFixture));
+        Assert.Equal(["shard", "child"], findings[3].Segments);
+        Assert.Equal(["assets", "LookalikePath.DirectorySeparatorChar", "child"], findings[4].Segments);
+        Assert.Equal(["reports", "(local)", "index.md"], findings[5].Segments);
+        Assert.True(findings[5].RelativeFixture);
+    }
+
+    [Fact]
+    public void Scan_ReportsRootedHandBuiltPathsAndKeepsProvenRelativeLocalGuidance()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            internal static class Source
+            {
+                internal static void Check(string root, string name)
+                {
+                    var rooted = $"{Path.DirectorySeparatorChar}exports{Path.DirectorySeparatorChar}{name}";
+                    _ = File.Exists(rooted);
+                    _ = Directory.Exists(Path.DirectorySeparatorChar + "exports/" + name);
+
+                    var relative = "exports/document.txt";
+                    if (!Path.IsPathRooted(relative))
+                        _ = Path.GetFullPath(relative, root);
+                }
+            }
+            """, filePath: "tests/Sample.Tests/Fixture.cs");
+
+        Assert.Equal(["HandBuiltPath.Interpolation", "HandBuiltPath.Concatenation", "Path.GetFullPath"],
+            findings.Select(finding => finding.Rule));
+        Assert.All(findings, finding => Assert.False(finding.RelativeFixture));
     }
 
     private static IReadOnlyList<PathPolicyFinding> Scan(string source,

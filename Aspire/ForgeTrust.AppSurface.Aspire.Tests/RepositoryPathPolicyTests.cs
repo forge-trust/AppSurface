@@ -81,6 +81,68 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_PassesWhenTheCommittedHeadIsItsOwnBase()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+
+        var result = await repository.RunLocalAsync(repository.BaseCommit);
+
+        AssertExitCode(result, 0);
+        Assert.Contains("no affected source or exception entries", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Verifier_RejectsUnsupportedOptionsBeforeRepositoryResolution()
+    {
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => PathPolicyVerifier.RunAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["--unexpected"] = "value" },
+            CancellationToken.None));
+
+        Assert.Contains("Unsupported path-policy option", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExceptionKeys_UseStableAnchorsForFieldInitializers()
+    {
+        const string source = """
+            using System.IO;
+
+            internal static class Paths
+            {
+                private static readonly string[] Files = { Path.Combine("root", "file.txt") };
+            }
+            """;
+
+        static string GetKey(string text)
+        {
+            var call = Assert.Single(CSharpSyntaxTree.ParseText(text).GetRoot()
+                .DescendantNodes().OfType<InvocationExpressionSyntax>());
+            return PathPolicyExceptions.Key("Path.Combine", "src/Paths.cs", call);
+        }
+
+        Assert.Equal(GetKey(source), GetKey("// moved field initializer\n" + source));
+    }
+
+    [Fact]
+    public void Exceptions_DistinguishMinimalRelativePathsFromLowercaseDriveRoots()
+    {
+        const string key = "path-policy-v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        static string Document(string key, string path) => $"""
+            entries:
+              - key: {key}
+                category: DynamicUnderBasePath
+                path: {path}
+                reason: legacy platform path
+            """;
+
+        var minimalPath = Assert.Single(PathPolicyExceptions.Parse(Document(key, "x")).Entries);
+
+        Assert.Equal("x", minimalPath.Path);
+        var exception = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(Document(key, "c:/src/Paths.cs")));
+        Assert.Contains("normalized repository-relative path", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_ExceptionForShiftedOccurrenceDoesNotCoverItsCopy()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
@@ -101,6 +163,37 @@ public sealed class RepositoryPathPolicyTests
 
         AssertExitCode(result, 1);
         Assert.Contains("src/ExistingPaths.cs:14:", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RejectsRuleAndCompatibilityExceptionsForTheSameOccurrence()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        const string path = "src/ExistingPaths.cs";
+        var source = Assert.Single(CSharpSyntaxTree.ParseText(PathPolicyRepository.LegacyProductionSource).GetRoot()
+            .DescendantNodes().OfType<InvocationExpressionSyntax>());
+        var ruleKey = PathPolicyExceptions.Key("Path.Combine", path, source);
+        var compatibilityKey = PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, path, source);
+        var allowlist = $$"""
+            entries:
+              - key: {{ruleKey}}
+                category: Path.Combine
+                path: {{path}}
+                reason: reviewed rule-specific exception
+              - key: {{compatibilityKey}}
+                category: DynamicUnderBasePath
+                path: {{path}}
+                reason: reviewed compatibility exception
+            """;
+        await repository.CreateBranchAsync("duplicate-exception-identities", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [PathPolicyExceptions.RepositoryPath] = allowlist,
+        });
+
+        var result = await repository.RunLocalAsync("main");
+
+        AssertExitCode(result, 2);
+        Assert.Contains("duplicates another exception for the same occurrence", result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -142,6 +235,40 @@ public sealed class RepositoryPathPolicyTests
         {
             ["src/ExistingPaths.cs"] = source,
         });
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_PairsRepeatedLegacyCallsByTheirStatementsWhenTheDiffChangesBothLines()
+    {
+        const string path = "src/RepeatedPaths.cs";
+        const string source = """
+            using System.IO;
+
+            namespace Fixture.Production;
+
+            public static class RepeatedPaths
+            {
+                public static string Read(string root, string child)
+                {
+                    var first = Path.Combine(root, child);
+                    var second = Path.Combine(root, child);
+                    return first + second;
+                }
+            }
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
+        var updated = source.Replace(
+            "var first = Path.Combine(root, child);\n        var second = Path.Combine(root, child);",
+            "var first = Path.Combine (root, child); var second = Path.Combine (root, child);",
+            StringComparison.Ordinal);
+        Assert.NotEqual(source, updated);
+        await repository.CreateBranchAsync("repeated-legacy-reflow", new Dictionary<string, string>(StringComparer.Ordinal) { [path] = updated });
+
         var result = await repository.RunPullRequestAsync();
 
         AssertExitCode(result, 0);
@@ -288,6 +415,66 @@ public sealed class RepositoryPathPolicyTests
         AssertExitCode(newlyLinked, 1);
         Assert.Contains("unowned/NewlyLinkedPaths.cs:", newlyLinked.Output, StringComparison.Ordinal);
         Assert.Contains("Owner: src/ForgeTrust.Production.csproj", newlyLinked.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RescansExistingSourcesWhenAGeneratorInputChanges()
+    {
+        const string path = "src/Fixture.Generators/GeneratorMetadata.cs";
+        const string source = """
+            namespace Fixture.Generators;
+
+            internal static class GeneratorMetadata
+            {
+                internal const int Version = 1;
+            }
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
+        var updated = source.Replace("Version = 1", "Version = 2", StringComparison.Ordinal);
+        await repository.CreateBranchAsync("generator-input-change", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = updated,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RecognizesShebangFileBasedSourcesAsOwners()
+    {
+        const string path = "scripts/ShebangPaths.cs";
+        const string original = """
+            #!/usr/bin/env dotnet
+            #:property TargetFramework=net10.0
+            using System;
+
+            Console.WriteLine("baseline file-based source");
+            """;
+        const string updated = """
+            #!/usr/bin/env dotnet
+            #:property TargetFramework=net10.0
+            using System;
+            using System.IO;
+
+            var path = Path.Combine(args[0], args[1]);
+            Console.WriteLine(path);
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = original });
+        await repository.CreateBranchAsync("shebang-file-based-source", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = updated,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        Assert.Contains(path + ":", result.StandardError, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine", result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]

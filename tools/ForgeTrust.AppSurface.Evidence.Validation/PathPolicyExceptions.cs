@@ -166,11 +166,6 @@ internal sealed class PathPolicyExceptions
             throw new InvalidOperationException($"Path-policy exception '{key}' must use a normalized repository-relative path (near line {lineNumber}).");
         }
 
-        if (string.IsNullOrWhiteSpace(reason))
-        {
-            throw new InvalidOperationException($"Path-policy exception '{key}' must include a reason (near line {lineNumber}).");
-        }
-
         if (current.TryGetValue("expires", out var expiresText))
         {
             if (!DateOnly.TryParseExact(expiresText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var expires))

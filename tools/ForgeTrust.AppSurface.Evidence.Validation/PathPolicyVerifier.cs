@@ -330,8 +330,7 @@ internal static partial class PathPolicyVerifier
             var old = baseGroups[current.Key].ToList();
             if (old.Count == 0) continue;
             var pending = current.ToList();
-            var repeated = old.Count > 1 || pending.Count > 1;
-            if (!repeated)
+            if (old.Count == 1 && pending.Count == 1)
             {
                 result.Add(pending[0]);
                 continue;
@@ -361,7 +360,7 @@ internal static partial class PathPolicyVerifier
                 pending.Remove(item);
                 result.Add(item);
             }
-            if (repeated && old.Count > 0 && pending.Count > 0)
+            if (old.Count > 0 && pending.Count > 0)
                 throw new InvalidOperationException($"C# path policy could not match repeated occurrences in '{newPath}' near line {pending[0].Line}. Separate the edits or make the expression's owning statement distinct.");
         }
         return result;

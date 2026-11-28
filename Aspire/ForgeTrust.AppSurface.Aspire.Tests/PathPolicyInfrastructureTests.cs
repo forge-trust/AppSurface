@@ -14,6 +14,18 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("path-policy-infrastructure-").FullName;
     private readonly RepositoryGitChanges _changes = new();
 
+    [Fact]
+    public void SafeText_BoundsDiagnosticsAndRemovesWorkflowLineBreaks()
+    {
+        var text = "path\r\n::error::next\0line\u2028separator\u2029end" + new string('x', 2_000);
+
+        var safe = PathPolicyVerifier.SafeText(text);
+
+        Assert.StartsWith("path  ::error::next line separator end", safe, StringComparison.Ordinal);
+        Assert.Equal(1_200, safe.Length);
+        Assert.DoesNotContain(safe, c => char.IsControl(c) || c is '\u2028' or '\u2029');
+    }
+
     [Theory]
     [InlineData("--unexpected", "value")]
     [InlineData("--event-name", "workflow_dispatch")]
@@ -206,11 +218,17 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             createInvocation, directoryBinding);
         var alternateBoundSinkKey = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/Paths.cs", createSource,
             createInvocation, alternateDirectoryBinding);
+        var unboundSinkWithNodeKey = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/Paths.cs", createSource,
+            createInvocation);
+        var unboundSinkWithEmptyBindingKey = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/Paths.cs", createSource,
+            createInvocation, string.Empty);
 
         Assert.Equal(slashKey, backslashKey);
         Assert.StartsWith("path-policy-v1:", slashKey, StringComparison.Ordinal);
         Assert.NotEqual(unboundSinkKey, boundSinkKey);
         Assert.NotEqual(boundSinkKey, alternateBoundSinkKey);
+        Assert.NotEqual(unboundSinkKey, unboundSinkWithNodeKey);
+        Assert.Equal(unboundSinkWithNodeKey, unboundSinkWithEmptyBindingKey);
         Assert.Equal(slashKey, Assert.Single(PathPolicyExceptions.Parse(Document(Entry(ValidFields(slashKey, "src/Paths.cs")))).Entries).Key);
     }
 
@@ -328,6 +346,59 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task MaterializePathPolicyTreeAsync_RejectsMismatchedObjectFormatsBeforeStartingGit()
+    {
+        var commit = new string('a', 40);
+        var files = new Dictionary<string, RepositoryTreeBlob>(StringComparer.Ordinal)
+        {
+            ["tracked.txt"] = new(new string('b', 64), IsExecutable: false),
+        };
+        var destination = TestPathUtils.PathUnder(_root, "head");
+
+        var error = await Assert.ThrowsAsync<FormatException>(() => RepositoryGitChanges.MaterializePathPolicyTreeAsync(
+            _root, commit, files, destination, _root, CancellationToken.None));
+
+        Assert.Contains("different object format", error.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(destination));
+    }
+
+    [Fact]
+    public async Task MaterializePathPolicyTreeAsync_PreservesCallerOwnedDestinationContents()
+    {
+        var commit = new string('a', 40);
+        var emptyTree = new Dictionary<string, RepositoryTreeBlob>(StringComparer.Ordinal);
+        var scratch = TestPathUtils.PathUnder(_root, "scratch");
+        var file = TestPathUtils.PathUnder(_root, "owned-file.txt");
+        var directory = TestPathUtils.PathUnder(_root, "owned-directory");
+        var alias = TestPathUtils.PathUnder(_root, "directory-alias");
+        var sentinel = TestPathUtils.PathUnder(directory, "sentinel.txt");
+        await File.WriteAllTextAsync(file, "file contents");
+        Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(sentinel, "directory contents");
+
+        Task Materialize(string target) => RepositoryGitChanges.MaterializePathPolicyTreeAsync(
+            _root, commit, emptyTree, target, scratch, CancellationToken.None);
+
+        var missing = await Assert.ThrowsAsync<DirectoryNotFoundException>(() => Materialize(directory));
+        Assert.Contains("scratch directory does not exist", missing.Message, StringComparison.Ordinal);
+        Directory.CreateDirectory(scratch);
+        var occupiedFile = await Assert.ThrowsAsync<IOException>(() => Materialize(file));
+        Assert.Contains("destination is a file", occupiedFile.Message, StringComparison.Ordinal);
+        var occupiedDirectory = await Assert.ThrowsAsync<IOException>(() => Materialize(directory));
+        Assert.Contains("destination must be empty", occupiedDirectory.Message, StringComparison.Ordinal);
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(alias, directory);
+            var linkedDirectory = await Assert.ThrowsAsync<IOException>(() => Materialize(alias));
+            Assert.Contains("destination cannot be a symbolic link", linkedDirectory.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal("file contents", await File.ReadAllTextAsync(file));
+        Assert.Equal("directory contents", await File.ReadAllTextAsync(sentinel));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+    }
+
+    [Fact]
     public async Task MaterializePathPolicyTreeAsync_RemovesPartialOutputWhenAnInventoryEntryIsNotABlob()
     {
         await InitializeRepositoryAsync();
@@ -348,6 +419,193 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
 
         Assert.Contains("invalid object header for 'non-blob.txt'", failure.Message, StringComparison.Ordinal);
         Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+    }
+
+    [Fact]
+    public async Task MaterializePathPolicyTreeAsync_StopsGitWhenAMissingObjectAbortsALargeBatch()
+    {
+        await InitializeRepositoryAsync();
+        Write("tracked.txt", "regular committed file\n");
+        var commit = await CommitAllAsync("regular tree");
+        var valid = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, commit, CancellationToken.None);
+        var files = new Dictionary<string, RepositoryTreeBlob>(StringComparer.Ordinal)
+        {
+            ["tracked.txt"] = valid["tracked.txt"],
+        };
+        var missingObjectId = new string('0', 40);
+        for (var index = 0; index < 40_000; index++)
+            files[$"missing/object-{index}.txt"] = new(missingObjectId, IsExecutable: false);
+
+        var scratch = TestPathUtils.PathUnder(_root, "large-invalid-object-scratch");
+        var destination = TestPathUtils.PathUnder(scratch, "head");
+        Directory.CreateDirectory(scratch);
+
+        var failure = await Assert.ThrowsAsync<InvalidDataException>(() => RepositoryGitChanges.MaterializePathPolicyTreeAsync(
+            _root, commit, files, destination, scratch, CancellationToken.None));
+
+        Assert.Contains("invalid object header for 'missing/object-0.txt'", failure.Message, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("truncated")]
+    public async Task ReadCatFileObjectsAsync_RejectsMissingOrTruncatedHeaders(string header)
+    {
+        var (_, blob) = await CreateCatFileBlobAsync();
+
+        await AssertCatFileFailureAsync<EndOfStreamException>(
+            Encoding.ASCII.GetBytes(header), blob, "ended before its header");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsNonAsciiHeaders()
+    {
+        var (_, blob) = await CreateCatFileBlobAsync();
+
+        await AssertCatFileFailureAsync<InvalidDataException>(
+            Encoding.UTF8.GetBytes("é\n"), blob, "not printable ASCII");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsOverlongHeaders()
+    {
+        var (_, blob) = await CreateCatFileBlobAsync();
+
+        await AssertCatFileFailureAsync<InvalidDataException>(
+            Encoding.ASCII.GetBytes(new string('a', 256)), blob, "exceeded its size limit");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsOversizedDeclaredOutputBeforeReadingTheBody()
+    {
+        var (_, blob) = await CreateCatFileBlobAsync();
+        var declaredLength = 512L * 1024 * 1024 + 1;
+        var header = Encoding.ASCII.GetBytes(FormattableString.Invariant(
+            $"{blob.ObjectId} blob {declaredLength}\n"));
+        using var lifetime = new CancellationTokenSource();
+        using var output = new MemoryStream(header, writable: false);
+        var staging = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "cat-file-oversized")).FullName;
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RepositoryGitChanges.ReadCatFileObjectsAsync(output, [blob], staging, lifetime));
+
+        Assert.Contains("exceeded its size limit", failure.Message, StringComparison.Ordinal);
+        Assert.True(lifetime.IsCancellationRequested);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(staging));
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsNegativeBlobLength()
+    {
+        var (_, blob) = await CreateCatFileBlobAsync();
+
+        await AssertCatFileFailureAsync<InvalidDataException>(
+            Encoding.ASCII.GetBytes($"{blob.ObjectId} blob -1\n"), blob, "invalid object header");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsEarlyBodyEof()
+    {
+        var (content, blob) = await CreateCatFileBlobAsync();
+
+        await AssertCatFileFailureAsync<EndOfStreamException>(
+            CatFileResponse(blob, content.Length, content[..^1], includeTerminator: false),
+            blob, "data ended early");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsBlobHashMismatch()
+    {
+        var (content, blob) = await CreateCatFileBlobAsync();
+        var mismatchedContent = content.ToArray();
+        mismatchedContent[0] ^= 0xff;
+
+        await AssertCatFileFailureAsync<InvalidDataException>(
+            CatFileResponse(blob, content.Length, mismatchedContent),
+            blob, "do not match the pinned blob identity");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_RejectsMissingFinalNewlineAfterAValidBlob()
+    {
+        var (content, blob) = await CreateCatFileBlobAsync();
+
+        await AssertCatFileFailureAsync<InvalidDataException>(
+            CatFileResponse(blob, content.Length, content, includeTerminator: false),
+            blob, "response is truncated");
+    }
+
+    [Fact]
+    public async Task ReadCatFileObjectsAsync_PropagatesCallerCancellation()
+    {
+        var (content, blob) = await CreateCatFileBlobAsync();
+        using var lifetime = new CancellationTokenSource();
+        lifetime.Cancel();
+        using var response = new MemoryStream(
+            CatFileResponse(blob, content.Length, content), writable: false);
+        var staging = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "cat-file-canceled")).FullName;
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, lifetime));
+
+        Assert.True(lifetime.IsCancellationRequested);
+        Assert.Equal(lifetime.Token, failure.CancellationToken);
+    }
+
+    [Fact]
+    public async Task MaterializePathPolicyTreeAsync_ReplacesAnEmptyDestinationWithAnEmptyTree()
+    {
+        await InitializeRepositoryAsync();
+        await GitAsync("commit", "--allow-empty", "--quiet", "-m", "empty tree");
+        var commit = await GitAsync("rev-parse", "HEAD");
+        var files = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, commit, CancellationToken.None);
+        var scratch = TestPathUtils.PathUnder(_root, "empty-tree");
+        var destination = Directory.CreateDirectory(TestPathUtils.PathUnder(scratch, "head")).FullName;
+
+        await RepositoryGitChanges.MaterializePathPolicyTreeAsync(_root, commit, files, destination, scratch,
+            CancellationToken.None);
+
+        Assert.Empty(files);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
+        Assert.Single(Directory.EnumerateFileSystemEntries(scratch));
+    }
+
+    [Fact]
+    public async Task MaterializePathPolicyTreeAsync_VerifiesSha256RepositoryBlobs()
+    {
+        await InitializeRepositoryAsync("sha256");
+        var source = Encoding.UTF8.GetBytes("SHA-256 committed source\n");
+        WriteBytes("tracked.txt", source);
+        var commit = await CommitAllAsync("sha256 tree");
+        var files = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, commit, CancellationToken.None);
+        var scratch = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "sha256-tree")).FullName;
+        var destination = TestPathUtils.PathUnder(scratch, "head");
+
+        await RepositoryGitChanges.MaterializePathPolicyTreeAsync(_root, commit, files, destination, scratch,
+            CancellationToken.None);
+
+        Assert.Equal(64, files["tracked.txt"].ObjectId.Length);
+        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "tracked.txt")));
+    }
+
+    [Fact]
+    public async Task CollectCommittedPathPolicyAsync_RejectsCrissCrossMergeBases()
+    {
+        await InitializeRepositoryAsync();
+        Write("tracked.txt", "original source\n");
+        var original = await CommitAllAsync("original");
+        var tree = await GitAsync("rev-parse", "HEAD^{tree}");
+        var left = await GitAsync("commit-tree", tree, "-p", original, "-m", "left parent");
+        var right = await GitAsync("commit-tree", tree, "-p", original, "-m", "right parent");
+        var head = await GitAsync("commit-tree", tree, "-p", left, "-p", right, "-m", "head merge");
+        var target = await GitAsync("commit-tree", tree, "-p", right, "-p", left, "-m", "base merge");
+        await GitAsync("checkout", "--quiet", "--detach", head);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _changes.CollectCommittedPathPolicyAsync(_root, target, CancellationToken.None));
+
+        Assert.Contains("requires exactly one merge base", failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -407,6 +665,53 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task PathPolicyVerifier_RejectsAnExceptionKeySharedByIdenticalOccurrences()
+    {
+        await InitializeRepositoryAsync();
+        Write("src/Paths.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+              </PropertyGroup>
+            </Project>
+            """);
+        Write("src/Paths.cs", "internal static class Paths { internal static string Build(string root, string child) => root; }\n");
+        Write(PathPolicyExceptions.RepositoryPath, "entries: []\n");
+        var baseCommit = await CommitAllAsync("base path-policy project");
+
+        const string sourceText = """
+            using System.IO;
+
+            internal static class Paths
+            {
+                internal static string Build(string root, string child) =>
+                    Path.Combine(root, child) + Path.Combine(root, child);
+            }
+            """;
+        var invocations = CSharpSyntaxTree.ParseText(sourceText).GetRoot()
+            .DescendantNodes().OfType<InvocationExpressionSyntax>().ToArray();
+        Assert.Equal(2, invocations.Length);
+        var key = PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, "src/Paths.cs", invocations[0]);
+        Assert.Equal(key, PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, "src/Paths.cs", invocations[1]));
+        Write("src/Paths.cs", sourceText);
+        Write(PathPolicyExceptions.RepositoryPath, Document(
+            Entry(ValidFields(key, "src/Paths.cs"))));
+        var head = await CommitAllAsync("duplicate an exception identity");
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyVerifier.RunAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["--repository"] = _root,
+                ["--base"] = baseCommit,
+                ["--dotnet"] = TestDotnetHost.ResolveExisting(),
+            }, CancellationToken.None));
+
+        Assert.NotEqual(baseCommit, head);
+        Assert.Contains($"exception '{key}' is ambiguous", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task CollectEventAsync_RejectsMissingEventFilesAndRequiredCommitFields()
     {
         await InitializeRepositoryAsync();
@@ -438,12 +743,49 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
 
     public void Dispose() => NativeEvidenceTestDirectory.Delete(_root);
 
-    private async Task InitializeRepositoryAsync()
+    private async Task InitializeRepositoryAsync(string objectFormat = "sha1")
     {
-        await GitAsync("init", "--quiet");
+        await GitAsync("init", "--quiet", "--object-format=" + objectFormat);
         await GitAsync("config", "user.name", "Path policy infrastructure tests");
         await GitAsync("config", "user.email", "path-policy-infrastructure@example.invalid");
         await GitAsync("config", "commit.gpgsign", "false");
+    }
+
+    private async Task<(byte[] Content, RepositoryGitChanges.PathPolicyBlob Blob)> CreateCatFileBlobAsync()
+    {
+        await InitializeRepositoryAsync();
+        var content = Encoding.UTF8.GetBytes("fixture cat-file object\n");
+        WriteBytes("tracked.txt", content);
+        var objectId = await GitAsync("hash-object", "-w", "tracked.txt");
+        return (content, new("tracked.txt", objectId, IsExecutable: false));
+    }
+
+    private async Task AssertCatFileFailureAsync<TException>(byte[] response,
+        RepositoryGitChanges.PathPolicyBlob blob, string expectedMessage)
+        where TException : Exception
+    {
+        using var lifetime = new CancellationTokenSource();
+        using var output = new MemoryStream(response, writable: false);
+        var staging = Directory.CreateDirectory(TestPathUtils.PathUnder(
+            _root, "cat-file-failure-" + Guid.NewGuid().ToString("N"))).FullName;
+
+        var failure = await Assert.ThrowsAsync<TException>(() =>
+            RepositoryGitChanges.ReadCatFileObjectsAsync(output, [blob], staging, lifetime));
+
+        Assert.Contains(expectedMessage, failure.Message, StringComparison.Ordinal);
+        Assert.True(lifetime.IsCancellationRequested);
+    }
+
+    private static byte[] CatFileResponse(RepositoryGitChanges.PathPolicyBlob blob, long declaredLength,
+        byte[] content, bool includeTerminator = true)
+    {
+        var header = Encoding.ASCII.GetBytes(FormattableString.Invariant(
+            $"{blob.ObjectId} blob {declaredLength}\n"));
+        var response = new byte[header.Length + content.Length + (includeTerminator ? 1 : 0)];
+        header.CopyTo(response, 0);
+        content.CopyTo(response, header.Length);
+        if (includeTerminator) response[^1] = (byte)'\n';
+        return response;
     }
 
     private async Task<string> CommitAllAsync(string message)

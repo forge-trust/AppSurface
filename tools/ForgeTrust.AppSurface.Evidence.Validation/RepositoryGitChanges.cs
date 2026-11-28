@@ -187,7 +187,11 @@ internal sealed class RepositoryGitChanges
         }
     }
 
-    private readonly record struct PathPolicyBlob(string Path, string ObjectId, bool IsExecutable);
+    /// <summary>A committed blob identity and destination details expected in a Git batch response.</summary>
+    /// <param name="Path">The normalized path where the blob will be materialized.</param>
+    /// <param name="ObjectId">The expected Git object identifier.</param>
+    /// <param name="IsExecutable">Whether the materialized file should receive executable permissions.</param>
+    internal readonly record struct PathPolicyBlob(string Path, string ObjectId, bool IsExecutable);
 
     private static async Task MaterializePathPolicyBlobsAsync(string repository, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationToken ct)
@@ -223,12 +227,6 @@ internal sealed class RepositoryGitChanges
             catch (IOException) { }
             try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)); }
             catch (TimeoutException) { }
-            try { await Task.WhenAll(input, output, error).WaitAsync(TimeSpan.FromSeconds(5)); }
-            catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
-            {
-                // Observe both pipe readers and the request writer before disposing the process.
-            }
-
             ct.ThrowIfCancellationRequested();
             if (output.IsFaulted) await output;
             if (input.IsFaulted) await input;
@@ -266,7 +264,16 @@ internal sealed class RepositoryGitChanges
         }
     }
 
-    private static async Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
+    /// <summary>Validates and writes raw Git batch-object responses for the requested blobs.</summary>
+    /// <param name="output">The cat-file batch response stream.</param>
+    /// <param name="blobs">The ordered blob identities and destination details expected in the response.</param>
+    /// <param name="staging">The empty workspace root that receives validated blob bytes.</param>
+    /// <param name="lifetime">The linked operation lifetime, which is canceled when parsing fails.</param>
+    /// <returns>A task that completes after every response has been validated and written.</returns>
+    /// <remarks>
+    /// The response is bounded. Headers and terminators are checked, and each blob hash is verified before success.
+    /// </remarks>
+    internal static async Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationTokenSource lifetime)
     {
         using var buffered = new BufferedStream(output, 32768);
@@ -281,12 +288,11 @@ internal sealed class RepositoryGitChanges
                 var headerLength = await ReadCatFileHeaderAsync(buffered, header, singleByte, lifetime.Token);
                 var fields = new string(header, 0, headerLength).Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (fields.Length != 3 || !fields[0].Equals(blob.ObjectId, StringComparison.OrdinalIgnoreCase) || fields[1] != "blob" ||
-                    !long.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var blobLength) || blobLength < 0)
+                    !long.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var blobLength))
                     throw new InvalidDataException($"Git returned an invalid object header for '{blob.Path}'.");
 
                 var recordOverhead = (long)headerLength + 2;
-                if (recordOverhead > MaximumPathPolicyMaterializedBytes - totalOutputBytes ||
-                    blobLength > MaximumPathPolicyMaterializedBytes - totalOutputBytes - recordOverhead)
+                if (blobLength > MaximumPathPolicyMaterializedBytes - totalOutputBytes - recordOverhead)
                     throw new InvalidOperationException("Path policy Git object output exceeded its size limit.");
                 totalOutputBytes += recordOverhead + blobLength;
 

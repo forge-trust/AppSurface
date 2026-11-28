@@ -133,12 +133,12 @@ internal static class PathPolicyRules
 
             var child = FindArgument(invocation, 0);
             var basePath = FindArgument(invocation, 1);
-            if (child is null || basePath is null || !IsStaticallyRelative(child.Value.Value.Syntax, model))
+            if (!IsStaticallyRelative(child.Value.Syntax, model))
                 continue;
 
             AddFinding(findings, new(syntax, null, FullPathRule,
-                BindParameters(method, [child.Value.Parameter, basePath.Value.Parameter]), false,
-                [basePath.Value.Value.Syntax.ToString(), child.Value.Value.Syntax.ToString()]));
+                BindParameters(method, [child.Parameter, basePath.Parameter]), false,
+                [basePath.Value.Syntax.ToString(), child.Value.Syntax.ToString()]));
         }
     }
 
@@ -257,14 +257,6 @@ internal static class PathPolicyRules
                     state.SetCapture(capture.Id, captured);
                     return captured;
                 }
-            case IVariableDeclaratorOperation declarator:
-                {
-                    var value = declarator.Initializer is null
-                        ? PathValue.Unknown
-                        : Evaluate(declarator.Initializer.Value, state, model, framework, findings, report);
-                    state.SetLocal(declarator.Symbol, value);
-                    return value;
-                }
             case ISimpleAssignmentOperation assignment:
                 {
                     var value = Evaluate(assignment.Value, state, model, framework, findings, report);
@@ -276,23 +268,12 @@ internal static class PathPolicyRules
                 }
             case IConversionOperation conversion:
                 return Evaluate(conversion.Operand, state, model, framework, findings, report);
-            case IParenthesizedOperation parenthesized:
-                return Evaluate(parenthesized.Operand, state, model, framework, findings, report);
             case IInvocationOperation invocation:
                 return EvaluateInvocation(invocation, state, model, framework, findings, report);
             case IInterpolatedStringOperation interpolated:
                 return EvaluateInterpolated(interpolated, state, model, framework, findings, report);
             case IBinaryOperation binary when IsStringConcatenation(binary):
                 return EvaluateConcatenation(binary, state, model, framework, findings, report);
-            case IConditionalOperation conditional:
-                {
-                    Evaluate(conditional.Condition, state, model, framework, findings, report);
-                    var whenTrue = Evaluate(conditional.WhenTrue, state.Clone(), model, framework, findings, report);
-                    var whenFalse = conditional.WhenFalse is null
-                        ? PathValue.Unknown
-                        : Evaluate(conditional.WhenFalse, state.Clone(), model, framework, findings, report);
-                    return PathValue.Merge(whenTrue, whenFalse);
-                }
             default:
                 return EvaluateChildren(operation, state, model, framework, findings, report);
         }
@@ -318,11 +299,11 @@ internal static class PathPolicyRules
         {
             var child = FindArgument(invocation, 0);
             var basePath = FindArgument(invocation, 1);
-            if (child is not null && basePath is not null && values[child.Value.Argument].IsRelative)
+            if (values[child.Argument].IsRelative)
             {
                 AddFinding(findings, new(invocation.Syntax, null, FullPathRule,
-                    BindParameters(method, [child.Value.Parameter, basePath.Value.Parameter]), false,
-                    [basePath.Value.Value.Syntax.ToString(), child.Value.Value.Syntax.ToString()]));
+                    BindParameters(method, [child.Parameter, basePath.Parameter]), false,
+                    [basePath.Value.Syntax.ToString(), child.Value.Syntax.ToString()]));
             }
         }
 
@@ -330,10 +311,11 @@ internal static class PathPolicyRules
         {
             foreach (var argument in invocation.Arguments)
             {
-                if (!framework.IsPathParameter(method, argument.Parameter) || !values[argument].HasOrigins)
+                var parameter = argument.Parameter!;
+                if (!framework.IsPathParameter(method, parameter) || !values[argument].HasOrigins)
                     continue;
 
-                var binding = BindParameters(method, [argument.Parameter!]);
+                var binding = BindParameters(method, [parameter]);
                 foreach (var origin in values[argument].Origins)
                 {
                     AddFinding(findings, new(origin.Source, argument.Value.Syntax, origin.Rule, binding,
@@ -420,25 +402,18 @@ internal static class PathPolicyRules
         FrameworkSymbols framework)
     {
         condition = Unwrap(condition);
-        if (condition is IUnaryOperation unary && unary.OperatorKind == UnaryOperatorKind.Not)
-        {
-            RefineRelativeLocals(unary.Operand, state, !conditionalTruth, framework);
-            return;
-        }
-
         if (condition is not IInvocationOperation invocation
             || !framework.IsPathMethod(invocation.TargetMethod, "IsPathRooted")
             || conditionalTruth)
             return;
 
-        var argument = invocation.Arguments.FirstOrDefault(item => item.Parameter?.Ordinal == 0);
-        if (argument is not null && Unwrap(argument.Value) is ILocalReferenceOperation local)
+        var argument = invocation.Arguments.Single(item => item.Parameter!.Ordinal == 0);
+        if (Unwrap(argument.Value) is ILocalReferenceOperation local)
             state.MarkRelative(local.Local);
     }
 
     private static IEnumerable<IFlowAnonymousFunctionOperation> FindAnonymousFunctions(ControlFlowGraph graph)
     {
-        var seen = new HashSet<IFlowAnonymousFunctionOperation>(ReferenceEqualityComparer.Instance);
         var pending = new Stack<IOperation>(graph.Blocks.SelectMany(block =>
             block.Operations.Concat(block.BranchValue is null ? [] : [block.BranchValue])));
 
@@ -447,8 +422,7 @@ internal static class PathPolicyRules
             var operation = pending.Pop();
             if (operation is IFlowAnonymousFunctionOperation anonymous)
             {
-                if (seen.Add(anonymous))
-                    yield return anonymous;
+                yield return anonymous;
                 continue;
             }
 
@@ -497,8 +471,7 @@ internal static class PathPolicyRules
                 continue;
             }
 
-            if (content is not InterpolationSyntax interpolation)
-                continue;
+            var interpolation = (InterpolationSyntax)content;
 
             if (IsSeparatorExpression(interpolation.Expression, model, framework))
             {
@@ -688,15 +661,12 @@ internal static class PathPolicyRules
 
     private static bool IsRelativeExpression(ExpressionSyntax expression, State state, SemanticModel model)
     {
+        expression = StripParentheses(expression);
         if (TryGetStringConstant(expression, model, out var text))
             return IsRelativePathText(text);
 
         if (model.GetOperation(expression) is ILocalReferenceOperation local)
             return state.GetLocal(local.Local).IsRelative;
-
-        var symbol = model.GetSymbolInfo(expression).Symbol;
-        if (symbol is ILocalSymbol localSymbol)
-            return state.GetLocal(localSymbol).IsRelative;
 
         return false;
     }
@@ -734,7 +704,7 @@ internal static class PathPolicyRules
     private static IReadOnlyList<string> GetArgumentSegments(IInvocationOperation invocation)
     {
         var segments = new List<string>();
-        foreach (var argument in invocation.Arguments.OrderBy(item => item.Parameter?.Ordinal ?? int.MaxValue))
+        foreach (var argument in invocation.Arguments.OrderBy(item => item.Parameter!.Ordinal))
             segments.AddRange(GetArgumentExpressions(argument).Select(expression => expression.ToString()));
         return segments;
     }
@@ -745,8 +715,7 @@ internal static class PathPolicyRules
         if (value is IArrayCreationOperation { Initializer: { } initializer })
         {
             foreach (var item in initializer.ElementValues)
-                if (item.Syntax is ExpressionSyntax expression)
-                    yield return expression;
+                yield return (ExpressionSyntax)item.Syntax;
             yield break;
         }
 
@@ -754,34 +723,29 @@ internal static class PathPolicyRules
         {
             if (collection.Elements.Any(element => element is ISpreadOperation))
             {
-                if (collection.Syntax is ExpressionSyntax syntaxWithSpread)
-                    yield return syntaxWithSpread;
+                yield return (ExpressionSyntax)collection.Syntax;
                 yield break;
             }
 
             foreach (var item in collection.Elements)
-                if (item.Syntax is ExpressionSyntax expression)
-                    yield return expression;
+                yield return (ExpressionSyntax)item.Syntax;
             yield break;
         }
 
-        if (argument.Value.Syntax is ExpressionSyntax syntax)
-            yield return syntax;
+        yield return (ExpressionSyntax)argument.Value.Syntax;
     }
 
-    private static (IArgumentOperation Argument, IParameterSymbol Parameter, IOperation Value)? FindArgument(
+    private static (IArgumentOperation Argument, IParameterSymbol Parameter, IOperation Value) FindArgument(
         IInvocationOperation invocation,
         int ordinal)
     {
-        foreach (var argument in invocation.Arguments)
-            if (argument.Parameter is { } parameter && parameter.Ordinal == ordinal)
-                return (argument, parameter, argument.Value);
-        return null;
+        var argument = invocation.Arguments.Single(item => item.Parameter!.Ordinal == ordinal);
+        return (argument, argument.Parameter!, argument.Value);
     }
 
     private static string BindArguments(IMethodSymbol method, ImmutableArray<IArgumentOperation> arguments) =>
-        BindParameters(method, arguments.Where(argument => argument.Parameter is not null)
-            .Select(argument => argument.Parameter!).Distinct<IParameterSymbol>(SymbolEqualityComparer.Default).ToArray());
+        BindParameters(method, arguments.Select(argument => argument.Parameter!)
+            .Distinct<IParameterSymbol>(SymbolEqualityComparer.Default).ToArray());
 
     private static string BindParameters(IMethodSymbol method, IReadOnlyCollection<IParameterSymbol> parameters) =>
         method.ToDisplayString(BindingFormat) + " | " + string.Join(", ", parameters.OrderBy(parameter => parameter.Ordinal)
@@ -931,11 +895,8 @@ internal static class PathPolicyRules
             SameType(type, _file) || SameType(type, _directory)
             || SameType(type, _path) && name is "Combine" or "Join" or "GetFullPath";
 
-        internal bool IsPathParameter(IMethodSymbol method, IParameterSymbol? parameter)
+        internal bool IsPathParameter(IMethodSymbol method, IParameterSymbol parameter)
         {
-            if (parameter is null)
-                return false;
-
             var isFile = SameType(method.ContainingType, _file);
             var name = method.Name;
             var parameterName = parameter.Name;

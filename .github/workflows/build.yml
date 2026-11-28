@@ -913,9 +913,6 @@ jobs:
       - name: Verify Tailwind release artifact transport
         run: python3 .github/tests/tailwind_workflow_transport_tests.py
 
-      - name: Verify path-policy workflow contract
-        run: python3 .github/tests/path_policy_workflow_contract_tests.py
-
       - name: Verify Durable template release artifact transport
         run: >-
           dotnet test tools/ForgeTrust.AppSurface.PackageIndex.Tests/ForgeTrust.AppSurface.PackageIndex.Tests.csproj

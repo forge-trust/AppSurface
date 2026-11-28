@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using ForgeTrust.AppSurface.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -74,8 +73,26 @@ internal static class PathPolicyCompilation
             .ToHashSet(PathComparer);
         var projectSelections = SelectProjectContexts(inventories, requestedByFullPath, expandedProjectPaths, snapshotRoot);
 
-        var fileBasedIncludes = ReadFileBasedIncludes(snapshotRoot, cancellationToken);
-        var scriptRoots = FindFileBasedOwners(snapshotRoot, requested, expanded, fileBasedIncludes);
+        var expandedScriptPaths = expanded
+            .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(path.FullPath)
+                && HasLeadingFileBasedDirective(path.FullPath))
+            .Select(path => path.FullPath)
+            .ToHashSet(PathComparer);
+        var scriptCandidates = requested.Length == 0
+            ? expandedScriptPaths.OrderBy(path => path, PathComparer).ToArray()
+            : EnumerateFileBasedEntries(snapshotRoot, cancellationToken);
+        var scriptSelections = new List<string>();
+        foreach (var scriptPath in scriptCandidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var evaluation = await EvaluateScriptAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, cancellationToken)
+                .ConfigureAwait(false);
+            if (evaluation.CompilePaths.Any(path => requestedByFullPath.ContainsKey(path)
+                    || expandedScriptPaths.Contains(path)))
+                scriptSelections.Add(scriptPath);
+        }
+
         var result = new Dictionary<(string Path, string Owner), PathPolicySourceContext>();
         var loadedProjects = new Dictionary<(string Project, string Framework), LoadedProjectContext>();
 
@@ -83,30 +100,21 @@ internal static class PathPolicyCompilation
         {
             cancellationToken.ThrowIfCancellationRequested();
             var key = (selection.ProjectPath, selection.TargetFramework);
-            if (!loadedProjects.TryGetValue(key, out var loaded))
-            {
-                loaded = await LoadProjectContextAsync(snapshotRoot, selection.ProjectPath, selection.TargetFramework,
-                    dotnet, scratch, logs, cancellationToken).ConfigureAwait(false);
-                loadedProjects.Add(key, loaded);
-            }
-
+            var loaded = await LoadProjectContextAsync(snapshotRoot, selection.ProjectPath, selection.TargetFramework,
+                dotnet, scratch, logs, cancellationToken).ConfigureAwait(false);
+            loadedProjects.Add(key, loaded);
             AddOwnedContexts(snapshotRoot, selection.Paths, loaded, result);
         }
 
-        foreach (var scriptPath in scriptRoots.OrderBy(path => path, PathComparer))
+        foreach (var scriptPath in scriptSelections.OrderBy(path => path, PathComparer))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var scriptRelative = RelativePath(snapshotRoot, scriptPath);
-            var isExpanded = expanded.Any(owner => PathComparer.Equals(owner.FullPath, scriptPath));
+            var isExpanded = expandedScriptPaths.Contains(scriptPath);
             var loaded = await LoadScriptContextAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, cancellationToken)
                 .ConfigureAwait(false);
             var selected = SelectScriptSources(loaded, requestedByFullPath, snapshotRoot, isExpanded);
-            if (selected.Count == 0)
-                continue;
-
-            var owner = CreateOwner(scriptRelative, loaded.TargetFramework);
             foreach (var (fullPath, sourceRelative) in selected)
-                result[(sourceRelative, owner)] = new(sourceRelative, owner, loaded.IsTest,
+                result[(sourceRelative, loaded.Owner)] = new(sourceRelative, loaded.Owner, loaded.IsTest,
                     loaded.Compilation.GetSemanticModel(loaded.SyntaxTrees[fullPath]));
         }
 
@@ -138,7 +146,7 @@ internal static class PathPolicyCompilation
 
             var relative = input.Replace('\\', '/');
             var segments = relative.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
+            if (relative.StartsWith('/') || segments.Any(segment => segment is "." or ".."))
                 throw new ArgumentException($"The {role} path is not normalized and repository-relative: '{input}'.", nameof(paths));
 
             var fullPath = PathUtils.PathUnder(snapshotRoot, segments);
@@ -209,12 +217,12 @@ internal static class PathPolicyCompilation
             {
                 var inner = await RunEvaluationAsync(snapshotRoot, projectPath, framework, dotnet, logs, cancellationToken)
                     .ConfigureAwait(false);
-                contexts.Add(new(framework, inner.IsTest, inner.CompilePaths));
+                contexts.Add(new(framework, inner.CompilePaths));
             }
         }
         else if (initial.TargetFramework.Length > 0)
         {
-            contexts.Add(new(initial.TargetFramework, initial.IsTest, initial.CompilePaths));
+            contexts.Add(new(initial.TargetFramework, initial.CompilePaths));
         }
 
         return new(projectPath, contexts);
@@ -265,27 +273,8 @@ internal static class PathPolicyCompilation
             arguments.Add("-p:TargetFramework=" + targetFramework);
         UseFixtureBuildContext(relativeProject, arguments);
 
-        var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-        var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
-            CompilationTimeout, cancellationToken).ConfigureAwait(false);
-        if (process.ExitCode != 0)
-            throw ProcessFailure("SDK compiler-context acquisition", owner, process);
-
-        var output = ParseEvaluation(process.StandardOutput);
-        if (output.CompilerArguments.Count == 0)
-        {
-            // An earlier owner may already have compiled this project as a dependency. Force
-            // CoreCompile again while preserving normal project-reference resolution, which
-            // imported SDK targets need to evaluate reference configurations.
-            var forceOutput = PathUtils.PathUnder(scratch, stage + ".missing");
-            arguments.Add("-p:NonExistentFile=" + forceOutput);
-            start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-            process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, stage + "-capture.log"),
-                CompilationTimeout, cancellationToken).ConfigureAwait(false);
-            if (process.ExitCode != 0)
-                throw ProcessFailure("SDK compiler-argument capture", owner, process);
-            output = ParseEvaluation(process.StandardOutput);
-        }
+        var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, owner,
+            "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
         return await CreateLoadedContextAsync(owner, output, projectPath, snapshotRoot, scratch, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -306,17 +295,60 @@ internal static class PathPolicyCompilation
         };
         if (HasLockFile(scriptPath))
             arguments.Add("-p:RestoreLockedMode=true");
+        UseFixtureBuildContext(scriptRelative, arguments);
 
-        var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-        var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
-            CompilationTimeout, cancellationToken).ConfigureAwait(false);
-        if (process.ExitCode != 0)
-            throw ProcessFailure("File-based compiler-context acquisition", scriptRelative, process);
-
-        var output = ParseEvaluation(process.StandardOutput);
+        var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, scriptRelative,
+            "File-based compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
         var owner = CreateOwner(scriptRelative, output.TargetFramework);
         return await CreateLoadedContextAsync(owner, output, scriptPath, snapshotRoot, scratch,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<EvaluationOutput> CaptureCompilerArgumentsAsync(string snapshotRoot, string dotnet,
+        string scratch, string logs, string stage, string owner, string operation, List<string> arguments,
+        CancellationToken cancellationToken)
+    {
+        var output = await BuildAsync(stage + ".log", operation).ConfigureAwait(false);
+        if (output.CompilerArguments.Count > 0)
+            return output;
+
+        // A prior build can let CoreCompile run incrementally without returning any arguments.
+        // Force it to execute while retaining normal SDK targets and project-reference resolution.
+        var forceOutput = PathUtils.PathUnder(scratch, stage + ".missing");
+        arguments.Add("-p:NonExistentFile=" + forceOutput);
+        return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
+
+        async Task<EvaluationOutput> BuildAsync(string log, string operationName)
+        {
+            var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
+            var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, log),
+                CompilationTimeout, cancellationToken).ConfigureAwait(false);
+            if (process.ExitCode != 0)
+                throw ProcessFailure(operationName, owner, process);
+            return ParseEvaluation(process.StandardOutput);
+        }
+    }
+
+    private static async Task<EvaluationOutput> EvaluateScriptAsync(string snapshotRoot, string scriptPath,
+        string dotnet, string scratch, string logs, CancellationToken cancellationToken)
+    {
+        var scriptRelative = RelativePath(snapshotRoot, scriptPath);
+        var artifacts = PathUtils.PathUnder(scratch, "path-policy-artifacts", Hash("script|" + scriptRelative));
+        var stage = StageName("script-items", scriptRelative);
+        var arguments = new List<string>
+        {
+            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", Configuration,
+            "-getItem:Compile", EvaluationProperties,
+        };
+        UseFixtureBuildContext(scriptRelative, arguments);
+
+        var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
+        var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
+            EvaluationTimeout, cancellationToken).ConfigureAwait(false);
+        if (process.ExitCode != 0)
+            throw ProcessFailure("File-based SDK item evaluation", scriptRelative, process);
+
+        return ParseEvaluation(process.StandardOutput);
     }
 
     private static async Task<LoadedProjectContext> CreateLoadedContextAsync(string owner, EvaluationOutput output,
@@ -325,14 +357,14 @@ internal static class PathPolicyCompilation
         if (output.CompilerArguments.Count == 0)
             throw new InvalidOperationException($"SDK returned no C# compiler arguments for '{owner}'.");
 
+        var projectDirectory = Path.GetDirectoryName(projectPath)!;
         var parsedArguments = CSharpCommandLineParser.Default.Parse(output.CompilerArguments,
-            Path.GetDirectoryName(projectPath)!, sdkDirectory: null, additionalReferenceDirectories: string.Empty);
+            projectDirectory, sdkDirectory: null, additionalReferenceDirectories: string.Empty);
         if (parsedArguments.Errors.Length > 0)
             throw new InvalidOperationException($"Roslyn could not parse SDK compiler arguments for '{owner}': "
                 + string.Join("; ", parsedArguments.Errors.Select(error => error.ToString())));
 
-        var references = ResolveMetadataReferences(parsedArguments,
-            parsedArguments.BaseDirectory ?? Path.GetDirectoryName(projectPath)!, owner);
+        var references = ResolveMetadataReferences(parsedArguments, projectDirectory, owner);
 
         var generatedFilesDirectory = ResolveGeneratedFilesDirectory(output.CompilerGeneratedFilesOutputPath,
             projectPath, snapshotRoot, scratch, owner);
@@ -348,7 +380,7 @@ internal static class PathPolicyCompilation
         var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(owner), trees,
             references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
         var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
-        return new(owner, output.IsTest, output.TargetFramework, compilation, sourceTreeMap, parsedArguments);
+        return new(owner, output.IsTest, compilation, sourceTreeMap, parsedArguments);
     }
 
     private static IReadOnlyList<MetadataReference> ResolveMetadataReferences(
@@ -376,7 +408,8 @@ internal static class PathPolicyCompilation
         return resolved;
     }
 
-    private static string? ResolveReferencePath(string reference, string baseDirectory,
+    /// <summary>Resolves a recorded compiler reference in Roslyn search order.</summary>
+    internal static string? ResolveReferencePath(string reference, string baseDirectory,
         IReadOnlyList<string> referenceDirectories)
     {
         if (string.IsNullOrWhiteSpace(reference))
@@ -429,7 +462,8 @@ internal static class PathPolicyCompilation
         return trees;
     }
 
-    private static string ResolveGeneratedFilesDirectory(string generatedFilesPath, string projectPath,
+    /// <summary>Resolves the SDK's generated-source directory within the isolated compiler inputs.</summary>
+    internal static string ResolveGeneratedFilesDirectory(string generatedFilesPath, string projectPath,
         string snapshotRoot, string scratch, string owner)
     {
         if (string.IsNullOrWhiteSpace(generatedFilesPath))
@@ -579,34 +613,6 @@ internal static class PathPolicyCompilation
         return selections;
     }
 
-    private static FileBasedIncludeInventory ReadFileBasedIncludes(
-        string snapshotRoot, CancellationToken cancellationToken)
-    {
-        var includedBy = new Dictionary<string, HashSet<string>>(PathComparer);
-        var globIncludes = new List<FileBasedGlobInclude>();
-        foreach (var file in EnumerateCSharpFiles(snapshotRoot))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            foreach (var include in ReadIncludes(file))
-            {
-                if (HasWildcard(include))
-                {
-                    globIncludes.Add(new(file, include));
-                    continue;
-                }
-
-                var includedPath = ResolveInclude(snapshotRoot, file, include);
-                if (includedPath is null)
-                    continue;
-                if (!includedBy.TryGetValue(includedPath, out var owners))
-                    includedBy.Add(includedPath, owners = new(PathComparer));
-                owners.Add(file);
-            }
-        }
-
-        return new(includedBy, globIncludes);
-    }
-
     private static IEnumerable<string> EnumerateCSharpFiles(string root)
     {
         var directories = new Stack<string>();
@@ -624,115 +630,54 @@ internal static class PathPolicyCompilation
         }
     }
 
-    private static IEnumerable<string> ReadIncludes(string sourcePath)
+    private static string[] EnumerateFileBasedEntries(string root, CancellationToken cancellationToken)
     {
-        var lineNumber = 0;
-        foreach (var line in File.ReadLines(sourcePath))
+        var entries = new List<string>();
+        foreach (var path in EnumerateCSharpFiles(root))
         {
-            if (++lineNumber > 64)
-                yield break;
-            var trimmed = line.TrimStart();
-            const string prefix = "#:include";
-            if (!trimmed.StartsWith(prefix, StringComparison.Ordinal))
-                continue;
-
-            var value = trimmed[prefix.Length..].Trim();
-            if (value.Length == 0)
-                continue;
-            if (value[0] == '"')
-            {
-                var endQuote = value.IndexOf('"', 1);
-                if (endQuote > 1)
-                    yield return value[1..endQuote];
-                continue;
-            }
-
-            var end = value.IndexOfAny([' ', '\t']);
-            yield return end < 0 ? value : value[..end];
+            cancellationToken.ThrowIfCancellationRequested();
+            if (HasLeadingFileBasedDirective(path))
+                entries.Add(path);
         }
+
+        return entries.OrderBy(path => path, PathComparer).ToArray();
     }
 
-    private static string? ResolveInclude(string snapshotRoot, string sourcePath, string include)
+    private static bool HasLeadingFileBasedDirective(string sourcePath)
     {
-        if (Path.IsPathRooted(include))
-            return null;
-        var sourceDirectory = Path.GetDirectoryName(sourcePath)!;
-        var fullPath = Path.GetFullPath(include, sourceDirectory);
-        if (!IsContainedBy(snapshotRoot, fullPath) || !File.Exists(fullPath))
-            return null;
-        return fullPath;
-    }
-
-    private static IReadOnlySet<string> FindFileBasedOwners(string snapshotRoot,
-        IReadOnlyCollection<NormalizedPath> requested, IReadOnlyCollection<NormalizedPath> expanded,
-        FileBasedIncludeInventory includes)
-    {
-        var result = new HashSet<string>(PathComparer);
-        foreach (var owner in expanded.Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
-            if (File.Exists(owner.FullPath))
-                result.Add(owner.FullPath);
-
-        foreach (var source in requested)
+        var insideBlockComment = false;
+        foreach (var rawLine in File.ReadLines(sourcePath))
         {
-            if (HasFileBasedDirective(source.FullPath))
-                result.Add(source.FullPath);
-
-            var pending = new Queue<string>();
-            var visited = new HashSet<string>(PathComparer);
-            pending.Enqueue(source.FullPath);
-            while (pending.Count > 0)
+            var line = rawLine.AsSpan();
+            while (true)
             {
-                var current = pending.Dequeue();
-                if (!visited.Add(current) || !includes.IncludedBy.TryGetValue(current, out var owners))
-                    continue;
-                foreach (var owner in owners.OrderBy(path => path, PathComparer))
+                line = line.TrimStart();
+                if (line.Length == 0 || !insideBlockComment && line.StartsWith("//", StringComparison.Ordinal))
+                    break;
+                if (insideBlockComment)
                 {
-                    result.Add(owner);
-                    pending.Enqueue(owner);
+                    var end = line.IndexOf("*/", StringComparison.Ordinal);
+                    if (end < 0)
+                        break;
+                    insideBlockComment = false;
+                    line = line[(end + 2)..];
+                    continue;
                 }
-            }
+                if (line.StartsWith("/*", StringComparison.Ordinal))
+                {
+                    insideBlockComment = true;
+                    line = line[2..];
+                    continue;
+                }
 
-            foreach (var include in includes.GlobIncludes)
-                if (IncludePatternCouldMatch(snapshotRoot, include, source.FullPath))
-                    result.Add(include.OwnerPath);
+                line = line.TrimEnd();
+                return line.StartsWith("#:", StringComparison.Ordinal)
+                    || line.StartsWith("#!/usr/bin/env dotnet", StringComparison.Ordinal);
+            }
         }
 
-        return result;
+        return false;
     }
-
-    private static bool HasWildcard(string path) => path.IndexOfAny(['*', '?']) >= 0;
-
-    private static bool IncludePatternCouldMatch(string snapshotRoot, FileBasedGlobInclude include, string sourcePath)
-    {
-        if (Path.IsPathRooted(include.Pattern))
-            return false;
-
-        var includeDirectory = Path.GetDirectoryName(include.OwnerPath)!;
-        var normalizedPattern = Path.GetFullPath(include.Pattern, includeDirectory).Replace('\\', '/');
-        var normalizedSource = Path.GetFullPath(sourcePath).Replace('\\', '/');
-        if (!IsContainedBy(snapshotRoot, normalizedPattern.Replace('*', 'x').Replace('?', 'x')))
-            return false;
-
-        var expression = Regex.Escape(normalizedPattern)
-            .Replace("\\*\\*/", "(?:.*/)?", StringComparison.Ordinal)
-            .Replace("\\*\\*", ".*", StringComparison.Ordinal)
-            .Replace("\\*", "[^/]*", StringComparison.Ordinal)
-            .Replace("\\?", "[^/]", StringComparison.Ordinal);
-        var options = RegexOptions.CultureInvariant | RegexOptions.Singleline;
-        if (PathComparer == StringComparer.OrdinalIgnoreCase)
-            options |= RegexOptions.IgnoreCase;
-        return Regex.IsMatch(normalizedSource, "^" + expression + "$", options);
-    }
-
-    private static bool HasFileBasedDirective(string sourcePath)
-        => File.ReadLines(sourcePath).Take(64).Any(line =>
-        {
-            var trimmed = line.TrimStart();
-            return trimmed.StartsWith("#:", StringComparison.Ordinal)
-                || trimmed.Equals("#!/usr/bin/env dotnet", StringComparison.Ordinal)
-                || trimmed.StartsWith("#!/usr/bin/env dotnet ", StringComparison.Ordinal)
-                || trimmed.StartsWith("#!/usr/bin/env dotnet\t", StringComparison.Ordinal);
-        });
 
     private static EvaluationOutput ParseEvaluation(string json)
     {
@@ -756,12 +701,9 @@ internal static class PathPolicyCompilation
         => properties.GetProperty(name).GetString()!;
 
     private static IReadOnlyList<string> ReadCompilePaths(JsonElement items)
-    {
-        if (!items.TryGetProperty("Compile", out var values))
-            return [];
-        return values.EnumerateArray().Select(item => Path.GetFullPath(item.GetProperty("FullPath").GetString()!))
+        => items.GetProperty("Compile").EnumerateArray()
+            .Select(item => Path.GetFullPath(item.GetProperty("FullPath").GetString()!))
             .Distinct(PathComparer).ToArray();
-    }
 
     private static IReadOnlyList<string> ReadItemIdentities(JsonElement items, string name)
     {
@@ -833,21 +775,15 @@ internal static class PathPolicyCompilation
     }
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);
-    private sealed record ProjectEvaluationContext(string TargetFramework, bool IsTest, IReadOnlyList<string> CompilePaths);
+    private sealed record ProjectEvaluationContext(string TargetFramework, IReadOnlyList<string> CompilePaths);
     private sealed record ProjectInventory(string ProjectPath, IReadOnlyList<ProjectEvaluationContext> Contexts);
     private sealed record ProjectSelection(string ProjectPath, string TargetFramework, string Owner, IReadOnlyCollection<string> Paths);
     private sealed record EvaluationOutput(string TargetFramework, IReadOnlyList<string> TargetFrameworks, bool IsTest,
         IReadOnlyList<string> CompilePaths, IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
         string NuGetPackageRoot);
-    private sealed record FileBasedGlobInclude(string OwnerPath, string Pattern);
-    private sealed record FileBasedIncludeInventory(IReadOnlyDictionary<string, HashSet<string>> IncludedBy,
-        IReadOnlyList<FileBasedGlobInclude> GlobIncludes);
-    private sealed record LoadedProjectContext(string Owner, bool IsTest, string TargetFramework,
+    private sealed record LoadedProjectContext(string Owner, bool IsTest,
         CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
-        CSharpCommandLineArguments Arguments)
-    {
-        public CSharpParseOptions ParseOptions => Arguments.ParseOptions;
-    }
+        CSharpCommandLineArguments Arguments);
 }
 
 /// <summary>A semantic model associated with one source path and the SDK compiler owner that compiled it.</summary>
