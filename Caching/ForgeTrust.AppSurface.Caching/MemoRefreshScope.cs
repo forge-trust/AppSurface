@@ -4,62 +4,58 @@ namespace ForgeTrust.AppSurface.Caching;
 /// Groups explicitly scoped memo reads under one admission, commit, and background-refresh boundary.
 /// </summary>
 /// <remarks>
-/// A scope uses reference identity. Call <see cref="Close"/> after stopping new reads and before
-/// joining accepted reads and draining their background refreshes. Closing a scope does not cancel
-/// factories already admitted to run.
+/// A scope uses reference identity. Call <see cref="Close"/> after stopping new reads, then join
+/// accepted reads and drain the scope's background refreshes. Closing is an atomic, nonblocking
+/// cutoff and does not cancel factories already admitted to run. A commit that observes the scope
+/// open inside its commit gate may finish after <see cref="Close"/> returns. Its owning read task
+/// completes after that synchronous cache write and validation finish. Refresh snapshots use a
+/// separate gate and do not wait for cache writes or callbacks.
 /// </remarks>
 public sealed class MemoRefreshScope
 {
-    private readonly object _gate = new();
+    private readonly object _commitGate = new();
+    private readonly object _refreshGate = new();
     private readonly HashSet<Task> _backgroundRefreshes = new();
-    private bool _closed;
+    private int _closed;
 
     /// <summary>Gets whether this scope has stopped admitting factories and commits.</summary>
     public bool IsClosed
     {
         get
         {
-            lock (_gate)
-            {
-                return _closed;
-            }
+            return Volatile.Read(ref _closed) != 0;
         }
     }
 
     /// <summary>
-    /// Stops new factory admissions and scoped cache commits.
+    /// Stops new factory admissions and scoped cache commits without waiting for an in-flight cache write.
     /// </summary>
     /// <remarks>
     /// The operation is idempotent. It does not invoke factories, cancel tokens, or wait for work.
-    /// A cache write already in progress completes before this method closes the scope.
+    /// A write that observes the scope open inside its commit gate wins admission and may finish
+    /// after this method returns. Writes that observe the closed scope are rejected.
     /// </remarks>
     public void Close()
     {
-        lock (_gate)
-        {
-            _closed = true;
-        }
+        Interlocked.Exchange(ref _closed, 1);
     }
 
     internal bool TryAdmitFactory()
     {
-        lock (_gate)
-        {
-            return !_closed;
-        }
+        return Volatile.Read(ref _closed) == 0;
     }
 
     internal bool TryCommit(Func<bool> commit)
     {
-        lock (_gate)
+        lock (_commitGate)
         {
-            return !_closed && commit();
+            return Volatile.Read(ref _closed) == 0 && commit();
         }
     }
 
     internal void TrackBackgroundRefresh(Task refresh)
     {
-        lock (_gate)
+        lock (_refreshGate)
         {
             _backgroundRefreshes.Add(refresh);
         }
@@ -78,7 +74,7 @@ public sealed class MemoRefreshScope
 
     internal Task[] SnapshotBackgroundRefreshes()
     {
-        lock (_gate)
+        lock (_refreshGate)
         {
             return _backgroundRefreshes.ToArray();
         }
@@ -86,7 +82,7 @@ public sealed class MemoRefreshScope
 
     private void RemoveBackgroundRefresh(Task refresh)
     {
-        lock (_gate)
+        lock (_refreshGate)
         {
             _backgroundRefreshes.Remove(refresh);
         }
