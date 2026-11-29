@@ -24,6 +24,21 @@ on:
       second:
         required: true
         type: string
+      fixture-ref:
+        required: true
+        type: string
+      sdk-version:
+        required: true
+        type: string
+      node-version:
+        required: true
+        type: string
+      pnpm-version:
+        required: true
+        type: string
+      aspire-version:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -38,6 +53,11 @@ jobs:
       seed: ${{ inputs.seed }}
       candidate-policy: ${{ inputs.candidate-policy }}
       candidate-plan: ${{ inputs.candidate-plan }}
+      fixture-ref: ${{ inputs.fixture-ref }}
+      sdk-version: ${{ inputs.sdk-version }}
+      node-version: ${{ inputs.node-version }}
+      pnpm-version: ${{ inputs.pnpm-version }}
+      aspire-version: ${{ inputs.aspire-version }}
   second:
     needs: first
     if: ${{ !cancelled() }}
@@ -49,3 +69,8 @@ jobs:
       seed: ${{ inputs.seed }}
       candidate-policy: ${{ inputs.candidate-policy }}
       candidate-plan: ${{ inputs.candidate-plan }}
+      fixture-ref: ${{ inputs.fixture-ref }}
+      sdk-version: ${{ inputs.sdk-version }}
+      node-version: ${{ inputs.node-version }}
+      pnpm-version: ${{ inputs.pnpm-version }}
+      aspire-version: ${{ inputs.aspire-version }}

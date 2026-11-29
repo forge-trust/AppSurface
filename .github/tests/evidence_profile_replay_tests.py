@@ -3,10 +3,16 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-VERIFIER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "verify_evidence_profile_replay.py"))
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+VERIFIER = runpy.run_path(str(SCRIPTS / "verify_evidence_profile_replay.py"))
 
 
 class ReplayParityTests(unittest.TestCase):
@@ -60,6 +66,47 @@ class ReplayParityTests(unittest.TestCase):
     def differences(self):
         return VERIFIER["compare"](self.reference, self.original, self.job, self.observed, self.package, self.projections)
 
+    def test_api_preserves_json_and_binary_fetch_bounds(self):
+        calls = []
+
+        def fetch_bytes(repository, endpoint, **options):
+            calls.append((repository, endpoint, options))
+            return b'{"status":"ok"}' if not options["allow_escape_sequences"] else b"log bytes"
+
+        with patch.dict(VERIFIER["api"].__globals__, {"fetch_bytes": fetch_bytes}):
+            self.assertEqual(
+                {"status": "ok"},
+                VERIFIER["api"]("runs/1", limit=VERIFIER["MAX_ARCHIVE"]),
+            )
+            self.assertEqual(
+                b"log bytes",
+                VERIFIER["api"]("jobs/2/logs", binary=True, limit=VERIFIER["MAX_LOG"]),
+            )
+
+        self.assertEqual(
+            [
+                (
+                    "forge-trust/AppSurface",
+                    "runs/1",
+                    {
+                        "limit": VERIFIER["MAX_ARCHIVE"],
+                        "timeout": 30,
+                        "allow_escape_sequences": False,
+                    },
+                ),
+                (
+                    "forge-trust/AppSurface",
+                    "jobs/2/logs",
+                    {
+                        "limit": VERIFIER["MAX_LOG"],
+                        "timeout": 30,
+                        "allow_escape_sequences": True,
+                    },
+                ),
+            ],
+            calls,
+        )
+
     def test_matching_execution_accepts_only_parity(self):
         self.assertEqual([], self.differences())
 
@@ -79,6 +126,29 @@ class ReplayParityTests(unittest.TestCase):
     def test_incomplete_obligations_fail_even_if_reported_claim_matches(self):
         self.package["closedObligations"] = []
         self.assertEqual(["closed-obligations"], [d["field"] for d in self.differences()])
+
+    def test_untimed_workflow_pins_match_the_checked_in_reference(self):
+        github = SCRIPTS.parent
+        study = github / "studies" / "issue-780"
+        definition = json.loads((study / "definition.json").read_bytes())
+        reference = VERIFIER["read_reference"](study / "ordinary-reference.json", definition["ordinaryReferenceSha256"])
+        [ordinary] = [workflow for workflow in reference["ordinaryWorkflows"] if workflow["scope"] == "packages"]
+        expected = {
+            "FIXTURE_BASE": reference["targetBase"],
+            "FIXTURE_HEAD": reference["head"],
+            "FIXTURE_MERGE": reference["testMerge"],
+            "FIXTURE_TREE": reference["checkoutTree"],
+            "ORDINARY_PACKAGE_RUN": str(ordinary["run"]),
+            "ORDINARY_PACKAGE_ATTEMPT": str(ordinary["attempt"]),
+            "ORDINARY_PACKAGE_WORKFLOW": ordinary["workflowBlob"],
+            "ORDINARY_POLICY": reference["sharedPolicyBlob"],
+        }
+        workflow = (github / "workflows" / "evidence-profile-replay.yml").read_text()
+        block = workflow.split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
+        entries = (line.strip().split(": ", 1) for line in block.splitlines())
+        pins = {key: value.strip("'") for key, value in entries}
+        self.assertEqual(expected, pins)
+        self.assertEqual(reference["head"], definition["head"])
 
     def test_a_reference_cannot_be_modified_after_qualification(self):
         data = {"schemaVersion": 1, "repository": "forge-trust/AppSurface", "issue": 780,

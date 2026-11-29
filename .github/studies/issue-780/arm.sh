@@ -7,6 +7,25 @@ validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/
 project="tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj"
 root="$RUNNER_TEMP/study"
 repo="$GITHUB_WORKSPACE/subject"
+
+if [[ "${1:-}" == configure ]]; then
+  jq -er '
+    .head as $fixture |
+    .runner as $runner |
+    if ($fixture | type) == "string"
+      and ($runner.sdk | type) == "string"
+      and ($runner.node | type) == "string"
+      and ($runner.pnpm | type) == "string"
+      and ($runner.aspire | type) == "string"
+      and (.states | type) == "array"
+      and (.states | length) > 0
+    then "fixture=\($fixture)\nsdk=\($runner.sdk)\nnode=\($runner.node)\npnpm=\($runner.pnpm)\naspire=\($runner.aspire)\nstates=\(.states | tojson)"
+    else error("study toolchain definition is incomplete")
+    end
+  ' "$definition" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+
 cd "$repo"
 export NUGET_PACKAGES="$RUNNER_TEMP/study-caches/dotnet"
 export NUGET_HTTP_CACHE_PATH="$RUNNER_TEMP/study-caches/http"
@@ -20,6 +39,13 @@ assert_platform() {
   test "${ImageVersion:-}" = "$(fact .runner.build)"
   test "${RUNNER_ARCH:-}" = "$(fact .runner.arch)"
   test "$(dotnet --version)" = "$(fact .runner.sdk)"
+  if [[ -n "${STUDY_FIXTURE_REF:-}" ]]; then
+    test "$STUDY_FIXTURE_REF" = "$(fact .head)"
+    test "$STUDY_SDK_VERSION" = "$(fact .runner.sdk)"
+    test "$STUDY_NODE_VERSION" = "$(fact .runner.node)"
+    test "$STUDY_PNPM_VERSION" = "$(fact .runner.pnpm)"
+    test "$STUDY_ASPIRE_VERSION" = "$(fact .runner.aspire)"
+  fi
 }
 case "$1" in
   init)
@@ -94,8 +120,8 @@ case "$1" in
     echo "packages=$(jq -r .requiresPackageChecks "$selection")" >> "$GITHUB_OUTPUT"
     ;;
   web)
-    test "$(node --version)" = "v$(fact .runner.node)"
-    test "$(pnpm --version)" = "$(fact .runner.pnpm)"
+    test "$(node --version)" = "v${STUDY_NODE_VERSION:-$(fact .runner.node)}"
+    test "$(pnpm --version)" = "${STUDY_PNPM_VERSION:-$(fact .runner.pnpm)}"
     pnpm --dir Web install --frozen-lockfile --store-dir "$npm_config_store_dir"
     pnpm --dir Web run assets:typecheck
     pnpm --dir Web run assets:test

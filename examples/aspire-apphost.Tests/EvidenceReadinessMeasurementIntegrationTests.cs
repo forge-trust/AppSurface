@@ -12,6 +12,8 @@ namespace AspireAppHostExample.Tests;
 
 public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelper output)
 {
+    private const string ResourceProofPathEnvironmentVariable = "APPSURFACE_780_RESOURCE_PROOF_PATH";
+
     [Fact]
     public async Task ResourceBackedHost_ReportsMonotonicStartupAndOwnedCleanupMeasurements()
     {
@@ -77,7 +79,29 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
             },
         };
 
-        output.WriteLine($"APPSURFACE_780_RESOURCE_PROOF={JsonSerializer.Serialize(receipt)}");
+        var serializedReceipt = JsonSerializer.Serialize(receipt);
+        await WriteResourceProofAsync(
+            serializedReceipt,
+            Environment.GetEnvironmentVariable(ResourceProofPathEnvironmentVariable),
+            timeout.Token);
+    }
+
+    [Fact]
+    public async Task ResourceProofOutput_WritesExactReceiptBytesToRequestedPath()
+    {
+        var proofPath = Path.GetTempFileName();
+        const string receipt = "{\"schema\":\"forge-trust.appsurface.issue-780.resource-proof.v1\"}";
+
+        try
+        {
+            await WriteResourceProofAsync(receipt, proofPath, CancellationToken.None);
+
+            Assert.Equal(receipt, await File.ReadAllTextAsync(proofPath));
+        }
+        finally
+        {
+            File.Delete(proofPath);
+        }
     }
 
     private static EvidencePlan CreatePlan() => new(
@@ -96,6 +120,16 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
         "plan-digest");
 
     private static double ToMilliseconds(long elapsedTicks) => elapsedTicks * 1000d / Stopwatch.Frequency;
+
+    private async Task WriteResourceProofAsync(string serializedReceipt, string? outputPath, CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(outputPath))
+        {
+            await File.WriteAllTextAsync(outputPath, serializedReceipt, cancellationToken);
+        }
+
+        output.WriteLine($"APPSURFACE_780_RESOURCE_PROOF={serializedReceipt}");
+    }
 
     private sealed class MeasuredLoopbackResource : IEvidenceResourceReadiness, IAsyncDisposable
     {

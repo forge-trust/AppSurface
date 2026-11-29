@@ -1,14 +1,21 @@
+from base64 import b64encode
+from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
 import runpy
+import sys
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-REPORTER = runpy.run_path(
-    str(Path(__file__).resolve().parents[1] / "scripts" / "report_evidence_profile_study.py")
+GITHUB = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(GITHUB / "scripts"))
+REPORTER = runpy.run_path(str(GITHUB / "scripts/report_evidence_profile_study.py"))
+DEFINITION = json.loads((GITHUB / "studies" / "issue-780" / "definition.json").read_bytes())
+STUDY = REPORTER["StudyAttempt"](
+    46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f", "a" * 64, DEFINITION
 )
 
 
@@ -19,8 +26,8 @@ def make_qualification(resource_proof_passed=False):
         "attempt": 1,
         "studySha": "747b30b762adc6b7b58f4c82e081c6b98a22049f",
         "definitionSha256": "a" * 64,
-        "baselinePolicySha256": REPORTER["BASELINE_POLICY"],
-        "candidatePolicySha256": REPORTER["CANDIDATE_POLICY"],
+        "baselinePolicySha256": DEFINITION["baselinePolicySha256"],
+        "candidatePolicySha256": DEFINITION["candidatePolicySha256"],
         "candidatePlanDigest": "b" * 64,
         "warmSeedSha256": "c" * 64,
         "parityVerified": True,
@@ -29,13 +36,13 @@ def make_qualification(resource_proof_passed=False):
                 {"case": "PR #960", "requiredRisks": ["docs-export", "release-contract"],
                  "allowedPackageChecks": [], "baselinePackageChecks": ["package-checks"],
                  "candidatePackageChecks": []},
-                {"case": "package-index", "requiredRisks": ["manifest", "generated-docs", "archives"],
+                {"case": "package-index", "requiredRisks": ["package/manifest@1", "package/generated-docs@1", "package/archives-and-consumers@1"],
                  "allowedPackageChecks": ["package-checks"], "baselinePackageChecks": ["package-checks"],
                  "candidatePackageChecks": ["package-checks"]},
-                {"case": "mixed", "requiredRisks": ["manifest", "generated-docs", "archives"],
+                {"case": "mixed", "requiredRisks": ["package/manifest@1", "package/generated-docs@1", "package/archives-and-consumers@1"],
                  "allowedPackageChecks": ["package-checks"], "baselinePackageChecks": ["package-checks"],
                  "candidatePackageChecks": ["package-checks"]},
-                {"case": "fallback", "requiredRisks": ["manifest", "generated-docs", "archives"],
+                {"case": "fallback", "requiredRisks": ["package/manifest@1", "package/generated-docs@1", "package/archives-and-consumers@1"],
                  "allowedPackageChecks": ["package-checks"], "baselinePackageChecks": ["package-checks"],
                  "candidatePackageChecks": ["package-checks"]},
                 {"case": "no-evidence", "requiredRisks": [], "allowedPackageChecks": [],
@@ -44,8 +51,12 @@ def make_qualification(resource_proof_passed=False):
             "baselineMissedRisks": 0,
             "candidateMissedRisks": 0,
             "requiredRisks": 11,
-            "baselineSelectedChecks": 1,
-            "candidateSelectedChecks": 0,
+            "baselineSelectedChecks": 4,
+            "baselineUnnecessarySelections": 1,
+            "candidateSelectedChecks": 3,
+            "candidateUnnecessarySelections": 0,
+            "knownRegression": DEFINITION["knownRegression"],
+            "retainedChecks": {"docsExportOrdinaryRun": 46167211798, "releaseContractPassed": True},
         },
         "resourceProofPassed": resource_proof_passed,
     }
@@ -57,14 +68,14 @@ def make_sample(state="warm", arm="baseline", pair=1):
         "run": 46171759317,
         "attempt": 1,
         "studySha": "747b30b762adc6b7b58f4c82e081c6b98a22049f",
-        "head": REPORTER["BASELINE_HEAD"],
-        "base": REPORTER["BASE_COMMIT"],
+        "head": DEFINITION["head"],
+        "base": DEFINITION["base"],
         "arm": arm,
         "pair": pair,
         "state": state,
-        "sourceDigest": REPORTER["SOURCE_DIGEST"],
-        "policySha256": REPORTER["BASELINE_POLICY"] if arm == "baseline" else REPORTER["CANDIDATE_POLICY"],
-        "planDigest": REPORTER["BASELINE_PLAN"] if arm == "baseline" else "b" * 64,
+        "sourceDigest": DEFINITION["sourceDigest"],
+        "policySha256": DEFINITION["baselinePolicySha256"] if arm == "baseline" else DEFINITION["candidatePolicySha256"],
+        "planDigest": DEFINITION["baselinePlanDigest"] if arm == "baseline" else "b" * 64,
         "claim": "TargetedComplete" if arm == "baseline" else "NoEvidenceRequired",
         "resources": 0,
         "cleanupMs": 12.5,
@@ -72,13 +83,13 @@ def make_sample(state="warm", arm="baseline", pair=1):
         "plannerMs": 1500,
         "manifestMs": 20,
         "cacheSeedSha256": "c" * 64 if state == "warm" else None,
-        "runnerImage": REPORTER["RUNNER_IMAGE"],
-        "runnerImageVersion": REPORTER["RUNNER_BUILD"],
-        "sdk": REPORTER["SDK_VERSION"],
+        "runnerImage": DEFINITION["runner"]["image"],
+        "runnerImageVersion": DEFINITION["runner"]["build"],
+        "sdk": DEFINITION["runner"]["sdk"],
         "selection": arm == "baseline",
-        "node": REPORTER["NODE_VERSION"] if arm == "baseline" else None,
-        "pnpm": REPORTER["PNPM_VERSION"] if arm == "baseline" else None,
-        "aspire": REPORTER["ASPIRE_VERSION"] if arm == "baseline" else None,
+        "node": DEFINITION["runner"]["node"] if arm == "baseline" else None,
+        "pnpm": DEFINITION["runner"]["pnpm"] if arm == "baseline" else None,
+        "aspire": DEFINITION["runner"]["aspire"] if arm == "baseline" else None,
     }
 
 
@@ -234,12 +245,12 @@ class StudyReportTests(unittest.TestCase):
                     if step["name"] == "Run and verify scoped package evidence")
         step["conclusion"] = "failure"
         failure = REPORTER["candidate_evidence_step_failure"](
-            job, 46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f"
+            job, STUDY
         )
         self.assertEqual({"state": "warm", "pair": 4, "jobId": job["id"]}, failure)
         job["name"] = "pairs (warm, 4) / first / sample warm 4 baseline"
         self.assertIsNone(REPORTER["candidate_evidence_step_failure"](
-            job, 46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f"
+            job, STUDY
         ))
 
     def test_job_validation_rejects_missing_workflow_step_and_wrong_conclusion(self):
@@ -259,23 +270,21 @@ class StudyReportTests(unittest.TestCase):
 
     def test_sample_validation_checks_warm_and_cold_identity_and_candidate_toolchain(self):
         qualification = REPORTER["validate_qualification"](
-            make_qualification(), 46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f"
+            make_qualification(), STUDY
         )
         for state in ("warm", "cold"):
             for arm in ("baseline", "candidate"):
                 with self.subTest(state=state, arm=arm):
                     sample = make_sample(state, arm)
                     REPORTER["validate_sample"](
-                        sample, run_id=46171759317, attempt=1,
-                        workflow_sha="747b30b762adc6b7b58f4c82e081c6b98a22049f",
+                        sample, study=STUDY,
                         qualification=qualification, state=state, pair=1, arm=arm,
                     )
         invalid = make_sample("cold", "candidate")
         invalid["node"] = "24.22.3"
         with self.assertRaisesRegex(REPORTER["InvalidEvidence"], "sample-candidate-toolchain"):
             REPORTER["validate_sample"](
-                invalid, run_id=46171759317, attempt=1,
-                workflow_sha="747b30b762adc6b7b58f4c82e081c6b98a22049f",
+                invalid, study=STUDY,
                 qualification=qualification, state="cold", pair=1, arm="candidate",
             )
 
@@ -335,60 +344,107 @@ class StudyReportTests(unittest.TestCase):
     def test_nearest_rank_and_minimum_sample_reporting(self):
         self.assertEqual(10, REPORTER["nearest_rank"](list(range(1, 21)), 0.50))
         self.assertEqual(19, REPORTER["nearest_rank"](list(range(1, 21)), 0.95))
-        self.assertEqual({"admittedPairs": 19, "reported": False}, REPORTER["summarize_state"]([{}] * 19))
+        self.assertEqual({"admittedPairs": 19, "reported": False}, REPORTER["summarize_state"]([{}] * 19, STUDY.minimum_pairs))
+
+    def test_study_definition_uses_bytes_at_the_requested_revision(self):
+        raw = (GITHUB / "studies/issue-780/definition.json").read_bytes()
+        revision = "1" * 40
+        calls = []
+
+        def fetch(endpoint):
+            calls.append(endpoint)
+            return {"content": b64encode(raw).decode("ascii"), "encoding": "base64"}
+
+        with patch.dict(REPORTER["load_study_attempt"].__globals__, {"api": fetch}):
+            study = REPORTER["load_study_attempt"](STUDY.run_id, STUDY.attempt, revision)
+        self.assertEqual([f"contents/.github/studies/issue-780/definition.json?ref={revision}"], calls)
+        self.assertEqual(sha256(raw).hexdigest(), study.definition_sha256)
+        self.assertEqual(24, study.pairs_per_state)
+
+    def test_qualification_rejects_a_definition_other_than_the_run_revision(self):
+        receipt = make_qualification()
+        receipt["definitionSha256"] = "0" * 64
+        with self.assertRaisesRegex(REPORTER["InvalidEvidence"], "qualification-definition-digest"):
+            REPORTER["validate_qualification"](receipt, STUDY)
+
+    def test_qualification_rejects_invalid_quality_cases_and_totals(self):
+        for mutation in ("non-object-review", "contradictory-counts"):
+            with self.subTest(mutation=mutation):
+                receipt = make_qualification()
+                reviews = receipt["selectionQuality"]["reviews"]
+                if mutation == "non-object-review":
+                    reviews.append("not a case")
+                else:
+                    reviews[1]["candidatePackageChecks"] = []
+                with self.assertRaises(REPORTER["InvalidEvidence"]):
+                    REPORTER["validate_qualification"](receipt, STUDY)
+
+    def test_threshold_uses_strict_time_and_inclusive_runner_delta(self):
+        pairs = [
+            {"pair": number, **{
+                arm: make_admitted_arm("warm", arm, number, 1000 + number * 2 + ordinal)
+                for ordinal, arm in enumerate(("baseline", "candidate"))
+            }}
+            for number in range(1, 21)
+        ]
+        for pair in pairs:
+            pair["candidate"]["jobSeconds"] = 66.0
+            pair["candidate"]["receipt"]["plannerMs"] = 29_980
+        summary = REPORTER["summarize_state"](pairs, STUDY.minimum_pairs)
+        self.assertEqual(30_000, summary["arms"]["candidate"]["metrics"]["plannerManifestMs"]["p95"])
+        self.assertFalse(summary["candidatePlannerManifestP95Under30Seconds"])
+        self.assertTrue(summary["candidateRunnerDeltaWithin10Percent"])
+
+    def test_job_before_qualification_cannot_be_admitted(self):
+        first = make_job("warm", "baseline", 1, runner_id=101)
+        second = make_job("warm", "candidate", 1, runner_id=102)
+        second["started_at"] = "2026-11-28T18:00:30Z"
+        second["completed_at"] = "2026-11-28T18:01:00Z"
+        qualified_at = REPORTER["parse_time"]("2026-11-28T18:00:01Z", "test")
+        jobs = {(1, "baseline"): first, (1, "candidate"): second}
+        with self.assertRaisesRegex(REPORTER["InvalidEvidence"], "sample-job-chronology"):
+            REPORTER["admit_pair"](STUDY, {}, [], "warm", 1, jobs, make_qualification(), qualified_at)
 
     def test_report_preserves_quality_counts_and_only_promotes_with_resource_proof(self):
-        qualification = make_qualification(resource_proof_passed=False)
-        qualified_data = REPORTER["validate_qualification"](
-            qualification, 46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f"
-        )
-        pairs = []
-        for number in range(1, 21):
-            baseline = make_admitted_arm("warm", "baseline", number, 1000 + number * 2)
-            candidate = make_admitted_arm("warm", "candidate", number, 1001 + number * 2)
-            pairs.append({"pair": number, "baseline": baseline, "candidate": candidate})
-        cold_pairs = []
-        for number in range(1, 21):
-            cold_pairs.append({
-                "pair": number,
-                "baseline": make_admitted_arm("cold", "baseline", number, 2000 + number * 2),
-                "candidate": make_admitted_arm("cold", "candidate", number, 2001 + number * 2),
-            })
-        admitted = {"warm": pairs, "cold": cold_pairs}
+        qualification = REPORTER["validate_qualification"](make_qualification(), STUDY)
+        admitted = {
+            state: [
+                {"pair": number, **{
+                    arm: make_admitted_arm(state, arm, number, offset + number * 2 + ordinal)
+                    for ordinal, arm in enumerate(("baseline", "candidate"))
+                }}
+                for number in range(1, 21)
+            ]
+            for state, offset in (("warm", 1000), ("cold", 2000))
+        }
         proof = REPORTER["validate_resource_proof_bytes"](json.dumps(make_resource_proof()).encode())
-        report = REPORTER["build_report"](
-            46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f", qualification,
-            qualified_data, admitted, 96, {"warm": 48, "cold": 48}, {}, {"warm": {}, "cold": {}},
-            proof, None, {"id": 1, "archiveSha256": "d" * 64}, None,
+        evidence = REPORTER["AttemptEvidence"](
+            qualification=qualification,
+            qualification_artifact={"id": 1, "archiveSha256": "d" * 64},
+            resource_proof=proof,
+            admitted=admitted,
         )
+        evidence.attempts.update({"warm": 48, "cold": 48})
+        report = REPORTER["build_report"](STUDY, evidence)
         self.assertEqual("eligible-for-maintainer-review", report["verdict"])
         self.assertEqual(11, report["qualification"]["selectionQualityCounts"]["requiredRisks"])
         self.assertEqual(2, report["qualification"]["selectionQualityCases"][0]["requiredRisksCount"])
         self.assertEqual(20, len(report["admittedPairAudit"]["warm"]))
         self.assertEqual(60.0, report["admittedPairAudit"]["warm"][0]["baseline"]["jobSeconds"])
-        single_failure = REPORTER["build_report"](
-            46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f", qualification,
-            qualified_data, admitted, 96, {"warm": 48, "cold": 48}, {}, {"warm": {}, "cold": {}},
-            proof, None, {"id": 1, "archiveSha256": "d" * 64}, None,
-            [{"state": "warm", "pair": 2, "jobId": 102}],
-        )
+
+        failure = {"state": "warm", "pair": 2, "jobId": 102}
+        single_failure = REPORTER["build_report"](STUDY, replace(evidence, candidate_failures=[failure]))
         self.assertEqual("eligible-for-maintainer-review", single_failure["verdict"])
         self.assertFalse(single_failure["candidateEvidenceStepFailures"]["promotionBlocked"])
-        blocked = REPORTER["build_report"](
-            46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f", qualification,
-            qualified_data, admitted, 96, {"warm": 48, "cold": 48}, {}, {"warm": {}, "cold": {}},
-            proof, None, {"id": 1, "archiveSha256": "d" * 64}, None,
-            [{"state": "warm", "pair": 2, "jobId": 102},
-             {"state": "cold", "pair": 3, "jobId": 103}],
-        )
+
+        repeated = {"state": "cold", "pair": 3, "jobId": 103}
+        blocked = REPORTER["build_report"](STUDY, replace(evidence, candidate_failures=[failure, repeated]))
         self.assertEqual("keep-opt-in", blocked["verdict"])
         self.assertTrue(blocked["candidateEvidenceStepFailures"]["promotionBlocked"])
         self.assertEqual(2, blocked["reasonCounts"]["candidate-evidence-step-failures"])
-        without_proof = REPORTER["build_report"](
-            46171759317, 1, "747b30b762adc6b7b58f4c82e081c6b98a22049f", qualification,
-            qualified_data, admitted, 96, {"warm": 48, "cold": 48}, {}, {"warm": {}, "cold": {}},
-            None, None, None, None,
-        )
+        self.assertEqual({}, evidence.reasons)
+
+        without_proof = REPORTER["build_report"](STUDY, replace(evidence, resource_proof=None))
         self.assertEqual("keep-opt-in", without_proof["verdict"])
 
 

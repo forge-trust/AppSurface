@@ -22,10 +22,14 @@ state = env["STATE"]
 assert arm in {"baseline", "candidate"} and state in definition["states"]
 assert 0 <= pair <= definition["pairsPerState"]
 plan = read(root / "plan/evidence-plan.json")
+selection = read(root / "plan/selection.json")
 manifest = read(root / "proof/evidence-manifest.json")
 metrics = manifest["Metrics"]
 claim = "TargetedComplete" if arm == "baseline" else "NoEvidenceRequired"
 assert manifest["PlanDigest"] == plan["PlanDigest"]
+assert selection["producerIds"] == (["package-checks"] if arm == "baseline" else [])
+assert selection["requiresPackageChecks"] is (arm == "baseline")
+assert selection["requiresCoverage"] is False and selection["requiresNativeCoverage"] is False
 assert manifest["ClaimKind"] == claim
 assert manifest["ExecutionVerdict"] == "Passed"
 assert manifest["Eligibility"] == "PullRequestGate"
@@ -67,7 +71,7 @@ result = {
     "plannerMs": sum(phases["planner"]), "manifestMs": sum(phases["manifest"]),
     "cacheSeedSha256": env["WARM_SEED_SHA"] if state == "warm" else None,
     "runnerImage": runner["image"], "runnerImageVersion": env["ImageVersion"],
-    "sdk": runner["sdk"], "selection": arm == "baseline",
+    "sdk": runner["sdk"], "selection": bool(selection["producerIds"]),
 }
 for tool in ("node", "pnpm", "aspire"):
     result[tool] = runner[tool] if arm == "baseline" else None

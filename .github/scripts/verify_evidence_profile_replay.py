@@ -9,8 +9,9 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
-from threading import Timer
 from zipfile import BadZipFile, ZipFile
+
+from evidence_ci_artifacts import InvalidEvidence, fetch_bytes, require, require_sha256
 
 REPO = "forge-trust/AppSurface"
 WORKFLOW = ".github/workflows/evidence-profile-replay.yml"
@@ -23,15 +24,6 @@ REPLAY_ONLY_STEPS = {
 }
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CACHE_KEY = r"node-cache-Linux-x64-pnpm-[a-f0-9]{64}"
-
-
-class InvalidEvidence(ValueError):
-    """Required evidence was missing, ambiguous, or inconsistent."""
-
-
-def require(condition, name):
-    if not condition:
-        raise InvalidEvidence(name)
 
 
 def read_reference(path, digest):
@@ -54,22 +46,13 @@ def read_reference(path, digest):
 
 
 def api(endpoint, *, binary=False, limit=MAX_ARCHIVE):
-    args = ["gh", "api"]
-    if binary:
-        args.append("--allow-escape-sequences")
-    with subprocess.Popen(
-        [*args, f"repos/{REPO}/{endpoint}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-    ) as process:
-        deadline = Timer(30, process.kill)
-        deadline.start()
-        try:
-            data = process.stdout.read(limit + 1)
-            if len(data) > limit:
-                process.kill()
-                raise InvalidEvidence("provider-response-size")
-            require(process.wait() == 0, "provider-response-unavailable")
-        finally:
-            deadline.cancel()
+    data = fetch_bytes(
+        REPO,
+        endpoint,
+        limit=limit,
+        timeout=30,
+        allow_escape_sequences=binary,
+    )
     return data if binary else json.loads(data)
 
 
@@ -156,7 +139,7 @@ def download(run, name):
         "artifact-origin-or-size",
     )
     data = api(f"actions/artifacts/{meta['id']}/zip", binary=True)
-    require(meta["digest"] == "sha256:" + sha256(data).hexdigest(), "artifact-archive-digest")
+    require_sha256(data, meta["digest"])
     with ZipFile(BytesIO(data)) as archive:
         members = archive.infolist()
         require(
@@ -375,7 +358,7 @@ def main():
         reference = read_reference(args.ordinary_reference, args.ordinary_sha256)
         report.update(verify(reference, args.run, args.attempt, args.workflow_sha))
     except InvalidEvidence as error:
-        report["error"] = str(error)
+        report["error"] = error.reason
     except (BadZipFile, KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.SubprocessError):
         report["error"] = "invalid-or-unavailable-evidence"
     with args.report.open("x", encoding="utf-8") as output:
