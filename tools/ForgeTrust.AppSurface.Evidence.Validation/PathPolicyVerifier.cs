@@ -151,11 +151,13 @@ internal static partial class PathPolicyVerifier
 
     private static string PhysicalDirectory(DirectoryInfo directory)
     {
+        // Windows link resolution cannot query the volume root itself.
+        if (directory.Parent is not { } parent)
+            return directory.FullName;
+
         if (directory.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo target)
             return PhysicalDirectory(target);
-        return directory.Parent is { } parent
-            ? PathUtils.PathUnder(PhysicalDirectory(parent), directory.Name)
-            : directory.FullName;
+        return PathUtils.PathUnder(PhysicalDirectory(parent), directory.Name);
     }
 
     private static async Task VerifyHeadAsync(string repository, string head, CancellationToken cancellationToken)
