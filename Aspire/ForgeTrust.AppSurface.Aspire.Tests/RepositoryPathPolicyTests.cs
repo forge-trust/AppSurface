@@ -1251,7 +1251,7 @@ public sealed class RepositoryPathPolicyTests
         public async ValueTask DisposeAsync()
         {
             await Task.Yield();
-            if (Directory.Exists(_scratch)) Directory.Delete(_scratch, recursive: true);
+            if (Directory.Exists(_scratch)) NativeEvidenceTestDirectory.Delete(_scratch);
         }
 
         private async Task WriteAsync(string relativePath, string contents)
