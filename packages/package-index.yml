@@ -670,7 +670,7 @@ packages:
     commercial_status: not_applicable
     release_notes_path: releases/unreleased.md
     order: 57
-    note: Nonpackable Linux process supervision and retained artifact custody used by the [Observation qualification workflow](../.github/workflows/issue779-checkpoint1-worker.yml).
+    note: Nonpackable Linux process supervision and retained artifact custody used by the [Observation qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/issue779-checkpoint1-worker.yml).
   - project: Evidence/ForgeTrust.AppSurface.Evidence.Cli/ForgeTrust.AppSurface.Evidence.Cli.csproj
     release_guidance_variant: default
     classification: public
