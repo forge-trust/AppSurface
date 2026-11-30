@@ -185,10 +185,15 @@ public sealed class CoverageSolutionScriptTests
         Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", ((YamlScalarNode)((YamlMappingNode)sdk.Children[new YamlScalarNode("with")]).Children[new YamlScalarNode("dotnet-version")]).Value);
         var selection = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
             ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Select exact coverage SDK");
-        Assert.Contains("rollForward = \"disable\"", ((YamlScalarNode)selection.Children[new YamlScalarNode("run")]).Value!, StringComparison.Ordinal);
+        Assert.Equal("pwsh", ((YamlScalarNode)selection.Children[new YamlScalarNode("shell")]).Value);
+        Assert.Equal("./.github/scripts/select-exact-coverage-sdk.ps1 "
+            + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE",
+            ((YamlScalarNode)selection.Children[new YamlScalarNode("run")]).Value);
         var restore = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
             ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Restore .NET packages (locked)");
         Assert.Equal("dotnet restore ForgeTrust.AppSurface.slnx --locked-mode", ((YamlScalarNode)restore.Children[new YamlScalarNode("run")]).Value);
+        Assert.True(steps.Children.IndexOf(sdk) < steps.Children.IndexOf(selection));
+        Assert.True(steps.Children.IndexOf(selection) < steps.Children.IndexOf(restore));
         var proof = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
             ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Verify packed Durable consumers");
         Assert.Equal("./Durable/verify-packed-consumers.sh", ((YamlScalarNode)proof.Children[new YamlScalarNode("run")]).Value);

@@ -42,7 +42,7 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal(["root", "\"data\"", "\"report.json\""], findings[0].Segments);
         Assert.Equal(["root", "\"two\"", "\"three\""], findings[1].Segments);
         Assert.Equal(["root", "part"], findings[2].Segments);
-        Assert.False(findings[2].RelativeFixture);
+        Assert.False(findings[2].SupportsRelativeReplacement);
     }
 
     [Fact]
@@ -472,7 +472,7 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     [Fact]
-    public void Scan_RejectsProjectSymbolsWithFrameworkNamesAndRecognizesRelativeFixtures()
+    public void Scan_RejectsProjectSymbolsWithFrameworkNamesAndRecognizesRelativePaths()
     {
         var fake = Scan("""
             namespace Fixture;
@@ -499,10 +499,10 @@ public sealed class PathPolicySemanticRuleTests
             {
                 internal static string FixturePath() => Path.Join("docs", "index.md");
             }
-            """, filePath: "tests/Sample.Tests/Fixture.cs");
+            """);
 
         Assert.Empty(fake);
-        Assert.True(Assert.Single(relative).RelativeFixture);
+        Assert.True(Assert.Single(relative).SupportsRelativeReplacement);
     }
 
     [Fact]
@@ -554,11 +554,11 @@ public sealed class PathPolicySemanticRuleTests
                 internal static bool Property { get; } = File.Exists("fixtures" + '/' + Child);
                 internal static bool Get => File.Exists($"{Root}{Path.DirectorySeparatorChar}{Child}");
             }
-            """, filePath: "tests/Sample.Tests/Fixture.cs");
+            """);
 
         Assert.Equal(["HandBuiltPath.Interpolation", "HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"],
             findings.Select(finding => finding.Rule));
-        Assert.All(findings, finding => Assert.True(finding.RelativeFixture));
+        Assert.All(findings, finding => Assert.True(finding.SupportsRelativeReplacement));
     }
 
     [Fact]
@@ -630,7 +630,7 @@ public sealed class PathPolicySemanticRuleTests
         var finding = Assert.Single(findings);
         Assert.Equal("Path.Join", finding.Rule);
         Assert.Equal(["[root, ..children]"], finding.Segments);
-        Assert.False(finding.RelativeFixture);
+        Assert.False(finding.SupportsRelativeReplacement);
     }
 
     [Fact]
@@ -742,7 +742,7 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     [Fact]
-    public void Scan_ClassifiesRootBoundariesAndParenthesizedFixtureLocals()
+    public void Scan_ClassifiesRootBoundariesAndParenthesizedLocals()
     {
         var findings = Scan("""
             using System.IO;
@@ -769,16 +769,16 @@ public sealed class PathPolicySemanticRuleTests
                     File.Exists($"");
                 }
             }
-            """, filePath: "tests/Sample.Tests/Fixture.cs");
+            """);
 
         Assert.Equal(
             ["Path.Join", "Path.Join", "Path.Join", "HandBuiltPath.Concatenation", "HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"],
             findings.Select(finding => finding.Rule));
-        Assert.Equal([true, false, false], findings.Take(3).Select(finding => finding.RelativeFixture));
+        Assert.Equal([true, false, false], findings.Take(3).Select(finding => finding.SupportsRelativeReplacement));
         Assert.Equal(["shard", "child"], findings[3].Segments);
         Assert.Equal(["assets", "LookalikePath.DirectorySeparatorChar", "child"], findings[4].Segments);
         Assert.Equal(["reports", "(local)", "index.md"], findings[5].Segments);
-        Assert.True(findings[5].RelativeFixture);
+        Assert.True(findings[5].SupportsRelativeReplacement);
     }
 
     [Fact]
@@ -800,17 +800,17 @@ public sealed class PathPolicySemanticRuleTests
                         _ = Path.GetFullPath(relative, root);
                 }
             }
-            """, filePath: "tests/Sample.Tests/Fixture.cs");
+            """);
 
         Assert.Equal(["HandBuiltPath.Interpolation", "HandBuiltPath.Concatenation", "Path.GetFullPath"],
             findings.Select(finding => finding.Rule));
-        Assert.All(findings, finding => Assert.False(finding.RelativeFixture));
+        Assert.All(findings, finding => Assert.False(finding.SupportsRelativeReplacement));
     }
 
     private static IReadOnlyList<PathPolicyFinding> Scan(string source,
-        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary, string filePath = "src/Sample.cs")
+        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary)
     {
-        var tree = CSharpSyntaxTree.ParseText(source, path: filePath);
+        var tree = CSharpSyntaxTree.ParseText(source, path: "src/Sample.cs");
         var compilation = CSharpCompilation.Create("PathPolicyRuleFixtures", [tree], References,
             new CSharpCompilationOptions(outputKind));
         Assert.DoesNotContain(compilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);

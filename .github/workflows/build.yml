@@ -46,10 +46,7 @@ jobs:
           dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = 'disable' } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) 'global.json')
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw 'Path-policy SDK selection failed' }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
       - name: Restore validator (locked)
         run: dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
       - name: Build validator
@@ -122,10 +119,7 @@ jobs:
           dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = 'disable' } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) 'global.json')
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw 'Coverage planning SDK selection failed' }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Coverage planning SDK selection failed"
       - name: Build validation tool
         run: |
           dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
@@ -199,10 +193,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore candidate CLI (locked)
         run: dotnet restore Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj --locked-mode
@@ -284,10 +275,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore coverage security tests (locked)
         shell: pwsh
@@ -776,10 +764,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore .NET packages (locked)
         run: dotnet restore ForgeTrust.AppSurface.slnx --locked-mode
@@ -822,10 +807,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore .NET packages (locked, cache-aware)
         run: |
@@ -1070,10 +1052,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore .NET packages (locked, cache-aware)
         run: |

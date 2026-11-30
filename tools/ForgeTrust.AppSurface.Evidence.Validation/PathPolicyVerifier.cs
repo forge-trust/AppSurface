@@ -257,6 +257,11 @@ internal static partial class PathPolicyVerifier
         var result = new List<Occurrence>();
         foreach (var context in contexts)
         {
+            // MSBuild decides whether this owner can use test helpers. The source role
+            // further limits when its diagnostics can recommend a relative fixture path.
+            var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
+            var relativeHelper = context.IsTest && IsFixtureSource(context.Model)
+                ? PathHelper.TestRelativePath : rootedHelper;
             foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
             {
                 var location = finding.Source.GetLocation().GetLineSpan().StartLinePosition;
@@ -271,10 +276,11 @@ internal static partial class PathPolicyVerifier
                 var binding = string.Join("|", finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
                     Tokens(finding.Source), finding.Sink is null ? "" : Tokens(finding.Sink));
                 var site = (Site(finding.Source), finding.Sink is null ? "" : Site(finding.Sink));
-                result.Add(new(context.Path, context.Owner, context.IsTest, finding.Rule, key, legacyKey, anchor, binding, finding.Binding, site,
+                var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
+                result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor, binding, finding.Binding, site,
                     finding.Source.SpanStart, location.Line + 1, location.Character + 1,
                     finding.Sink?.SpanStart, finding.Sink?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
-                    finding.RelativeFixture, finding.Segments));
+                    finding.Segments));
             }
         }
         return result;
@@ -447,15 +453,32 @@ internal static partial class PathPolicyVerifier
         return line + offset;
     }
 
+    private static bool IsFixtureSource(SemanticModel model)
+    {
+        var path = model.SyntaxTree.FilePath.Replace('\\', '/');
+        if (path.Contains("/tests/", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(".Tests/", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var assemblyName = model.Compilation.AssemblyName ?? string.Empty;
+        return assemblyName.Contains(".Tests", StringComparison.OrdinalIgnoreCase)
+            || model.Compilation.ReferencedAssemblyNames.Any(reference =>
+                reference.Name.Contains("xunit", StringComparison.OrdinalIgnoreCase)
+                || reference.Name.Contains("nunit", StringComparison.OrdinalIgnoreCase)
+                || reference.Name.Contains("mstest", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static string Recommendation(Occurrence occurrence)
     {
-        var helper = occurrence.RelativeFixture && occurrence.IsTest ? "TestPathUtils.RelativePath"
-            : occurrence.IsTest ? "TestPathUtils.PathUnder" : "PathUtils.PathUnder";
+        const string testReference = " Reference tests/ForgeTrust.AppSurface.Testing if needed.";
+        var (helper, preservedSegments, reference) = occurrence.Helper switch
+        {
+            PathHelper.TestRelativePath => ("TestPathUtils.RelativePath", "every relative segment", testReference),
+            PathHelper.TestPathUnder => ("TestPathUtils.PathUnder", "the root and every child segment", testReference),
+            _ => ("PathUtils.PathUnder", "the root and every child segment", " The helper is in ForgeTrust.AppSurface.Core."),
+        };
         var segments = occurrence.Segments is { Count: > 0 } values ? $" ({string.Join(", ", values)})" : "";
-        var reference = occurrence.IsTest
-            ? " Reference tests/ForgeTrust.AppSurface.Testing if needed."
-            : " The helper is in ForgeTrust.AppSurface.Core.";
-        return $"Use {helper}, preserving {((occurrence.RelativeFixture && occurrence.IsTest) ? "every relative segment" : "the root and every child segment")}{segments}.{reference}";
+        return $"Use {helper}, preserving {preservedSegments}{segments}.{reference}";
     }
 
     [GeneratedRegex(@"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", RegexOptions.CultureInvariant)]
@@ -466,10 +489,11 @@ internal static partial class PathPolicyVerifier
     private readonly record struct BoundPosition(Position Position, string Binding);
     private readonly record struct OccurrenceAnchor(string Rule, PathPolicySyntaxIdentity Source,
         (string Tokens, string Statement)? Sink, string? SinkBinding);
-    private sealed record Occurrence(string Path, PathPolicyOwner Owner, bool IsTest, string Rule, string ExceptionKey,
+    private enum PathHelper { ProductionPathUnder, TestPathUnder, TestRelativePath }
+    private sealed record Occurrence(string Path, PathPolicyOwner Owner, PathHelper Helper, string Rule, string ExceptionKey,
         string? CompatibilityKey, OccurrenceAnchor Anchor,
         string Binding, string SemanticBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
-        bool RelativeFixture, IReadOnlyList<string>? Segments)
+        IReadOnlyList<string>? Segments)
     {
         internal Position Position => new(Path, Start, SinkStart, Rule);
         internal BoundPosition BoundPosition => new(Position, SemanticBinding);

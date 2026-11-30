@@ -579,6 +579,63 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_SelectsGuidanceForProductionAndTestOwnersOfALinkedSource()
+    {
+        const string path = "shared/LinkedGuidance.cs";
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup><Compile Include="../shared/LinkedGuidance.cs" /></ItemGroup>
+            </Project>
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [path] = "internal static class LinkedGuidance { }",
+                ["production/Linked.Production.csproj"] = project,
+                ["test-owner/Linked.Tests.csproj"] = project.Replace("</PropertyGroup>", """
+                    <IsTestProject>true</IsTestProject>
+                    <DefineConstants>USE_DIRECTORY</DefineConstants>
+                    </PropertyGroup>
+                    """, StringComparison.Ordinal),
+            });
+        await repository.CreateBranchAsync("linked-helper-guidance", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [path] = """
+                #if USE_DIRECTORY
+                using Filesystem = System.IO.Directory;
+                #else
+                using Filesystem = System.IO.File;
+                #endif
+
+                internal static class LinkedGuidance
+                {
+                    internal static bool Check()
+                    {
+                        var root = "fixtures";
+                        return Filesystem.Exists($"{root}/file.txt");
+                    }
+                }
+                """,
+        });
+
+        var result = await repository.RunLocalAsync("main");
+
+        AssertExitCode(result, 1);
+        var diagnosticLines = result.StandardError.Split('\n');
+        var production = Assert.Single(diagnosticLines,
+            line => line.Contains("Owner: production/Linked.Production.csproj|", StringComparison.Ordinal));
+        Assert.Contains("Use PathUtils.PathUnder, preserving the root and every child segment (root, file.txt).",
+            production, StringComparison.Ordinal);
+        var testOwner = Assert.Single(diagnosticLines,
+            line => line.Contains("Owner: test-owner/Linked.Tests.csproj|", StringComparison.Ordinal));
+        Assert.Contains("Use TestPathUtils.RelativePath, preserving every relative segment (root, file.txt).",
+            testOwner, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_RetainsOccurrenceOwnershipAcrossASourceRename()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();

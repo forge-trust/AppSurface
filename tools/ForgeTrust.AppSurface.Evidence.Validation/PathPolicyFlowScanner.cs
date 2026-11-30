@@ -330,7 +330,7 @@ internal static partial class PathPolicyRules
                     foreach (var origin in values[argument].Origins)
                     {
                         AddFinding(findings, new(origin.Source, argument.Value.Syntax, origin.Rule, binding,
-                            IsFixtureSource(model) && values[argument].IsRelative, origin.Segments));
+                            values[argument].IsRelative, origin.Segments));
                     }
                 }
             }

@@ -127,6 +127,54 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
+    public void BuildJobsUseTheSharedExactSdkSelector()
+    {
+        const string invocation = "./.github/scripts/select-exact-coverage-sdk.ps1 "
+            + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE";
+        var jobs = _buildWorkflow["jobs"].AsMapping();
+        var expectedJobNames = new[]
+        {
+            "build",
+            "coverage-cli-candidate",
+            "coverage-collection",
+            "coverage-evidence-plan",
+            "coverage-security-platform",
+            "packed-durable-consumers",
+            "path-policy",
+        };
+        var selections = jobs.Children
+            .Where(job => job.Value.AsMapping().Children.ContainsKey(new YamlScalarNode("steps")))
+            .SelectMany(job => job.Value.AsMapping()["steps"].AsSequence().Children.Cast<YamlMappingNode>()
+                .Where(step => step.Children.TryGetValue(new YamlScalarNode("name"), out var name)
+                    && name.AsScalar() == "Select exact coverage SDK")
+                .Select(step => (Job: job.Key.AsScalar(), Step: step)))
+            .OrderBy(selection => selection.Job, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(expectedJobNames, selections.Select(selection => selection.Job));
+        foreach (var (job, step) in selections)
+        {
+            Assert.Equal("pwsh", step["shell"].AsScalar());
+            var diagnostic = job switch
+            {
+                "path-policy" => " -FailureMessage \"Path-policy SDK selection failed\"",
+                "coverage-evidence-plan" => " -FailureMessage \"Coverage planning SDK selection failed\"",
+                _ => "",
+            };
+            Assert.Equal(invocation + diagnostic, step["run"].AsScalar());
+        }
+
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var selectorScript = File.ReadAllText(TestPathUtils.PathUnder(
+            repository, ".github", "scripts", "select-exact-coverage-sdk.ps1"));
+        Assert.Contains("Split-Path -Parent", selectorScript, StringComparison.Ordinal);
+        Assert.Contains("'global.json'", selectorScript, StringComparison.Ordinal);
+        Assert.Contains("rollForward = 'disable'", selectorScript, StringComparison.Ordinal);
+        Assert.Contains("dotnet --version", selectorScript, StringComparison.Ordinal);
+        Assert.Contains("throw $FailureMessage", selectorScript, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NativeCoveragePreparesPackedReuseFeedAfterLockedRestoreAndBeforeCollection()
     {
         var job = _buildWorkflow["jobs"].AsMapping()["coverage-security-platform"].AsMapping();
@@ -501,9 +549,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var sdk = FindStep(steps, "Setup .NET SDK");
         Assert.Equal("actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68", sdk["uses"].AsScalar());
         Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", sdk["with"].AsMapping()["dotnet-version"].AsScalar());
-        var sdkSelection = FindStep(steps, "Select exact coverage SDK")["run"].AsScalar();
-        Assert.Contains("rollForward = 'disable'", sdkSelection);
-        Assert.Contains("(dotnet --version) -ne", sdkSelection);
+        Assert.True(IndexOf(steps, sdk) < IndexOf(steps, FindStep(steps, "Select exact coverage SDK")));
 
         const string validator = "tools/ForgeTrust.AppSurface.Evidence.Validation";
         const string project = validator + "/ForgeTrust.AppSurface.Evidence.Validation.csproj";

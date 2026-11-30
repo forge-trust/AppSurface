@@ -13,14 +13,14 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <param name="Sink">The filesystem path argument that consumes a hand-built path, when present.</param>
 /// <param name="Rule">The stable rule identifier used by diagnostics and exception categories.</param>
 /// <param name="Binding">The resolved method and the parameter identities relevant to the occurrence.</param>
-/// <param name="RelativeFixture">Whether the complete value is proven relative in fixture source.</param>
+/// <param name="SupportsRelativeReplacement">Whether the rule can replace the proven relative value without an explicit root.</param>
 /// <param name="Segments">The ordered root and child expressions when they can be recovered.</param>
 internal readonly record struct PathPolicyFinding(
     SyntaxNode Source,
     SyntaxNode? Sink,
     string Rule,
     string Binding,
-    bool RelativeFixture,
+    bool SupportsRelativeReplacement,
     IReadOnlyList<string>? Segments = null);
 
 /// <summary>
@@ -89,11 +89,11 @@ internal static partial class PathPolicyRules
             {
                 var rule = method.Name == "Combine" ? CombineRule : JoinRule;
                 var segments = GetArgumentSegments(invocation);
-                var relativeFixture = IsFixtureSource(model) && segments.Count > 0
+                var supportsRelativeReplacement = segments.Count > 0
                     && invocation.Arguments.SelectMany(GetArgumentExpressions)
                         .All(expression => IsStaticallyRelative(expression, model));
                 AddFinding(findings, new(syntax, null, rule, BindArguments(method, invocation.Arguments),
-                    relativeFixture, segments));
+                    supportsRelativeReplacement, segments));
                 continue;
             }
 
@@ -325,21 +325,6 @@ internal static partial class PathPolicyRules
     }
 
     private static bool IsSeparatorCharacter(char character) => character is '/' or '\\';
-
-    private static bool IsFixtureSource(SemanticModel model)
-    {
-        var path = model.SyntaxTree.FilePath.Replace('\\', '/');
-        if (path.Contains("/tests/", StringComparison.OrdinalIgnoreCase)
-            || path.Contains(".Tests/", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        var assemblyName = model.Compilation.AssemblyName ?? string.Empty;
-        return assemblyName.Contains(".Tests", StringComparison.OrdinalIgnoreCase)
-            || model.Compilation.ReferencedAssemblyNames.Any(reference =>
-                reference.Name.Contains("xunit", StringComparison.OrdinalIgnoreCase)
-                || reference.Name.Contains("nunit", StringComparison.OrdinalIgnoreCase)
-                || reference.Name.Contains("mstest", StringComparison.OrdinalIgnoreCase));
-    }
 
     private static IReadOnlyList<string> GetArgumentSegments(IInvocationOperation invocation)
     {
