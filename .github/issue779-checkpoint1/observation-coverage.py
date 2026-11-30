@@ -9,6 +9,7 @@ import base64
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -48,6 +49,8 @@ WORKER_TYPES = ("EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "Evidenc
 MAX_REPORT = 16 * 1024 * 1024
 ROOT_ENV = ("PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8",
             "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_CLI_HOME=/tmp", "XDG_RUNTIME_DIR=/tmp")
+SUDO = ("sudo", "--non-interactive", "/usr/bin/env", "-i", *ROOT_ENV, "/usr/bin/python3", "-B")
+FIXTURE_PARENT = Path("/run/appsurface-evidence-fixture")
 
 
 def save(path, value):
@@ -78,6 +81,10 @@ def capture():
     binding.require(original_result["selector"] == "None"
                     and original_result["build_receipt_sha256"] == binding.digest(build_raw),
                     "coverage-original-binding")
+    fixture = evidence / "native" / "retained" / "fixture-result.json"
+    fixture_hash = binding.digest(binding.read(fixture, 4096, deadline=deadline))
+    subprocess.run([*SUDO, SCRIPT, "retain-completed-fixture", fixture_hash],
+                   check=True, timeout=10, stdin=subprocess.DEVNULL)
 
     work.mkdir(mode=0o700)
     hits = work / "hits"
@@ -168,15 +175,14 @@ def replay(role):
                     "--build-receipt", str(work / "build.json"), "--output", str(work / "plan")],
                    check=True, timeout=150, stdin=subprocess.DEVNULL)
     suffix = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-    sudo = ["sudo", "--non-interactive", "/usr/bin/env", "-i", *ROOT_ENV]
     workflow = "github-actions-" + suffix
     plan = str(work / "plan" / "plan.json")
     native = str(work / "native")
     if role == "worker":
-        replay_worker(["timeout", "--signal=KILL", "915", *sudo, "/usr/bin/python3", "-B"],
+        replay_worker(["timeout", "--signal=KILL", "915", *SUDO],
                       work, tool, plan, native, workflow)
         return
-    subprocess.run(["timeout", "--signal=KILL", "900", *sudo, "/usr/bin/python3", "-B",
+    subprocess.run(["timeout", "--signal=KILL", "900", *SUDO,
                     DRIVER, "run", "--plan", plan, "--output", native,
                     "--workflow-identity", workflow],
                    check=True, timeout=905, stdin=subprocess.DEVNULL)
@@ -188,7 +194,7 @@ def replay(role):
     if len(matches) != 1:
         raise ValueError("The native replay must produce one supervisor hit file.")
     with (work / "result.json").open("xb") as result:
-        subprocess.run([*sudo, "/usr/bin/python3", "-B", SCRIPT, "return-hits",
+        subprocess.run([*SUDO, SCRIPT, "return-hits",
                         str(hits), matches[0], str(os.getuid()), str(os.getgid())],
                        check=True, timeout=10, stdin=subprocess.DEVNULL, stdout=result)
 
@@ -224,7 +230,9 @@ def return_hits(directory, leaf, uid, gid):
     facts = native.lstat()
     if not stat.S_ISDIR(facts.st_mode) or facts.st_uid != 0 or stat.S_IMODE(facts.st_mode) != 0o700:
         raise ValueError("Unsafe native replay directory.")
-    result = binding.read(native / "result.json", deadline=time.monotonic() + 5)
+    deadline = time.monotonic() + 5
+    result = binding.read(native / "result.json", deadline=deadline)
+    fixture = binding.read(native / "retained" / "fixture-result.json", 4096, deadline=deadline)
     anchor = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         parent = os.fstat(anchor)
@@ -242,7 +250,45 @@ def return_hits(directory, leaf, uid, gid):
             os.close(fd)
     finally:
         os.close(anchor)
+    retain_completed_fixture(binding.digest(fixture))
     sys.stdout.buffer.write(result)
+
+
+def retain_completed_fixture(expected_hash):
+    """Preserve one verified, completed fixture outside the next run's reserved path."""
+    parent = FIXTURE_PARENT
+    if os.geteuid() != 0 or not binding.HEX64.fullmatch(expected_hash):
+        raise ValueError("Unsupported native fixture retention.")
+    if parent.resolve(strict=True) != parent:
+        raise ValueError("Noncanonical native fixture path.")
+    require_root_directory(parent, private=True)
+    require_root_directory(parent.parent, private=False)
+    entries = list(parent.iterdir())
+    if len(entries) != 1 or not re.fullmatch(r"[0-9a-f]{32}", entries[0].name):
+        raise ValueError("Expected one completed native fixture generation.")
+    fixture = entries[0]
+    require_root_directory(fixture, private=True)
+    leaf = fixture / "fixture-result.json"
+    info = leaf.lstat()
+    if info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError("Unsafe completed native fixture result.")
+    raw = binding.read(leaf, 4096, deadline=time.monotonic() + 5)
+    outcome = binding.decode(raw)
+    if (binding.digest(raw) != expected_hash or outcome["generation"] != fixture.name
+            or outcome["schema"] != "issue779-native-n01-n02-n03-fixture-v1"
+            or outcome["n01_exit"] != 0 or outcome["owned_process_groups_joined"] is not True):
+        raise ValueError("The native fixture does not match the completed replay.")
+    destination = parent.with_name("appsurface-evidence-coverage-retained-" + fixture.name)
+    if os.path.lexists(destination):
+        raise ValueError("The completed native fixture destination already exists.")
+    parent.rename(destination)
+
+
+def require_root_directory(path, *, private):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or info.st_mode & 0o022 or (private and stat.S_IMODE(info.st_mode) != 0o700)):
+        raise ValueError("Unsafe native fixture directory.")
 
 
 def main():
@@ -254,6 +300,8 @@ def main():
         replay(args[0])
     elif command == "return-hits" and len(args) == 4:
         return_hits(args[0], args[1], int(args[2]), int(args[3]))
+    elif command == "retain-completed-fixture" and len(args) == 1:
+        retain_completed_fixture(args[0])
     else:
         raise ValueError("Unsupported Observation coverage command.")
 

@@ -32,7 +32,7 @@ class ObservationCoverageTests(unittest.TestCase):
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
         self.evidence = self.root / "evidence"
-        (self.evidence / "native").mkdir(parents=True)
+        (self.evidence / "native" / "retained").mkdir(parents=True)
         self.replay = self.inputs / "coverage-replay"
         self.artifact = self.root / "observation-coverage"
         self.commit = "a" * 40
@@ -45,6 +45,7 @@ class ObservationCoverageTests(unittest.TestCase):
             "selector": "None",
             "build_receipt_sha256": binding.digest((self.evidence / "build.json").read_bytes()),
         })
+        (self.evidence / "native" / "retained" / "fixture-result.json").write_bytes(b"joined pristine fixture")
         environment = patch.dict(os.environ, {
             "C1_INPUTS": str(self.inputs), "C1_EVIDENCE": str(self.evidence),
             "C1_SOURCE": self.commit, "C1_SELECTOR": "None", "RUNNER_TEMP": str(self.root),
@@ -55,6 +56,9 @@ class ObservationCoverageTests(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def fake_coverlet(self, args, **kwargs):
+        if args[-2] == "retain-completed-fixture":
+            self.assertEqual(binding.digest(b"joined pristine fixture"), args[-1])
+            return
         artifact = Path(args[args.index("--output") + 1])
         worker = artifact.parent.name == "worker"
         self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
@@ -104,6 +108,40 @@ class ObservationCoverageTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 coverage.capture()
         self.assertFalse(self.artifact.exists())
+
+    def test_completed_fixture_is_retained_only_with_exact_joined_receipt(self):
+        parent = self.root.resolve() / "appsurface-evidence-fixture"
+        generation = "f" * 32
+        child = parent / generation
+        parent.mkdir(mode=0o700)
+        child.mkdir(mode=0o700)
+        fixture = child / "fixture-result.json"
+        good = {"schema": "issue779-native-n01-n02-n03-fixture-v1", "generation": generation,
+                "n01_exit": 0, "owned_process_groups_joined": True}
+        original_lstat = Path.lstat
+
+        def root_lstat(path):
+            info = original_lstat(path)
+            fields = list(info)
+            fields[4:6] = [0, 0]
+            return os.stat_result(fields, {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns})
+
+        # Keep the real file-reader identity checks optional here. They are
+        # exercised in binding tests, while this case tests retention policy.
+        with (patch.object(coverage, "FIXTURE_PARENT", parent), patch.object(os, "geteuid", return_value=0),
+              patch.object(Path, "lstat", root_lstat), patch.object(binding, "read", side_effect=lambda path, *a, **kw: path.read_bytes())):
+            for data in ({**good, "owned_process_groups_joined": False}, {**good, "n01_exit": 1}):
+                fixture.write_bytes(binding.canonical(data))
+                fixture.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()))
+            fixture.write_bytes(binding.canonical(good))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                coverage.retain_completed_fixture("d" * 64)
+            coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()))
+        self.assertFalse(parent.exists())
+        retained = self.root / ("appsurface-evidence-coverage-retained-" + generation) / generation / fixture.name
+        self.assertEqual(good, binding.decode(retained.read_bytes()))
 
     def test_replay_rejects_changed_payload_outside_supervision_before_dispatch(self):
         image = {"directories": {"added": "0755"}, "files": self.build["tool"]["files"]}
