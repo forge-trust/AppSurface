@@ -173,6 +173,10 @@ internal static class EvidenceObservationWorkerExecution
             if (!budget.TryAbandonStagesAndBeginCleanup(stageClosed: true))
                 throw new EvidenceAdmissionException("ASEVD421", "The protected cleanup reserve is exhausted.");
             await execution.StopAndDisposeAsync().ConfigureAwait(false);
+            // Snapshot the original work settlement before CollectAsync registers
+            // the collection callback as a new owned task.
+            var ownedWorkStopped = execution.OwnWorkStopped;
+            var cleanupCompleted = execution.CleanupCompleted;
             if (execution.TerminalCode != EvidenceWorkerTerminalCode.None) admission.LatchFailure();
             if (!budget.CompleteCleanup() || !budget.TryBeginCollection())
                 throw new EvidenceAdmissionException("ASEVD421", "The protected final collection reserve is exhausted.");
@@ -180,11 +184,11 @@ internal static class EvidenceObservationWorkerExecution
             workerPhase = LinuxObservationWorkerPhase.Collect;
             var collected = await execution.CollectAsync(budget.CollectionRemaining, async token =>
             {
-                admission.Complete(execution.OwnWorkStopped, execution.CleanupCompleted);
+                admission.Complete(ownedWorkStopped, cleanupCompleted);
                 if (!admission.Consume(plan))
                     throw new EvidenceAdmissionException("ASEVD410", "The protected Observation did not settle.");
                 var manifest = EvidenceManifestBuilder.Build(plan, [], observationOnly: true,
-                    metrics: new EvidenceExecutionMetrics(CleanupCompleted: execution.CleanupCompleted));
+                    metrics: new EvidenceExecutionMetrics(CleanupCompleted: cleanupCompleted));
                 await WriteAndVerifyAsync(root!, "evidence-plan.json", EvidenceCanonicalJson.Serialize(plan), token).ConfigureAwait(false);
                 await WriteAndVerifyAsync(root!, "evidence-manifest.json", EvidenceObservationManifest.Serialize(manifest), token).ConfigureAwait(false);
                 await WriteAndVerifyAsync(root!, "evidence-summary.json", EvidenceCanonicalJson.Serialize(new

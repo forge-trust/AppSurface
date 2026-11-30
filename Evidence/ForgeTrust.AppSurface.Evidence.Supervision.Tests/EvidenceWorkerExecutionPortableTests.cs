@@ -102,6 +102,32 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public async Task CollectAsync_TracksItsCallbackAfterPriorWorkHasSettled()
+    {
+        var execution = CreateExecution();
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        Assert.True(execution.OwnWorkStopped);
+        var started = Signal();
+        var release = Signal();
+        var result = execution.CollectAsync(TimeSpan.FromSeconds(2), async token =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return true;
+        }).AsTask();
+
+        try
+        {
+            await started.Task.WaitAsync(TestGuard);
+            Assert.False(execution.OwnWorkStopped);
+        }
+        finally { release.TrySetResult(); }
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Passed, (await result.WaitAsync(TestGuard)).Outcome);
+        Assert.True(execution.OwnWorkStopped);
+    }
+
+    [Fact]
     public async Task CollectAsync_LatchesRecoverableCollectorFailure()
     {
         var execution = CreateExecution();
