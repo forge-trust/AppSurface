@@ -6,7 +6,7 @@ It is not a separately supported or packable API and it does not load Coverage o
 
 This source slice implements the checkpoint-one empty Observation worker. It does not enroll applications,
 select producers, authorize Trusted execution, or establish consumer proof. Consult the in-tree
-[checkpoint-one procedure reference](../../.github/issue779-checkpoint1/README.md) and
+[checkpoint-one procedure reference](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
 for current workflow requirements. The previous implementation diary and its recorded results remain in
 [PR #850](https://github.com/forge-trust/AppSurface/pull/850).
@@ -73,7 +73,7 @@ Failure emits a fixed diagnostic and no success receipt.
 custody, enrollment, or accepted consumer proof. `RootCustody.VerifyObservationFiles` first requires successful
 original server completion and natural zero-status worker exit, independently resolves the protected plan,
 then reads the final files under retained handles and rechecks the terminal tree. The C1 adapter receipt and
-its causal ordering are documented with the [checkpoint-one workflow](../../.github/issue779-checkpoint1/README.md).
+its causal ordering are documented with the [checkpoint-one workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md).
 
 ## Build and portable checks
 

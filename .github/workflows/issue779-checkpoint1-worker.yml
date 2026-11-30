@@ -88,11 +88,13 @@ jobs:
           # Package signatures and distribution versions remain verified by APT.
           cp /etc/apt/apt-mirrors.txt "$C1_EVIDENCE/runtime-mirrors-before.txt"
           grep --extended-regexp --quiet \
-            '^http://(azure\.archive\.ubuntu\.com|us-east-2\.ec2\.archive\.ubuntu\.com)/ubuntu/?([[:space:]]|$)' \
+            '^http://(azure\.archive\.ubuntu\.com|us-east-[12]\.ec2\.archive\.ubuntu\.com|us-west-2\.ec2\.archive\.ubuntu\.com)/ubuntu/?([[:space:]]|$)' \
             /etc/apt/apt-mirrors.txt
           sudo --non-interactive sed --in-place \
             -e 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
             -e 's|http://us-east-2.ec2.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+            -e 's|http://us-east-1.ec2.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+            -e 's|http://us-west-2.ec2.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
             /etc/apt/apt-mirrors.txt
           cp /etc/apt/apt-mirrors.txt "$C1_EVIDENCE/runtime-mirrors-after.txt"
           grep --fixed-strings --quiet 'https://archive.ubuntu.com/ubuntu' /etc/apt/apt-mirrors.txt

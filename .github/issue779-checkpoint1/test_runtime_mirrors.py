@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ("issue779-checkpoint1-worker.yml",)
 AZURE = "http://azure.archive.ubuntu.com/ubuntu"
 EC2 = "http://us-east-2.ec2.archive.ubuntu.com/ubuntu/"
+EC2_MIRRORS = (EC2, "http://us-east-1.ec2.archive.ubuntu.com/ubuntu/",
+               "http://us-west-2.ec2.archive.ubuntu.com/ubuntu/")
 CANONICAL = "https://archive.ubuntu.com/ubuntu/"
 SECURITY = "https://security.ubuntu.com/ubuntu/\tpriority:3\n"
 
@@ -48,16 +50,17 @@ class RuntimeMirrorControls(unittest.TestCase):
         return result, target, evidence
 
     def test_observed_ec2_list_reaches_canonical_https_and_retains_both_snapshots(self):
-        mirrors = EC2 + "\tpriority:1\n" + CANONICAL + "\tpriority:2\n" + SECURITY
         expected = CANONICAL + "\tpriority:1\n" + CANONICAL + "\tpriority:2\n" + SECURITY
         for workflow in WORKFLOWS:
-            with self.subTest(workflow=workflow):
-                result, target, evidence = self.run_preflight(workflow, mirrors)
-                self.assertEqual(0, result.returncode, result.stderr.decode())
-                self.assertEqual(mirrors, (evidence / "runtime-mirrors-before.txt").read_text())
-                self.assertEqual(expected, target.read_text())
-                self.assertEqual(expected, (evidence / "runtime-mirrors-after.txt").read_text())
-                self.assertEqual("done", (evidence / "preflight-completed").read_text())
+            for mirror in EC2_MIRRORS:
+                with self.subTest(workflow=workflow, mirror=mirror):
+                    mirrors = mirror + "\tpriority:1\n" + CANONICAL + "\tpriority:2\n" + SECURITY
+                    result, target, evidence = self.run_preflight(workflow, mirrors)
+                    self.assertEqual(0, result.returncode, result.stderr.decode())
+                    self.assertEqual(mirrors, (evidence / "runtime-mirrors-before.txt").read_text())
+                    self.assertEqual(expected, target.read_text())
+                    self.assertEqual(expected, (evidence / "runtime-mirrors-after.txt").read_text())
+                    self.assertEqual("done", (evidence / "preflight-completed").read_text())
 
     def test_azure_input_preserves_prior_supported_behavior_and_https_fallbacks(self):
         mirrors = AZURE + "\tpriority:1\n" + CANONICAL + "\tpriority:2\n" + SECURITY
@@ -81,6 +84,7 @@ class RuntimeMirrorControls(unittest.TestCase):
     def test_unknown_or_missing_expected_source_rejects_before_rewrite(self):
         for workflow in WORKFLOWS:
             for mirrors in ("", CANONICAL + "\n", "http://unknown.invalid/ubuntu/\n",
+                            EC2.replace("us-east-2", "us-west-1") + "\n",
                             EC2.replace("ubuntu/", "ubuntu/extra") + "\n"):
                 with self.subTest(workflow=workflow, mirrors=mirrors):
                     result, target, evidence = self.run_preflight(workflow, mirrors)

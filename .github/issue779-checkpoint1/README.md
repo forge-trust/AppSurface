@@ -115,7 +115,7 @@ not a native-control retry or a change to a product process deadline. The
 separate variable network transfer time from package installation. Exhausting
 either setup phase still fails before copying a runtime or launching controls.
 The [worker](../workflows/issue779-checkpoint1-worker.yml) replaces the runner's known Azure or
-`us-east-2.ec2.archive.ubuntu.com` HTTP Ubuntu mirror entry with Ubuntu's
+EC2 (`us-east-1`, `us-east-2`, and `us-west-2`) HTTP Ubuntu mirror entry with Ubuntu's
 [canonical HTTPS archive](https://archive.ubuntu.com/ubuntu/). They retain the
 public mirror list before and after that replacement as
 `runtime-mirrors-before.txt` and `runtime-mirrors-after.txt`. Setup requires the
@@ -123,7 +123,7 @@ expected Azure or EC2 entry as a complete URL token before replacement, then
 requires the canonical entry and absence of every HTTP URL afterward. Empty,
 unknown, commented-only, or already-canonical-only inputs fail before rewriting;
 an unrelated HTTP entry still fails the postcondition. Other HTTPS entries and
-priority metadata remain visible in both saved lists. This handles both observed
+priority metadata remain visible in both saved lists. This handles the observed
 runner configurations while avoiding stalled HTTP transfers, without changing
 Ubuntu package versions or signature checks. The [real shell regression controls](test_runtime_mirrors.py)
 execute each workflow's actual preflight against temporary mirror files with
