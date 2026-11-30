@@ -221,7 +221,7 @@ internal static class RepositoryEvidenceWorkflow
             cancellationToken.ThrowIfCancellationRequested();
             await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(result), cancellationToken);
         }
-        catch (Exception failure) when (failure is not OutOfMemoryException and not StackOverflowException)
+        catch (Exception failure) when (EvidenceHostBootstrap.IsNonFatalException(failure))
         {
             var note = provisional.ClaimKind == EvidenceClaimKind.ObservationOnly
                 ? "\nClaim downgraded to ObservationOnly; rerun evidence.\n"
@@ -234,8 +234,13 @@ internal static class RepositoryEvidenceWorkflow
             $"\nClaim: `{result.ClaimKind}`; cleanup: `{result.Metrics.CleanupCompleted}`.\n");
     }
 
-    private static async Task WriteManifestAtomicallyAsync(string proofDirectory, byte[] manifestBytes,
-        CancellationToken cancellationToken)
+    /// <summary>Stages and atomically replaces the manifest, reporting file cleanup failures without replacing the write error.</summary>
+    /// <param name="proofDirectory">The directory containing the manifest and its staging file.</param>
+    /// <param name="manifestBytes">The canonical manifest to publish.</param>
+    /// <param name="cancellationToken">Cancels publication before the staged file replaces the manifest.</param>
+    /// <param name="deleteTemporaryFile">Optional replacement for deleting the staging file.</param>
+    internal static async Task WriteManifestAtomicallyAsync(string proofDirectory, byte[] manifestBytes,
+        CancellationToken cancellationToken, Action<string>? deleteTemporaryFile = null)
     {
         var manifestPath = PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.ManifestFileName);
         var temporaryPath = PathUtils.PathUnder(proofDirectory,
@@ -248,9 +253,11 @@ internal static class RepositoryEvidenceWorkflow
         }
         finally
         {
-            try { File.Delete(temporaryPath); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            try { (deleteTemporaryFile ?? File.Delete)(temporaryPath); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                ReportFileFailure($"Could not delete temporary evidence manifest at '{temporaryPath}': {exception.Message}");
+            }
         }
     }
 
@@ -262,7 +269,16 @@ internal static class RepositoryEvidenceWorkflow
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine($"Could not update evidence summary at '{summaryPath}': {exception.Message}");
+            ReportFileFailure($"Could not update evidence summary at '{summaryPath}': {exception.Message}");
+        }
+    }
+
+    private static void ReportFileFailure(string diagnostic)
+    {
+        try { Console.Error.WriteLine(diagnostic); }
+        catch (Exception diagnosticFailure) when (EvidenceHostBootstrap.IsNonFatalException(diagnosticFailure))
+        {
+            // A nonfatal diagnostic failure must not replace the original manifest error.
         }
     }
 

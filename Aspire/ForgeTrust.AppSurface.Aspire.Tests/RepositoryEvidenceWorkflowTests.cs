@@ -496,6 +496,28 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
     }
 
+    [Fact]
+    public async Task WriteManifestAtomicallyAsync_ReportsCleanupIOExceptionAndPreservesPromotionError()
+    {
+        using var diagnostics = new StringWriter();
+        await AssertPromotionErrorSurvivesCleanupFailureAsync(new IOException("test cleanup I/O failure"), diagnostics);
+    }
+
+    [Fact]
+    public async Task WriteManifestAtomicallyAsync_ReportsCleanupAccessDeniedAndPreservesPromotionError()
+    {
+        using var diagnostics = new StringWriter();
+        await AssertPromotionErrorSurvivesCleanupFailureAsync(
+            new UnauthorizedAccessException("test cleanup access denied"), diagnostics);
+    }
+
+    [Fact]
+    public async Task WriteManifestAtomicallyAsync_PreservesPromotionErrorWhenCleanupDiagnosticWriteFails()
+    {
+        using var diagnostics = new ThrowingCleanupDiagnosticWriter();
+        await AssertPromotionErrorSurvivesCleanupFailureAsync(new IOException("test cleanup I/O failure"), diagnostics);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -826,6 +848,42 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Equal(EvidenceProducerOutcome.Failed, producer.Outcome);
     }
 
+    private async Task AssertPromotionErrorSurvivesCleanupFailureAsync(Exception cleanupFailure, StringWriter diagnostics)
+    {
+        var output = Directory.CreateDirectory(NewPath("manifest-cleanup-failure")).FullName;
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        Directory.CreateDirectory(manifestPath);
+        var originalError = global::System.Console.Error;
+        string? cleanupPath = null;
+        Exception? failure;
+
+        try
+        {
+            global::System.Console.SetError(diagnostics);
+            failure = await Record.ExceptionAsync(() =>
+                RepositoryEvidenceWorkflow.WriteManifestAtomicallyAsync(output, "{}"u8.ToArray(), CancellationToken.None, path =>
+                {
+                    cleanupPath = path;
+                    throw cleanupFailure;
+                }));
+        }
+        finally
+        {
+            global::System.Console.SetError(originalError);
+        }
+
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected a blocked manifest rename, got: {failure}");
+        Assert.NotSame(cleanupFailure, failure);
+        Assert.NotNull(cleanupPath);
+        Assert.Equal(output, Path.GetDirectoryName(cleanupPath));
+        Assert.True(File.Exists(cleanupPath));
+        Assert.True(Directory.Exists(manifestPath));
+        var message = diagnostics.ToString();
+        Assert.Contains("Could not delete temporary evidence manifest", message, StringComparison.Ordinal);
+        Assert.Contains(cleanupPath, message, StringComparison.Ordinal);
+        Assert.Contains(cleanupFailure.Message, message, StringComparison.Ordinal);
+    }
+
     private async Task<PlannedEvidence> PlanAsync(string[] pathValues, string? policyPath = null, string? scope = null)
     {
         var paths = await WritePathsAsync(pathValues.Select(path => new NormalizedDiffPath(path)).ToArray());
@@ -936,6 +994,15 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_temporaryRoot)) Directory.Delete(_temporaryRoot, recursive: true);
+    }
+
+    private sealed class ThrowingCleanupDiagnosticWriter : StringWriter
+    {
+        public override void WriteLine(string? value)
+        {
+            base.WriteLine(value);
+            throw new InvalidOperationException("test diagnostic writer failure");
+        }
     }
 
     private sealed record PlannedEvidence(string Paths, string Output, EvidencePlan Plan);
