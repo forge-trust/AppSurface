@@ -260,19 +260,8 @@ internal static class PathPolicyCompilation
         var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
-        var arguments = new List<string>
-        {
-            "build", projectPath, "--configuration", Configuration,
-            "-t:Build",
-            "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
-            "-getItem:CscCommandLineArgs,Compile",
-            EvaluationProperties,
-        };
-        if (HasLockFile(projectPath))
-            arguments.Add("-p:RestoreLockedMode=true");
-        if (targetFramework.Length > 0)
-            arguments.Add("-p:TargetFramework=" + targetFramework);
-        UseFixtureBuildContext(relativeProject, arguments);
+        var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject,
+            targetFramework: targetFramework);
 
         var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
@@ -286,23 +275,35 @@ internal static class PathPolicyCompilation
         var scriptRelative = RelativePath(snapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(scratch, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script", scriptRelative);
-        var arguments = new List<string>
-        {
-            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", Configuration,
-            "-t:Build",
-            "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
-            "-getItem:CscCommandLineArgs,Compile",
-            EvaluationProperties,
-        };
-        if (HasLockFile(scriptPath))
-            arguments.Add("-p:RestoreLockedMode=true");
-        UseFixtureBuildContext(scriptRelative, arguments);
+        var arguments = CreateCompilerCaptureArguments(scriptPath, scriptRelative, artifactsPath: artifacts);
 
         var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, scriptRelative,
             "File-based compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
         var owner = CreateOwner(scriptRelative, output.TargetFramework);
         return await CreateLoadedContextAsync(owner, output, scriptPath, snapshotRoot, scratch,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput,
+        string? artifactsPath = null, string? targetFramework = null)
+    {
+        var arguments = new List<string> { "build", inputPath };
+        if (artifactsPath is not null)
+            arguments.AddRange(["--artifacts-path", artifactsPath]);
+
+        arguments.AddRange([
+            "--configuration", Configuration,
+            "-t:Build",
+            "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
+            "-getItem:CscCommandLineArgs,Compile",
+            EvaluationProperties,
+        ]);
+        if (HasLockFile(inputPath))
+            arguments.Add("-p:RestoreLockedMode=true");
+        if (!string.IsNullOrEmpty(targetFramework))
+            arguments.Add("-p:TargetFramework=" + targetFramework);
+        UseFixtureBuildContext(relativeInput, arguments);
+        return arguments;
     }
 
     private static async Task<EvaluationOutput> CaptureCompilerArgumentsAsync(string snapshotRoot, string dotnet,
