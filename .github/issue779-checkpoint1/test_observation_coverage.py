@@ -64,6 +64,7 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
         self.assertEqual(len(coverage.WORKER_TYPES if worker else coverage.ROOT_TYPES), args.count("--include"))
         self.assertEqual(worker, "--single-hit" in args)
+        self.assertEqual("**/obj/**/LibraryImports.g.cs", args[args.index("--exclude-by-file") + 1])
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
         artifact.write_bytes(NATIVE_REPORT if worker else b"{}")

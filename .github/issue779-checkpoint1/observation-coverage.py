@@ -123,7 +123,8 @@ def capture():
 def measure(inputs, role, format_name, report, temp, namespace, types, *options):
     command = [str(inputs / "coverage-tool" / "coverlet"), str(inputs / "tool" / ENTRY),
                "--target", "/usr/bin/python3", "--targetargs", f"-B {SCRIPT} replay {role}",
-               "--format", format_name, "--output", str(report), *options]
+               "--format", format_name, "--output", str(report),
+               "--exclude-by-file", "**/obj/**/LibraryImports.g.cs", *options]
     for name in types:
         command.extend(("--include", f"[{MODULE}]{namespace}.{name}*"))
     subprocess.run(command, check=True, timeout=1200, env={**os.environ, "TMPDIR": str(temp)},
