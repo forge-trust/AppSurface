@@ -164,6 +164,16 @@ internal static class LinuxEmptyObservationExecution
             if (worker is not null)
                 try { phase = EvidenceNativeObservationPhase.WorkerJoin; await worker.StopAndJoinAsync().ConfigureAwait(false); }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            if (failed && worker is not null && owner is not null
+                && (EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.None
+                    || EvidenceNativeQualification.DescendantEnabled))
+                try
+                {
+                    owner.RequireControlIdentity(cleanupToken);
+                    if (worker.CaptureObservationWorkerFailure() is { } marker)
+                        await Console.Error.WriteLineAsync(marker.AsMemory(), cleanupToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (Recoverable(error)) { } // The original failure and cleanup still own the outcome.
 #if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
             if ((failed || cleanupFailed) && input is not null && owner is not null && accounts is not null
                 && workspace is not null && worker is not null && server is not null)

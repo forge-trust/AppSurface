@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Observation.Qualification;
 
@@ -74,6 +75,7 @@ internal static class EvidenceObservationWorkerExecution
         var clock = TimeProvider.System;
         var collectionLimit = TimeSpan.FromSeconds(descriptor.CollectionSeconds);
         var (jobStartedAt, originalAllowance) = worker.JobAllowance;
+        var workerPhase = LinuxObservationWorkerPhase.Budget;
         var execution = new EvidenceWorkerExecution(worker, clock, originalAllowance,
             TimeSpan.FromSeconds(descriptor.CleanupSeconds), TimeSpan.FromSeconds(descriptor.StoppingSeconds),
             collectionReserve: collectionLimit, jobAllowanceSampledAt: jobStartedAt);
@@ -85,6 +87,7 @@ internal static class EvidenceObservationWorkerExecution
             if (fixedInputFactory is not null && !fixedInputFactory.RegisterDisposer(execution, Console.Error))
                 throw new EvidenceAdmissionException("ASEVD410", "The fixed worker disposer could not be registered.");
 
+            workerPhase = LinuxObservationWorkerPhase.Resolve;
             var resolved = await execution.ExecuteAsync(EvidenceRunStage.Admission,
                 TimeSpan.FromSeconds(descriptor.AdmissionSeconds),
                 async token => fixedInputFactory is null
@@ -95,6 +98,7 @@ internal static class EvidenceObservationWorkerExecution
                 throw execution.TerminalException as EvidenceAdmissionException
                     ?? new EvidenceAdmissionException("ASEVD403", "Protected input resolution failed.");
             var plan = resolved.Value!;
+            workerPhase = LinuxObservationWorkerPhase.Budget;
             var admissionLimit = TimeSpan.FromSeconds(descriptor.AdmissionSeconds);
             var stageDeadline = new EvidenceRunStageDeadline(EvidenceRunStage.Admission, admissionLimit);
             if (!EvidenceRunTimeBudget.TryCreateFromAllowance(clock, originalAllowance, jobStartedAt,
@@ -103,6 +107,7 @@ internal static class EvidenceObservationWorkerExecution
                 stopping: TimeSpan.FromSeconds(descriptor.StoppingSeconds), out var budget))
                 throw new EvidenceAdmissionException("ASEVD421", "Declared work and collection/cleanup reserves exceed the protected job budget.");
 
+            workerPhase = LinuxObservationWorkerPhase.Admit;
             if (!budget!.TryBeginNextStage(callerCancellation, out var stage))
                 throw new EvidenceAdmissionException("ASEVD421", "The protected admission deadline reserve is exhausted.");
             var admitted = await execution.ExecuteAsync(EvidenceRunStage.Admission, budget.CurrentStageRemaining,
@@ -113,6 +118,7 @@ internal static class EvidenceObservationWorkerExecution
                     ?? new EvidenceAdmissionException("ASEVD407", "Protected execution admission failed.");
 
             admission = admitted.Value;
+            workerPhase = LinuxObservationWorkerPhase.Allocate;
             if (!budget.TryBeginNextStage(callerCancellation, out stage))
                 throw new EvidenceAdmissionException("ASEVD421", "The protected allocation reserve is exhausted.");
             var phase = EvidenceAllocationPhase.None;
@@ -163,6 +169,7 @@ internal static class EvidenceObservationWorkerExecution
                 throw new EvidenceAdmissionException("ASEVD409", "Fresh output allocation or activation failed.");
             }
 
+            workerPhase = LinuxObservationWorkerPhase.Cleanup;
             if (!budget.TryAbandonStagesAndBeginCleanup(stageClosed: true))
                 throw new EvidenceAdmissionException("ASEVD421", "The protected cleanup reserve is exhausted.");
             await execution.StopAndDisposeAsync().ConfigureAwait(false);
@@ -170,6 +177,7 @@ internal static class EvidenceObservationWorkerExecution
             if (!budget.CompleteCleanup() || !budget.TryBeginCollection())
                 throw new EvidenceAdmissionException("ASEVD421", "The protected final collection reserve is exhausted.");
 
+            workerPhase = LinuxObservationWorkerPhase.Collect;
             var collected = await execution.CollectAsync(budget.CollectionRemaining, async token =>
             {
                 admission.Complete(execution.OwnWorkStopped, execution.CleanupCompleted);
@@ -195,16 +203,27 @@ internal static class EvidenceObservationWorkerExecution
             }, CancellationToken.None).ConfigureAwait(false);
             if (!budget.CompleteCollection() || collected.Outcome != EvidenceWorkerStageOutcome.Passed || collected.Value is null)
                 throw new EvidenceAdmissionException("ASEVD410", "Final collection failed; output remains ineligible for publication.");
+            workerPhase = LinuxObservationWorkerPhase.Exit;
             var finalAllowance = worker.JobRemaining;
             var stoppingLimit = TimeSpan.FromSeconds(descriptor.StoppingSeconds);
             using var finalDeadline = new CancellationTokenSource(finalAllowance < stoppingLimit ? finalAllowance : stoppingLimit);
             await worker.CompleteWorkerAsync(finalDeadline.Token).ConfigureAwait(false);
             return collected.Value;
         }
-        catch
+        catch (Exception error)
         {
             admission?.LatchFailure();
             await execution.StopAndDisposeAsync().ConfigureAwait(false);
+            if (execution.OwnWorkStopped && (EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.None
+                || EvidenceNativeQualification.DescendantEnabled))
+                try
+                {
+                    var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.Unknown,
+                        execution.TerminalException ?? error);
+                    await Console.Error.WriteLineAsync(LinuxObservationWorkerFailure.Mark(workerPhase, failure.ErrorKind))
+                        .ConfigureAwait(false);
+                }
+                catch (Exception) { } // Preserve the original worker failure.
             throw;
         }
         finally
