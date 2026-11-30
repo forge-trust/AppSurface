@@ -453,20 +453,28 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ always() }}", manifestGate["if"].AsScalar());
         Assert.Equal(["coverage-evidence-plan", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build", "path-policy"],
             manifestGate["needs"].AsSequence().Select(node => node.AsScalar()));
+        Assert.False(manifestGate.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var gateSteps = manifestGate["steps"].AsSequence();
         var failGate = FindStep(gateSteps, "Fail unless planning, selected native evidence, and the build passed");
         Assert.Equal("exit 1", failGate["run"].AsScalar());
-        Assert.False(failGate.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
-        Assert.Contains("github.event_name == 'pull_request' && needs.path-policy.result != 'success'", failGate["if"].AsScalar());
-        Assert.Contains("needs.build.result != 'success'", failGate["if"].AsScalar());
-        Assert.Contains("needs.packed-durable-consumers.result != 'success'", failGate["if"].AsScalar());
-        Assert.Contains("needs.coverage-collection.result != 'success'", failGate["if"].AsScalar());
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", failGate["if"].AsScalar());
-        Assert.Contains("needs.coverage-security-platform.result != 'success'", failGate["if"].AsScalar());
-        Assert.Contains("needs.coverage-security-platform.result != 'skipped'", failGate["if"].AsScalar());
-        var confirmGate = FindStep(gateSteps, "Confirm the selected coverage evidence gate passed")["if"].AsScalar();
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true'", confirmGate);
-        Assert.Contains("github.event_name != 'pull_request' || needs.path-policy.result == 'success'", confirmGate);
+        const string expectedFailureCondition =
+            "${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || " +
+            "needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || " +
+            "needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || " +
+            "(needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || " +
+            "(needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}";
+        Assert.Equal(expectedFailureCondition, failGate["if"].AsScalar());
+        Assert.Equal(
+            1,
+            gateSteps.Count(step => step.AsMapping().Children.ContainsKey(new YamlScalarNode("if"))));
+        Assert.All(
+            gateSteps,
+            step => Assert.False(step.AsMapping().Children.ContainsKey(new YamlScalarNode("continue-on-error"))));
+
+        var confirmGate = FindStep(gateSteps, "Confirm the selected coverage evidence gate passed");
+        Assert.Equal("echo 'The selected coverage evidence gate passed.'", confirmGate["run"].AsScalar());
+        Assert.False(confirmGate.Children.ContainsKey(new YamlScalarNode("if")));
+        Assert.True(IndexOf(gateSteps, failGate) < IndexOf(gateSteps, confirmGate));
     }
 
     [Fact]

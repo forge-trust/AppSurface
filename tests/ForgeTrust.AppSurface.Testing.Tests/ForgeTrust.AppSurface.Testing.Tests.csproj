@@ -33,6 +33,7 @@
 
   <ItemGroup>
     <Compile Include="..\..\tools\ForgeTrust.AppSurface.Evidence.Validation\PathPolicyExceptions.cs" Link="PathPolicyExceptions.cs" />
+    <Compile Include="..\..\tools\ForgeTrust.AppSurface.Evidence.Validation\PathPolicySyntaxIdentity.cs" Link="PathPolicySyntaxIdentity.cs" />
   </ItemGroup>
 
 </Project>

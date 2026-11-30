@@ -34,7 +34,7 @@ internal static partial class PathPolicyVerifier
         {
             range = target is not null
                 ? await git.CollectCommittedPathPolicyAsync(repository, target, cancellationToken)
-                : await git.CollectEventAsync(repository, Path.GetFullPath(eventFile!), eventName!, null, cancellationToken, pathPolicy: true);
+                : await git.CollectPullRequestPathPolicyAsync(repository, Path.GetFullPath(eventFile!), cancellationToken);
         }
         catch (InvalidOperationException exception)
         {
@@ -125,7 +125,8 @@ internal static partial class PathPolicyVerifier
                 .ThenBy(group => group.Key.ExceptionKey, StringComparer.Ordinal))
             {
                 var finding = group.First();
-                var owners = string.Join(", ", group.Select(item => item.Owner).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+                var owners = string.Join(", ", group.Select(item => item.Owner.ToString())
+                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
                 var related = finding.SinkLine is { } sinkLine ? $" Filesystem path argument at line {sinkLine}." : "";
                 Console.Error.WriteLine($"Path policy: {SafeText(finding.Path)}:{finding.Line}:{finding.Column}: {SafeText(finding.Rule)}. " +
                     $"{SafeText(Recommendation(finding))}{related} Owner: {SafeText(owners)}.");
@@ -259,11 +260,14 @@ internal static partial class PathPolicyVerifier
             foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
             {
                 var location = finding.Source.GetLocation().GetLineSpan().StartLinePosition;
-                var sinkBinding = finding.Sink is null ? null : finding.Binding;
-                var key = PathPolicyExceptions.Key(finding.Rule, context.Path, finding.Source, finding.Sink, sinkBinding);
+                var source = PathPolicySyntaxIdentity.Create(finding.Source);
+                (string Tokens, string Statement)? sink = finding.Sink is { } sinkNode
+                    ? PathPolicySyntaxIdentity.Site(sinkNode) : null;
+                var sinkBinding = sink.HasValue ? finding.Binding : null;
+                var key = PathPolicyExceptions.Key(finding.Rule, context.Path, source, sink, sinkBinding);
                 var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
-                    ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, finding.Source) : null;
-                var anchor = PathPolicyExceptions.Key(finding.Rule, "comparison.cs", finding.Source, finding.Sink, sinkBinding);
+                    ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
+                var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
                 var binding = string.Join("|", finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
                     Tokens(finding.Source), finding.Sink is null ? "" : Tokens(finding.Sink));
                 var site = (Site(finding.Source), finding.Sink is null ? "" : Site(finding.Sink));
@@ -402,12 +406,8 @@ internal static partial class PathPolicyVerifier
         return result;
     }
 
-    private static string BaseOwner(string owner, IReadOnlyDictionary<string, string> renamed)
-    {
-        // Preserve the target framework and other context dimensions across a Git-confirmed owner rename.
-        var suffix = owner.IndexOf('|');
-        return suffix > 0 && renamed.TryGetValue(owner[..suffix], out var previous) ? previous + owner[suffix..] : owner;
-    }
+    private static PathPolicyOwner BaseOwner(PathPolicyOwner owner, IReadOnlyDictionary<string, string> renamed)
+        => renamed.TryGetValue(owner.EntryPath, out var previous) ? owner with { EntryPath = previous } : owner;
 
     private static bool Corresponds(int? before, int? after, IReadOnlyList<Hunk> hunks)
     {
@@ -464,7 +464,10 @@ internal static partial class PathPolicyVerifier
     private readonly record struct Hunk(int OldStart, int OldCount, int NewStart, int NewCount);
     private readonly record struct Position(string Path, int Start, int? SinkStart, string Rule);
     private readonly record struct BoundPosition(Position Position, string Binding);
-    private sealed record Occurrence(string Path, string Owner, bool IsTest, string Rule, string ExceptionKey, string? CompatibilityKey, string Anchor,
+    private readonly record struct OccurrenceAnchor(string Rule, PathPolicySyntaxIdentity Source,
+        (string Tokens, string Statement)? Sink, string? SinkBinding);
+    private sealed record Occurrence(string Path, PathPolicyOwner Owner, bool IsTest, string Rule, string ExceptionKey,
+        string? CompatibilityKey, OccurrenceAnchor Anchor,
         string Binding, string SemanticBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
         bool RelativeFixture, IReadOnlyList<string>? Segments)
     {

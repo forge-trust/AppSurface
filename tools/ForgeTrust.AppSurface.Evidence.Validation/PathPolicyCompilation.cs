@@ -93,10 +93,10 @@ internal static class PathPolicyCompilation
                 scriptSelections.Add(scriptPath);
         }
 
-        var result = new Dictionary<(string Path, string Owner), PathPolicySourceContext>();
+        var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
         var loadedProjects = new Dictionary<(string Project, string Framework), LoadedProjectContext>();
 
-        foreach (var selection in projectSelections.OrderBy(item => item.Owner, StringComparer.Ordinal))
+        foreach (var selection in projectSelections.OrderBy(item => item.Owner.ToString(), StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var key = (selection.ProjectPath, selection.TargetFramework);
@@ -132,7 +132,7 @@ internal static class PathPolicyCompilation
 
         return result.Values
             .OrderBy(context => context.Path, StringComparer.Ordinal)
-            .ThenBy(context => context.Owner, StringComparer.Ordinal)
+            .ThenBy(context => context.Owner.ToString(), StringComparer.Ordinal)
             .ToArray();
     }
 
@@ -256,7 +256,8 @@ internal static class PathPolicyCompilation
     {
         var relativeProject = RelativePath(snapshotRoot, projectPath);
         var owner = CreateOwner(relativeProject, targetFramework);
-        var stage = StageName("compile", owner);
+        var ownerLabel = owner.ToString();
+        var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
         var arguments = new List<string>
@@ -273,7 +274,7 @@ internal static class PathPolicyCompilation
             arguments.Add("-p:TargetFramework=" + targetFramework);
         UseFixtureBuildContext(relativeProject, arguments);
 
-        var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, owner,
+        var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
         return await CreateLoadedContextAsync(owner, output, projectPath, snapshotRoot, scratch, cancellationToken)
             .ConfigureAwait(false);
@@ -351,25 +352,26 @@ internal static class PathPolicyCompilation
         return ParseEvaluation(process.StandardOutput);
     }
 
-    private static async Task<LoadedProjectContext> CreateLoadedContextAsync(string owner, EvaluationOutput output,
+    private static async Task<LoadedProjectContext> CreateLoadedContextAsync(PathPolicyOwner owner, EvaluationOutput output,
         string projectPath, string snapshotRoot, string scratch, CancellationToken cancellationToken)
     {
+        var ownerLabel = owner.ToString();
         if (output.CompilerArguments.Count == 0)
-            throw new InvalidOperationException($"SDK returned no C# compiler arguments for '{owner}'.");
+            throw new InvalidOperationException($"SDK returned no C# compiler arguments for '{ownerLabel}'.");
 
         var projectDirectory = Path.GetDirectoryName(projectPath)!;
         var parsedArguments = CSharpCommandLineParser.Default.Parse(output.CompilerArguments,
             projectDirectory, sdkDirectory: null, additionalReferenceDirectories: string.Empty);
         if (parsedArguments.Errors.Length > 0)
-            throw new InvalidOperationException($"Roslyn could not parse SDK compiler arguments for '{owner}': "
+            throw new InvalidOperationException($"Roslyn could not parse SDK compiler arguments for '{ownerLabel}': "
                 + string.Join("; ", parsedArguments.Errors.Select(error => error.ToString())));
 
-        var references = ResolveMetadataReferences(parsedArguments, projectDirectory, owner);
+        var references = ResolveMetadataReferences(parsedArguments, projectDirectory, ownerLabel);
 
         var generatedFilesDirectory = ResolveGeneratedFilesDirectory(output.CompilerGeneratedFilesOutputPath,
-            projectPath, snapshotRoot, scratch, owner);
+            projectPath, snapshotRoot, scratch, ownerLabel);
         if (!Directory.Exists(generatedFilesDirectory))
-            throw new DirectoryNotFoundException($"SDK did not create the compiler-generated source directory for '{owner}': '{generatedFilesDirectory}'.");
+            throw new DirectoryNotFoundException($"SDK did not create the compiler-generated source directory for '{ownerLabel}': '{generatedFilesDirectory}'.");
 
         var generatedSources = Directory.EnumerateFiles(generatedFilesDirectory, "*.cs", SearchOption.AllDirectories)
             .Select(Path.GetFullPath)
@@ -377,7 +379,7 @@ internal static class PathPolicyCompilation
         var compilePaths = output.CompilePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
         var trees = await ParseSyntaxTreesAsync(snapshotRoot, scratch, output.NuGetPackageRoot, compilePaths, parsedArguments,
             cancellationToken).ConfigureAwait(false);
-        var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(owner), trees,
+        var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(ownerLabel), trees,
             references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
         var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
         return new(owner, output.IsTest, compilation, sourceTreeMap, parsedArguments);
@@ -481,7 +483,7 @@ internal static class PathPolicyCompilation
     }
 
     private static void AddOwnedContexts(string snapshotRoot, IEnumerable<string> selectedPaths, LoadedProjectContext loaded,
-        IDictionary<(string Path, string Owner), PathPolicySourceContext> result)
+        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result)
     {
         foreach (var fullPath in selectedPaths.OrderBy(path => path, PathComparer))
         {
@@ -511,7 +513,7 @@ internal static class PathPolicyCompilation
     private static async Task AddExplicitFixtureContextsAsync(string snapshotRoot,
         IReadOnlyDictionary<string, string> requestedByFullPath, string dotnet, string scratch, string logs,
         IDictionary<(string Project, string Framework), LoadedProjectContext> loadedProjects,
-        IDictionary<(string Path, string Owner), PathPolicySourceContext> result, CancellationToken cancellationToken)
+        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, CancellationToken cancellationToken)
     {
         var validationProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation",
             "ForgeTrust.AppSurface.Evidence.Validation.csproj");
@@ -570,7 +572,7 @@ internal static class PathPolicyCompilation
                     loaded.Arguments, cancellationToken).ConfigureAwait(false);
                 var fixtureCompilation = loaded.Compilation.AddSyntaxTrees(fixtureTrees);
                 var fixtureDirectory = RelativePath(snapshotRoot, Path.GetDirectoryName(fixturePaths[0])!);
-                var fixtureOwner = loaded.Owner + "|fixture:" + fixtureDirectory;
+                var fixtureOwner = loaded.Owner with { FixtureDirectory = fixtureDirectory };
                 foreach (var (fixturePath, fixtureTree) in fixturePaths.Zip(fixtureTrees))
                 {
                     if (!requestedByFullPath.TryGetValue(fixturePath, out var relativePath))
@@ -746,8 +748,8 @@ internal static class PathPolicyCompilation
     private static string RelativePath(string root, string path)
         => Path.GetRelativePath(root, Path.GetFullPath(path)).Replace(Path.DirectorySeparatorChar, '/');
 
-    private static string CreateOwner(string ownerPath, string targetFramework)
-        => ownerPath + "|" + (targetFramework.Length == 0 ? "unspecified" : targetFramework) + "|" + Configuration;
+    private static PathPolicyOwner CreateOwner(string ownerPath, string targetFramework)
+        => new(ownerPath, targetFramework.Length == 0 ? "unspecified" : targetFramework, Configuration);
 
     private static string StageName(string prefix, string stableName) => "path-policy-" + prefix + "-" + Hash(stableName);
 
@@ -783,14 +785,28 @@ internal static class PathPolicyCompilation
     private sealed record NormalizedPath(string RelativePath, string FullPath);
     private sealed record ProjectEvaluationContext(string TargetFramework, IReadOnlyList<string> CompilePaths);
     private sealed record ProjectInventory(string ProjectPath, IReadOnlyList<ProjectEvaluationContext> Contexts);
-    private sealed record ProjectSelection(string ProjectPath, string TargetFramework, string Owner, IReadOnlyCollection<string> Paths);
+    private sealed record ProjectSelection(string ProjectPath, string TargetFramework, PathPolicyOwner Owner, IReadOnlyCollection<string> Paths);
     private sealed record EvaluationOutput(string TargetFramework, IReadOnlyList<string> TargetFrameworks, bool IsTest,
         IReadOnlyList<string> CompilePaths, IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
         string NuGetPackageRoot);
-    private sealed record LoadedProjectContext(string Owner, bool IsTest,
+    private sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
         CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
         CSharpCommandLineArguments Arguments);
 }
 
 /// <summary>A semantic model associated with one source path and the SDK compiler owner that compiled it.</summary>
-internal readonly record struct PathPolicySourceContext(string Path, string Owner, bool IsTest, SemanticModel Model);
+internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model);
+
+/// <summary>Identifies one compiler context independently of its diagnostic display.</summary>
+/// <param name="EntryPath">Repository-relative project or file-based entry point.</param>
+/// <param name="TargetFramework">Evaluated target framework, or <c>unspecified</c> when absent.</param>
+/// <param name="Configuration">Build configuration used to acquire the compiler inputs.</param>
+/// <param name="FixtureDirectory">Repository-relative directory for explicitly excluded fixtures, when present.</param>
+internal readonly record struct PathPolicyOwner(
+    string EntryPath, string TargetFramework, string Configuration, string? FixtureDirectory = null)
+{
+    /// <summary>Formats the owner for diagnostics and deterministic stage names.</summary>
+    public override string ToString()
+        => EntryPath + "|" + TargetFramework + "|" + Configuration
+            + (FixtureDirectory is null ? "" : "|fixture:" + FixtureDirectory);
+}

@@ -1332,7 +1332,6 @@ jobs:
         if: ${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
         run: exit 1
       - name: Confirm the selected coverage evidence gate passed
-        if: ${{ (github.event_name != 'pull_request' || needs.path-policy.result == 'success') && needs.coverage-evidence-plan.result == 'success' && needs.build.result == 'success' && needs.packed-durable-consumers.result == 'success' && needs.coverage-collection.result == 'success' && (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' || needs.coverage-security-platform.result == 'success') }}
         run: echo 'The selected coverage evidence gate passed.'
 
   export-appsurface-docs:

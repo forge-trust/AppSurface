@@ -1,9 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -100,25 +97,38 @@ internal sealed class PathPolicyExceptions
     internal static string Key(string category, string repositoryPath, SyntaxNode source, SyntaxNode? sink = null,
         string? sinkBinding = null)
     {
+        return Key(category, repositoryPath, PathPolicySyntaxIdentity.Create(source),
+            sink is null ? null : PathPolicySyntaxIdentity.Site(sink), sinkBinding);
+    }
+
+    /// <summary>Serializes precomputed syntax identities in the persisted v1 exception key format.</summary>
+    /// <param name="category">Policy category printed with the diagnostic.</param>
+    /// <param name="repositoryPath">Repository-relative path of the occurrence.</param>
+    /// <param name="source">Normalized source and enclosing syntax.</param>
+    /// <param name="sink">Normalized tokens and statement for an optional filesystem sink.</param>
+    /// <param name="sinkBinding">Resolved filesystem method and path parameter, when present.</param>
+    /// <returns>A versioned exception key scoped to the repository path.</returns>
+    internal static string Key(string category, string repositoryPath, PathPolicySyntaxIdentity source,
+        (string Tokens, string Statement)? sink = null, string? sinkBinding = null)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(category);
         ArgumentException.ThrowIfNullOrWhiteSpace(repositoryPath);
-        ArgumentNullException.ThrowIfNull(source);
 
-        var anchor = FindStructuralAnchor(source);
         var normalizedPath = repositoryPath.Replace('\\', '/');
-        var sinkIdentity = sink is null ? string.Empty : Digest(TokenDigest(sink.DescendantTokens()),
-            StatementIdentity(FindStructuralAnchor(sink)), sinkBinding ?? string.Empty);
-        var digest = Digest(
+        var sinkIdentity = sink is { } site
+            ? PathPolicySyntaxIdentity.Digest(site.Tokens, site.Statement, sinkBinding ?? string.Empty)
+            : string.Empty;
+        var digest = PathPolicySyntaxIdentity.Digest(
             "appsurface-path-policy-exception-v1",
             category,
             normalizedPath,
-            ContainingContextIdentity(source),
-            DeclarationContextIdentity(source),
-            StatementIdentity(anchor),
-            TokenDigest(source.DescendantTokens()),
+            source.ContainingContext,
+            source.DeclarationContext,
+            source.Statement,
+            source.Tokens,
             sinkIdentity);
 
-        return $"path-policy-v1:{digest}";
+        return KeyPrefix + digest;
     }
 
     private static void AddProperty(Dictionary<string, string> current, string line)
@@ -233,153 +243,6 @@ internal sealed class PathPolicyExceptions
         }
 
         return value;
-    }
-
-    private static SyntaxNode FindStructuralAnchor(SyntaxNode source)
-    {
-        return source.AncestorsAndSelf().FirstOrDefault(node => node is StatementSyntax and not BlockSyntax)
-            ?? source.AncestorsAndSelf().FirstOrDefault(node => node is
-                EqualsValueClauseSyntax
-                or ArrowExpressionClauseSyntax
-                or InitializerExpressionSyntax)
-            ?? source;
-    }
-
-    private static string DeclarationIdentity(SyntaxNode declaration)
-    {
-        if (declaration is GlobalStatementSyntax or CompilationUnitSyntax)
-        {
-            return Digest(declaration.RawKind.ToString(CultureInfo.InvariantCulture), "top-level");
-        }
-
-        var boundary = GetDeclarationBodyStart(declaration);
-        var headerTokens = declaration.DescendantTokens()
-            .Where(token => boundary is null || token.SpanStart < boundary.Value.SpanStart);
-        return Digest(
-            declaration.RawKind.ToString(CultureInfo.InvariantCulture),
-            TokenDigest(headerTokens));
-    }
-
-    private static string DeclarationContextIdentity(SyntaxNode source)
-    {
-        var declarations = source.AncestorsAndSelf()
-            .Where(IsDeclarationBoundary)
-            .Reverse()
-            .Select(DeclarationIdentity)
-            .ToArray();
-
-        return declarations.Length == 0
-            ? DeclarationIdentity(source.SyntaxTree.GetRoot())
-            : Digest(declarations);
-    }
-
-    private static bool IsDeclarationBoundary(SyntaxNode node)
-    {
-        return node is BaseMethodDeclarationSyntax
-            or LocalFunctionStatementSyntax
-            or AccessorDeclarationSyntax
-            or AnonymousFunctionExpressionSyntax
-            or PropertyDeclarationSyntax
-            or IndexerDeclarationSyntax
-            or EventDeclarationSyntax
-            or FieldDeclarationSyntax
-            or EventFieldDeclarationSyntax
-            or GlobalStatementSyntax;
-    }
-
-    private static string ContainingContextIdentity(SyntaxNode source)
-    {
-        var contexts = source.AncestorsAndSelf()
-            .Where(node => node is TypeDeclarationSyntax or BaseNamespaceDeclarationSyntax)
-            .Reverse()
-            .Select(node =>
-            {
-                var tokens = node is BaseNamespaceDeclarationSyntax namespaceDeclaration
-                    ? namespaceDeclaration.Name.DescendantTokens()
-                    : GetTypeContextTokens((TypeDeclarationSyntax)node);
-                return Digest(
-                    node.RawKind.ToString(CultureInfo.InvariantCulture),
-                    TokenDigest(tokens));
-            })
-            .ToArray();
-
-        return Digest(contexts);
-    }
-
-    private static IEnumerable<SyntaxToken> GetTypeContextTokens(TypeDeclarationSyntax type)
-    {
-        foreach (var modifier in type.Modifiers)
-        {
-            yield return modifier;
-        }
-
-        yield return type.Keyword;
-        yield return type.Identifier;
-        if (type.TypeParameterList is not null)
-        {
-            foreach (var token in type.TypeParameterList.DescendantTokens())
-            {
-                yield return token;
-            }
-        }
-    }
-
-    private static SyntaxToken? GetDeclarationBodyStart(SyntaxNode declaration)
-    {
-        return declaration switch
-        {
-            BaseMethodDeclarationSyntax method => method.Body?.OpenBraceToken
-                ?? method.ExpressionBody?.ArrowToken,
-            LocalFunctionStatementSyntax localFunction => localFunction.Body?.OpenBraceToken
-                ?? localFunction.ExpressionBody?.ArrowToken,
-            AccessorDeclarationSyntax accessor => accessor.Body?.OpenBraceToken
-                ?? accessor.ExpressionBody?.ArrowToken,
-            SimpleLambdaExpressionSyntax lambda => lambda.ArrowToken,
-            ParenthesizedLambdaExpressionSyntax lambda => lambda.ArrowToken,
-            AnonymousMethodExpressionSyntax anonymousMethod => anonymousMethod.Block.OpenBraceToken,
-            PropertyDeclarationSyntax property => property.AccessorList?.OpenBraceToken
-                ?? property.ExpressionBody?.ArrowToken,
-            IndexerDeclarationSyntax indexer => indexer.AccessorList?.OpenBraceToken
-                ?? indexer.ExpressionBody?.ArrowToken,
-            EventDeclarationSyntax eventDeclaration => eventDeclaration.AccessorList?.OpenBraceToken,
-            _ => null
-        };
-    }
-
-    private static string StatementIdentity(SyntaxNode anchor)
-    {
-        return Digest(
-            anchor.RawKind.ToString(CultureInfo.InvariantCulture),
-            TokenDigest(anchor.DescendantTokens()));
-    }
-
-    private static string TokenDigest(IEnumerable<SyntaxToken> tokens)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
-        {
-            foreach (var token in tokens)
-            {
-                writer.Write(token.RawKind);
-                writer.Write(token.ValueText);
-            }
-        }
-
-        return Convert.ToHexString(SHA256.HashData(stream.ToArray())).ToLowerInvariant();
-    }
-
-    private static string Digest(params string[] components)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
-        {
-            foreach (var component in components)
-            {
-                writer.Write(component);
-            }
-        }
-
-        return Convert.ToHexString(SHA256.HashData(stream.ToArray())).ToLowerInvariant();
     }
 }
 

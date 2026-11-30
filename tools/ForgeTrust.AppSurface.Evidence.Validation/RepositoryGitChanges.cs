@@ -48,34 +48,30 @@ internal sealed class RepositoryGitChanges
         return new(head, merge, normalized, digest);
     }
 
-    /// <summary>Resolves the event's committed range and verifies that its head matches the checkout.</summary>
+    /// <summary>Resolves a workflow event's committed range and verifies that its head matches the checkout.</summary>
     /// <param name="repository">Git checkout with the history needed by the event.</param>
     /// <param name="eventFile">GitHub event payload file.</param>
     /// <param name="eventName">One of pull_request, push, or workflow_dispatch.</param>
     /// <param name="workflowSha">GitHub workflow commit used when the event omits a usable commit.</param>
     /// <param name="ct">Cancels payload reads and Git operations.</param>
-    /// <param name="pathPolicy">Allows an empty inventory and requires a unique merge base for a pull request.</param>
     /// <returns>The verified range, normalized files, and inventory digest.</returns>
     /// <exception cref="InvalidOperationException">Git cannot verify the range, or the event's head differs from the checkout.</exception>
-    internal async Task<RepositoryChangeSet> CollectEventAsync(string repository, string eventFile, string eventName, string? workflowSha, CancellationToken ct,
-        bool pathPolicy = false)
+    internal async Task<RepositoryChangeSet> CollectEventAsync(string repository, string eventFile, string eventName,
+        string? workflowSha, CancellationToken ct)
     {
         var root = Path.GetFullPath(repository);
         using var doc = ValidationProof.ReadJsonFile(eventFile, MaximumOutputBytes, ct);
         var data = doc.RootElement;
         string head, @base;
-        string[] gitOptions = pathPolicy ? ["--no-replace-objects"] : [];
         IReadOnlyList<NormalizedDiffPath> paths;
         if (eventName == "pull_request")
         {
             var pr = data.GetProperty("pull_request");
             var targetBase = Commit(pr.GetProperty("base").GetProperty("sha").GetString());
             head = Commit(pr.GetProperty("head").GetProperty("sha").GetString());
-            await GitText(root, ct, [.. gitOptions, "cat-file", "-e", targetBase + "^{commit}"]);
-            @base = pathPolicy
-                ? await UniqueMergeBaseAsync(root, targetBase, head, ct)
-                : await GitText(root, ct, "merge-base", targetBase, head);
-            paths = await Diff(root, @base, head, ct, gitOptions);
+            await GitText(root, ct, "cat-file", "-e", targetBase + "^{commit}");
+            @base = await GitText(root, ct, "merge-base", targetBase, head);
+            paths = await Diff(root, @base, head, ct);
         }
         else if (eventName == "push")
         {
@@ -97,10 +93,10 @@ internal sealed class RepositoryGitChanges
         }
         else throw new InvalidOperationException("Unsupported GitHub event for repository change collection.");
 
-        var actualHead = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", "HEAD^{commit}"]);
+        var actualHead = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
         if (!string.Equals(actualHead, head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Checked-out HEAD does not match the workflow event head.");
         var canonical = Canonicalize(paths);
-        if (!pathPolicy && canonical.Count == 0) throw new InvalidOperationException("Workflow event produced an empty changed-path inventory.");
+        if (canonical.Count == 0) throw new InvalidOperationException("Workflow event produced an empty changed-path inventory.");
         return new(head, @base, canonical, DigestInventory(head, @base, canonical));
     }
 
@@ -108,10 +104,40 @@ internal sealed class RepositoryGitChanges
     internal async Task<RepositoryChangeSet> CollectCommittedPathPolicyAsync(string repository, string targetRevision, CancellationToken ct)
     {
         ValidateBaseRevision(targetRevision);
-        var head = Commit(await GitText(repository, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"));
-        var target = Commit(await GitText(repository, ct, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
+        var root = Path.GetFullPath(repository);
+        var head = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"));
+        var target = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
+        return await CollectCommittedPathPolicyRangeAsync(root, target, head, ct);
+    }
+
+    /// <summary>Collects a pull-request path-policy range from its event payload and verifies the checked-out head.</summary>
+    /// <param name="repository">Git checkout with the history needed by the pull request.</param>
+    /// <param name="eventFile">GitHub pull-request event payload file.</param>
+    /// <param name="ct">Cancels payload reads and Git operations.</param>
+    /// <returns>The verified committed range, normalized files, and inventory digest.</returns>
+    /// <exception cref="InvalidOperationException">Git cannot verify a unique merge base or the event head differs from the checkout.</exception>
+    internal async Task<RepositoryChangeSet> CollectPullRequestPathPolicyAsync(string repository, string eventFile,
+        CancellationToken ct)
+    {
+        var root = Path.GetFullPath(repository);
+        using var doc = ValidationProof.ReadJsonFile(eventFile, MaximumOutputBytes, ct);
+        var pullRequest = doc.RootElement.GetProperty("pull_request");
+        var target = Commit(pullRequest.GetProperty("base").GetProperty("sha").GetString());
+        var head = Commit(pullRequest.GetProperty("head").GetProperty("sha").GetString());
+        var range = await CollectCommittedPathPolicyRangeAsync(root, target, head, ct);
+
+        var actualHead = await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}");
+        if (!actualHead.Equals(head, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Checked-out HEAD does not match the workflow event head.");
+        return range;
+    }
+
+    private static async Task<RepositoryChangeSet> CollectCommittedPathPolicyRangeAsync(string repository,
+        string target, string head, CancellationToken ct)
+    {
+        await GitText(repository, ct, "--no-replace-objects", "cat-file", "-e", target + "^{commit}");
         var @base = await UniqueMergeBaseAsync(repository, target, head, ct);
-        var paths = await Diff(repository, @base, head, ct, ["--no-replace-objects"]);
+        var paths = Canonicalize(await Diff(repository, @base, head, ct, ["--no-replace-objects"]));
         return new(head, @base, paths, DigestInventory(head, @base, paths));
     }
 

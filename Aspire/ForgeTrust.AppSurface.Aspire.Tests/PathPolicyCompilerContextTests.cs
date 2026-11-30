@@ -228,12 +228,12 @@ public sealed class PathPolicyCompilerContextTests
 
         var contractContexts = contexts.Where(context => context.Path == "Contracts/SharedContract.cs").ToArray();
         Assert.Equal(2, contractContexts.Length);
-        Assert.Contains(contractContexts, context => context.Owner.EndsWith("|net10.0|Release", StringComparison.Ordinal));
-        Assert.Contains(contractContexts, context => context.Owner.EndsWith("|netstandard2.0|Release", StringComparison.Ordinal));
+        Assert.Contains(contractContexts, context => context.Owner.TargetFramework == "net10.0");
+        Assert.Contains(contractContexts, context => context.Owner.TargetFramework == "netstandard2.0");
         Assert.All(contractContexts, context => Assert.Equal("SharedContract", GetDeclaredTypeName(context)));
 
         var consumerContext = Assert.Single(contexts, context => context.Path == "Consumer/Consumer.cs");
-        Assert.EndsWith("|net10.0|Release", consumerContext.Owner, StringComparison.Ordinal);
+        Assert.Equal(new PathPolicyOwner("Consumer/Consumer.csproj", "net10.0", "Release"), consumerContext.Owner);
         Assert.Equal("Consumer", GetDeclaredTypeName(consumerContext));
 
         var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
@@ -279,7 +279,7 @@ public sealed class PathPolicyCompilerContextTests
             TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
 
         Assert.Equal("ExternalConsumer", GetDeclaredTypeName(context));
-        Assert.Equal(consumer + "/Packaged.csproj|net10.0|Release", context.Owner);
+        Assert.Equal(new PathPolicyOwner(consumer + "/Packaged.csproj", "net10.0", "Release"), context.Owner);
     }
 
     [Fact]
@@ -341,7 +341,7 @@ public sealed class PathPolicyCompilerContextTests
             TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
 
         Assert.Equal(2, contexts.Count);
-        Assert.All(contexts, context => Assert.Equal("Scripts/App.cs|net10.0|Release", context.Owner));
+        Assert.All(contexts, context => Assert.Equal(new PathPolicyOwner("Scripts/App.cs", "net10.0", "Release"), context.Owner));
         Assert.NotNull(contexts[0].Model.Compilation.GetTypeByMetadataName(
             "PathPolicyFixture.Reference.ReferenceValue"));
         Assert.Equal("ExplicitSource", GetDeclaredTypeName(
@@ -397,7 +397,9 @@ public sealed class PathPolicyCompilerContextTests
             var project = fixture.Path.StartsWith("Web/ForgeTrust.AppSurface.Docs.Tests/", StringComparison.Ordinal)
                 ? docsProject
                 : razorProject;
-            Assert.Equal($"{project}|net10.0|Release|fixture:{Path.GetDirectoryName(fixture.Path)!.Replace('\\', '/')}", context.Owner);
+            var fixtureDirectory = Path.GetDirectoryName(fixture.Path)!.Replace('\\', '/');
+            Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", fixtureDirectory), context.Owner);
+            Assert.Equal($"{project}|net10.0|Release|fixture:{fixtureDirectory}", context.Owner.ToString());
             Assert.True(context.IsTest);
             Assert.Equal(fixture.Type, GetDeclaredTypeName(context));
         }

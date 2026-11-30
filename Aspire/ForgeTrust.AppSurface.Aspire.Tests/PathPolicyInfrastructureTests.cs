@@ -224,7 +224,8 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             createInvocation, string.Empty);
 
         Assert.Equal(slashKey, backslashKey);
-        Assert.StartsWith("path-policy-v1:", slashKey, StringComparison.Ordinal);
+        Assert.Equal("path-policy-v1:f656fd19f1ee851dd62da5f161888de6ecbff7f1d66b79aceb56d5cf32df12a7", slashKey);
+        Assert.Equal("path-policy-v1:841296c2bedee4967c9b94d37673fc54f7a5cc343505781cc7a5a15a14bb3302", boundSinkKey);
         Assert.NotEqual(unboundSinkKey, boundSinkKey);
         Assert.NotEqual(boundSinkKey, alternateBoundSinkKey);
         Assert.NotEqual(unboundSinkKey, unboundSinkWithNodeKey);
@@ -276,8 +277,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         });
 
         var local = await _changes.CollectCommittedPathPolicyAsync(_root, baseline, CancellationToken.None);
-        var pullRequest = await _changes.CollectEventAsync(_root, eventFile, "pull_request", head,
-            CancellationToken.None, pathPolicy: true);
+        var pullRequest = await _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None);
         var source = await RepositoryGitChanges.ReadPathPolicyBlobAsync(_root, head, "src/Paths.cs", CancellationToken.None);
 
         Assert.Equal(baseline, local.BaseCommit);
@@ -639,7 +639,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public async Task CollectEventAsync_AllowsAnEmptyPullRequestRangeForPathPolicy()
+    public async Task CollectPullRequestPathPolicyAsync_AllowsAnEmptyRangeWhileGeneralCollectorRejectsIt()
     {
         await InitializeRepositoryAsync();
         Write("tracked.txt", "committed source\n");
@@ -653,12 +653,37 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             },
         });
 
-        var changes = await _changes.CollectEventAsync(
-            _root, eventFile, "pull_request", head, CancellationToken.None, pathPolicy: true);
+        var changes = await _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None);
+        var generalFailure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _changes.CollectEventAsync(_root, eventFile, "pull_request", head, CancellationToken.None));
 
         Assert.Equal(head, changes.HeadCommit);
         Assert.Equal(head, changes.BaseCommit);
         Assert.Empty(changes.Paths);
+        Assert.Contains("empty changed-path inventory", generalFailure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectPullRequestPathPolicyAsync_RequiresTheEventHeadToMatchTheCheckout()
+    {
+        await InitializeRepositoryAsync();
+        Write("tracked.txt", "base source\n");
+        var eventHead = await CommitAllAsync("event head");
+        Write("tracked.txt", "checked-out source\n");
+        await CommitAllAsync("checked-out head");
+        var eventFile = await WriteEventAsync("pull-request.json", new
+        {
+            pull_request = new
+            {
+                @base = new { sha = eventHead },
+                head = new { sha = eventHead },
+            },
+        });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None));
+
+        Assert.Equal("Checked-out HEAD does not match the workflow event head.", failure.Message);
     }
 
     [Fact]
