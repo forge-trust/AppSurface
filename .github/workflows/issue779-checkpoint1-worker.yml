@@ -1,21 +1,19 @@
 name: Issue 779 current CSharp worker controls
 
 on:
-  pull_request:
-    branches:
-      - main
+  workflow_call:
 
 permissions:
   contents: read
 
 env:
-  C1_SOURCE: ${{ github.event.pull_request.head.sha }}
+  C1_SOURCE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   worker-selector:
     name: Current CSharp worker ${{ matrix.selector }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: ${{ matrix.selector == 'None' && 100 || 50 }}
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -30,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Select a fresh private build SDK installation
@@ -231,6 +229,23 @@ jobs:
           include-hidden-files: true
           retention-days: 1
           if-no-files-found: error
+      - name: Measure supervisor and worker coverage in separate native replays
+        if: ${{ matrix.selector == 'None' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          timeout --signal=KILL 90 dotnet tool install coverlet.console --version 10.0.1 --tool-path "$C1_INPUTS/coverage-tool"
+          timeout --signal=KILL 2550 python3 -B .github/issue779-checkpoint1/observation-coverage.py capture
+      - name: Preserve same-attempt Observation native coverage
+        if: ${{ matrix.selector == 'None' && success() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: observation-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/observation-coverage
+          retention-days: 1
+          if-no-files-found: error
 
   aggregate:
     name: Reconcile all sixteen current worker controls
@@ -240,7 +255,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093

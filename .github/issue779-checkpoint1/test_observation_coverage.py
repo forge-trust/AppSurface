@@ -1,0 +1,195 @@
+"""Portable checks for coverage transport. Fixtures grant no native coverage."""
+
+import importlib.util
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import binding
+import observation_worker_hits as worker_hits
+
+
+spec = importlib.util.spec_from_file_location(
+    "observation_coverage", Path(__file__).with_name("observation-coverage.py"))
+coverage = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(coverage)
+NATIVE_REPORT = b"""<coverage><packages><package><classes>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceWorkerExecution"><lines><line hits="1"/></lines></class>
+</classes></package></packages></coverage>"""
+
+
+class ObservationCoverageTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.inputs = self.root / "inputs"
+        self.inputs.mkdir()
+        self.evidence = self.root / "evidence"
+        (self.evidence / "native").mkdir(parents=True)
+        self.replay = self.inputs / "coverage-replay"
+        self.artifact = self.root / "observation-coverage"
+        self.commit = "a" * 40
+        self.tree = "b" * 40
+        self.build = {"sdk_version": "10.0.402", "tool": {
+            "directories": {}, "files": {coverage.MODULE + ".dll": {"sha256": "original"}}}}
+        coverage.save(self.evidence / "source.json", {"tree": self.tree})
+        coverage.save(self.evidence / "build.json", self.build)
+        coverage.save(self.evidence / "native" / "result.json", {
+            "selector": "None",
+            "build_receipt_sha256": binding.digest((self.evidence / "build.json").read_bytes()),
+        })
+        environment = patch.dict(os.environ, {
+            "C1_INPUTS": str(self.inputs), "C1_EVIDENCE": str(self.evidence),
+            "C1_SOURCE": self.commit, "C1_SELECTOR": "None", "RUNNER_TEMP": str(self.root),
+            "GITHUB_REPOSITORY": "forge-trust/AppSurface", "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "2",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def fake_coverlet(self, args, **kwargs):
+        artifact = Path(args[args.index("--output") + 1])
+        worker = artifact.parent.name == "worker"
+        self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
+        self.assertEqual(len(coverage.WORKER_TYPES if worker else coverage.ROOT_TYPES), args.count("--include"))
+        self.assertEqual(worker, "--single-hit" in args)
+        if worker:
+            self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
+        artifact.write_bytes(NATIVE_REPORT if worker else b"{}")
+        work = artifact.parent
+        (work / "plan").mkdir()
+        (work / "build.json").write_bytes(b"instrumented build")
+        (work / "plan" / "plan.json").write_bytes(b"instrumented plan")
+        coverage.save(work / "result.json", {
+            "selector": "None", "build_receipt_sha256": binding.digest(b"instrumented build"),
+            "plan_sha256": binding.digest(b"instrumented plan"),
+        })
+
+    def test_report_binds_commit_tree_run_attempt_and_exact_bytes(self):
+        with (patch.object(binding, "verify_build") as verify,
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=self.fake_coverlet)):
+            coverage.capture()
+        byte_content = (self.artifact / "coverage.cobertura.xml").read_bytes()
+        self.assertEqual(byte_content, NATIVE_REPORT)
+        self.assertEqual(verify.call_count, 3)
+        self.assertEqual(binding.decode((self.artifact / "receipt.json").read_bytes()), {
+            "schemaVersion": 1, "commit": self.commit, "tree": self.tree,
+            "sdk": "10.0.402", "repository": "forge-trust/AppSurface",
+            "runId": "101", "runAttempt": "2", "reportSha256": binding.digest(byte_content),
+        })
+
+    def test_pristine_result_with_a_stale_build_digest_cannot_start_replay(self):
+        actual_build = self.evidence / "build.json"
+        actual_build.write_bytes(actual_build.read_bytes() + b"\n")
+        with (patch.object(binding, "verify_build"),
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run") as command):
+            with self.assertRaisesRegex(binding.Rejected, "coverage-original-binding"):
+                coverage.capture()
+        self.assertFalse(self.artifact.exists())
+        command.assert_not_called()
+
+    def test_failed_replay_does_not_publish_any_coverage(self):
+        with (patch.object(binding, "verify_build"),
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "coverlet"))):
+            with self.assertRaises(subprocess.CalledProcessError):
+                coverage.capture()
+        self.assertFalse(self.artifact.exists())
+
+    def test_replay_rejects_changed_payload_outside_supervision_before_dispatch(self):
+        image = {"directories": {"added": "0755"}, "files": self.build["tool"]["files"]}
+        with (patch.object(binding, "inventory", return_value=image),
+              patch.object(subprocess, "run") as command):
+            with self.assertRaisesRegex(ValueError, "changed the published tool inventory"):
+                coverage.replay("supervisor")
+        command.assert_not_called()
+
+    def test_no_worker_counters_in_final_report_prevents_publishing(self):
+        def drop_worker(args, **kwargs):
+            self.fake_coverlet(args, **kwargs)
+            report = self.replay / "worker" / "coverage.cobertura.xml"
+            if report.exists():
+                report.write_bytes(NATIVE_REPORT.replace(b"EvidenceWorkerExecution", b"OtherClass"))
+
+        with (patch.object(binding, "verify_build"),
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=drop_worker)):
+            with self.assertRaisesRegex(ValueError, "positive hits for both"):
+                coverage.capture()
+        self.assertFalse(self.artifact.exists())
+
+
+class WorkerHitCustodyTests(unittest.TestCase):
+    leaf = coverage.MODULE + "_00000000-1111-2222-3333-444444444444"
+    raw = struct.pack("<iiii", 3, 0, 1, 1)
+    unit = "appsurface-evidence-worker-" + "a" * 32 + ".service"
+
+    def test_pinned_worker_path_must_be_a_single_coverlet_user_string(self):
+        expected = ("/tmp/" + self.leaf).encode("utf-16le")
+        self.assertEqual(worker_hits.hit_leaf(b"PE" + expected + b"\x01"), self.leaf)
+        for image in (b"PE" + expected * 2, b"PE", expected.replace(b"4\x00", b"-\x00", 1)):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                worker_hits.hit_leaf(image)
+
+    def test_nonpositive_malformed_or_multi_hit_counters_are_rejected(self):
+        worker_hits.validate_hits(self.raw)
+        for data in (b"", self.raw[:-1], struct.pack("<ii", 2, 1), struct.pack("<ii", 1, -1),
+                     struct.pack("<ii", 1, 0), struct.pack("<ii", 1, 2)):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                worker_hits.validate_hits(data)
+
+    def test_descriptor_survives_unlink_but_requires_the_exact_joined_worker(self):
+        live = {"pid": 42, "cgroup": "0::/system.slice/" + self.unit, "start_time_ticks": "1234",
+                "post_exec_image_pinned": True, "exact_worker_arguments": True}
+        fixture = {"worker_unit": self.unit, "owned_process_groups_joined": True, "n01_exit": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / self.leaf
+            path.write_bytes(self.raw)
+            with path.open("rb") as stream:
+                path.unlink()
+                actual = os.fstat(stream.fileno())
+                info = SimpleNamespace(st_uid=123, st_gid=456, **{name: getattr(actual, name) for name in (
+                    "st_mode", "st_nlink", "st_size", "st_dev", "st_ino", "st_mtime_ns")})
+                live.update(uid4="123:123:123:123", gid4="456:456:456:456")
+                with patch.object(os, "fstat", return_value=info):
+                    self.assertEqual(worker_hits.read_joined_hits(42, stream.fileno(), live, fixture), self.raw)
+                    with self.assertRaisesRegex(ValueError, "joined N01 worker"):
+                        worker_hits.read_joined_hits(43, stream.fileno(), live, fixture)
+                    with self.assertRaisesRegex(ValueError, "joined N01 worker"):
+                        worker_hits.read_joined_hits(42, stream.fileno(), live,
+                                                     {**fixture, "owned_process_groups_joined": False})
+                    with self.assertRaisesRegex(ValueError, "Invalid custody"):
+                        worker_hits.read_joined_hits(42, stream.fileno(), {**live, "uid4": "876:876:876:876"}, fixture)
+
+    def test_close_events_retain_one_descriptor_and_close_every_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / self.leaf
+            path.write_bytes(self.raw)
+            original = os.open(path, os.O_RDONLY)
+            duplicate = os.dup(original)
+            retained = []
+            event = worker_hits.EVENT
+            def packet(fd):
+                return event.pack(event.size, 3, 0, event.size, worker_hits.FAN_CLOSE_WRITE, fd, 42)
+            try:
+                with (patch.object(os, "read", return_value=packet(original) + packet(duplicate)),
+                      patch.object(os, "readlink", return_value=str(path))):
+                    with self.assertRaisesRegex(ValueError, "Multiple processes or flushes"):
+                        worker_hits.retain_events(100, self.leaf, retained)
+                self.assertEqual([42], [pid for pid, _ in retained])
+                for fd in original, duplicate:
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+                self.assertEqual(self.raw, os.read(retained[0][1], len(self.raw)))
+            finally:
+                for _, fd in retained:
+                    os.close(fd)

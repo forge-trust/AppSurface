@@ -129,6 +129,9 @@
           "Tmds.DBus.Protocol": "[0.95.1, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "CliFx": {
         "type": "CentralTransitive",
         "requested": "[3.0.0, )",

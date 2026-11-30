@@ -1,0 +1,310 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
+
+namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
+
+public sealed class EvidenceWorkerExecutionPortableTests
+{
+    private static readonly TimeSpan JobAllowance = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan CleanupAllowance = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StoppingAllowance = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TestGuard = TimeSpan.FromSeconds(5);
+
+    [Fact]
+    public async Task StopAndDisposeAsync_SharesReverseOrderCleanupAfterOwnedExit()
+    {
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor);
+        var disposerStarted = Signal();
+        var releaseDisposer = Signal();
+        var calls = new List<string>();
+
+        Assert.True(execution.RegisterDisposer(_ =>
+        {
+            calls.Add("first");
+            return ValueTask.CompletedTask;
+        }));
+        Assert.True(execution.RegisterDisposer(async _ =>
+        {
+            calls.Add("second-started");
+            disposerStarted.TrySetResult();
+            await releaseDisposer.Task;
+            calls.Add("second-finished");
+        }));
+        Assert.True(execution.RegisterDisposer(_ =>
+        {
+            calls.Add("third");
+            return ValueTask.CompletedTask;
+        }));
+
+        var firstCleanup = execution.StopAndDisposeAsync().AsTask();
+        await disposerStarted.Task.WaitAsync(TestGuard);
+        var concurrentCleanup = execution.StopAndDisposeAsync().AsTask();
+
+        Assert.Same(firstCleanup, concurrentCleanup);
+        Assert.False(firstCleanup.IsCompleted);
+        releaseDisposer.TrySetResult();
+
+        Assert.True(await firstCleanup.WaitAsync(TestGuard));
+        Assert.Equal(new[] { "third", "second-started", "second-finished", "first" }, calls);
+        Assert.True(execution.CleanupCompleted);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.Equal(1, supervisor.RequestStopCalls);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Fact]
+    public async Task StopAndDisposeAsync_RecordsDisposerFailureAndStillAllowsFinalCollection()
+    {
+        var execution = CreateExecution();
+        var disposerFailure = new IOException("cleanup failed");
+        Assert.True(execution.RegisterDisposer(_ => ValueTask.FromException(disposerFailure)));
+
+        Assert.False(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+
+        Assert.Equal(EvidenceWorkerTerminalCode.CleanupFailed, execution.TerminalCode);
+        Assert.Same(disposerFailure, execution.TerminalException);
+        Assert.False(execution.CleanupCompleted);
+
+        var collection = await execution.CollectAsync(
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromResult("failure record"))
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Passed, collection.Outcome);
+        Assert.Equal("failure record", collection.Value);
+        Assert.Equal(EvidenceWorkerTerminalCode.CleanupFailed, execution.TerminalCode);
+    }
+
+    [Fact]
+    public async Task CollectAsync_CompletesOnceAfterSuccessfulCleanup()
+    {
+        var execution = CreateExecution();
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        var collectorCalls = 0;
+
+        var result = await execution.CollectAsync(
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromResult(++collectorCalls))
+            .AsTask()
+            .WaitAsync(TestGuard);
+        var repeated = await execution.CollectAsync(
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromResult(++collectorCalls))
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Passed, result.Outcome);
+        Assert.Equal(1, result.Value);
+        Assert.True(execution.CollectionCompleted);
+        Assert.Equal(EvidenceWorkerStageOutcome.Rejected, repeated.Outcome);
+        Assert.Equal(1, collectorCalls);
+    }
+
+    [Fact]
+    public async Task CollectAsync_LatchesRecoverableCollectorFailure()
+    {
+        var execution = CreateExecution();
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        var collectorFailure = new IOException("collection failed");
+
+        var result = await execution.CollectAsync(
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromException<string>(collectorFailure))
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Failed, result.Outcome);
+        Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
+        Assert.Same(collectorFailure, execution.TerminalException);
+        Assert.False(execution.CollectionCompleted);
+    }
+
+    [Fact]
+    public async Task CollectAsync_CallerCancellationBeforeStartDoesNotInvokeCollector()
+    {
+        var execution = CreateExecution();
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        using var callerCancellation = new CancellationTokenSource();
+        callerCancellation.Cancel();
+        var collectorCalled = false;
+
+        var result = await execution.CollectAsync(
+            TimeSpan.FromSeconds(2),
+            _ =>
+            {
+                collectorCalled = true;
+                return ValueTask.FromResult("unreachable");
+            },
+            callerCancellation.Token);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+        Assert.False(collectorCalled);
+        Assert.False(execution.CollectionCompleted);
+    }
+
+    [Fact]
+    public async Task CollectAsync_DeadlineCancelsAndJoinsTheCollector()
+    {
+        var clock = new ManualClock();
+        var execution = CreateExecution(timeProvider: clock);
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        var collectorStarted = Signal();
+        var collectorSettled = Signal();
+        var deadline = TimeSpan.FromSeconds(2);
+        var previousTimerCount = clock.CreatedTimerCount;
+
+        var collection = execution.CollectAsync(
+            deadline,
+            async cancellationToken =>
+            {
+                collectorStarted.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                    return "unreachable";
+                }
+                finally
+                {
+                    collectorSettled.TrySetResult();
+                }
+            }).AsTask();
+
+        await collectorStarted.Task.WaitAsync(TestGuard);
+        await clock.WaitForNewTimerAsync(previousTimerCount).WaitAsync(TestGuard);
+        clock.Advance(deadline + TimeSpan.FromMilliseconds(1));
+        var result = await collection.WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.TimedOut, result.Outcome);
+        Assert.Equal(EvidenceWorkerTerminalCode.DeadlineExceeded, execution.TerminalCode);
+        Assert.True(collectorSettled.Task.IsCompletedSuccessfully);
+        Assert.False(execution.CollectionCompleted);
+    }
+
+    private static EvidenceWorkerExecution CreateExecution(
+        FakeSupervisor? supervisor = null,
+        TimeProvider? timeProvider = null) => new(
+            supervisor ?? new FakeSupervisor(),
+            timeProvider ?? TimeProvider.System,
+            JobAllowance,
+            CleanupAllowance,
+            StoppingAllowance,
+            fatalTermination: static message => new InvalidOperationException(message));
+
+    private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private sealed class FakeSupervisor : IEvidenceExecutionSupervisor
+    {
+        public bool IsArmed => true;
+        public string RunId => "portable-worker-run";
+        internal int RequestStopCalls { get; private set; }
+        internal int WaitForOwnedExitCalls { get; private set; }
+
+        public void CloseAdmission() { }
+
+        public ValueTask RequestStopAsync(CancellationToken stoppingToken)
+        {
+            RequestStopCalls++;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask WaitForOwnedExitAsync(CancellationToken stoppingToken)
+        {
+            WaitForOwnedExitCalls++;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private readonly object _gate = new();
+        private readonly List<ManualTimer> _timers = [];
+        private TaskCompletionSource _timerCreated = Signal();
+        private long _timestamp;
+        private int _createdTimerCount;
+
+        internal int CreatedTimerCount
+        {
+            get { lock (_gate) return _createdTimerCount; }
+        }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            lock (_gate)
+            {
+                timer.Change(dueTime, period);
+                _timers.Add(timer);
+                _createdTimerCount++;
+                _timerCreated.TrySetResult();
+                _timerCreated = Signal();
+            }
+            return timer;
+        }
+
+        internal Task WaitForNewTimerAsync(int previousTimerCount)
+        {
+            lock (_gate)
+            {
+                return _createdTimerCount > previousTimerCount
+                    ? Task.CompletedTask
+                    : _timerCreated.Task;
+            }
+        }
+
+        internal void Advance(TimeSpan elapsed)
+        {
+            Interlocked.Add(ref _timestamp, elapsed.Ticks);
+            ManualTimer[] timers;
+            lock (_gate)
+            {
+                timers = _timers.ToArray();
+            }
+
+            foreach (var timer in timers)
+            {
+                timer.FireDue();
+            }
+        }
+    }
+
+    private sealed class ManualTimer(ManualClock clock, TimerCallback callback, object? state) : ITimer
+    {
+        private long? _due;
+        private bool _disposed;
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            _due = dueTime == Timeout.InfiniteTimeSpan ? null : clock.GetTimestamp() + dueTime.Ticks;
+            return true;
+        }
+
+        internal void FireDue()
+        {
+            if (_disposed || _due is not long due || clock.GetTimestamp() < due)
+            {
+                return;
+            }
+
+            _due = null;
+            callback(state);
+        }
+
+        public void Dispose() => _disposed = true;
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+}

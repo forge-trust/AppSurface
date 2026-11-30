@@ -206,6 +206,28 @@ after every test project and coverage artifact passes validation. It does **not*
 acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and
 `GITHUB_RUN_ATTEMPT`; local patches continue through the normal local workflow.
 
+The CI collector can also accept `--observation-coverage-directory <absolute-directory>`. This option is
+limited to `collect-coverage` and requires `--coverage-cli` so the already installed same-source candidate
+CLI performs the merge. The directory must contain exactly `coverage.cobertura.xml` and `receipt.json`, as
+unlinked regular files. The closed schema-v1 receipt contains only `schemaVersion`, `commit`, `tree`, `sdk`,
+`repository`, `runId`, `runAttempt` and `reportSha256`; all identity fields match the current checkout and
+workflow attempt, the SDK is `10.0.402`, and the lowercase SHA-256 binds the report bytes. Intake is accepted
+only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout. The bounded XML reader
+rejects DTDs, processing instructions, external references, source paths outside the checkout, any module other than Supervision, and class filenames outside
+`Evidence/ForgeTrust.AppSurface.Evidence.Supervision/`. At least one class-level source line must have a hit.
+
+The ordinary collector first validates every test project in the current solution inventory against the
+successful timings and canonical raw report paths. Only then does it copy those raw project shards plus the
+Observation report into a fresh temporary source tree and merge that set through `coverage merge`; the
+already-aggregated ReportGenerator report is never an input. Promotion requires exact preservation of the
+original line and branch denominators and no regression in covered counts. The original aggregate remains
+at `coverage/coverage-original.cobertura.xml`, and the exact supplement report and receipt remain under
+`coverage/observation-coverage-supplement/`. Temporary merge staging is removed after the candidate output
+passes validation. The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
+gates consume the same primary report. The unchanged timings file remains intact, and the ordinary
+collection receipt is written afterward with the composed report hash. This intake adds observations only
+to the existing full-solution collection and does not independently close a coverage obligation.
+
 `run --scope coverage --coverage-collection <downloaded-directory>` imports that collection into fresh
 producer output. The schema-v1 receipt binds source commit/tree, SDK, Release configuration, repository,
 run and attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
