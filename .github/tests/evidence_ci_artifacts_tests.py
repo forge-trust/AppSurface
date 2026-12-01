@@ -62,19 +62,23 @@ class ImmediateTimer(RecordingTimer):
 class EvidenceCiArtifactsTests(unittest.TestCase):
     def test_parse_json_rejects_ambiguous_or_invalid_evidence_with_stable_reasons(self):
         self.assertEqual({"node": "24.22.3"}, ARTIFACTS.parse_json(b'{"node":"24.22.3"}'))
-        depth = sys.getrecursionlimit() + 1
         cases = (
             (b'{"nested":{"node":1,"node":2}}', "duplicate-json-key"),
             (b'{"plannerMs":NaN}', "non-finite-json-number"),
             (b'{"plannerMs":Infinity}', "non-finite-json-number"),
             (b'{"node":', "invalid-json"),
-            (b"[" * depth + b"]" * depth, "invalid-json"),
         )
         for payload, reason in cases:
             with self.subTest(reason=reason, payload_size=len(payload)):
                 with self.assertRaises(ARTIFACTS.InvalidEvidence) as failure:
                     ARTIFACTS.parse_json(payload)
                 self.assertEqual(reason, failure.exception.reason)
+
+    def test_parse_json_reports_decoder_recursion_failure(self):
+        with patch.object(ARTIFACTS.json, "loads", side_effect=RecursionError):
+            with self.assertRaises(ARTIFACTS.InvalidEvidence) as failure:
+                ARTIFACTS.parse_json(b"[]")
+        self.assertEqual("invalid-json", failure.exception.reason)
 
     def test_fetch_bytes_applies_cap_timeout_and_binary_escape_option(self):
         process = FakeProcess(b"artifact")
