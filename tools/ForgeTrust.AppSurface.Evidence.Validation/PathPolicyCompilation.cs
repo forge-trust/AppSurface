@@ -28,7 +28,7 @@ internal static class PathPolicyCompilation
     /// <param name="dotnet">The pinned .NET SDK executable.</param>
     /// <param name="scratch">Run-owned scratch for compiler outputs and bounded process logs.</param>
     /// <param name="cancellationToken">Cancels evaluation, restore and compiler-context acquisition.</param>
-    /// <param name="expandOwners">Changed project or file-based entry paths whose full C# Compile sets are required.</param>
+    /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
     /// <param name="requireAllSources">Whether every requested source must have an evaluated compiler context.</param>
     /// <returns>One deterministic context for each requested or expanded source and compiler owner.</returns>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
@@ -73,15 +73,15 @@ internal static class PathPolicyCompilation
             .ToHashSet(PathComparer);
         var projectSelections = SelectProjectContexts(inventories, requestedByFullPath, expandedProjectPaths, snapshotRoot);
 
-        var expandedScriptPaths = expanded
-            .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
-                && File.Exists(path.FullPath)
-                && HasLeadingFileBasedDirective(path.FullPath))
+        var expandedSourcePaths = expanded
+            .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             .Select(path => path.FullPath)
             .ToHashSet(PathComparer);
         var scriptCandidates = requested.Length == 0
-            ? expandedScriptPaths.OrderBy(path => path, PathComparer).ToArray()
+            ? expandedSourcePaths.Where(path => File.Exists(path) && HasLeadingFileBasedDirective(path))
+                .OrderBy(path => path, PathComparer).ToArray()
             : EnumerateFileBasedEntries(snapshotRoot, cancellationToken);
+        var expandedScriptPaths = scriptCandidates.Where(expandedSourcePaths.Contains).ToHashSet(PathComparer);
         var scriptSelections = new List<string>();
         foreach (var scriptPath in scriptCandidates)
         {

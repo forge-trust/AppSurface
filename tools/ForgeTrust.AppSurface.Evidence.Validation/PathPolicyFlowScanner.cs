@@ -335,6 +335,14 @@ internal static partial class PathPolicyRules
                 }
             }
 
+            // An out write follows evaluation of all arguments, which can still read the prior local value.
+            foreach (var argument in invocation.Arguments)
+            {
+                if (argument.Parameter?.RefKind == RefKind.Out
+                    && AssignedLocal(argument.Value) is { } local)
+                    state.SetLocal(local, PathValue.Unknown);
+            }
+
             return PathValue.Unknown;
         }
 

@@ -761,6 +761,61 @@ public sealed class RepositoryPathPolicyTests
         Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("owner/Directory.Build.props", false)]
+    [InlineData("owner/Directory.Build.targets", false)]
+    [InlineData("owner/Directory.Build.props", true)]
+    public async Task Operation_DirectoryBuildInputChangeReportsANewViolationInALinkedSource(string buildInput, bool fileBased)
+    {
+        const string path = "shared/LinkedBuildInput.cs";
+        const string source = """
+            using System.IO;
+
+            internal static class LinkedBuildInput
+            {
+                internal static string Existing() => Path.Join("fixtures", "legacy.txt");
+            #if ADD_FIXTURE
+                internal static string NewlyBound() => Path.Join("fixtures", "newly-bound.txt");
+            #endif
+            }
+            """;
+        var owner = fileBased ? "owner/nested/Entry.cs" : "owner/nested/LinkedOwner.csproj";
+        var ownerSource = fileBased ? """
+            #:property TargetFramework=net10.0
+            #:include ../../shared/LinkedBuildInput.cs
+            System.Console.WriteLine("fixture");
+            """ : """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Include="../../shared/LinkedBuildInput.cs" /></ItemGroup>
+            </Project>
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [path] = source,
+                [owner] = ownerSource,
+                [buildInput] = "<Project />",
+            });
+        await repository.CreateBranchAsync("scoped-build-input-enables-linked-call", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [buildInput] = """
+                <Project>
+                  <PropertyGroup><DefineConstants>$(DefineConstants);ADD_FIXTURE</DefineConstants></PropertyGroup>
+                </Project>
+                """,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        var diagnostic = Assert.Single(result.StandardError.Split('\n'),
+            line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+        Assert.Contains($"{path}:7:", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Operation_RescansExistingSourcesWhenAGeneratorInputChanges()
     {

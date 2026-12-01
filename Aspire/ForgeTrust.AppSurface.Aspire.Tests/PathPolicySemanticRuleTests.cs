@@ -81,6 +81,77 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal(["copied", "constructed"], findings.Select(finding => finding.Sink!.ToString()));
     }
 
+    [Fact]
+    public void Scan_InvalidatesPriorOriginAfterOutAssignmentAndKeepsOtherFlows()
+    {
+        const string source = """
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                private static void Replace(out string value, bool observed)
+                {
+                    value = "fixed.txt";
+                    _ = observed;
+                }
+
+                private static void MaybeReplace(ref string value, bool replace)
+                {
+                    if (replace)
+                        value = "fixed.txt";
+                }
+                private static void Observe(in string value) => Console.WriteLine(value);
+                private static void ThrowBeforeReplace(out string value) => throw new IOException();
+
+                internal static void Run(string root, string child, bool replace)
+                {
+                    var overwritten = $"{root}/{child}";
+                    Replace(out overwritten, File.Exists(overwritten));
+                    _ = File.Exists(overwritten);
+
+                    var unrelated = $"{root}/{child}";
+                    _ = File.Exists(unrelated);
+
+                    var updated = "fixed.txt";
+                    Replace(out updated, false);
+                    updated = $"{root}/{child}";
+                    _ = File.Exists(updated);
+
+                    var byRef = $"{root}/{child}";
+                    MaybeReplace(ref byRef, replace);
+                    _ = File.Exists(byRef);
+
+                    var byIn = $"{root}/{child}";
+                    Observe(in byIn);
+                    _ = File.Exists(byIn);
+
+                    var exceptional = $"{root}/{child}";
+                    try
+                    {
+                        ThrowBeforeReplace(out exceptional);
+                    }
+                    catch (IOException)
+                    {
+                        _ = File.Exists(exceptional);
+                    }
+                }
+            }
+            """;
+
+        var findings = Scan(source);
+
+        var overwritten = Assert.Single(findings, finding => finding.Sink?.ToString() == "overwritten");
+        var inputSink = source.IndexOf("File.Exists(overwritten)", StringComparison.Ordinal)
+            + "File.Exists(".Length;
+        Assert.Equal(inputSink, overwritten.Sink!.SpanStart);
+        Assert.Equal(["byIn", "byRef", "exceptional", "unrelated", "updated"],
+            findings.Where(finding => finding.Sink?.ToString() != "overwritten")
+                .Select(finding => finding.Sink!.ToString())
+                .OrderBy(sink => sink, StringComparer.Ordinal));
+        Assert.All(findings, finding => Assert.Equal("HandBuiltPath.Interpolation", finding.Rule));
+    }
+
     [Theory]
     [InlineData("\"/\" + child")]
     [InlineData("Path.DirectorySeparatorChar + child")]

@@ -190,20 +190,26 @@ internal static partial class PathPolicyVerifier
         {
             var fileName = Path.GetFileName(path);
             var extension = Path.GetExtension(path);
+            var directoryBuildInput = fileName is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props";
             if (extension == ".csproj") owners.Add(path);
-            if (IsRepositoryWideCompilerInput(path, extension))
+            if (IsRepositoryWideCompilerInput(path, extension, directoryBuildInput))
             {
                 paths.UnionWith(headFiles.Keys.Where(IsSource));
                 continue;
             }
-            if (fileName is "global.json" or "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props" or ".editorconfig"
+            if (directoryBuildInput || fileName is "global.json" or ".editorconfig"
                 || extension is ".csproj" or ".slnx" or ".sln"
                 || fileName.Equals("nuget.config", StringComparison.OrdinalIgnoreCase)
                 || fileName == "packages.lock.json")
             {
                 var separator = path.LastIndexOf('/');
                 var prefix = separator < 0 ? "" : path[..(separator + 1)];
-                paths.UnionWith(headFiles.Keys.Where(candidate => IsSource(candidate) && candidate.StartsWith(prefix, StringComparison.Ordinal)));
+                var scopedFiles = headFiles.Keys.Where(candidate => candidate.StartsWith(prefix, StringComparison.Ordinal));
+                paths.UnionWith(scopedFiles.Where(IsSource));
+                // Directory build inputs also affect linked sources and includes outside their owners' directories.
+                if (directoryBuildInput)
+                    owners.UnionWith(scopedFiles.Where(candidate => IsSource(candidate)
+                        || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
                 continue;
             }
 
@@ -219,10 +225,9 @@ internal static partial class PathPolicyVerifier
         return owners;
     }
 
-    private static bool IsRepositoryWideCompilerInput(string path, string extension) =>
+    private static bool IsRepositoryWideCompilerInput(string path, string extension, bool directoryBuildInput) =>
         extension is ".proj" or ".projitems" or ".razor" or ".cshtml" or ".globalconfig"
-        || extension is ".props" or ".targets" && Path.GetFileName(path) is not
-            ("Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props")
+        || extension is ".props" or ".targets" && !directoryBuildInput
         || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
 
     private static IEnumerable<string> BindingDeclarations(string text)
