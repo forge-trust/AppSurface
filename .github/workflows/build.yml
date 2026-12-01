@@ -47,15 +47,13 @@ jobs:
       - name: Select exact coverage SDK
         shell: pwsh
         run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
-      - name: Restore validator (locked)
-        run: dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-      - name: Build validator
-        run: dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+      - name: Restore and build validator
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
       - name: Check pull request path policy
         shell: bash
         run: |
-          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
-          dotnet "$validation" --operation path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
+          dotnet "$VALIDATOR_DLL" --operation path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
 
   config-package-contract:
     name: Config package contract (${{ matrix.os }})
@@ -121,9 +119,8 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Coverage planning SDK selection failed"
       - name: Build validation tool
-        run: |
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
       - name: Collect and plan solution coverage
         id: plan
         shell: pwsh
@@ -133,7 +130,7 @@ jobs:
           GITHUB_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP "coverage-plan-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           $changes = Join-Path $root 'changes'
           $plan = Join-Path $root 'plan'
           dotnet $validation --operation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changes
@@ -933,15 +930,18 @@ jobs:
           GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: dotnet run --file .github/scripts/coverage-schedule-history.cs -- restore --output "$RUNNER_TEMP/coverage-schedule/timings.json"
 
+      - name: Build validation tool
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
+
       - name: Collect solution coverage
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         env:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
         run: |
           set -euo pipefail
-          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+          validation="$VALIDATOR_DLL"
           args=(--operation collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection")
           if [[ -f "$RUNNER_TEMP/coverage-schedule/timings.json" ]]; then
             args+=(--coverage-schedule-timings "$RUNNER_TEMP/coverage-schedule/timings.json")
@@ -1143,6 +1143,10 @@ jobs:
           pattern: coverage-native-*-${{ github.run_attempt }}
           path: ${{ runner.temp }}/coverage-native-inputs
 
+      - name: Build validation tool
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
+
       - name: Run solution coverage and gate
         id: solution-coverage
         env:
@@ -1150,12 +1154,10 @@ jobs:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
         run: |
           set -euo pipefail
-          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
+          validation="$VALIDATOR_DLL"
           evidence_root="TestResults/coverage-evidence"
           changes="$RUNNER_TEMP/coverage-changes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           plan="$RUNNER_TEMP/coverage-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
           dotnet "$validation" --operation collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$changes"
           dotnet "$validation" --operation plan --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
           args=(--operation run --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")

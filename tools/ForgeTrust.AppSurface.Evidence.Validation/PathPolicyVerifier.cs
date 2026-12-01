@@ -57,7 +57,7 @@ internal static partial class PathPolicyVerifier
         var requiredPaths = sourcePaths.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
         var changedOwners = await ExpandAffectedSourcesAsync(repository, range, headFiles, baseFiles, sourcePaths, cancellationToken);
-        var headOwners = changedOwners.Where(headFiles.ContainsKey).ToArray();
+        var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
         var afterPaths = sourcePaths.Concat(requiredPaths)
             .Distinct(StringComparer.Ordinal).ToArray();
 
@@ -65,7 +65,7 @@ internal static partial class PathPolicyVerifier
             if (!headFiles.ContainsKey(path) || !IsSource(path))
                 throw new InvalidOperationException($"Path policy exception refers to a missing C# source '{path}'.");
 
-        if (afterPaths.Length == 0 && headOwners.Length == 0)
+        if (afterPaths.Length == 0 && headOwners.Count == 0)
         {
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
             Console.WriteLine("C# path policy passed with no affected source or exception entries.");
@@ -83,9 +83,9 @@ internal static partial class PathPolicyVerifier
             await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, range.HeadCommit, headFiles,
                 headRoot, scratch, cancellationToken);
             var head = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken);
-            // An owner edit can rebind a linked source without changing the linked file's bytes.
-            // The compiler's evaluated item list supplies those paths for the base comparison.
-            sourcePaths.UnionWith(head.Select(item => item.Path).Except(afterPaths, StringComparer.Ordinal).Where(headFiles.ContainsKey));
+            // A changed owner can rebind a linked source that was also requested to validate an exception.
+            sourcePaths.UnionWith(head.Where(item => headOwners.Contains(item.Owner.EntryPath))
+                .Select(item => item.Path).Where(headFiles.ContainsKey));
             // Pairing only needs base contexts for files with head findings to account for.
             var beforePaths = head.Select(item => item.Path)
                 .Where(path => sourcePaths.Contains(path) && !added.Contains(path))

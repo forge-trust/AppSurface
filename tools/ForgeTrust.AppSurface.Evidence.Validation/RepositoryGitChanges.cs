@@ -250,18 +250,7 @@ internal sealed class RepositoryGitChanges
         catch (Exception failure)
         {
             var deadlineExpired = timeout.IsCancellationRequested && !ct.IsCancellationRequested;
-            timeout.Cancel();
-            if (!process.HasExited)
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) when (process.HasExited)
-                {
-                    // The owned process exited between HasExited and Kill.
-                }
-            }
-            try { process.StandardInput.Close(); }
-            catch (IOException) { }
-            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)); }
+            try { await StopGitProcessAsync(process, timeout); }
             catch (TimeoutException) { }
             ct.ThrowIfCancellationRequested();
             if (output.IsFaulted) await output;
@@ -601,16 +590,7 @@ internal sealed class RepositoryGitChanges
         catch (Exception failure)
         {
             var deadlineExpired = timeout.IsCancellationRequested;
-            timeout.Cancel();
-            if (!process.HasExited)
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) when (process.HasExited)
-                {
-                    // The owned process exited between HasExited and Kill; no process remains to terminate.
-                }
-            }
-            await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            await StopGitProcessAsync(process, timeout);
             // Observe both readers even if one exceeded its budget. The original capture failure
             // takes precedence over the cancellation used to terminate the owned Git process.
             try { await Task.WhenAll(output, error).WaitAsync(TimeSpan.FromSeconds(5)); }
@@ -626,6 +606,24 @@ internal sealed class RepositoryGitChanges
                 throw new TimeoutException("Git collection exceeded its 30-second deadline.", failure);
             throw;
         }
+    }
+
+    private static Task StopGitProcessAsync(Process process, CancellationTokenSource lifetime)
+    {
+        lifetime.Cancel();
+        if (!process.HasExited)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) when (process.HasExited)
+            {
+                // The owned process exited between HasExited and Kill.
+            }
+        }
+
+        try { process.StandardInput.Close(); }
+        catch (IOException) { }
+        // Reap the process even when the caller or process lifetime has been cancelled.
+        return process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static Process CreateGitProcess(string root, params string[] args)

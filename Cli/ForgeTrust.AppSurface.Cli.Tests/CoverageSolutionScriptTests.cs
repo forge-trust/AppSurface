@@ -134,7 +134,12 @@ public sealed class CoverageSolutionScriptTests
         var jobs = (YamlMappingNode)root.Children[new YamlScalarNode("jobs")];
         var build = (YamlMappingNode)jobs.Children[new YamlScalarNode("build")];
         Assert.Equal("60", ((YamlScalarNode)build.Children[new YamlScalarNode("timeout-minutes")]).Value);
-        Assert.Contains("ForgeTrust.AppSurface.Evidence.Validation.dll", workflow, StringComparison.Ordinal);
+        var commands = ((YamlSequenceNode)build["steps"]).OfType<YamlMappingNode>()
+            .Where(step => step.Children.ContainsKey(new YamlScalarNode("run")))
+            .Select(step => ((YamlScalarNode)step["run"]).Value)
+            .ToArray();
+        Assert.Contains("./.github/scripts/build-locked-validator.ps1", commands);
+        Assert.Contains(commands, command => command?.Contains("validation=\"$VALIDATOR_DLL\"", StringComparison.Ordinal) == true);
         Assert.Contains("--operation plan --scope coverage --policy .github/evidence.policy.json", workflow, StringComparison.Ordinal);
         Assert.Contains("--operation run --scope coverage", workflow, StringComparison.Ordinal);
         Assert.Contains("--operation verify --scope coverage", workflow, StringComparison.Ordinal);

@@ -247,6 +247,27 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadIdentityAsync_ReportsCallerCancellationAfterGitStarts()
+    {
+        Initialize();
+        var marker = TestPathUtils.PathUnder(_root, ".git", "git-cleanup-started");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var command = RepositoryGitChanges.ReadIdentityAsync(_root, cancellation.Token,
+            "-c", "alias.wait-for-cleanup=!printf ready > .git/git-cleanup-started && sleep 30", "wait-for-cleanup");
+
+        while (!File.Exists(marker))
+        {
+            Assert.False(command.IsCompleted, "Git exited before creating the in-flight marker.");
+            await Task.Delay(TimeSpan.FromMilliseconds(20), cancellation.Token);
+        }
+
+        await cancellation.CancelAsync();
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
+    }
+
+    [Fact]
     public async Task PullRequest_UsesMergeBaseAndIncludesEveryBranchCommit()
     {
         Initialize();

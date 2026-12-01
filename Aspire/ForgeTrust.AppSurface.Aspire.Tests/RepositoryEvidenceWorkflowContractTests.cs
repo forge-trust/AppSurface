@@ -10,6 +10,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
 {
     private const string ExactSdkSelectorInvocation = "./.github/scripts/select-exact-coverage-sdk.ps1 "
         + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE";
+    private const string BuildLockedValidatorInvocation = "./.github/scripts/build-locked-validator.ps1";
 
     private static readonly string[] ExpectedSharedCliSelectors =
     [
@@ -272,6 +273,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var collect = FindStep(steps, "Collect event-bound changed paths");
 
         Assert.True(IndexOf(steps, build) < IndexOf(steps, collect));
+        Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
         Assert.Contains("steps.build.outcome == 'success'", collect["if"].AsScalar());
         var command = collect["run"].AsScalar();
         Assert.Contains("--operation collect", command);
@@ -281,6 +283,53 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("--workflow-sha $env:GITHUB_SHA", command);
         Assert.Contains("source-state.json", command);
         Assert.Contains("$sourceState.headCommit", command);
+    }
+
+    [Fact]
+    public void LockedValidatorBuildIsSharedAcrossAllSixWorkflowSites()
+    {
+        var buildJobs = _buildWorkflow["jobs"].AsMapping();
+        var coverageCollectionSteps = buildJobs["coverage-collection"].AsMapping()["steps"].AsSequence();
+        var buildSites = new[]
+        {
+            FindStep(buildJobs["path-policy"].AsMapping()["steps"].AsSequence(), "Restore and build validator"),
+            FindStep(buildJobs["coverage-evidence-plan"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
+            FindStep(coverageCollectionSteps, "Build validation tool"),
+            FindStep(buildJobs["build"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
+            FindStep(NativeJob["steps"].AsSequence(), "Restore and build native validation"),
+            FindStep(_packageWorkflow["jobs"].AsMapping()["package-gate"].AsMapping()["steps"].AsSequence(), "Build repository validation tool"),
+        };
+
+        Assert.All(buildSites, step =>
+        {
+            Assert.Equal("pwsh", step["shell"].AsScalar());
+            Assert.Equal(BuildLockedValidatorInvocation, step["run"].AsScalar());
+        });
+        Assert.Equal(
+            FindStep(coverageCollectionSteps, "Collect solution coverage")["if"].AsScalar(),
+            buildSites[2]["if"].AsScalar());
+
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var script = File.ReadAllText(TestPathUtils.PathUnder(repository, ".github", "scripts", "build-locked-validator.ps1"));
+        const string restore = "dotnet restore $project --locked-mode";
+        const string build = "dotnet build $project --configuration Release --no-restore";
+        Assert.Contains(restore, script, StringComparison.Ordinal);
+        Assert.True(script.IndexOf(restore, StringComparison.Ordinal) < script.IndexOf(build, StringComparison.Ordinal));
+        Assert.Contains("$restoreExitCode = $LASTEXITCODE", script, StringComparison.Ordinal);
+        Assert.Contains("exit $restoreExitCode", script, StringComparison.Ordinal);
+        Assert.Contains("$buildExitCode = $LASTEXITCODE", script, StringComparison.Ordinal);
+        Assert.Contains("exit $buildExitCode", script, StringComparison.Ordinal);
+        Assert.Contains("$env:GITHUB_WORKSPACE", script, StringComparison.Ordinal);
+        Assert.Contains("$env:GITHUB_ENV", script, StringComparison.Ordinal);
+        Assert.Contains("VALIDATOR_DLL=$validatorPath", script, StringComparison.Ordinal);
+
+        foreach (var workflow in new[] { "build.yml", "native-evidence-validation.yml", "package-gate.yml" })
+        {
+            var path = TestPathUtils.PathUnder(repository, ".github", "workflows", workflow);
+            var source = File.ReadAllText(path);
+            Assert.DoesNotContain("ForgeTrust.AppSurface.Evidence.Validation.dll", source, StringComparison.Ordinal);
+            Assert.Contains("VALIDATOR_DLL", source, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -349,25 +398,23 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
-    public void NativeWorkflowUsesTheSharedExactSdkSelectorBeforeLockedRestore()
+    public void NativeWorkflowUsesTheSharedExactSdkSelectorBeforeLockedBuild()
     {
         Assert.Equal("10.0.402", _workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar());
 
         var steps = NativeJob["steps"].AsSequence();
         var install = FindStep(steps, "Install exact .NET SDK");
         var select = FindStep(steps, "Select matching SDK");
-        var restore = FindStep(steps, "Restore and build native validation");
+        var build = FindStep(steps, "Restore and build native validation");
 
         Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", install["with"].AsMapping()["dotnet-version"].AsScalar());
         Assert.True(IndexOf(steps, install) < IndexOf(steps, select));
-        Assert.True(IndexOf(steps, select) < IndexOf(steps, restore));
+        Assert.True(IndexOf(steps, select) < IndexOf(steps, build));
         Assert.Equal("pwsh", select["shell"].AsScalar());
         Assert.Equal(
             ExactSdkSelectorInvocation + " -FailureMessage \"Native validation SDK selection failed\"",
             select["run"].AsScalar());
-        Assert.Contains(
-            "dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode",
-            restore["run"].AsScalar());
+        Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
     }
 
     [Fact]
@@ -414,7 +461,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("\"v3_diff_base=$v3DiffBase\"", preflightRun);
         Assert.Equal(1, preflightRun.Split("v3_diff_base=", StringSplitOptions.None).Length - 1);
         Assert.Contains("$v3DiffBase -cnotmatch '^[0-9a-f]{40}$'", preflightRun);
-        Assert.Contains("ForgeTrust.AppSurface.Evidence.Validation.dll", preflightRun);
+        Assert.Contains("$env:VALIDATOR_DLL", preflightRun);
         Assert.DoesNotContain("python", preflightRun, StringComparison.OrdinalIgnoreCase);
 
         var coverageSecurity = jobs["coverage-security-platform"].AsMapping();
@@ -574,13 +621,13 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", sdk["with"].AsMapping()["dotnet-version"].AsScalar());
         Assert.True(IndexOf(steps, sdk) < IndexOf(steps, FindStep(steps, "Select exact coverage SDK")));
 
-        const string validator = "tools/ForgeTrust.AppSurface.Evidence.Validation";
-        const string project = validator + "/ForgeTrust.AppSurface.Evidence.Validation.csproj";
-        Assert.Equal($"dotnet restore {project} --locked-mode", FindStep(steps, "Restore validator (locked)")["run"].AsScalar());
-        Assert.Equal($"dotnet build {project} --configuration Release --no-restore", FindStep(steps, "Build validator")["run"].AsScalar());
+        var build = FindStep(steps, "Restore and build validator");
+        Assert.Equal("pwsh", build["shell"].AsScalar());
+        Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
         var check = FindStep(steps, "Check pull request path policy")["run"].AsScalar();
-        Assert.Contains($"validation=\"{validator}/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll\"", check);
-        Assert.Contains("dotnet \"$validation\" --operation path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
+        Assert.True(IndexOf(steps, FindStep(steps, "Select exact coverage SDK")) < IndexOf(steps, build));
+        Assert.True(IndexOf(steps, build) < IndexOf(steps, FindStep(steps, "Check pull request path policy")));
+        Assert.Contains("dotnet \"$VALIDATOR_DLL\" --operation path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
 
         foreach (var name in new[] { "coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build" })
         {

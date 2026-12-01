@@ -51,11 +51,7 @@ jobs:
       - name: Restore and build native validation
         id: build
         shell: pwsh
-        run: |
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: ./.github/scripts/build-locked-validator.ps1
       - name: Collect event-bound changed paths
         id: diff
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -65,7 +61,7 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
         run: |
           $changesPath = Join-Path $env:EVIDENCE_ROOT 'changes'
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           dotnet $validation --operation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changesPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sourceState = Get-Content -Raw (Join-Path $changesPath 'source-state.json') | ConvertFrom-Json
@@ -77,7 +73,7 @@ jobs:
         run: |
           $planPath = Join-Path $env:EVIDENCE_ROOT 'plan'
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           dotnet $validation --operation plan --scope native --policy .github/evidence.policy.json --changed-paths $changedPaths --output $planPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $selection = Get-Content -Raw (Join-Path $planPath 'selection.json') | ConvertFrom-Json
@@ -113,7 +109,7 @@ jobs:
           $planPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-plan.json'
           $proofPath = Join-Path $env:EVIDENCE_ROOT 'proof'
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           $arguments = @($validation, '--operation', 'run', '--scope', 'native', '--policy', '.github/evidence.policy.json', '--changed-paths', $changedPaths, '--plan', $planPath, '--output', $proofPath)
           if ('${{ steps.plan.outputs.requires_package }}' -eq 'true') {
             $arguments += @('--package', $env:PACKAGE_PATH, '--version', $env:PACKAGE_VERSION, '--source-commit', $env:SOURCE_COMMIT, '--dotnet', (Get-Command dotnet).Source, '--scratch-parent', $env:RUNNER_TEMP)
@@ -128,7 +124,7 @@ jobs:
           $planPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-plan.json'
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
           $proofPath = Join-Path $env:EVIDENCE_ROOT 'proof'
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           dotnet $validation --operation verify --scope native --policy .github/evidence.policy.json --changed-paths $changedPaths --plan $planPath --manifest (Join-Path $proofPath 'evidence-manifest.json') --artifact-root (Join-Path $proofPath 'artifacts')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare shared neutral package feed
@@ -141,7 +137,7 @@ jobs:
           PACKAGE_VERSION: ${{ steps.pack.outputs.version }}
         run: |
           $feed = Join-Path $env:RUNNER_TEMP 'native-coverage-library-feed'
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           dotnet $validation --operation pack-candidate-feed --mode neutral --repository $env:GITHUB_WORKSPACE --output $feed --version $env:PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --package $env:PACKAGE_PATH
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "feed=$feed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
@@ -166,7 +162,7 @@ jobs:
           NATIVE_PACKAGE_VERSION: ${{ steps.prepare-neutral-feed.outputs.version }}
         run: |
           $proof = Join-Path $env:RUNNER_TEMP 'native-evidence-reuse-package-proof'
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           dotnet $validation --operation pack-candidate-feed --mode extend-neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet $validation --operation reuse-package-proof --feed $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --output $proof

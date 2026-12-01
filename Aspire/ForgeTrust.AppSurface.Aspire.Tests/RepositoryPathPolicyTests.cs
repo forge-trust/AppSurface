@@ -708,6 +708,60 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_ProjectChangeReportsANewViolationInALinkedSourceWithAnException()
+    {
+        const string path = "shared/LinkedWithException.cs";
+        const string owner = "owner/LinkedOwner.csproj";
+        const string source = """
+            using System.IO;
+
+            internal static class LinkedWithException
+            {
+                internal static string Approved() => Path.Join("fixtures", "approved.txt");
+            #if ADD_FIXTURE
+                internal static string NewlyBound() => Path.Join("fixtures", "newly-bound.txt");
+            #endif
+            }
+            """;
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Include="../shared/LinkedWithException.cs" /></ItemGroup>
+            </Project>
+            """;
+        var approvedCall = CSharpSyntaxTree.ParseText(source).GetRoot()
+            .DescendantNodes().OfType<InvocationExpressionSyntax>().Single();
+        var key = PathPolicyExceptions.Key("Path.Join", path, approvedCall);
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [path] = source,
+                [owner] = project,
+                [PathPolicyExceptions.RepositoryPath] = $$"""
+                    entries:
+                      - key: {{key}}
+                        category: Path.Join
+                        path: {{path}}
+                        reason: Approve only the existing fixture path.
+                    """,
+            });
+        await repository.CreateBranchAsync("project-enables-another-fixture-path", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [owner] = project.Replace("</PropertyGroup>", "<DefineConstants>ADD_FIXTURE</DefineConstants></PropertyGroup>",
+                StringComparison.Ordinal),
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        var diagnostic = Assert.Single(result.StandardError.Split('\n'),
+            line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+        Assert.Contains($"{path}:7:", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_RescansExistingSourcesWhenAGeneratorInputChanges()
     {
         const string path = "src/Fixture.Generators/GeneratorMetadata.cs";
