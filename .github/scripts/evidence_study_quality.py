@@ -113,27 +113,6 @@ def _definition_quality(definition):
     known_regression = definition.get("knownRegression")
     require(isinstance(known_regression, dict), "selection-quality-known-regression")
 
-    states = definition.get("states")
-    require(isinstance(states, list) and states and all(isinstance(state, str) and state for state in states),
-            "study-states")
-    require(len(states) == len(set(states)), "study-states")
-    pair_count = definition.get("pairsPerState")
-    minimum_pairs = definition.get("minimumSuccessfulPairsPerState")
-    require(isinstance(pair_count, int) and not isinstance(pair_count, bool) and pair_count > 0,
-            "study-pair-count")
-    require(
-        isinstance(minimum_pairs, int) and not isinstance(minimum_pairs, bool)
-        and 0 < minimum_pairs <= pair_count,
-        "study-minimum-pair-count",
-    )
-    pair_order = definition.get("pairOrder")
-    require(
-        isinstance(pair_order, dict) and set(pair_order) == {"odd", "even"}
-        and pair_order["odd"] in {"baseline", "candidate"}
-        and pair_order["even"] in {"baseline", "candidate"}
-        and pair_order["odd"] != pair_order["even"],
-        "study-pair-order",
-    )
     return cases, assertion_families, retained_checks, known_regression
 
 
@@ -246,32 +225,3 @@ def build_quality(definition, baseline_observations, candidate_observations):
         "retainedChecks": retained_checks,
     }
     return _validate_quality(quality, cases, assertion_families, retained_checks, known_regression)
-
-
-def build_pair_matrix(definition):
-    """Create deterministic paired slots from the reviewed state, count, and arm order."""
-
-    states = definition.get("states") if isinstance(definition, dict) else None
-    pair_count = definition.get("pairsPerState") if isinstance(definition, dict) else None
-    pair_order = definition.get("pairOrder") if isinstance(definition, dict) else None
-    require(isinstance(states, list) and states and all(isinstance(state, str) and state for state in states),
-            "study-states")
-    require(isinstance(pair_count, int) and not isinstance(pair_count, bool) and pair_count > 0,
-            "study-pair-count")
-    require(
-        isinstance(pair_order, dict) and set(pair_order) == {"odd", "even"}
-        and pair_order["odd"] in {"baseline", "candidate"}
-        and pair_order["even"] in {"baseline", "candidate"}
-        and pair_order["odd"] != pair_order["even"],
-        "study-pair-order",
-    )
-    return [
-        {
-            "state": state,
-            "pair": pair,
-            "first": pair_order["odd" if pair % 2 else "even"],
-            "second": pair_order["even" if pair % 2 else "odd"],
-        }
-        for state in states
-        for pair in range(1, pair_count + 1)
-    ]

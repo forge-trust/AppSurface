@@ -16,8 +16,12 @@ from pathlib import Path, PurePosixPath
 import re
 from zipfile import BadZipFile, ZipFile
 
-from evidence_ci_artifacts import InvalidEvidence, fetch_bytes, require, require_sha256
+from evidence_ci_artifacts import InvalidEvidence, fetch_bytes, parse_json, require, require_sha256
+from evidence_study_job_steps import StudyJobSteps, parse_job_steps
+from evidence_study_observation import DURATION_FIELDS, SAMPLE_FIELDS, validate_observation
 from evidence_study_quality import validate_quality
+from evidence_study_replay import MAX_RECEIPT, MAX_WORKFLOW, REPLAY_RECEIPT_FILENAME, validate_study_replay
+from evidence_study_schedule import ARMS, STATES, StudySchedule, parse_schedule
 
 REPOSITORY = "forge-trust/AppSurface"
 REPOSITORY_ID = 1035215851
@@ -25,11 +29,13 @@ WORKFLOW_PATH = ".github/workflows/evidence-profile-study.yml"
 REPORT_SCHEMA = "forge-trust.appsurface.issue-780.evidence-profile-study-report.v1"
 RESOURCE_PROOF_SCHEMA = "forge-trust.appsurface.issue-780.resource-proof.v1"
 DEFINITION_PATH = ".github/studies/issue-780/definition.json"
+REPLAY_RECEIPT_PATH = str(PurePosixPath(DEFINITION_PATH).with_name(REPLAY_RECEIPT_FILENAME))
+REPLAY_WORKFLOW_PATH = ".github/workflows/evidence-profile-replay.yml"
+HISTORICAL_STUDY_ATTEMPT = (46171759317, 1)
 HISTORICAL_STUDY_SHA = "747b30b762adc6b7b58f4c82e081c6b98a22049f"
 HISTORICAL_DEFINITION_SHA256 = "9543bffcad6329731e7bf8f05365345a193dca08c5ca21ec2db65039e76bbdde"
-HISTORICAL_QUALITY = "pr-960-reviewed-quality.json"
-STATES = ("warm", "cold")
-ARMS = ("baseline", "candidate")
+HISTORICAL_QUALITY_SHA256 = "011ed61a630af1186d5e6d8cf3363d84551f4b643cac1a1b1fb2d67c85b5ffb0"
+HISTORICAL_JOB_STEPS_SHA256 = "88679086f7543f3b2fd71a21a70712547976e3859158dcf6857287d5b56964a0"
 MAX_JSON = 256 * 1024
 MAX_PROVIDER_JSON = 8 * 1024 * 1024
 MAX_ARCHIVE = 4 * 1024 * 1024
@@ -37,38 +43,6 @@ MAX_RESOURCE_PROOF = 64 * 1024
 MAX_PAGINATION_PAGES = 100
 MAX_RETAINED_BYTES = 8 * 1024 * 1024
 
-SAMPLE_FIELDS = {
-    "schemaVersion", "run", "attempt", "studySha", "head", "base", "arm", "pair", "state",
-    "sourceDigest", "policySha256", "planDigest", "claim", "resources", "cleanupMs",
-    "resourceStartupMs", "plannerMs", "manifestMs", "cacheSeedSha256", "runnerImage",
-    "runnerImageVersion", "sdk", "selection", "node", "pnpm", "aspire",
-}
-JOB_STEP_NAMES = [
-    "Checkout study definition",
-    "Checkout code",
-    "Setup .NET SDK",
-    "Verify immutable source and empty caches",
-    "Download frozen warm seed",
-    "Establish assigned restore state",
-    "Build validation tool and collect and plan package checks",
-    "Setup pnpm",
-    "Setup Node.js",
-    "Verify web assets",
-    "Prepare pinned Aspire CLI bundle",
-    "Run and verify scoped package evidence",
-    "Record verified observation",
-    "Upload bounded observation",
-    "Upload untimed qualification",
-]
-GITHUB_PREFIX_STEPS = ["Set up job"]
-GITHUB_POST_STEPS = [
-    "Post Setup Node.js",
-    "Post Setup pnpm",
-    "Post Setup .NET SDK",
-    "Post Checkout code",
-    "Post Checkout study definition",
-    "Complete job",
-]
 JOB_SUFFIX = re.compile(r"(?:^|[/ ])sample (warm|cold) ([0-9]+) (baseline|candidate)$")
 HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -80,14 +54,8 @@ class StudyAttempt:
     workflow_sha: str
     definition_sha256: str
     definition: dict
-
-    @property
-    def pairs_per_state(self):
-        return self.definition["pairsPerState"]
-
-    @property
-    def minimum_pairs(self):
-        return self.definition["minimumSuccessfulPairsPerState"]
+    schedule: StudySchedule
+    job_steps: StudyJobSteps
 
 
 @dataclass
@@ -112,28 +80,12 @@ def is_integer(value):
 
 
 def finite_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        require(key not in result, "duplicate-json-key")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(_value):
-    raise InvalidEvidence("non-finite-json-number")
-
-
-def parse_json(data):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
     try:
-        return json.loads(data, object_pairs_hook=_unique_object, parse_constant=_reject_json_constant)
-    except InvalidEvidence:
-        raise
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
-        raise InvalidEvidence("invalid-json") from error
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def api(endpoint, *, binary=False, limit=MAX_PROVIDER_JSON):
@@ -141,22 +93,45 @@ def api(endpoint, *, binary=False, limit=MAX_PROVIDER_JSON):
     return data if binary else parse_json(data)
 
 
-def load_study_attempt(run_id, attempt, revision):
-    response = api(f"contents/{DEFINITION_PATH}?ref={revision}")
+def read_historical_study_data(file_name, expected_digest, reason_prefix):
+    """Read a bounded compatibility fixture with an independently pinned digest."""
+
+    path = Path(__file__).resolve().parents[1] / "studies/issue-780" / file_name
+    with path.open("rb") as stream:
+        data = stream.read(MAX_JSON + 1)
+    require(0 < len(data) <= MAX_JSON, f"{reason_prefix}-size")
+    require_sha256(data, expected_digest, f"{reason_prefix}-digest")
+    return parse_json(data)
+
+
+def read_revision_file(path, revision, limit, reason_prefix):
+    """Return bounded GitHub Contents API bytes from the specified revision."""
+
+    try:
+        # Leave room for base64, line breaks, and the response's file metadata.
+        response = api(f"contents/{path}?ref={revision}", limit=2 * limit + 4096)
+    except InvalidEvidence as error:
+        reasons = {
+            "provider-response-size": f"{reason_prefix}-size",
+            "provider-response-unavailable": f"{reason_prefix}-unavailable",
+        }
+        if error.reason in reasons:
+            raise InvalidEvidence(reasons[error.reason]) from error
+        raise
     require(isinstance(response, dict) and response.get("encoding") == "base64"
-            and isinstance(response.get("content"), str), "study-definition-content")
+            and isinstance(response.get("content"), str), f"{reason_prefix}-content")
     try:
         raw = b64decode(response["content"].replace("\n", ""), validate=True)
     except (Base64Error, ValueError) as error:
-        raise InvalidEvidence("study-definition-content") from error
-    require(0 < len(raw) <= MAX_JSON, "study-definition-size")
+        raise InvalidEvidence(f"{reason_prefix}-content") from error
+    require(0 < len(raw) <= limit, f"{reason_prefix}-size")
+    return raw
+
+
+def load_study_attempt(run_id, attempt, revision):
+    raw = read_revision_file(DEFINITION_PATH, revision, MAX_JSON, "study-definition")
     definition = parse_json(raw)
-    require(isinstance(definition, dict) and definition.get("issue") == 780
-            and definition.get("states") == list(STATES), "study-definition-identity")
-    pairs = definition.get("pairsPerState")
-    minimum = definition.get("minimumSuccessfulPairsPerState")
-    require(is_integer(pairs) and is_integer(minimum) and 20 <= minimum <= pairs <= 128,
-            "study-definition-schedule")
+    require(isinstance(definition, dict) and definition.get("issue") == 780, "study-definition-identity")
     for name, length in (
         ("head", 40), ("base", 40), ("sourceDigest", 64), ("baselinePolicySha256", 64),
         ("candidatePolicySha256", 64), ("baselinePlanDigest", 64),
@@ -170,23 +145,26 @@ def load_study_attempt(run_id, attempt, revision):
 
     digest = sha256(raw).hexdigest()
     if revision == HISTORICAL_STUDY_SHA:
+        require((run_id, attempt) == HISTORICAL_STUDY_ATTEMPT, "historical-study-attempt")
         require(digest == HISTORICAL_DEFINITION_SHA256, "historical-definition-digest")
-        # The original definition predates reviewed case data. Its historical case
-        # review is committed separately so future cohorts cannot change this audit.
-        review = Path(__file__).resolve().parents[1] / "studies/issue-780" / HISTORICAL_QUALITY
-        with review.open("rb") as stream:
-            review_bytes = stream.read(MAX_JSON + 1)
-        require(0 < len(review_bytes) <= MAX_JSON, "historical-quality-review-size")
-        definition["selectionQuality"] = parse_json(review_bytes)
+        # The archived run predates the reviewed quality and job-step contracts.
+        definition["selectionQuality"] = read_historical_study_data(
+            "pr-960-reviewed-quality.json", HISTORICAL_QUALITY_SHA256, "historical-quality-review",
+        )
+        definition["jobSteps"] = read_historical_study_data(
+            "pr-960-job-steps.json", HISTORICAL_JOB_STEPS_SHA256, "historical-job-steps",
+        )
         definition["pairOrder"] = {"odd": "baseline", "even": "candidate"}
-    order = definition.get("pairOrder")
-    require(isinstance(order, dict) and set(order) == {"odd", "even"}
-            and all(arm in ARMS for arm in order.values()) and order["odd"] != order["even"],
-            "study-definition-order")
+    else:
+        receipt = read_revision_file(REPLAY_RECEIPT_PATH, revision, MAX_RECEIPT, "study-replay-receipt")
+        workflow = read_revision_file(REPLAY_WORKFLOW_PATH, revision, MAX_WORKFLOW, "study-replay-workflow")
+        validate_study_replay(definition, receipt, workflow)
+    schedule = parse_schedule(definition)
+    job_steps = parse_job_steps(definition.get("jobSteps"))
     quality = definition.get("selectionQuality")
     require(isinstance(quality, dict) and isinstance(quality.get("cases"), list),
             "study-definition-quality-cases")
-    return StudyAttempt(run_id, attempt, revision, digest, definition)
+    return StudyAttempt(run_id, attempt, revision, digest, definition, schedule, job_steps)
 
 
 def paginated(endpoint, collection):
@@ -257,7 +235,7 @@ def parse_job_suffix(name):
 
 def candidate_evidence_step_failure(job, study):
     identity = parse_job_suffix(job.get("name"))
-    if identity is None or identity[2] != "candidate" or not 1 <= identity[1] <= study.pairs_per_state:
+    if identity is None or identity[2] != "candidate" or not 1 <= identity[1] <= study.schedule.pairs_per_state:
         return None
     if (job.get("run_id") != study.run_id or not is_integer(job.get("run_attempt"))
             or job.get("run_attempt") != study.attempt or job.get("head_sha") != study.workflow_sha
@@ -269,32 +247,26 @@ def candidate_evidence_step_failure(job, study):
         return None
     matches = [
         step for step in steps
-        if isinstance(step, dict) and step.get("name") == "Run and verify scoped package evidence"
+        if isinstance(step, dict) and step.get("name") == study.job_steps.evidence_step
     ]
     if len(matches) != 1 or matches[0].get("conclusion") != "failure":
         return None
     return {"state": identity[0], "pair": identity[1], "jobId": job["id"]}
 
 
-def expected_steps(state, arm):
-    skipped = {"Upload untimed qualification"}
-    if state == "cold":
-        skipped.add("Download frozen warm seed")
-    if arm == "candidate":
-        skipped.update({
-            "Setup pnpm", "Setup Node.js", "Verify web assets", "Prepare pinned Aspire CLI bundle",
-        })
-    return ["skipped" if name in skipped else "success" for name in JOB_STEP_NAMES]
-
-
-def validate_job(job, run_id, attempt, workflow_sha, state, pair, arm):
+def validate_job(job, study, state, arm):
+    contract = study.job_steps
+    workflow_names = list(contract.workflow_names)
+    prefix_names = list(contract.prefix_names)
+    post_names = list(contract.post_names)
+    optional_posts = contract.candidate_optional_posts if arm == "candidate" else ()
     require(
-        job.get("run_id") == run_id and is_integer(job.get("run_attempt")) and job.get("run_attempt") == attempt
-        and job.get("head_sha") == workflow_sha and job.get("conclusion") == "success"
+        job.get("run_id") == study.run_id and is_integer(job.get("run_attempt")) and job.get("run_attempt") == study.attempt
+        and job.get("head_sha") == study.workflow_sha and job.get("conclusion") == "success"
         and job.get("status") == "completed",
         "sample-job-identity-or-conclusion",
     )
-    require(job.get("labels") == ["ubuntu-latest"], "sample-runner-labels")
+    require(job.get("labels") == [contract.runner_label], "sample-runner-labels")
     runner_id = job.get("runner_id")
     require(is_integer(runner_id) and runner_id > 0, "sample-runner-id")
     job_id = job.get("id")
@@ -302,38 +274,33 @@ def validate_job(job, run_id, attempt, workflow_sha, state, pair, arm):
     steps = job.get("steps")
     require(isinstance(steps, list) and all(isinstance(step, dict) for step in steps),
             "sample-job-step-inventory")
-    workflow_indexes = [index for index, step in enumerate(steps) if step.get("name") in JOB_STEP_NAMES]
-    require(len(workflow_indexes) == len(JOB_STEP_NAMES), "sample-job-step-inventory")
+    workflow_indexes = [index for index, step in enumerate(steps) if step.get("name") in workflow_names]
+    require(len(workflow_indexes) == len(workflow_names), "sample-job-step-inventory")
     first_workflow = workflow_indexes[0]
     last_workflow = workflow_indexes[-1]
     prefix = steps[:first_workflow]
     workflow_steps = steps[first_workflow:last_workflow + 1]
     suffix = steps[last_workflow + 1:]
-    require([step.get("name") for step in prefix] == GITHUB_PREFIX_STEPS,
+    require([step.get("name") for step in prefix] == prefix_names,
             "sample-job-provider-prefix")
-    require([step.get("name") for step in workflow_steps] == JOB_STEP_NAMES,
+    require([step.get("name") for step in workflow_steps] == workflow_names,
             "sample-job-step-inventory")
     suffix_names = [step.get("name") for step in suffix]
+    mandatory_posts = [name for name in post_names if name not in optional_posts]
     require(
-        all(name in GITHUB_POST_STEPS for name in suffix_names)
-        and suffix_names == [name for name in GITHUB_POST_STEPS if name in suffix_names],
+        suffix_names == [name for name in post_names if name in suffix_names]
+        and all(name in suffix_names for name in mandatory_posts),
         "sample-job-provider-post-steps",
     )
-    mandatory_posts = GITHUB_POST_STEPS[2:]
-    require(all(name in suffix_names for name in mandatory_posts), "sample-job-provider-post-steps")
-    if arm == "baseline":
-        require(suffix_names == GITHUB_POST_STEPS, "sample-job-provider-post-steps")
     post_conclusions = {step["name"]: step.get("conclusion") for step in suffix}
-    optional_post_conclusions = {"success"} if arm == "baseline" else {"skipped", "absent"}
     require(
-        post_conclusions.get("Post Setup Node.js", "absent") in optional_post_conclusions
-        and post_conclusions.get("Post Setup pnpm", "absent") in optional_post_conclusions
+        all(post_conclusions.get(name, "absent") in {"skipped", "absent"} for name in optional_posts)
         and all(post_conclusions.get(name) == "success" for name in mandatory_posts)
-        and prefix[0].get("conclusion") == "success",
+        and all(step.get("conclusion") == "success" for step in prefix),
         "sample-job-provider-step-conclusions",
     )
     actual_conclusions = [step.get("conclusion") for step in workflow_steps]
-    require(actual_conclusions == expected_steps(state, arm), "sample-job-step-conclusions")
+    require(actual_conclusions == contract.expected_conclusions(state, arm, timed=True), "sample-job-step-conclusions")
     started = parse_time(job.get("started_at"), "sample-job-time")
     completed = parse_time(job.get("completed_at"), "sample-job-time")
     require(completed > started, "sample-job-time")
@@ -426,17 +393,10 @@ def validate_qualification(value, study):
 
 def validate_sample(value, *, study, qualification, state, pair, arm):
     definition = study.definition
-    runner = definition["runner"]
     require(isinstance(value, dict) and set(value) == SAMPLE_FIELDS, "sample-shape")
-    require(
-        is_integer(value["schemaVersion"]) and value["schemaVersion"] == 1
-        and is_integer(value["run"]) and value["run"] == study.run_id
-        and is_integer(value["attempt"]) and value["attempt"] == study.attempt
-        and is_integer(value["pair"]) and value["pair"] == pair
-        and value["studySha"] == study.workflow_sha and value["head"] == definition["head"]
-        and value["base"] == definition["base"] and value["sourceDigest"] == definition["sourceDigest"]
-        and value["arm"] == arm and value["state"] == state,
-        "sample-identity",
+    validate_observation(
+        value, definition, run_identity=(study.run_id, study.attempt, study.workflow_sha),
+        state=state, pair=pair, arm=arm, warm_seed=qualification["warmSeedSha256"],
     )
     expected_policy = definition["baselinePolicySha256" if arm == "baseline" else "candidatePolicySha256"]
     expected_plan = definition["baselinePlanDigest"] if arm == "baseline" else qualification["candidatePlanDigest"]
@@ -446,28 +406,10 @@ def validate_sample(value, *, study, qualification, state, pair, arm):
         and value["claim"] == expected_claim and value["selection"] is (arm == "baseline"),
         "sample-policy-plan-claim",
     )
-    require(is_integer(value["resources"]) and value["resources"] == 0 and value["resourceStartupMs"] == 0,
-            "sample-resources")
-    for name in ("cleanupMs", "resourceStartupMs", "plannerMs", "manifestMs"):
+    require(value["resourceStartupMs"] == 0, "sample-resources")
+    for name in DURATION_FIELDS:
         require(finite_number(value[name]) and value[name] >= 0, "sample-metric")
-    require(
-        value["cacheSeedSha256"] == (qualification["warmSeedSha256"] if state == "warm" else None),
-        "sample-cache-seed",
-    )
-    require(
-        value["runnerImage"] == runner["image"] and value["runnerImageVersion"] == runner["build"]
-        and value["sdk"] == runner["sdk"],
-        "sample-runner-image-or-sdk",
-    )
-    if arm == "baseline":
-        require(
-            value["node"] == runner["node"] and value["pnpm"] == runner["pnpm"]
-            and value["aspire"] == runner["aspire"],
-            "sample-baseline-toolchain",
-        )
-    else:
-        require(value["node"] is None and value["pnpm"] is None and value["aspire"] is None,
-                "sample-candidate-toolchain")
+    require(finite_number(value["plannerMs"] + value["manifestMs"]), "sample-metric")
     return value
 
 
@@ -543,11 +485,14 @@ def validate_resource_proof_bytes(data):
         "evidenceHostCleanupMilliseconds",
     ):
         require(finite_number(metrics[key]) and metrics[key] >= 0, "resource-proof-metric")
+    try:
+        startup_ms = (startup / frequency) * 1000.0
+        cleanup_ms = (cleanup_ticks / frequency) * 1000.0
+    except OverflowError as error:
+        raise InvalidEvidence("resource-proof-metric-ticks-mismatch") from error
     require(
-        math.isclose(metrics["startupElapsedMilliseconds"], startup * 1000.0 / frequency,
-                     rel_tol=1e-9, abs_tol=0.01)
-        and math.isclose(metrics["cleanupElapsedMilliseconds"], cleanup_ticks * 1000.0 / frequency,
-                         rel_tol=1e-9, abs_tol=0.01),
+        math.isclose(metrics["startupElapsedMilliseconds"], startup_ms, rel_tol=1e-9, abs_tol=0.01)
+        and math.isclose(metrics["cleanupElapsedMilliseconds"], cleanup_ms, rel_tol=1e-9, abs_tol=0.01),
         "resource-proof-metric-ticks-mismatch",
     )
     return {"digest": digest, "metrics": metrics}
@@ -647,7 +592,7 @@ def evaluate_promotion(study, evidence, states):
     reasons = evidence.reasons.copy()
     qualification = evidence.qualification
     missed = qualification["selectionQuality"]["candidateMissedRisks"] if qualification else None
-    proof_passed = bool(evidence.resource_proof or (qualification and qualification["resourceProofPassed"]))
+    proof_passed = evidence.resource_proof is not None
     repeated_failures = len(evidence.candidate_failures) >= 2
     holds = Counter()
     if missed:
@@ -660,7 +605,7 @@ def evaluate_promotion(study, evidence, states):
 
     insufficient = not qualification
     for state, summary in states.items():
-        if summary["admittedPairs"] < study.minimum_pairs:
+        if summary["admittedPairs"] < study.schedule.minimum_pairs:
             insufficient = True
             reasons[f"insufficient-pairs-{state}"] += 1
             continue
@@ -680,7 +625,7 @@ def build_report(study, evidence):
     admitted = evidence.admitted
     candidate_evidence_failures = evidence.candidate_failures
     definition = study.definition
-    states = {state: summarize_state(admitted[state], study.minimum_pairs) for state in STATES}
+    states = {state: summarize_state(admitted[state], study.schedule.minimum_pairs) for state in STATES}
     verdict, reasons = evaluate_promotion(study, evidence, states)
     quality_counts, quality_cases = selection_quality_counts(qualification)
     qualification_flag = bool(qualification and qualification["resourceProofPassed"])
@@ -689,7 +634,7 @@ def build_report(study, evidence):
         "qualificationPassed": qualification_flag,
         "externalProvided": proof is not None or evidence.resource_error is not None,
         "externalPassed": proof is not None,
-        "effectivePassed": qualification_flag or proof is not None,
+        "effectivePassed": proof is not None,
         "digest": proof["digest"] if proof else None,
         "metrics": proof["metrics"] if proof else None,
     }
@@ -705,7 +650,7 @@ def build_report(study, evidence):
         "sourceDigest": definition["sourceDigest"],
         "verdict": verdict,
         "totalAttempts": sum(evidence.attempts.values()),
-        "expectedAttempts": len(STATES) * study.pairs_per_state * len(ARMS),
+        "expectedAttempts": len(STATES) * study.schedule.pairs_per_state * len(ARMS),
         "attemptsByState": dict(evidence.attempts),
         "admittedPairsByState": {state: len(admitted[state]) for state in STATES},
         "qualification": {
@@ -789,7 +734,7 @@ def index_sample_jobs(study, jobs, evidence):
         if failure is not None:
             evidence.candidate_failures.append(failure)
         evidence.attempts[state] += 1
-        if pair > study.pairs_per_state:
+        if pair > study.schedule.pairs_per_state:
             evidence.exclude(state, "unexpected-sample-job")
             continue
         key = (pair, arm)
@@ -802,11 +747,10 @@ def admit_pair(study, run, artifacts, state, pair, jobs, qualification, qualifie
     require(all(jobs.get((pair, arm)) is not None for arm in ARMS), "missing-or-duplicate-sample-job")
     require(qualification is not None, "qualification-unavailable")
     facts = {
-        arm: validate_job(jobs[(pair, arm)], study.run_id, study.attempt, study.workflow_sha, state, pair, arm)
+        arm: validate_job(jobs[(pair, arm)], study, state, arm)
         for arm in ARMS
     }
-    order = study.definition["pairOrder"]
-    first, second = (order["odd"], order["even"]) if pair % 2 else (order["even"], order["odd"])
+    first, second = study.schedule.arms_for(pair)
     require(
         qualified_at <= facts[first]["started"] and facts[first]["completed"] <= facts[second]["started"],
         "sample-job-chronology",
@@ -839,8 +783,9 @@ def collect_attempt(study, resource_proof_path):
         evidence.qualification, evidence.qualification_artifact, qualified_at = collect_qualification(
             study, run, jobs, artifacts, started, completed,
         )
-    except InvalidEvidence:
+    except InvalidEvidence as error:
         evidence.reasons["qualification-invalid"] = 1
+        evidence.reasons[error.reason] += 1
 
     if resource_proof_path is not None:
         try:
@@ -850,8 +795,8 @@ def collect_attempt(study, resource_proof_path):
             evidence.resource_error = error.reason if isinstance(error, InvalidEvidence) else "resource-proof-unreadable"
             evidence.reasons["external-resource-proof-invalid"] = 1
 
-    for state in STATES:
-        for pair in range(1, study.pairs_per_state + 1):
+    for state in study.schedule.states:
+        for pair in range(1, study.schedule.pairs_per_state + 1):
             try:
                 result = admit_pair(
                     study, run, artifacts, state, pair, by_state[state], evidence.qualification, qualified_at,

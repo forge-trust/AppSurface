@@ -1,0 +1,31 @@
+{
+  "runnerLabel": "ubuntu-latest",
+  "workflowSteps": [
+    {"name": "Checkout study definition", "if": null},
+    {"name": "Checkout code", "if": null},
+    {"name": "Setup .NET SDK", "if": null},
+    {"name": "Verify immutable source and empty caches", "if": null},
+    {"name": "Download frozen warm seed", "if": "inputs.state == 'warm'"},
+    {"name": "Establish assigned restore state", "if": null},
+    {"name": "Build validation tool and collect and plan package checks", "if": null},
+    {"name": "Setup pnpm", "if": "steps.plan.outputs.packages == 'true'"},
+    {"name": "Setup Node.js", "if": "steps.plan.outputs.packages == 'true'"},
+    {"name": "Verify web assets", "if": "steps.plan.outputs.packages == 'true'"},
+    {"name": "Prepare pinned Aspire CLI bundle", "if": "steps.plan.outputs.packages == 'true'"},
+    {"name": "Run and verify scoped package evidence", "if": null},
+    {"name": "Record verified observation", "if": null},
+    {"name": "Upload bounded observation", "if": "inputs.pair != 0"},
+    {"name": "Upload untimed qualification", "if": "inputs.pair == 0"}
+  ],
+  "providerPrefix": ["Set up job"],
+  "postSteps": [
+    "Post Setup Node.js",
+    "Post Setup pnpm",
+    "Post Setup .NET SDK",
+    "Post Checkout code",
+    "Post Checkout study definition",
+    "Complete job"
+  ],
+  "candidateOptionalPosts": ["Post Setup Node.js", "Post Setup pnpm"],
+  "evidenceStep": "Run and verify scoped package evidence"
+}

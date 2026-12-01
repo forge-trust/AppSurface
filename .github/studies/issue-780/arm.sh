@@ -9,21 +9,7 @@ root="$RUNNER_TEMP/study"
 repo="$GITHUB_WORKSPACE/subject"
 
 if [[ "${1:-}" == configure ]]; then
-  jq -er '
-    .head as $fixture |
-    .runner as $runner |
-    if ($fixture | type) == "string"
-      and ($runner.sdk | type) == "string"
-      and ($runner.node | type) == "string"
-      and ($runner.pnpm | type) == "string"
-      and ($runner.aspire | type) == "string"
-      and (.states | type) == "array"
-      and (.states | length) > 0
-    then "fixture=\($fixture)\nsdk=\($runner.sdk)\nnode=\($runner.node)\npnpm=\($runner.pnpm)\naspire=\($runner.aspire)\nstates=\(.states | tojson)"
-    else error("study toolchain definition is incomplete")
-    end
-  ' "$definition" >> "$GITHUB_OUTPUT"
-  exit 0
+  exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/configure.py" "$definition" >> "$GITHUB_OUTPUT"
 fi
 
 cd "$repo"
@@ -32,13 +18,20 @@ export NUGET_HTTP_CACHE_PATH="$RUNNER_TEMP/study-caches/http"
 export npm_config_store_dir="$RUNNER_TEMP/study-caches/pnpm"
 
 fact() { jq -er "$1" "$definition"; }
-digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+digest() {
+  if command -v sha256sum > /dev/null; then
+    sha256sum "$1"
+  else
+    shasum -a 256 "$1"
+  fi | cut -d ' ' -f 1
+}
 invoke() { dotnet "$validation" "$@" | tee -a "$root/phases"; }
+assert_sdk() { test "$(dotnet --version)" = "$(fact .runner.sdk)"; }
 assert_platform() {
   test "${RUNNER_OS:-}" = Linux
   test "${ImageVersion:-}" = "$(fact .runner.build)"
   test "${RUNNER_ARCH:-}" = "$(fact .runner.arch)"
-  test "$(dotnet --version)" = "$(fact .runner.sdk)"
+  assert_sdk
   if [[ -n "${STUDY_FIXTURE_REF:-}" ]]; then
     test "$STUDY_FIXTURE_REF" = "$(fact .head)"
     test "$STUDY_SDK_VERSION" = "$(fact .runner.sdk)"
@@ -47,29 +40,64 @@ assert_platform() {
     test "$STUDY_ASPIRE_VERSION" = "$(fact .runner.aspire)"
   fi
 }
+initialize() {
+  test "$(git rev-parse HEAD)" = "$(fact .head)"
+  test "$(git rev-parse 'HEAD^{tree}')" = "$(fact .tree)"
+  test "$(git merge-base "$(fact .base)" HEAD)" = "$(fact .base)"
+  test "$(git rev-parse HEAD:.github/workflows/package-gate.yml)" = "$(fact .ordinaryPackageWorkflowBlob)"
+  test "$(digest .github/evidence.policy.json)" = "$(fact .baselinePolicySha256)"
+  mkdir "$root"
+  mkdir -p "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH" "$npm_config_store_dir"
+  test -z "$(find "$RUNNER_TEMP/study-caches" -type f -print -quit)"
+  jq -n --arg base "$(fact .base)" --arg head "$(fact .head)" \
+    '{pull_request:{base:{sha:$base}, head:{sha:$head}}}' > "$root/event.json"
+  if [[ "$ARM" == candidate ]]; then
+    jq --slurpfile definition "$definition" '.rules += $definition[0].candidateRules' .github/evidence.policy.json > "$root/policy.json"
+    test "$(digest "$root/policy.json")" = "$(fact .candidatePolicySha256)"
+  else
+    cp .github/evidence.policy.json "$root/policy.json"
+  fi
+}
+
+plan_arm() {
+  python3 "$GITHUB_WORKSPACE/control/.github/studies/issue-780/instrument.py"
+  dotnet restore "$project" --locked-mode
+  dotnet build "$project" --configuration Release --no-restore
+  invoke --operation collect --repository "$repo" --event-file "$root/event.json" --event-name pull_request \
+    --workflow-sha "$(fact .merge)" --output "$root/changes"
+  invoke --operation plan --scope packages --policy "$root/policy.json" \
+    --changed-paths "$root/changes/changed-paths.json" --output "$root/plan"
+  local selection="$root/plan/selection.json"
+  local plan="$root/plan/evidence-plan.json"
+  test "$(jq -er .sourceDigest "$root/changes/source-state.json")" = "$(fact .sourceDigest)"
+  jq -e '(.requiresCoverage|not) and (.requiresNativeCoverage|not)' "$selection" > /dev/null
+  if [[ "$ARM" == baseline ]]; then
+    jq -e '.producerIds == ["package-checks"] and .requiresPackageChecks' "$selection" > /dev/null
+    test "$(jq -er .PlanDigest "$plan")" = "$(fact .baselinePlanDigest)"
+  else
+    jq -e '.profileId == "no-evidence" and .producerIds == [] and (.requiresPackageChecks|not)' "$selection" > /dev/null
+    if [[ "$PAIR" != 0 ]]; then
+      test "$(digest "$root/policy.json")" = "$CANDIDATE_POLICY_SHA"
+      test "$(jq -er .PlanDigest "$plan")" = "$CANDIDATE_PLAN_DIGEST"
+    fi
+  fi
+  echo "packages=$(jq -r .requiresPackageChecks "$selection")" >> "$GITHUB_OUTPUT"
+}
+
+run_and_verify_arm() {
+  local -a input=(--scope packages --policy "$root/policy.json" --changed-paths "$root/changes/changed-paths.json" --plan "$root/plan/evidence-plan.json")
+  invoke --operation run "${input[@]}" --repository "$repo" --dotnet "$(command -v dotnet)" --output "$root/proof"
+  invoke --operation verify "${input[@]}" --manifest "$root/proof/evidence-manifest.json" --artifact-root "$root/proof/artifacts"
+}
+
 case "$1" in
   init)
     assert_platform
-    test "$(git rev-parse HEAD)" = "$(fact .head)"
-    test "$(git rev-parse 'HEAD^{tree}')" = "$(fact .tree)"
-    test "$(git merge-base "$(fact .base)" HEAD)" = "$(fact .base)"
-    test "$(git rev-parse HEAD:.github/workflows/package-gate.yml)" = "$(fact .ordinaryPackageWorkflowBlob)"
-    test "$(digest .github/evidence.policy.json)" = "$(fact .baselinePolicySha256)"
+    initialize
     {
       printf 'NUGET_PACKAGES=%s\n' "$NUGET_PACKAGES"
       printf 'NUGET_HTTP_CACHE_PATH=%s\n' "$NUGET_HTTP_CACHE_PATH"
     } >> "$GITHUB_ENV"
-    mkdir "$root"
-    mkdir -p "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH" "$npm_config_store_dir"
-    test -z "$(find "$RUNNER_TEMP/study-caches" -type f -print -quit)"
-    jq -n --arg base "$(fact .base)" --arg head "$(fact .head)" \
-      '{pull_request:{base:{sha:$base}, head:{sha:$head}}}' > "$root/event.json"
-    if [[ "$ARM" == candidate ]]; then
-      jq --slurpfile definition "$definition" '.rules += $definition[0].candidateRules' .github/evidence.policy.json > "$root/policy.json"
-      test "$(digest "$root/policy.json")" = "$(fact .candidatePolicySha256)"
-    else
-      cp .github/evidence.policy.json "$root/policy.json"
-    fi
     ;;
   seed)
     assert_platform
@@ -96,28 +124,7 @@ case "$1" in
     fi
     ;;
   plan)
-    python3 "$GITHUB_WORKSPACE/control/.github/studies/issue-780/instrument.py"
-    dotnet restore "$project" --locked-mode
-    dotnet build "$project" --configuration Release --no-restore
-    invoke --operation collect --repository "$repo" --event-file "$root/event.json" --event-name pull_request \
-      --workflow-sha "$(fact .merge)" --output "$root/changes"
-    invoke --operation plan --scope packages --policy "$root/policy.json" \
-      --changed-paths "$root/changes/changed-paths.json" --output "$root/plan"
-    selection="$root/plan/selection.json"
-    plan="$root/plan/evidence-plan.json"
-    test "$(jq -er .sourceDigest "$root/changes/source-state.json")" = "$(fact .sourceDigest)"
-    jq -e '(.requiresCoverage|not) and (.requiresNativeCoverage|not)' "$selection" > /dev/null
-    if [[ "$ARM" == baseline ]]; then
-      jq -e '.producerIds == ["package-checks"] and .requiresPackageChecks' "$selection" > /dev/null
-      test "$(jq -er .PlanDigest "$plan")" = "$(fact .baselinePlanDigest)"
-    else
-      jq -e '.profileId == "no-evidence" and .producerIds == [] and (.requiresPackageChecks|not)' "$selection" > /dev/null
-      if [[ "$PAIR" != 0 ]]; then
-        test "$(digest "$root/policy.json")" = "$CANDIDATE_POLICY_SHA"
-        test "$(jq -er .PlanDigest "$plan")" = "$CANDIDATE_PLAN_DIGEST"
-      fi
-    fi
-    echo "packages=$(jq -r .requiresPackageChecks "$selection")" >> "$GITHUB_OUTPUT"
+    plan_arm
     ;;
   web)
     test "$(node --version)" = "v${STUDY_NODE_VERSION:-$(fact .runner.node)}"
@@ -128,9 +135,13 @@ case "$1" in
     pnpm --dir Web run assets:verify
     ;;
   evidence)
-    input=(--scope packages --policy "$root/policy.json" --changed-paths "$root/changes/changed-paths.json" --plan "$root/plan/evidence-plan.json")
-    invoke --operation run "${input[@]}" --repository "$repo" --dotnet "$(command -v dotnet)" --output "$root/proof"
-    invoke --operation verify "${input[@]}" --manifest "$root/proof/evidence-manifest.json" --artifact-root "$root/proof/artifacts"
+    run_and_verify_arm
+    ;;
+  timing-smoke)
+    assert_sdk
+    initialize
+    plan_arm
+    run_and_verify_arm
     ;;
   receipt)
     python3 "$GITHUB_WORKSPACE/control/.github/studies/issue-780/receipt.py" "$root" "$definition"

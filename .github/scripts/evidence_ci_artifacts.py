@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Shared bounded GitHub evidence transport and digest checks."""
+"""Shared bounded GitHub evidence transport, JSON decoding, and digest checks."""
 
 from hashlib import sha256
+import json
 import subprocess
 from threading import Timer
 
@@ -18,6 +19,32 @@ def require(condition, reason):
     """Raise ``InvalidEvidence(reason)`` unless the evidence condition holds."""
     if not condition:
         raise InvalidEvidence(reason)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate-json-key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value):
+    raise InvalidEvidence("non-finite-json-number")
+
+
+def parse_json(data):
+    """Decode evidence JSON after callers enforce their input size limits.
+
+    Duplicate object keys and explicit NaN or Infinity tokens have named
+    reasons. Other invalid JSON raises ``InvalidEvidence("invalid-json")``.
+    """
+    try:
+        return json.loads(data, object_pairs_hook=_unique_object, parse_constant=_reject_json_constant)
+    except InvalidEvidence:
+        raise
+    except (ValueError, TypeError, RecursionError) as error:
+        raise InvalidEvidence("invalid-json") from error
 
 
 def fetch_bytes(repository, endpoint, *, limit, timeout, allow_escape_sequences=False):

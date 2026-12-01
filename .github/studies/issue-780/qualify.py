@@ -11,11 +11,15 @@ import sys
 here = Path(__file__).parent
 scripts = here.parents[1] / "scripts"
 sys.path.insert(0, str(scripts))
-from evidence_study_quality import InvalidEvidence, build_pair_matrix, build_quality
+from evidence_ci_artifacts import InvalidEvidence, parse_json, require
+from evidence_study_observation import PROBE_FIELDS, validate_observation
+from evidence_study_quality import build_quality
+from evidence_study_replay import require_study_replay
+from evidence_study_schedule import ARMS, parse_schedule
 
 
 def read(path):
-    return json.loads(path.read_bytes())
+    return parse_json(path.read_bytes())
 
 
 def observations_from_quality(value, definition, plan_digest):
@@ -58,53 +62,60 @@ def observations_from_quality(value, definition, plan_digest):
     return observations
 
 
-definition = read(here / "definition.json")
+definition_path = here / "definition.json"
+definition_bytes = definition_path.read_bytes()
+definition = parse_json(definition_bytes)
+require_study_replay(definition_path, definition, here.parents[1] / "workflows/evidence-profile-replay.yml")
+schedule = parse_schedule(definition)
+pair_matrix = schedule.matrix()
 env = os.environ
 run = int(env["GITHUB_RUN_ID"])
 attempt = int(env["GITHUB_RUN_ATTEMPT"])
 study_sha = env["GITHUB_SHA"]
 seed = env["SEED_SHA"]
-assert re.fullmatch(r"[0-9a-f]{64}", seed)
+require(re.fullmatch(r"[0-9a-f]{64}", seed), "qualification-warm-seed-digest")
 probes = Path(sys.argv[1])
-assert len(list(probes.iterdir())) == len(definition["states"]) * 2
-candidate_policy = candidate_plan = None
+require(len(list(probes.iterdir())) == len(schedule.states) * len(ARMS), "qualification-probe-count")
+candidate_policy = definition["candidatePolicySha256"]
+candidate_plan = None
 quality_observations = {}
-for state in definition["states"]:
-    for arm in ("baseline", "candidate"):
+for state in schedule.states:
+    for arm in ARMS:
         probe = probes / f"probe-{state}-{arm}-{attempt}"
         sample = read(probe / "sample.json")
-        assert sample["qualificationOnly"] and sample["pair"] == 0
-        assert (sample["arm"], sample["state"]) == (arm, state)
-        assert (sample["run"], sample["attempt"], sample["studySha"]) == (run, attempt, study_sha)
-        assert sample["cacheSeedSha256"] == (seed if state == "warm" else None)
-        assert sample["head"] == definition["head"] and sample["base"] == definition["base"]
-        assert sample["sourceDigest"] == definition["sourceDigest"]
-        assert sample["runnerImageVersion"] == definition["runner"]["build"]
-        assert sample["sdk"] == definition["runner"]["sdk"]
+        require(isinstance(sample, dict) and set(sample) == PROBE_FIELDS, "qualification-probe-shape")
+        require(sample["qualificationOnly"] is True, "qualification-probe-mode")
+        validate_observation(
+            sample, definition, run_identity=(run, attempt, study_sha),
+            state=state, pair=0, arm=arm, warm_seed=seed,
+        )
         quality_value = read(probe / "quality.json")
         observations = observations_from_quality(quality_value, definition, sample["planDigest"])
         if arm in quality_observations:
-            assert quality_observations[arm] == observations
+            require(quality_observations[arm] == observations, "qualification-probe-quality-drift")
         quality_observations[arm] = observations
         if arm == "baseline":
-            assert sample["policySha256"] == definition["baselinePolicySha256"]
-            assert sample["planDigest"] == definition["baselinePlanDigest"]
-            assert sample["claim"] == "TargetedComplete" and sample["selection"]
+            require(sample["policySha256"] == definition["baselinePolicySha256"], "qualification-baseline-policy")
+            require(sample["planDigest"] == definition["baselinePlanDigest"], "qualification-baseline-plan")
+            require(sample["claim"] == "TargetedComplete" and sample["selection"] is True, "qualification-baseline-claim")
         else:
-            assert sample["claim"] == "NoEvidenceRequired" and not sample["selection"]
-            if candidate_policy is not None:
-                assert (candidate_policy, candidate_plan) == (sample["policySha256"], sample["planDigest"])
-            candidate_policy, candidate_plan = sample["policySha256"], sample["planDigest"]
+            require(sample["claim"] == "NoEvidenceRequired" and sample["selection"] is False, "qualification-candidate-claim")
+            require(sample["policySha256"] == candidate_policy, "qualification-candidate-policy")
+            plan_digest = sample["planDigest"]
+            require(isinstance(plan_digest, str) and re.fullmatch(r"[0-9a-f]{64}", plan_digest),
+                    "qualification-candidate-plan")
+            if candidate_plan is not None:
+                require(candidate_plan == plan_digest, "qualification-candidate-plan-drift")
+            candidate_plan = plan_digest
 
 quality = build_quality(definition, quality_observations["baseline"], quality_observations["candidate"])
-pair_matrix = build_pair_matrix(definition)
 
 receipt = {
     "schemaVersion": 1,
     "run": run,
     "attempt": attempt,
     "studySha": study_sha,
-    "definitionSha256": sha256((here / "definition.json").read_bytes()).hexdigest(),
+    "definitionSha256": sha256(definition_bytes).hexdigest(),
     "baselinePolicySha256": definition["baselinePolicySha256"],
     "candidatePolicySha256": candidate_policy,
     "candidatePlanDigest": candidate_plan,

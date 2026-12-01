@@ -12,11 +12,19 @@ import subprocess
 from zipfile import BadZipFile, ZipFile
 
 from evidence_ci_artifacts import InvalidEvidence, fetch_bytes, require, require_sha256
+from evidence_ordinary_reference import (
+    PACKAGE_PROOF_STAGES,
+    REPOSITORY as REPO,
+    package_proof_files,
+    package_stage_outcomes,
+    read_ordinary_reference,
+)
+from evidence_study_replay import REPLAY_RECEIPT_SCHEMA
 
-REPO = "forge-trust/AppSurface"
 WORKFLOW = ".github/workflows/evidence-profile-replay.yml"
-MAX_REFERENCE = 256 * 1024
 MAX_ARCHIVE = 4 * 1024 * 1024
+MAX_JSON_MEMBER = 256 * 1024
+DEFAULT_ORDINARY_PR = 960
 MAX_LOG = 16 * 1024 * 1024
 REPLAY_ONLY_STEPS = {
     "Record replay scope and identity",
@@ -26,23 +34,9 @@ ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CACHE_KEY = r"node-cache-Linux-x64-pnpm-[a-f0-9]{64}"
 
 
-def read_reference(path, digest):
-    with path.open("rb") as stream:
-        data = stream.read(MAX_REFERENCE + 1)
-    require(len(data) <= MAX_REFERENCE, "ordinary-reference-size")
-    require(sha256(data).hexdigest() == digest, "ordinary-reference-digest")
-    reference = json.loads(data)
-    require(
-        reference["schemaVersion"] == 1
-        and reference["repository"] == REPO
-        and reference["issue"] == 780
-        and reference["pullRequest"] == 960
-        and reference["ordinaryReferenceQualified"] is True
-        and reference["untimedReplayVerified"] is False
-        and reference["timingSamplesAdmitted"] == 0,
-        "ordinary-reference-identity",
-    )
-    return reference
+def read_reference(path, digest, *, pull_request=DEFAULT_ORDINARY_PR):
+    """Check the reference digest and expected PR number, defaulting to the pilot fixture."""
+    return read_ordinary_reference(path, digest, pull_request=pull_request)
 
 
 def api(endpoint, *, binary=False, limit=MAX_ARCHIVE):
@@ -85,6 +79,16 @@ def package_job(run):
         "package-job-identity-or-outcome",
     )
     return job
+
+
+def package_job_facts(job):
+    """Project provider metadata to labels, conclusion, and ordered step outcomes."""
+
+    return {
+        "labels": job["labels"],
+        "conclusion": job["conclusion"],
+        "steps": [{"name": step["name"], "conclusion": step["conclusion"]} for step in job["steps"]],
+    }
 
 
 def single_log_value(log, pattern, label):
@@ -157,8 +161,13 @@ def download(run, name):
 
 
 def member_json(archive, name):
-    require(archive.getinfo(name).file_size <= MAX_REFERENCE, "json-member-size")
+    """Read a JSON entry after enforcing its 256 KiB uncompressed size limit."""
+    require(archive.getinfo(name).file_size <= MAX_JSON_MEMBER, "json-member-size")
     return json.loads(archive.read(name))
+
+
+def package_diagnostics_name(run):
+    return f"appsurface-package-gate-validation-diagnostics-{run['run_number']}"
 
 
 def verify_reference_archives(reference):
@@ -169,9 +178,16 @@ def verify_reference_archives(reference):
         )
         workflow = api(f"contents/{original['path']}?ref={reference['testMerge']}")
         require(workflow["sha"] == original["workflowBlob"], "ordinary-workflow-blob")
-        for expected in original["archives"]:
-            with download(run, expected["name"]) as (_, actual):
+        archives = original["archives"]
+        package_archive = None
+        if original["scope"] == "packages":
+            name = package_diagnostics_name(run)
+            package_archive = only(archives, lambda item: item["name"] == name, "ordinary-package-archive")
+        for expected in archives:
+            with download(run, expected["name"]) as (archive, actual):
                 require(expected == actual, "ordinary-archive-binding")
+                if expected is package_archive:
+                    verify_ordinary_package_proof(archive, run, original["proofs"])
         runs[original["scope"]] = run
     return runs
 
@@ -220,16 +236,15 @@ def package_proof(archive, run):
     producer = only(manifest["ProducerResults"], lambda p: p["ProducerId"] == "package-checks", "package-producer")
     require(len(manifest["ProducerResults"]) == 1 and producer["Outcome"] == "Passed", "package-producer-outcome")
     prefix = evidence_root + "artifacts/package-checks/"
-    files = []
-    for item in producer["Artifacts"]:
+    files = producer["Artifacts"]
+    for item in files:
         part = PurePosixPath(item["RelativePath"])
         require(not part.is_absolute() and ".." not in part.parts, "package-proof-path")
         name = prefix + item["RelativePath"]
         require(archive.getinfo(name).file_size == item["LengthBytes"] <= MAX_ARCHIVE, "package-proof-size")
         require(sha256(archive.read(name)).hexdigest() == item["Sha256"], "package-proof-digest")
-        files.append((item["LogicalName"], item["RelativePath"]))
     result = member_json(archive, prefix + "proof/result.json")
-    commands = [(item["Stage"], item["ExitCode"]) for item in result["commands"]]
+    commands = package_stage_outcomes(result.get("commands"))
     require(result["completed"] is True, "package-proof-incomplete")
     return {
         "source": source,
@@ -239,9 +254,39 @@ def package_proof(archive, run):
         "manifestDigest": manifest["ManifestDigest"],
         "selectedObligations": sorted(manifest["SelectedObligationIds"]),
         "closedObligations": sorted(manifest["ClosedObligationIds"]),
-        "proofFiles": sorted(files),
+        "proofFiles": files,
         "commands": commands,
     }
+
+
+def proof_file_inventory(files):
+    """Return order-independent proof metadata recorded in the ordinary reference."""
+
+    return sorted(
+        (item["LogicalName"], item["RelativePath"], item["LengthBytes"], item["Sha256"])
+        for item in files
+    )
+
+
+def verify_ordinary_package_proof(archive, run, proofs):
+    """Bind the captured ordinary package proof to its retained archive bytes."""
+
+    require(isinstance(proofs, list) and len(proofs) == 1, "ordinary-package-proof-count")
+    [expected] = proofs
+    actual = package_proof(archive, run)
+    require(actual["manifestDigest"] == expected["manifestDigest"], "ordinary-package-manifest-binding")
+    require(
+        actual["claim"] == expected["claim"] and actual["planDigest"] == expected["planDigest"],
+        "ordinary-package-plan-binding",
+    )
+    obligations = sorted(expected["closedObligations"])
+    require(actual["selectedObligations"] == actual["closedObligations"] == obligations,
+            "ordinary-package-obligations-binding")
+    require(
+        proof_file_inventory(actual["proofFiles"]) == proof_file_inventory(expected["proofFiles"]),
+        "ordinary-package-proof-files-binding",
+    )
+    require(actual["commands"] == PACKAGE_PROOF_STAGES, "ordinary-package-proof-stages")
 
 
 def compare(reference, ordinary, replay_job, observed, package, projections):
@@ -284,8 +329,9 @@ def compare(reference, ordinary, replay_job, observed, package, projections):
     obligation_ids = sorted(original_proof["closedObligations"])
     check("selected-obligations", obligation_ids, package["selectedObligations"])
     check("closed-obligations", obligation_ids, package["closedObligations"])
-    check("package-proof-files", sorted((p["LogicalName"], p["RelativePath"]) for p in original_proof["proofFiles"]), package["proofFiles"])
-    check("package-proof-stages", [("gate", 0), ("verify", 0), ("verify-packages", 0)], package["commands"])
+    check("package-proof-files", package_proof_files(original_proof["proofFiles"]),
+          package_proof_files(package["proofFiles"]))
+    check("package-proof-stages", PACKAGE_PROOF_STAGES, package["commands"])
     for scope in ("coverage", "native"):
         expected = only(reference["ordinaryWorkflows"], lambda w: w["scope"] == scope, "ordinary-scope")
         require(all(p["claim"] == "NoEvidenceRequired" for p in expected["proofs"]), "ordinary-sibling-scope")
@@ -303,12 +349,15 @@ def verify(reference, run_id, attempt, workflow_sha):
     replay_run = completed_run(run_id, attempt, WORKFLOW, workflow_sha, {"push", "workflow_dispatch"})
     ordinary_run = verify_reference_archives(reference)["packages"]
     ordinary_job = package_job(ordinary_run)
-    require(ordinary_job["id"] == ordinary["jobs"][0]["id"], "ordinary-job-binding")
+    original_job = ordinary["jobs"][0]
+    require(ordinary_job["id"] == original_job["id"], "ordinary-job-binding")
+    for field, actual in package_job_facts(ordinary_job).items():
+        require(actual == original_job[field], f"ordinary-job-{field}-binding")
     replay_job = package_job(replay_run)
     recorded = {"ordinary": runner_facts(ordinary_job), "replay": runner_facts(replay_job)}
     for key, value in (("runnerImage", "image"), ("toolchain", "toolchain"), ("checkout", "checkout")):
-        require(recorded["ordinary"][key] == ordinary["jobs"][0][value], "ordinary-log-receipt-binding")
-    with download(replay_run, f"appsurface-package-gate-validation-diagnostics-{replay_run['run_number']}") as (archive, package_artifact):
+        require(recorded["ordinary"][key] == original_job[value], "ordinary-log-receipt-binding")
+    with download(replay_run, package_diagnostics_name(replay_run)) as (archive, package_artifact):
         package = package_proof(archive, replay_run)
     with download(replay_run, f"issue-780-untimed-replay-{attempt}") as (archive, identity_artifact):
         require(member_json(archive, "identity.json") == identity_expected(reference, ordinary, replay_run), "replay-receipt-identity")
@@ -316,9 +365,7 @@ def verify(reference, run_id, attempt, workflow_sha):
             scope: (member_json(archive, f"{scope}/evidence-plan.json"), member_json(archive, f"{scope}/selection.json"))
             for scope in ("coverage", "native")
         }
-    steps = [{"name": s["name"], "conclusion": s["conclusion"]} for s in replay_job["steps"]]
-    compared_job = {**replay_job, "steps": steps}
-    mismatches = compare(reference, ordinary, compared_job, recorded, package, projections)
+    mismatches = compare(reference, ordinary, package_job_facts(replay_job), recorded, package, projections)
     return {
         "ordinaryRun": ordinary_run["id"],
         "ordinaryAttempt": ordinary_run["run_attempt"],
@@ -336,18 +383,20 @@ def verify(reference, run_id, attempt, workflow_sha):
     }
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ordinary-reference", type=Path, required=True)
     parser.add_argument("--ordinary-sha256", required=True)
+    parser.add_argument("--ordinary-pr", type=int, default=DEFAULT_ORDINARY_PR,
+                        help="expected ordinary reference PR number (default: %(default)s)")
     parser.add_argument("--run", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
     parser.add_argument("--workflow-sha", required=True)
     parser.add_argument("--report", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     valid_workflow_sha = re.fullmatch(r"[a-f0-9]{40}", args.workflow_sha) is not None
     report = {
-        "schemaVersion": 1, "mode": "untimed", "replayRun": args.run, "replayAttempt": args.attempt,
+        "schemaVersion": REPLAY_RECEIPT_SCHEMA, "mode": "untimed", "replayRun": args.run, "replayAttempt": args.attempt,
         "workflowRevision": args.workflow_sha if valid_workflow_sha else None, "parityVerified": False,
         "timingSamplesAdmitted": 0, "timingAdmission": "blocked",
     }
@@ -355,7 +404,9 @@ def main():
         require(args.run > 0 and args.attempt > 0, "run-and-attempt")
         require(valid_workflow_sha, "workflow-sha")
         require(re.fullmatch(r"[a-f0-9]{64}", args.ordinary_sha256) is not None, "ordinary-sha")
-        reference = read_reference(args.ordinary_reference, args.ordinary_sha256)
+        require(args.ordinary_pr > 0, "ordinary-pr")
+        reference = read_reference(args.ordinary_reference, args.ordinary_sha256, pull_request=args.ordinary_pr)
+        report["ordinaryReferenceSha256"] = args.ordinary_sha256
         report.update(verify(reference, args.run, args.attempt, args.workflow_sha))
     except InvalidEvidence as error:
         report["error"] = error.reason
