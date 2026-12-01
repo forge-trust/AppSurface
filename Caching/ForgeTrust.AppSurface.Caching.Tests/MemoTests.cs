@@ -1800,8 +1800,10 @@ public class MemoTests : IDisposable
     [Fact]
     public async Task GetAsync_StaleWhileRevalidate_ReturnsStaleAndRefreshesInBackground()
     {
-        var memo = CreateMemoWithOptions(
-            new MemoryCacheOptions { ExpirationScanFrequency = TimeSpan.FromMilliseconds(10) });
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var timeout = TimeSpan.FromSeconds(5);
         var callCount = 0;
         var revalidationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revalidationRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1823,24 +1825,18 @@ public class MemoTests : IDisposable
             TimeSpan.FromSeconds(1));
         async Task<int> GetValue() => await memo.GetAsync(Factory, policy);
 
-        Assert.Equal(1, await GetValue());
-        await Task.Delay(90);
-
-        var stale = await GetValue();
-
-        Assert.Equal(1, stale);
-        await revalidationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.Equal(2, Volatile.Read(ref callCount));
-
-        revalidationRelease.SetResult(2);
-        for (var attempt = 0; attempt < 20; attempt++)
+        try
         {
-            if (await GetValue() == 2)
-            {
-                return;
-            }
-
-            await Task.Delay(25);
+            Assert.Equal(1, await GetValue());
+            clock.Advance(TimeSpan.FromMilliseconds(90));
+            Assert.Equal(1, await GetValue().WaitAsync(timeout));
+            await revalidationStarted.Task.WaitAsync(timeout);
+            Assert.Equal(2, Volatile.Read(ref callCount));
+        }
+        finally
+        {
+            revalidationRelease.TrySetResult(2);
+            await memo.DrainBackgroundRefreshesAsync().WaitAsync(timeout);
         }
 
         Assert.Equal(2, await GetValue());
@@ -1886,8 +1882,10 @@ public class MemoTests : IDisposable
     [Fact]
     public async Task GetAsync_StaleWhileRevalidate_WhenExpiredWaiterIsCanceled_DoesNotStartDuplicateRefresh()
     {
-        var memo = CreateMemoWithOptions(
-            new MemoryCacheOptions { ExpirationScanFrequency = TimeSpan.FromMilliseconds(10) });
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var timeout = TimeSpan.FromSeconds(5);
         var callCount = 0;
         var revalidationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revalidationRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1910,27 +1908,31 @@ public class MemoTests : IDisposable
         async Task<int> GetValue(CancellationToken cancellationToken = default) =>
             await memo.GetAsync(Factory, policy, cancellationToken);
 
-        Assert.Equal(1, await GetValue());
-        await Task.Delay(50);
+        try
+        {
+            Assert.Equal(1, await GetValue());
+            clock.Advance(TimeSpan.FromMilliseconds(50));
+            Assert.Equal(1, await GetValue().WaitAsync(timeout));
+            await revalidationStarted.Task.WaitAsync(timeout);
+            Assert.Equal(2, Volatile.Read(ref callCount));
 
-        Assert.Equal(1, await GetValue());
-        await revalidationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.Equal(2, Volatile.Read(ref callCount));
+            clock.Advance(TimeSpan.FromMilliseconds(120));
+            var canceled = new CancellationToken(canceled: true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GetValue(canceled).WaitAsync(timeout));
 
-        await Task.Delay(120);
-        using var canceled = new CancellationTokenSource();
-        await canceled.CancelAsync();
+            var waiter = GetValue();
+            Assert.False(waiter.IsCompleted);
+            Assert.Equal(2, Volatile.Read(ref callCount));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GetValue(canceled.Token));
-
-        var waiter = GetValue();
-        await Task.Delay(50);
-
-        Assert.False(waiter.IsCompleted);
-        Assert.Equal(2, Volatile.Read(ref callCount));
-
-        revalidationRelease.SetResult(2);
-        Assert.Equal(2, await waiter.WaitAsync(TimeSpan.FromSeconds(3)));
+            revalidationRelease.SetResult(2);
+            Assert.Equal(2, await waiter.WaitAsync(timeout));
+            Assert.Equal(2, Volatile.Read(ref callCount));
+        }
+        finally
+        {
+            revalidationRelease.TrySetResult(2);
+            await memo.DrainBackgroundRefreshesAsync().WaitAsync(timeout);
+        }
     }
 
     [Fact]
