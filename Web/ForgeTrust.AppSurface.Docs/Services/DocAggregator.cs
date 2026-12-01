@@ -1207,7 +1207,7 @@ public class DocAggregator
             var docsByPath = rewrittenNodes
                 .GroupBy(n => n.Path)
                 .Select(g =>
-                    {
+                {
                     var first = g.First();
                     if (g.Skip(1).Any())
                     {
