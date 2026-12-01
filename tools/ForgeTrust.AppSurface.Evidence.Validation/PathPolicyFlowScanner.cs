@@ -289,6 +289,8 @@ internal static partial class PathPolicyRules
                     return Evaluate(conversion.Operand, state, report);
                 case IInvocationOperation invocation:
                     return EvaluateInvocation(invocation, state, report);
+                case IObjectCreationOperation creation:
+                    return EvaluateObjectCreation(creation, state, report);
                 case IInterpolatedStringOperation interpolated:
                     return EvaluateInterpolated(interpolated, state, report);
                 case IBinaryOperation binary when IsStringConcatenation(binary):
@@ -335,15 +337,31 @@ internal static partial class PathPolicyRules
                 }
             }
 
-            // An out write follows evaluation of all arguments, which can still read the prior local value.
-            foreach (var argument in invocation.Arguments)
+            InvalidateOutLocals(invocation.Arguments, state);
+            return PathValue.Unknown;
+        }
+
+        private PathValue EvaluateObjectCreation(IObjectCreationOperation creation, State state, bool report)
+        {
+            var value = PathValue.Unknown;
+            foreach (var argument in creation.Arguments)
+                value = PathValue.Merge(value, Evaluate(argument.Value, state, report));
+
+            InvalidateOutLocals(creation.Arguments, state);
+            return creation.Initializer is { } initializer
+                ? PathValue.Merge(value, Evaluate(initializer, state, report))
+                : value;
+        }
+
+        private void InvalidateOutLocals(ImmutableArray<IArgumentOperation> arguments, State state)
+        {
+            // All arguments can still read the prior local value before the call returns.
+            foreach (var argument in arguments)
             {
                 if (argument.Parameter?.RefKind == RefKind.Out
                     && AssignedLocal(argument.Value) is { } local)
                     state.SetLocal(local, PathValue.Unknown);
             }
-
-            return PathValue.Unknown;
         }
 
         private PathValue EvaluateInterpolated(

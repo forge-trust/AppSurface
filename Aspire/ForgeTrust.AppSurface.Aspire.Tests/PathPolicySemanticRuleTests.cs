@@ -152,6 +152,43 @@ public sealed class PathPolicySemanticRuleTests
         Assert.All(findings, finding => Assert.Equal("HandBuiltPath.Interpolation", finding.Rule));
     }
 
+    [Fact]
+    public void Scan_InvalidatesConstructorOutLocalBeforeTheObjectInitializer()
+    {
+        const string source = """
+            using System.IO;
+
+            static class Source
+            {
+                private sealed class Reset
+                {
+                    internal Reset(out string value, bool observed)
+                    {
+                        value = "fixed.txt";
+                        Observed = observed;
+                    }
+
+                    internal bool Observed { get; init; }
+                }
+
+                internal static bool Run(string root, string child)
+                {
+                    var candidate = $"{root}/{child}";
+                    _ = new Reset(out candidate, File.Exists(candidate))
+                    {
+                        Observed = File.Exists(candidate),
+                    };
+                    return File.Exists(candidate);
+                }
+            }
+            """;
+
+        var finding = Assert.Single(Scan(source));
+        Assert.Equal("HandBuiltPath.Interpolation", finding.Rule);
+        var constructorInput = source.IndexOf("File.Exists(candidate)", StringComparison.Ordinal) + "File.Exists(".Length;
+        Assert.Equal(constructorInput, finding.Sink!.SpanStart);
+    }
+
     [Theory]
     [InlineData("\"/\" + child")]
     [InlineData("Path.DirectorySeparatorChar + child")]
