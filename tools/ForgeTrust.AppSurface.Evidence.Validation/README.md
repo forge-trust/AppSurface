@@ -24,22 +24,29 @@ the repository's package inventory. Each run replaces only its own
 archive. Executions use `latest.zip`, `latest-failure.zip`, and `latest-cancelled.zip`. Plans use
 the corresponding `latest-plan` names. An empty change inventory or an error before output exists
 leaves the previous archives intact. Managed planning and both execution modes share a per-worktree
-lock in the worktree's Git metadata directory.
+lock in the worktree's Git metadata directory, including when `--output` is supplied.
 The archives keep the source identity, plan, manifest and its files, validation logs and coverage
 diagnostics. Before replacing a successful archive, the validator verifies the original resolved
 policy, changed-path inventory, plan, and any verified manifest and declared artifacts inside the
-staged ZIP. Archive traversal skips scratch trees outside retained paths. Extract `local-policy.json`,
+staged ZIP. The success message follows verified replacement. A cancellation observed before replacement
+preserves the previous successful archive and retains the current run's cancellation diagnostics when
+output exists. If publication fails or is cancelled after manifest finalization, the diagnostic archive
+retains the plan and artifacts. Its evidence summary records the publication outcome and points to
+`run-status.txt` for details. The finalized manifest is omitted so the diagnostic archive cannot be
+replayed as a passing claim.
+Archive traversal skips scratch trees outside retained paths. Extract `local-policy.json`,
 `changed-paths.json`, `plan/evidence-plan.json`, `proof/evidence-manifest.json`, and `proof/artifacts/`
 to replay `verify` with the producing scope. Scratch is removed
 after successful retention and known cleanup. If execution or archiving stops without confirmed
 cleanup, the scratch path is retained for diagnosis. When a failed run has a proof directory, an
 unreadable or oversized manifest also keeps scratch. The validator tracks the host cleanup result
 and confirms subprocess exit and closure of both output pipes before declaring cleanup complete.
-For `local`, it records the run's output path in `appsurface-local-evidence/run.pending-cleanup`
-beside `run.lock`, relative to `git rev-parse --absolute-git-dir`. A crash or unconfirmed cleanup
-leaves the marker in place and blocks execution even with an explicit `--output`. After the prior
-validator exits, `local-plan` remains available. Remove the printed marker only after confirming
-the prior processes have stopped, and keep any scratch needed for investigation. Run recovery
+Both `local` and `local-plan` record their output path in `appsurface-local-evidence/run.pending-cleanup`
+when there is no earlier marker. It lives beside `run.lock`, relative to `git rev-parse --absolute-git-dir`.
+A crash or unconfirmed cleanup leaves the marker in place and blocks execution even with an explicit
+`--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
+marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
+and keep any scratch needed for investigation. Run recovery
 planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis. The private
 `.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
 between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.

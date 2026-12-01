@@ -44,16 +44,14 @@ internal sealed class LocalEvidenceWorkflow
         var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
         cancellationToken.ThrowIfCancellationRequested();
         var explicitOutput = options.TryGetValue("--output", out var output) ? Path.GetFullPath(output) : null;
-        if (operation == "local-plan" && explicitOutput is not null)
-            return await RunFreshAsync(options, repository, operation, explicitOutput, new(null), cancellationToken);
-
         if (!Path.Exists(PathUtils.PathUnder(repository, ".git")))
             throw new ArgumentException("Local evidence requires a Git worktree root.");
         var gitDirectory = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "rev-parse", "--absolute-git-dir");
         if (!Path.IsPathFullyQualified(gitDirectory))
             throw new ArgumentException("Local evidence requires an absolute worktree Git directory.");
         return await LocalEvidenceOutput.RunAsync(repository, operation, gitDirectory,
-            (scratch, managedRun) => RunFreshAsync(options, repository, operation, scratch, managedRun, cancellationToken), explicitOutput);
+            (scratch, managedRun) => RunFreshAsync(options, repository, operation, scratch, managedRun, cancellationToken),
+            explicitOutput, cancellationToken);
     }
 
     private async Task<int> RunFreshAsync(IReadOnlyDictionary<string, string> options, string repository, string operation,
@@ -109,7 +107,7 @@ internal sealed class LocalEvidenceWorkflow
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(planPath, cancellationToken));
         if (operation == "local-plan")
         {
-            managedRun.VerifyPublication(plan, replayInputs, null);
+            managedRun.RecordPublicationInputs(plan, replayInputs, null);
             return 0;
         }
 
@@ -162,8 +160,7 @@ internal sealed class LocalEvidenceWorkflow
         }
         var manifest = await _workflow(common, cancellationToken, execution);
         await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution, cancellationToken);
-        managedRun.VerifyPublication(plan, replayInputs, manifest);
-        Console.WriteLine($"Local evidence gate passed: {manifest.ClaimKind}. This run covers the current OS; CI requires its native matrix.");
+        managedRun.RecordPublicationInputs(plan, replayInputs, manifest);
         return 0;
     }
 

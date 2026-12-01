@@ -181,14 +181,15 @@ internal static class RepositoryEvidenceWorkflow
 
         await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName),
             EvidenceCanonicalJson.Serialize(result), CancellationToken.None);
-        await AppendSummaryBestEffortAsync(summaryPath,
-            $"\nClaim: `{result.ClaimKind}`; cleanup: `{result.Metrics.CleanupCompleted}`.\n");
+        await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath,
+            RepositoryEvidenceOutputMessages.CompletedSummaryNote(result));
         foreach (var producer in result.ProducerResults) Console.WriteLine($"{producer.ProducerId}: {producer.Outcome} {producer.Diagnostic}");
         await VerifyAsync(plan, result, artifactRoot, cancellationToken);
         return null;
     }
 
     /// <summary>Persists a local candidate as ObservationOnly until cleanup, artifacts and pinned source are verified.</summary>
+    /// <remarks>The local output publisher records the final claim or publication failure in the retained summary.</remarks>
     /// <param name="plan">The plan used to produce the candidate manifest.</param>
     /// <param name="result">The candidate returned by <see cref="RunLocalAsync"/>.</param>
     /// <param name="output">The proof output directory that contains the plan and producer artifacts.</param>
@@ -226,12 +227,9 @@ internal static class RepositoryEvidenceWorkflow
             var note = provisional.ClaimKind == EvidenceClaimKind.ObservationOnly
                 ? "\nClaim downgraded to ObservationOnly; rerun evidence.\n"
                 : "\nLocal evidence verification failed; rerun evidence.\n";
-            await AppendSummaryBestEffortAsync(summaryPath, note);
+            await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note);
             throw;
         }
-
-        await AppendSummaryBestEffortAsync(summaryPath,
-            $"\nClaim: `{result.ClaimKind}`; cleanup: `{result.Metrics.CleanupCompleted}`.\n");
     }
 
     /// <summary>Stages and atomically replaces the manifest, reporting file cleanup failures without replacing the write error.</summary>
@@ -256,29 +254,9 @@ internal static class RepositoryEvidenceWorkflow
             try { (deleteTemporaryFile ?? File.Delete)(temporaryPath); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                ReportFileFailure($"Could not delete temporary evidence manifest at '{temporaryPath}': {exception.Message}");
+                RepositoryEvidenceOutputMessages.ReportFileFailure(
+                    $"Could not delete temporary evidence manifest at '{temporaryPath}': {exception.Message}");
             }
-        }
-    }
-
-    private static async Task AppendSummaryBestEffortAsync(string summaryPath, string text)
-    {
-        try
-        {
-            await File.AppendAllTextAsync(summaryPath, text, CancellationToken.None);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            ReportFileFailure($"Could not update evidence summary at '{summaryPath}': {exception.Message}");
-        }
-    }
-
-    private static void ReportFileFailure(string diagnostic)
-    {
-        try { Console.Error.WriteLine(diagnostic); }
-        catch (Exception diagnosticFailure) when (EvidenceHostBootstrap.IsNonFatalException(diagnosticFailure))
-        {
-            // A nonfatal diagnostic failure must not replace the original manifest error.
         }
     }
 

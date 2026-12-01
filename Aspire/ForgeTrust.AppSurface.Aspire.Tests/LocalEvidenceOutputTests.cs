@@ -31,6 +31,59 @@ public sealed class LocalEvidenceOutputTests : IDisposable
     }
 
     [Theory]
+    [InlineData("local", "latest.zip", "latest-cancelled.zip")]
+    [InlineData("local-plan", "latest-plan.zip", "latest-plan-cancelled.zip")]
+    public async Task CancellationBeforeArchiveReplacement_RetainsPriorSuccessAndCurrentDiagnostics(
+        string operation, string successArchiveName, string cancelledArchiveName)
+    {
+        await LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, async (scratch, _) =>
+        {
+            await WriteOutputFileAsync(scratch, "package-build.log", "prior success");
+            return 0;
+        });
+        var successPath = Under(LocalRoot, successArchiveName);
+        var priorSuccess = await File.ReadAllBytesAsync(successPath);
+        using var cancellation = new CancellationTokenSource();
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, async (scratch, state) =>
+            {
+                await WriteOutputFileAsync(scratch, "package-build.log", "completed before cancellation");
+                var profile = new EvidenceProfile("no-evidence", EvidenceProfileScope.Targeted, [], [], []);
+                var plan = new EvidencePlan("1.0", "test-policy", "policy-digest", "diff-digest", profile, [], [], "plan-digest");
+                var manifest = operation == "local" ? EvidenceManifestBuilder.Build(plan, []) : null;
+                var planPath = Under(scratch, "plan", "evidence-plan.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(planPath)!);
+                await File.WriteAllBytesAsync(planPath, EvidenceCanonicalJson.Serialize(plan));
+                if (manifest is not null)
+                {
+                    await WriteManifestBytesAsync(scratch, EvidenceCanonicalJson.Serialize(manifest));
+                    await File.WriteAllTextAsync(Under(scratch, "proof", "evidence-summary.md"), "Producer results collected.\n");
+                }
+                state.RecordPublicationInputs(plan, new Dictionary<string, LocalEvidenceOutput.ArchiveEntry>(), manifest);
+                cancellation.Cancel();
+                return 0;
+            }, cancellationToken: cancellation.Token));
+
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
+        Assert.Equal(priorSuccess, await File.ReadAllBytesAsync(successPath));
+        using var cancelledArchive = OpenArchive(cancelledArchiveName);
+        Assert.Contains("OperationCanceledException", ReadEntry(cancelledArchive, "run-status.txt"));
+        Assert.Equal("completed before cancellation", ReadEntry(cancelledArchive, "package-build.log"));
+        Assert.NotNull(cancelledArchive.GetEntry("plan/evidence-plan.json"));
+        Assert.Null(cancelledArchive.GetEntry("proof/evidence-manifest.json"));
+        if (operation == "local")
+        {
+            var summary = ReadEntry(cancelledArchive, "proof/evidence-summary.md");
+            Assert.Contains("Producer results collected.", summary, StringComparison.Ordinal);
+            Assert.Contains("Archive publication was cancelled after manifest finalization.", summary, StringComparison.Ordinal);
+            Assert.DoesNotContain("Claim:", summary, StringComparison.Ordinal);
+        }
+        Assert.False(File.Exists(Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup")));
+        Assert.Empty(Directory.EnumerateDirectories(Under(LocalRoot, ".scratch")));
+    }
+
+    [Theory]
     [InlineData("local", "latest.zip", "latest-failure.zip")]
     [InlineData("local-plan", "latest-plan.zip", "latest-plan-failure.zip")]
     public async Task NonzeroRun_PublishesFailureAndPreservesPriorSuccess(
@@ -276,6 +329,36 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         Assert.True(Directory.Exists(scratchPath));
         using var archive = OpenArchive("latest-failure.zip");
         Assert.Contains("Failed: EvidenceCommandException: owned child did not stop", ReadEntry(archive, "run-status.txt"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanningWithUnconfirmedCleanup_BlocksExecutionAndPreservesExistingMarker(bool useExplicitOutput)
+    {
+        var marker = Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup");
+        var failure = new EvidenceCommandException("cleanup_failed", "planning child did not stop");
+        var planningOutput = string.Empty;
+
+        Assert.Same(failure, await Assert.ThrowsAsync<EvidenceCommandException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local-plan", GitDirectory, (output, _) =>
+            {
+                planningOutput = output;
+                Directory.CreateDirectory(output);
+                return Task.FromException<int>(failure);
+            }, useExplicitOutput ? Under(_repository, "raw-plan") : null)));
+
+        Assert.True(Directory.Exists(planningOutput));
+        var originalMarker = await File.ReadAllTextAsync(marker);
+        Assert.Equal(planningOutput, originalMarker.TrimEnd());
+        var blocked = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory,
+                (_, _) => throw new Xunit.Sdk.XunitException("A run with unconfirmed cleanup must not start.")));
+        Assert.Contains(marker, blocked.Message, StringComparison.Ordinal);
+
+        Assert.Equal(0, await LocalEvidenceOutput.RunAsync(_repository, "local-plan", GitDirectory,
+            (_, _) => Task.FromResult(0), useExplicitOutput ? Under(_repository, "later-plan") : null));
+        Assert.Equal(originalMarker, await File.ReadAllTextAsync(marker));
     }
 
     [Fact]

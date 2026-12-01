@@ -363,7 +363,8 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         Assert.Equal(
             await File.ReadAllBytesAsync(TestPathUtils.PathUnder(extracted, "plan", "evidence-plan.json")),
             await File.ReadAllBytesAsync(TestPathUtils.PathUnder(extracted, "proof", "evidence-plan.json")));
-        Assert.True(File.Exists(TestPathUtils.PathUnder(extracted, "proof", "evidence-summary.md")));
+        var summary = await File.ReadAllTextAsync(TestPathUtils.PathUnder(extracted, "proof", "evidence-summary.md"));
+        Assert.Contains("Claim: `NoEvidenceRequired`", summary, StringComparison.Ordinal);
         Assert.True(File.Exists(TestPathUtils.PathUnder(extracted, "proof", "selection.json")));
         var manifest = ReadManifest(extracted);
         Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, manifest.ClaimKind);
@@ -381,16 +382,22 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var workflow = new LocalEvidenceWorkflow((_, _) => throw new Xunit.Sdk.XunitException("Docs do not select a producer."));
         var retainedArchive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
 
-        var result = await CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None));
+        var result = await CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
+        {
+            if (line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)
+                Assert.True(File.Exists(retainedArchive));
+        });
 
         Assert.Equal(0, result.ExitCode);
         Assert.Equal(["Local evidence output: " + retainedArchive], LocalEvidenceOutputLines(result.Output));
+        Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task ExplicitOutput_ReportsRawPath()
     {
         var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "docs/guide.md", "local docs change");
         var options = Options(fixture, "local");
         var outputPath = options["--output"];
         var workflow = new LocalEvidenceWorkflow();
@@ -399,6 +406,9 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
 
         Assert.Equal(0, result.ExitCode);
         Assert.Equal(["Local evidence output: " + outputPath], LocalEvidenceOutputLines(result.Output));
+        Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
+        var summary = await File.ReadAllTextAsync(TestPathUtils.PathUnder(outputPath, "proof", "evidence-summary.md"));
+        Assert.Contains("Claim: `NoEvidenceRequired`", summary, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -533,11 +543,47 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var prior = await File.ReadAllBytesAsync(proof);
 
         replaceInput = true;
-        var failure = await Assert.ThrowsAsync<InvalidDataException>(() => workflow.RunAsync(options, CancellationToken.None));
+        var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
+                Assert.False(line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)));
 
         Assert.Contains("local-policy.json", failure.Message, StringComparison.Ordinal);
         Assert.Equal(prior, await File.ReadAllBytesAsync(proof));
         Assert.Contains(failure.Message, ReadArchive(retained, "latest-failure.zip", "run-status.txt"));
+        Assert.Null(ReadArchive(retained, "latest-failure.zip", "proof/evidence-manifest.json"));
+    }
+
+    [Fact]
+    public async Task ManagedOutput_BlockedArchiveReplacementRetainsDiagnosticsWithoutFinalizedManifest()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        var options = Options(fixture, "local", "coverage");
+        options.Remove("--output");
+        var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
+        var destination = TestPathUtils.PathUnder(retained, "latest.zip");
+        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        {
+            var manifest = await BuildCompleteProofAsync(runOptions, token);
+            Directory.CreateDirectory(destination);
+            return manifest;
+        });
+
+        var failure = await Record.ExceptionAsync(() =>
+            CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
+                Assert.False(line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)));
+
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected a blocked archive move, got: {failure}");
+        Assert.True(Directory.Exists(destination));
+        using var diagnostics = ZipFile.OpenRead(TestPathUtils.PathUnder(retained, "latest-failure.zip"));
+        Assert.NotNull(diagnostics.GetEntry("plan/evidence-plan.json"));
+        Assert.NotNull(diagnostics.GetEntry("proof/artifacts/solution-coverage/proof/result.json"));
+        Assert.Null(diagnostics.GetEntry("proof/evidence-manifest.json"));
+        var summary = ReadArchive(retained, "latest-failure.zip", "proof/evidence-summary.md");
+        Assert.Contains("Producer results collected.", summary, StringComparison.Ordinal);
+        Assert.Contains("Archive publication failed after manifest finalization.", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("Claim:", summary, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(TestPathUtils.PathUnder(retained, ".scratch")));
     }
 
     [Fact]
@@ -569,6 +615,8 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         Assert.NotNull(manifest);
         Assert.Equal(EvidenceClaimKind.ObservationOnly,
             EvidenceCanonicalJson.Deserialize<EvidenceManifest>(System.Text.Encoding.UTF8.GetBytes(manifest)).ClaimKind);
+        var summary = ReadArchive(retained, "latest-cancelled.zip", "proof/evidence-summary.md");
+        Assert.Contains("Claim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "run.pending-cleanup")));
     }
 
@@ -611,6 +659,11 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
         Assert.True(File.Exists(marker));
         Assert.NotNull(ReadArchive(retained, "latest-plan.zip", "plan/evidence-plan.json"));
+
+        var explicitPlan = Options(fixture, "local-plan");
+        Assert.Equal(0, await workflow.RunAsync(explicitPlan, CancellationToken.None));
+        Assert.True(File.Exists(marker));
+        Assert.Contains(ReadPlan(explicitPlan["--output"]).Profile.Producers, producer => producer.Id == "solution-coverage");
     }
 
     [Fact]
@@ -698,6 +751,9 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(20));
             await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(options, CancellationToken.None));
+            var explicitPlan = Options(fixture, "local-plan");
+            await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(explicitPlan, CancellationToken.None));
+            Assert.False(Directory.Exists(explicitPlan["--output"]));
         }
         finally
         {
