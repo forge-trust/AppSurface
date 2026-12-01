@@ -404,9 +404,9 @@ internal static partial class PathPolicyVerifier
                 result.Add(item);
             }
 
-            foreach (var currentAnchor in pending.GroupBy(item => (item.Anchor, item.Site)).ToArray())
+            foreach (var currentAnchor in pending.GroupBy(item => (item.Anchor, item.Site))
+                .Where(group => group.Count() == 1).ToArray())
             {
-                if (currentAnchor.Count() != 1) continue;
                 var anchored = old.Where(item => (item.Anchor, item.Site) == currentAnchor.Key).Take(2).ToArray();
                 if (anchored.Length != 1) continue;
                 var item = currentAnchor.Single();

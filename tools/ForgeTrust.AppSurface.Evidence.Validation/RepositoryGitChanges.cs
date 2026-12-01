@@ -251,7 +251,10 @@ internal sealed class RepositoryGitChanges
         {
             var deadlineExpired = timeout.IsCancellationRequested && !ct.IsCancellationRequested;
             try { await StopGitProcessAsync(process, timeout); }
-            catch (TimeoutException) { }
+            catch (TimeoutException)
+            {
+                // Keep the caller's cancellation or the original Git batch failure.
+            }
             ct.ThrowIfCancellationRequested();
             if (output.IsFaulted) await output;
             if (input.IsFaulted) await input;
@@ -284,7 +287,10 @@ internal sealed class RepositoryGitChanges
         finally
         {
             try { process.StandardInput.Close(); }
-            catch (IOException) { }
+            catch (IOException)
+            {
+                // Git may already have closed the pipe. Preserve the write or flush outcome.
+            }
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
@@ -621,7 +627,10 @@ internal sealed class RepositoryGitChanges
         }
 
         try { process.StandardInput.Close(); }
-        catch (IOException) { }
+        catch (IOException)
+        {
+            // Git may close the pipe during shutdown. Continue waiting for the process to exit.
+        }
         // Reap the process even when the caller or process lifetime has been cancelled.
         return process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
     }

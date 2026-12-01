@@ -370,11 +370,8 @@ internal static partial class PathPolicyRules
             bool report)
         {
             var nestedOrigins = new List<PathOrigin>();
-            foreach (var part in operation.Parts)
-            {
-                if (part is IInterpolationOperation interpolation)
-                    nestedOrigins.AddRange(Evaluate(interpolation.Expression, state, report).Origins);
-            }
+            foreach (var interpolation in operation.Parts.OfType<IInterpolationOperation>())
+                nestedOrigins.AddRange(Evaluate(interpolation.Expression, state, report).Origins);
 
             if (operation.Syntax is not InterpolatedStringExpressionSyntax expression
                 || !TryParseInterpolated(expression, model, framework, out var shape))
