@@ -132,6 +132,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
     {
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
+        using var history = new EnvironmentVariableScope("APPSURFACE_ARTIFACT_HOME", TestPathUtils.PathUnder(directory.Path, "history"));
         var repositoryRoot = FindRepositoryRoot();
         var solution = Path.Join(repositoryRoot, "ForgeTrust.AppSurface.slnx");
         Assert.True(File.Exists(solution));
@@ -151,8 +152,10 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         var cooperative = scenario != "no-cooperative-contract";
         var failedGate = scenario is "gate-failed" or "failed-gate-promotion-conflict";
         var promotionConflict = scenario is "promotion-conflict" or "failed-gate-promotion-conflict";
-        var expectedAttachments = scenario switch
-        { "more-than-128-files" => 129, "ordinary-storage-cap" => 10_001, _ => 1 };
+        var exceedsHistoryLimit = scenario == "ordinary-storage-cap";
+        var expectedAttachments = scenario == "more-than-128-files" || exceedsHistoryLimit ? 129 : 1;
+        // Cross the history and receipt limits without requiring 10,001 native file promotions in one test.
+        var historyFileLimit = exceedsHistoryLimit ? 64 : CoverageArtifactLimits.MaximumFiles;
         var declaration = original with
         {
             Inputs = hasInputs
@@ -188,10 +191,11 @@ public sealed class CoverageEvidenceReceiptInventoryTests
             attachmentCount: expectedAttachments);
         var producer = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(
             new CoverageRunWorkflow(runner, new Generator(scenario == "oversized-standard-report"
-                ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System)));
+                ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System), historyFileLimit));
+        using var errors = new StringWriter();
         var result = await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null, solution, runRoot,
             verifyReuse: false, observationOnly: false, storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1),
-            output: TextWriter.Null, error: TextWriter.Null, cancellationToken: CancellationToken.None);
+            output: TextWriter.Null, error: errors, cancellationToken: CancellationToken.None);
 
         var producerResult = Assert.Single(result.Manifest.ProducerResults);
         Assert.Equal(failedGate || promotionConflict ? EvidenceProducerOutcome.Failed : EvidenceProducerOutcome.Passed,
@@ -204,6 +208,13 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         var executionRoot = roots.Execution;
         var finalCoverageRoot = Path.Join(roots.Artifacts, "coverage");
         var stagedCoverageRoot = Path.Join(executionRoot, "coverage");
+        if (exceedsHistoryLimit)
+        {
+            var diagnostics = errors.ToString();
+            Assert.DoesNotContain("ASCOV201 storage:", diagnostics, StringComparison.Ordinal);
+            Assert.Contains("ASCOV201 inventory: Storage operation failed (IOException)", diagnostics, StringComparison.Ordinal);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(stagedCoverageRoot, CoverageArtifactSession.SidecarName)));
+        }
         Assert.DoesNotContain("IOException", producerResult.Diagnostic ?? string.Empty, StringComparison.Ordinal);
         if (failedGate)
         {
