@@ -14,6 +14,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -147,8 +148,6 @@ internal sealed class AppSurfaceDocsRequestRuntimeAccessor : IAppSurfaceDocsRequ
 /// </remarks>
 public sealed class AppSurfaceDocsRuntime : IDisposable
 {
-    private readonly bool _ownsLifetime;
-
     internal AppSurfaceDocsRuntime(
         string name,
         AppSurfaceDocsOptions options,
@@ -165,7 +164,7 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         AppSurfaceDocsHarvestCoordinator? harvestCoordinator,
         AppSurfaceDocsAssetVersioner assetVersioner,
         AppSurfaceDocsPublishedTreeHandler? publishedTreeHandler = null,
-        IReadOnlyList<IDisposable>? ownedResources = null)
+        bool ownsHarvestLifetime = false)
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         Options = options ?? throw new ArgumentNullException(nameof(options));
@@ -182,11 +181,7 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         HarvestCoordinator = harvestCoordinator;
         AssetVersioner = assetVersioner ?? throw new ArgumentNullException(nameof(assetVersioner));
         PublishedTreeHandler = publishedTreeHandler;
-        if (ownedResources is not null)
-        {
-            Aggregator.HarvestLifetime.Own(ownedResources);
-            _ownsLifetime = true;
-        }
+        OwnedHarvestLifetime = ownsHarvestLifetime ? Aggregator.HarvestLifetime : null;
     }
 
     /// <summary>Gets the normalized Docs product name.</summary>
@@ -232,10 +227,14 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
 
     internal AppSurfaceDocsPublishedTreeHandler? PublishedTreeHandler { get; }
 
+    /// <summary>Gets the aggregator lifetime when this runtime owns its shutdown and disposal.</summary>
+    /// <remarks>The legacy runtime uses a borrowed aggregator and leaves lifetime management to the host.</remarks>
+    internal AppSurfaceDocsHarvestLifetime? OwnedHarvestLifetime { get; }
+
     /// <inheritdoc />
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
-    internal ValueTask DisposeAsync() => _ownsLifetime ? Aggregator.HarvestLifetime.DisposeAsync() : ValueTask.CompletedTask;
+    internal ValueTask DisposeAsync() => OwnedHarvestLifetime?.DisposeAsync() ?? ValueTask.CompletedTask;
 }
 
 internal sealed class AppSurfaceDocsInstanceDeclaration
@@ -410,6 +409,16 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     private int _disposed;
     private TaskCompletionSource? _disposal;
 
+    /// <summary>Supplies controllable harvest inputs to the normal named runtime factory in shutdown tests.</summary>
+    /// <param name="Harvesters">Harvesters whose work the test controls.</param>
+    /// <param name="CacheTimeProvider">Optional clock shared by the runtime's Memo and memory cache.</param>
+    internal sealed record HarvestTestInputs(IReadOnlyList<IDocHarvester> Harvesters, TimeProvider? CacheTimeProvider = null);
+
+    private sealed class MemoryCacheClock(TimeProvider timeProvider) : ISystemClock
+    {
+        public DateTimeOffset UtcNow => timeProvider.GetUtcNow();
+    }
+
     public AppSurfaceDocsInstanceRegistry(IEnumerable<AppSurfaceDocsInstanceDeclaration> declarations)
     {
         _declarations = declarations?.ToArray() ?? throw new ArgumentNullException(nameof(declarations));
@@ -432,7 +441,14 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         return new AppSurfaceDocsInstanceRegistry(services);
     }
 
-    public void FinalizeMappings(IEndpointRouteBuilder endpoints)
+    /// <summary>Builds the named runtimes and publishes their endpoints.</summary>
+    /// <param name="endpoints">The builder used to map the registered instances.</param>
+    /// <param name="onRuntimeBuilt">Optional test callback after a runtime is registered for rollback.</param>
+    /// <param name="harvestTestInputs">Optional test inputs for the named runtimes built by this call.</param>
+    public void FinalizeMappings(
+        IEndpointRouteBuilder endpoints,
+        Action<AppSurfaceDocsRuntime>? onRuntimeBuilt = null,
+        HarvestTestInputs? harvestTestInputs = null)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
@@ -499,7 +515,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
 
             try
             {
-                BuildRuntimes(endpoints.ServiceProvider, runtimes);
+                BuildRuntimes(endpoints.ServiceProvider, runtimes, onRuntimeBuilt, harvestTestInputs);
                 ValidateRuntimeOwnership(runtimes.Values);
                 if (runtimes.Values.Any(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
                     && !AppSurfaceDocsApplicationBuilderExtensions.IsInstalled(endpoints))
@@ -616,23 +632,23 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         }
     }
 
-    internal void BeginStop()
-    {
-        foreach (var runtime in SnapshotNamedRuntimes())
-        {
-            runtime.Aggregator.HarvestLifetime.BeginStop();
-        }
-    }
+    internal void BeginStop() => BeginStop(SnapshotNamedRuntimes());
 
     internal Task StopAsync(CancellationToken cancellationToken)
     {
         var runtimes = SnapshotNamedRuntimes();
+        BeginStop(runtimes);
+
+        return Task.WhenAll(runtimes.Select(runtime =>
+            runtime.OwnedHarvestLifetime?.StopAsync(cancellationToken) ?? Task.CompletedTask));
+    }
+
+    private static void BeginStop(AppSurfaceDocsRuntime[] runtimes)
+    {
         foreach (var runtime in runtimes)
         {
-            runtime.Aggregator.HarvestLifetime.BeginStop();
+            runtime.OwnedHarvestLifetime?.BeginStop();
         }
-
-        return Task.WhenAll(runtimes.Select(runtime => runtime.Aggregator.HarvestLifetime.StopAsync(cancellationToken)));
     }
 
     private AppSurfaceDocsRuntime[] SnapshotNamedRuntimes()
@@ -670,11 +686,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     {
         try
         {
-            foreach (var runtime in runtimes)
-            {
-                runtime.Aggregator.HarvestLifetime.BeginStop();
-            }
-
+            BeginStop(runtimes);
             await Task.WhenAll(runtimes.Select(runtime => runtime.DisposeAsync().AsTask())).ConfigureAwait(false);
             completion.SetResult();
         }
@@ -684,7 +696,11 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         }
     }
 
-    private void BuildRuntimes(IServiceProvider services, Dictionary<string, AppSurfaceDocsRuntime> runtimes)
+    private void BuildRuntimes(
+        IServiceProvider services,
+        Dictionary<string, AppSurfaceDocsRuntime> runtimes,
+        Action<AppSurfaceDocsRuntime>? onRuntimeBuilt,
+        HarvestTestInputs? harvestTestInputs)
     {
         foreach (var declaration in _declarations)
         {
@@ -703,7 +719,9 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 throw new OptionsValidationException(declaration.Name, typeof(AppSurfaceDocsOptions), validation.Failures);
             }
 
-            runtimes[declaration.Name] = CreateNamedRuntime(declaration.Name, options, services);
+            var runtime = CreateNamedRuntime(declaration.Name, options, services, harvestTestInputs);
+            runtimes[declaration.Name] = runtime;
+            onRuntimeBuilt?.Invoke(runtime);
         }
     }
 
@@ -737,7 +755,8 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     private static AppSurfaceDocsRuntime CreateNamedRuntime(
         string name,
         AppSurfaceDocsOptions options,
-        IServiceProvider services)
+        IServiceProvider services,
+        HarvestTestInputs? harvestTestInputs)
     {
         var loggerFactory = services.GetRequiredService<ILoggerFactory>();
         var environment = services.GetRequiredService<IWebHostEnvironment>();
@@ -757,124 +776,120 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         { InstanceName = name };
         var assetVersioner = services.GetRequiredService<AppSurfaceDocsAssetVersioner>();
         var shutdownTimeout = services.GetService<IOptions<HostOptions>>()?.Value.ShutdownTimeout;
-        var cache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
-        var memo = new Memo(cache);
-        var progress = new AppSurfaceDocsHarvestProgressReporter(
-            services,
-            loggerFactory.CreateLogger<AppSurfaceDocsHarvestProgressReporter>(),
-            AppSurfaceDocsStreamAuthorization.GetHarvestProgressChannel(name));
-        var harvesters = new IDocHarvester[]
+        var aggregatorLogger = loggerFactory.CreateLogger<DocAggregator>();
+        var timeProvider = harvestTestInputs?.CacheTimeProvider;
+        var cache = new MemoryCache(Options.Create(new MemoryCacheOptions
         {
-            new MarkdownHarvester(
-                loggerFactory.CreateLogger<MarkdownHarvester>(),
-                loggerFactory,
-                options,
-                pathPolicy),
-            new CSharpDocHarvester(
-                options,
-                loggerFactory.CreateLogger<CSharpDocHarvester>(),
-                pathPolicy),
-            new JavaScriptDocHarvester(
-                options,
-                loggerFactory.CreateLogger<JavaScriptDocHarvester>(),
-                pathPolicy),
-            new PythonDocHarvester(
-                options,
-                loggerFactory.CreateLogger<PythonDocHarvester>(),
-                pathPolicy)
-        };
-        var aggregator = new DocAggregator(
-            harvesters,
-            options,
-            environment,
-            memo,
-            sanitizer,
-            docsUrlBuilder,
-            loggerFactory.CreateLogger<DocAggregator>(),
-            harvestProgress: progress);
-        if (shutdownTimeout is { } timeout)
+            Clock = timeProvider is null ? null : new MemoryCacheClock(timeProvider)
+        }));
+        var memo = timeProvider is null ? new Memo(cache) : new Memo(cache, TimeSpan.FromSeconds(2), timeProvider);
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, aggregatorLogger);
+        try
         {
-            aggregator.HarvestLifetime.SetShutdownTimeout(timeout);
-        }
-
-        var publishedTree = BuildPublishedTree();
-
-        return new AppSurfaceDocsRuntime(
-            name,
-            options,
-            docsUrlBuilder,
-            new DocsRecoveryLinkBuilder(docsUrlBuilder),
-            new AppSurfaceDocsIdentityResolver(options, docsUrlBuilder),
-            themeResolver,
-            versionCatalog,
-            new AppSurfaceDocsSearchQualityReadModel(),
-            pathPolicy,
-            new DocFeaturedPageResolver(loggerFactory.CreateLogger<DocFeaturedPageResolver>(), docsUrlBuilder),
-            progress,
-            aggregator,
-            new AppSurfaceDocsHarvestCoordinator(aggregator, progress),
-            assetVersioner,
-            publishedTree.Handler,
-            ownedResources: [memo, cache, .. publishedTree.Providers]);
-
-        (AppSurfaceDocsPublishedTreeHandler? Handler, IReadOnlyList<IDisposable> Providers) BuildPublishedTree()
-        {
-            try
+            lifetime.Own([memo, cache]);
+            if (shutdownTimeout is { } timeout)
             {
-                return CreateNamedPublishedTree(
-                    versionCatalog,
-                    docsUrlBuilder,
+                lifetime.SetShutdownTimeout(timeout);
+            }
+
+            var progress = new AppSurfaceDocsHarvestProgressReporter(
+                services,
+                loggerFactory.CreateLogger<AppSurfaceDocsHarvestProgressReporter>(),
+                AppSurfaceDocsStreamAuthorization.GetHarvestProgressChannel(name));
+            var harvesters = harvestTestInputs?.Harvesters ?? new IDocHarvester[]
+            {
+                new MarkdownHarvester(
+                    loggerFactory.CreateLogger<MarkdownHarvester>(),
+                    loggerFactory,
                     options,
-                    loggerFactory.CreateLogger<AppSurfaceDocsPublishedTreeHandler>());
-            }
-            catch
-            {
-                // Mapping has not exposed this runtime or admitted any harvests yet.
-                aggregator.HarvestLifetime.Own([memo, cache]);
-                aggregator.HarvestLifetime.Dispose();
-                throw;
-            }
+                    pathPolicy),
+                new CSharpDocHarvester(
+                    options,
+                    loggerFactory.CreateLogger<CSharpDocHarvester>(),
+                    pathPolicy),
+                new JavaScriptDocHarvester(
+                    options,
+                    loggerFactory.CreateLogger<JavaScriptDocHarvester>(),
+                    pathPolicy),
+                new PythonDocHarvester(
+                    options,
+                    loggerFactory.CreateLogger<PythonDocHarvester>(),
+                    pathPolicy)
+            };
+            var aggregator = new DocAggregator(
+                harvesters,
+                options,
+                environment,
+                memo,
+                sanitizer,
+                docsUrlBuilder,
+                aggregatorLogger,
+                resolveGitLastUpdatedUtcAsync: null,
+                harvestProgress: progress,
+                harvestLifetime: lifetime);
+
+            var publishedTree = CreateNamedPublishedTree(
+                versionCatalog,
+                docsUrlBuilder,
+                options,
+                loggerFactory.CreateLogger<AppSurfaceDocsPublishedTreeHandler>(),
+                lifetime);
+
+            return new AppSurfaceDocsRuntime(
+                name,
+                options,
+                docsUrlBuilder,
+                new DocsRecoveryLinkBuilder(docsUrlBuilder),
+                new AppSurfaceDocsIdentityResolver(options, docsUrlBuilder),
+                themeResolver,
+                versionCatalog,
+                new AppSurfaceDocsSearchQualityReadModel(),
+                pathPolicy,
+                new DocFeaturedPageResolver(loggerFactory.CreateLogger<DocFeaturedPageResolver>(), docsUrlBuilder),
+                progress,
+                aggregator,
+                new AppSurfaceDocsHarvestCoordinator(aggregator, progress),
+                assetVersioner,
+                publishedTree,
+                ownsHarvestLifetime: true);
+        }
+        catch
+        {
+            // Mapping has not exposed this runtime or admitted any harvests yet.
+            lifetime.Dispose();
+            throw;
         }
     }
 
-    private static (AppSurfaceDocsPublishedTreeHandler? Handler, IReadOnlyList<IDisposable> Providers) CreateNamedPublishedTree(
+    private static AppSurfaceDocsPublishedTreeHandler? CreateNamedPublishedTree(
         AppSurfaceDocsVersionCatalogService versionCatalog,
         DocsUrlBuilder docsUrlBuilder,
         AppSurfaceDocsOptions options,
-        ILogger<AppSurfaceDocsPublishedTreeHandler>? logger)
+        ILogger<AppSurfaceDocsPublishedTreeHandler>? logger,
+        AppSurfaceDocsHarvestLifetime lifetime)
     {
-        ArgumentNullException.ThrowIfNull(versionCatalog);
-        ArgumentNullException.ThrowIfNull(docsUrlBuilder);
-        ArgumentNullException.ThrowIfNull(options);
-
         if (options.Versioning?.Enabled != true)
         {
-            return (null, []);
+            return null;
         }
 
         var catalog = versionCatalog.GetCatalog();
         var (mounts, providers) = AppSurfaceDocsWebModule.BuildPublishedTreeMounts(catalog, docsUrlBuilder, logger, versionCatalog.InstanceName);
+        lifetime.Own(providers);
         if (mounts.Count == 0 && !catalog.IsAliasNamespaceActive)
         {
-            foreach (var provider in providers)
-            {
-                provider.Dispose();
-            }
-
-            return (null, []);
+            return null;
         }
 
-        return (
-            new AppSurfaceDocsPublishedTreeHandler(
-                mounts,
-                docsUrlBuilder.CurrentDocsRootPath,
-                docsUrlBuilder.RouteRootPath,
-                docsUrlBuilder.PublicOrigin,
-                options.Versioning.MaxRewrittenFileSizeBytes,
-                logger,
-                catalog.IsAliasNamespaceActive,
-                catalog.ConceptSwitching),
-            providers);
+        return new AppSurfaceDocsPublishedTreeHandler(
+            mounts,
+            docsUrlBuilder.CurrentDocsRootPath,
+            docsUrlBuilder.RouteRootPath,
+            docsUrlBuilder.PublicOrigin,
+            options.Versioning.MaxRewrittenFileSizeBytes,
+            logger,
+            catalog.IsAliasNamespaceActive,
+            catalog.ConceptSwitching);
     }
 
     private void ValidateDeclarationNames()

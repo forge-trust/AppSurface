@@ -33,16 +33,33 @@ public sealed class Memo : IMemo, IDisposable
         }
     }
 
-    private SemaphoreSlim AcquireScopedKeyLock(object key)
+    /// <summary>Acquires the scoped key permit and transfers its reference to a single local lease.</summary>
+    private async ValueTask<ScopedKeyLockLease> WaitForScopedKeyLockAsync(object key, CancellationToken cancellationToken)
     {
+        SemaphoreSlim keyLock;
         lock (_scopedKeyLockGate)
         {
             ThrowIfDisposed();
-            var keyLock = _locks.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+            keyLock = _locks.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
             _scopedKeyLockUsers.TryGetValue(key, out var users);
             _scopedKeyLockUsers[key] = users + 1;
-            return keyLock;
         }
+
+        try
+        {
+            await keyLock.WaitAsync(cancellationToken);
+            return new ScopedKeyLockLease(this, key, keyLock);
+        }
+        catch
+        {
+            ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: false);
+            throw;
+        }
+    }
+
+    private readonly struct ScopedKeyLockLease(Memo memo, object key, SemaphoreSlim keyLock) : IDisposable
+    {
+        public void Dispose() => memo.ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: true);
     }
 
     private void ReleaseScopedKeyLock(object key, SemaphoreSlim keyLock, bool releaseSemaphore)
@@ -124,7 +141,7 @@ public sealed class Memo : IMemo, IDisposable
 
         public bool RefreshInProgress { get; set; }
 
-        public object? ScopedCommitReceipt { get; set; }
+        public Task? ScopedCommitReceipt { get; set; }
 
         public object Gate { get; } = new();
     }
@@ -1005,62 +1022,25 @@ public sealed class Memo : IMemo, IDisposable
             return new MemoScopedRead<TResult>(ReadScopedValue<TResult>(cached), null);
         }
 
-        var keyLock = AcquireScopedKeyLock(key);
-        try
+        using var keyLock = await WaitForScopedKeyLockAsync(key, cancellationToken);
+        ThrowIfDisposed();
+        if (_cache.TryGetValue(key, out cached))
         {
-            await keyLock.WaitAsync(cancellationToken);
-        }
-        catch
-        {
-            ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: false);
-            throw;
-        }
-
-        TaskCompletionSource<(bool Committed, TResult? Value)>? receipt = null;
-        try
-        {
-            ThrowIfDisposed();
-            if (_cache.TryGetValue(key, out cached))
+            if (cached is CachedFailure failure)
             {
-                if (cached is CachedFailure failure)
-                {
-                    ExceptionDispatchInfo.Capture(failure.Exception).Throw();
-                }
-
-                return new MemoScopedRead<TResult>(ReadScopedValue<TResult>(cached), null);
+                ExceptionDispatchInfo.Capture(failure.Exception).Throw();
             }
 
-            receipt = new TaskCompletionSource<(bool Committed, TResult? Value)>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!scope.TryAdmitFactory())
-            {
-                throw new ObjectDisposedException(nameof(MemoRefreshScope), "The refresh scope is closed.");
-            }
-
-            TResult result;
-            try
-            {
-                result = await factory(state, cancellationToken);
-                ThrowIfDisposed();
-            }
-            catch (Exception exception) when (exception is not ObjectDisposedException)
-            {
-                TryStoreScopedFailure(scope, key, exception);
-                receipt.TrySetResult((false, default));
-                throw;
-            }
-
-            var entry = new ScopedCacheEntry(result);
-            var committed = TryCommitScopedEntry(scope, key, entry, CreateScopedEntryOptions(policy));
-            receipt.TrySetResult((committed, committed ? result : default));
-
-            return new MemoScopedRead<TResult>(result, receipt.Task);
+            return new MemoScopedRead<TResult>(ReadScopedValue<TResult>(cached), null);
         }
-        finally
-        {
-            receipt?.TrySetResult((false, default));
-            ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: true);
-        }
+
+        return await ProduceAndCommitScopedValueAsync(
+            scope,
+            key,
+            state,
+            factory,
+            policy,
+            cancellationToken);
     }
 
     private async Task<MemoScopedRead<TResult>> GetOrCreateScopedStaleCoreAsync<TState, TResult>(
@@ -1131,17 +1111,16 @@ public sealed class Memo : IMemo, IDisposable
                 return false;
             }
 
-            if (!staleEntry.RefreshInProgress)
+            if (staleEntry.ScopedCommitReceipt is { } activeReceipt)
+            {
+                receipt = (Task<(bool Committed, TResult? Value)>)activeReceipt;
+            }
+            else
             {
                 receiptToStart = new TaskCompletionSource<(bool Committed, TResult? Value)>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 staleEntry.ScopedCommitReceipt = receiptToStart.Task;
-                staleEntry.RefreshInProgress = true;
                 receipt = receiptToStart.Task;
-            }
-            else
-            {
-                receipt = (Task<(bool Committed, TResult? Value)>)staleEntry.ScopedCommitReceipt!;
             }
         }
 
@@ -1171,58 +1150,66 @@ public sealed class Memo : IMemo, IDisposable
         CachePolicy policy,
         CancellationToken cancellationToken)
     {
-        var keyLock = AcquireScopedKeyLock(key);
+        using var keyLock = await WaitForScopedKeyLockAsync(key, cancellationToken);
+        ThrowIfDisposed();
+        if (_cache.TryGetValue(key, out object? cached)
+            && TryReadScopedStaleValue(scope, key, cached, state, factory, policy, out MemoScopedRead<TResult> read))
+        {
+            return read;
+        }
+
+        return await ProduceAndCommitScopedValueAsync(
+            scope,
+            key,
+            state,
+            factory,
+            policy,
+            cancellationToken);
+    }
+
+    private async Task<MemoScopedRead<TResult>> ProduceAndCommitScopedValueAsync<TState, TResult>(
+        MemoRefreshScope scope,
+        object key,
+        TState state,
+        Func<TState, CancellationToken, Task<TResult>> factory,
+        CachePolicy policy,
+        CancellationToken cancellationToken)
+    {
+        if (!scope.TryAdmitFactory())
+        {
+            throw new ObjectDisposedException(nameof(MemoRefreshScope), "The refresh scope is closed.");
+        }
+
+        TResult result;
         try
         {
-            await keyLock.WaitAsync(cancellationToken);
+            result = await factory(state, cancellationToken);
+            ThrowIfDisposed();
         }
-        catch
+        catch (Exception exception) when (exception is not ObjectDisposedException)
         {
-            ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: false);
+            TryStoreScopedFailure(scope, key, exception);
             throw;
         }
 
-        TaskCompletionSource<(bool Committed, TResult? Value)>? receipt = null;
-        try
+        object entry;
+        MemoryCacheEntryOptions options;
+        if (policy.StaleWhileRevalidate.HasValue)
         {
-            ThrowIfDisposed();
-            if (_cache.TryGetValue(key, out object? cached)
-                && TryReadScopedStaleValue(scope, key, cached, state, factory, policy, out MemoScopedRead<TResult> read))
-            {
-                return read;
-            }
-
-            receipt = new TaskCompletionSource<(bool Committed, TResult? Value)>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!scope.TryAdmitFactory())
-            {
-                throw new ObjectDisposedException(nameof(MemoRefreshScope), "The refresh scope is closed.");
-            }
-
-            TResult result;
-            try
-            {
-                result = await factory(state, cancellationToken);
-                ThrowIfDisposed();
-            }
-            catch (Exception exception) when (exception is not ObjectDisposedException)
-            {
-                TryStoreScopedFailure(scope, key, exception);
-                receipt.TrySetResult((false, default));
-                throw;
-            }
-
-            var entry = CreateStaleCacheEntry(result, policy);
-            var committed = TryCommitScopedEntry(scope, key, entry, CreateScopedStaleEntryOptions(policy));
-            receipt.TrySetResult((committed, committed ? result : default));
-
-            return new MemoScopedRead<TResult>(result, receipt.Task);
+            entry = CreateStaleCacheEntry(result, policy);
+            options = CreateScopedStaleEntryOptions(policy);
         }
-        finally
+        else
         {
-            receipt?.TrySetResult((false, default));
-            ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: true);
+            entry = new ScopedCacheEntry(result);
+            options = CreateScopedEntryOptions(policy);
         }
+
+        var committed = TryCommitScopedEntry(scope, key, entry, options);
+        var receipt = new TaskCompletionSource<(bool Committed, TResult? Value)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        receipt.SetResult((committed, committed ? result : default));
+        return new MemoScopedRead<TResult>(result, receipt.Task);
     }
 
     private async Task RefreshScopedStaleEntryAsync<TState, TResult>(
@@ -1234,13 +1221,10 @@ public sealed class Memo : IMemo, IDisposable
         CachePolicy policy,
         TaskCompletionSource<(bool Committed, TResult? Value)> receipt)
     {
-        SemaphoreSlim? keyLock = null;
-        var acquired = false;
+        ScopedKeyLockLease? keyLock = null;
         try
         {
-            keyLock = AcquireScopedKeyLock(key);
-            await keyLock.WaitAsync(CancellationToken.None);
-            acquired = true;
+            keyLock = await WaitForScopedKeyLockAsync(key, CancellationToken.None);
             ThrowIfDisposed();
 
             if (_cache.TryGetValue(key, out object? cached))
@@ -1289,14 +1273,11 @@ public sealed class Memo : IMemo, IDisposable
         {
             lock (staleEntry.Gate)
             {
-                staleEntry.RefreshInProgress = false;
+                staleEntry.ScopedCommitReceipt = null;
             }
 
             receipt.TrySetResult((false, default));
-            if (keyLock is not null)
-            {
-                ReleaseScopedKeyLock(key, keyLock, releaseSemaphore: acquired);
-            }
+            keyLock?.Dispose();
         }
     }
 

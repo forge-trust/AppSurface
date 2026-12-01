@@ -395,7 +395,9 @@ public sealed class AppSurfaceDocsInstancesTests
         await using var app = BuildLegacyApp();
         var registry = app.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
 
-        Assert.Equal("default", registry.GetRequiredRuntime(null).Name);
+        var runtime = registry.GetRequiredRuntime(null);
+        Assert.Equal("default", runtime.Name);
+        Assert.Null(runtime.OwnedHarvestLifetime);
         Assert.Empty(registry.GetFinalizedRuntimes());
 
         var exception = Assert.Throws<InvalidOperationException>(
@@ -486,9 +488,16 @@ public sealed class AppSurfaceDocsInstancesTests
         fixture.Instances[0].MapEndpoints(endpoints);
         fixture.Instances[1].MapEndpoints(endpoints);
 
-        var exception = Assert.Throws<OptionsValidationException>(endpoints.FinalizeAppSurfaceDocsInstances);
+        var resource = new CountingDisposable();
+        var registry = fixture.App.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+        var exception = Assert.Throws<OptionsValidationException>(() => registry.FinalizeMappings(endpoints, runtime =>
+        {
+            Assert.Equal("Public", runtime.Name);
+            Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]);
+        }));
 
         Assert.Contains("AuthorizationPolicy", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(1, resource.DisposeCount);
     }
 
     [Fact]

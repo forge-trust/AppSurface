@@ -520,6 +520,8 @@ Standard legacy and named Docs hosts own their harvest work through shutdown. St
 cancels active producers, drops queued rebuilds, and joins harvest, snapshot refresh and progress publishing work within
 the host's shutdown budget. Dispose releases resources owned by that runtime, including named caches and providers
 mounted for published trees or branding. Direct host disposal after aborted startup uses the same cleanup path.
+For legacy hosts that register a custom `DocAggregator`, mounted file providers are disposed on the host's
+`ApplicationStopping` signal. Call `StopAsync` before disposing such a host.
 
 A request can cancel its own wait while the shared harvest continues for other requests. A custom harvester should
 observe its supplied cancellation token during I/O and long loops. If a harvester or custom progress publisher stays

@@ -158,6 +158,11 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
         return WaitWithinDeadlineAsync(_shutdown!.Task, cancellationToken);
     }
 
+    /// <summary>Waits for queued Memo refreshes in this runtime's scope without closing admission.</summary>
+    /// <remarks>Shutdown closes admission and joins admitted work before calling this method.</remarks>
+    internal Task DrainMemoRefreshesAsync() =>
+        _memo?.DrainScopedBackgroundRefreshesAsync(MemoScope) ?? Task.CompletedTask;
+
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
     public ValueTask DisposeAsync()
@@ -230,10 +235,7 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             }
 
             await Task.WhenAll(work).ConfigureAwait(false);
-            if (_memo is not null)
-            {
-                await _memo.DrainScopedBackgroundRefreshesAsync(MemoScope).ConfigureAwait(false);
-            }
+            await DrainMemoRefreshesAsync().ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
         {

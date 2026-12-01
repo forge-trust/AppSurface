@@ -7,6 +7,7 @@ using ForgeTrust.RazorWire.Streams;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,6 +23,45 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 public sealed class AppSurfaceDocsHarvestShutdownTests
 {
     private static readonly TimeSpan SignalTimeout = TimeSpan.FromSeconds(5);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyHost_ReleasesMountedProvidersOnceWithDefaultOrCustomAggregator(bool useCustomAggregator)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = Path.GetTempPath(),
+            [$"{AppSurfaceDocsOptions.SectionName}:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled)
+        });
+        builder.Services.AddControllersWithViews();
+        if (useCustomAggregator)
+        {
+            builder.Services.AddSingleton(services => new DocAggregator(
+                [],
+                services.GetRequiredService<AppSurfaceDocsOptions>(),
+                services.GetRequiredService<IWebHostEnvironment>(),
+                services.GetRequiredService<IMemo>(),
+                services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+                services.GetRequiredService<ILogger<DocAggregator>>()));
+        }
+
+        builder.Services.AddAppSurfaceDocs();
+        var provider = new CountingDisposable();
+        await using (var app = builder.Build())
+        {
+            AppSurfaceDocsWebModule.RegisterMountedProviderDisposal(app.Services, [provider]);
+            await app.StartAsync().WaitAsync(SignalTimeout);
+            Assert.Equal(0, provider.DisposeCount);
+
+            await app.StopAsync().WaitAsync(SignalTimeout);
+            Assert.Equal(useCustomAggregator ? 1 : 0, provider.DisposeCount);
+        }
+
+        Assert.Equal(1, provider.DisposeCount);
+    }
 
     [Fact]
     public async Task RequestCancellation_CancelsOnlyTheCallerWaitAndKeepsTheSharedHarvestAvailable()
@@ -143,10 +183,10 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 childExited.TrySetResult();
             }
         });
-        await using var fixture = new NamedRuntimeFixture(harvester);
+        await using var fixture = await NamedRuntimeFixture.StartAsync(harvester);
         var coordinator = fixture.Runtime.HarvestCoordinator!;
         var activeHarvest = coordinator.EnsureStarted();
-        Task? disposal = null;
+        Task? stop = null;
 
         try
         {
@@ -155,28 +195,32 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 AppSurfaceDocsHarvestRebuildRequestResult.Queued,
                 await coordinator.RequestRebuildAsync(CancellationToken.None));
 
-            disposal = fixture.Runtime.DisposeAsync().AsTask();
+            stop = fixture.StopAsync();
             await cancellationObserved.Task.WaitAsync(SignalTimeout);
             Assert.False(childExited.Task.IsCompleted);
-            Assert.False(disposal.IsCompleted);
+            Assert.False(stop.IsCompleted);
             Assert.Equal(0, fixture.Resource.DisposeCount);
             Assert.Equal(1, harvester.CallCount);
 
             releaseChild.TrySetResult();
-            await childExited.Task.WaitAsync(SignalTimeout);
-            await disposal.WaitAsync(SignalTimeout);
+            await stop.WaitAsync(SignalTimeout);
+            Assert.True(childExited.Task.IsCompleted);
+            Assert.Equal(0, fixture.Resource.DisposeCount);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => activeHarvest);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 await coordinator.RequestRebuildAsync(CancellationToken.None));
 
+            await fixture.DisposeAsync();
             Assert.Equal(1, harvester.CallCount);
             Assert.Equal(1, fixture.Resource.DisposeCount);
         }
         finally
         {
             releaseChild.TrySetResult();
-            disposal ??= fixture.Runtime.DisposeAsync().AsTask();
-            await disposal.WaitAsync(SignalTimeout);
+            if (stop is not null)
+            {
+                await stop.WaitAsync(SignalTimeout);
+            }
         }
     }
 
@@ -319,45 +363,57 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 refreshExited.TrySetResult();
             }
         });
-        await using var fixture = new NamedRuntimeFixture(harvester, clock);
-        var aggregator = fixture.Docs.Aggregator;
+        await using var fixture = await NamedRuntimeFixture.StartAsync(harvester, clock);
+        var aggregator = fixture.Runtime.Aggregator;
+        Task? stop = null;
 
-        var firstRead = await aggregator.GetDocsAsync();
-        Assert.Equal("Old", Assert.Single(firstRead).Title);
+        try
+        {
+            var firstRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+            Assert.Equal("Old", Assert.Single(firstRead).Title);
 
-        clock.Advance(TimeSpan.FromMilliseconds(1_100));
-        var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-        Assert.Equal("Old", Assert.Single(staleRead).Title);
-        await refreshEntered.Task.WaitAsync(SignalTimeout);
+            clock.Advance(TimeSpan.FromMilliseconds(1_100));
+            var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+            Assert.Equal("Old", Assert.Single(staleRead).Title);
+            await refreshEntered.Task.WaitAsync(SignalTimeout);
 
-        if (completeRefreshBeforeStop)
+            if (completeRefreshBeforeStop)
+            {
+                releaseRefresh.TrySetResult();
+                await aggregator.HarvestLifetime.DrainMemoRefreshesAsync().WaitAsync(SignalTimeout);
+
+                var refreshedRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+                Assert.Equal("New", Assert.Single(refreshedRead).Title);
+                stop = fixture.StopAsync();
+            }
+            else
+            {
+                stop = fixture.StopAsync();
+                await cancellationObserved.Task.WaitAsync(SignalTimeout);
+                Assert.False(refreshExited.Task.IsCompleted);
+                Assert.False(stop.IsCompleted);
+                Assert.Equal(0, fixture.Resource.DisposeCount);
+
+                releaseRefresh.TrySetResult();
+            }
+
+            await stop.WaitAsync(SignalTimeout);
+            Assert.True(refreshExited.Task.IsCompleted);
+            Assert.Equal(0, fixture.Resource.DisposeCount);
+            await fixture.DisposeAsync();
+
+            Assert.Equal(2, harvester.CallCount);
+            Assert.Equal(1, fixture.Resource.DisposeCount);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => aggregator.GetDocsAsync());
+        }
+        finally
         {
             releaseRefresh.TrySetResult();
-            await fixture.Docs.DrainScopedRefreshesAsync().WaitAsync(SignalTimeout);
-            await refreshExited.Task.WaitAsync(SignalTimeout);
-
-            var refreshedRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-            Assert.Equal("New", Assert.Single(refreshedRead).Title);
-            Assert.Equal(0, fixture.Resource.DisposeCount);
-
-            await fixture.Runtime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            if (stop is not null)
+            {
+                await stop.WaitAsync(SignalTimeout);
+            }
         }
-        else
-        {
-            var disposal = fixture.Runtime.DisposeAsync().AsTask();
-            await cancellationObserved.Task.WaitAsync(SignalTimeout);
-            Assert.False(refreshExited.Task.IsCompleted);
-            Assert.False(disposal.IsCompleted);
-            Assert.Equal(0, fixture.Resource.DisposeCount);
-
-            releaseRefresh.TrySetResult();
-            await refreshExited.Task.WaitAsync(SignalTimeout);
-            await disposal.WaitAsync(SignalTimeout);
-        }
-
-        Assert.Equal(2, harvester.CallCount);
-        Assert.Equal(1, fixture.Resource.DisposeCount);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => aggregator.GetDocsAsync());
     }
 
     [Fact]
@@ -473,18 +529,15 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     [Fact]
     public async Task NamedPreflight_StopsTheRuntimeAfterARealAggregatorReadAndClosesAdmission()
     {
-        var harvester = new DelegateHarvester((_, _) =>
-            Task.FromResult<IReadOnlyList<DocNode>>(Array.Empty<DocNode>()));
-        await using var fixture = new NamedRuntimeFixture(harvester);
-        var runtime = fixture.RegisteredRuntime;
+        await using var fixture = await NamedRuntimeFixture.StartAsync();
+        var runtime = fixture.Runtime;
         var lifetime = runtime.Aggregator.HarvestLifetime;
 
         var docs = await runtime.Aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
         var readme = Assert.Single(docs, doc => doc.Path == "README.md");
         Assert.Contains("Shutdown fixture marker", readme.Content, StringComparison.Ordinal);
 
-        await fixture.Preflight.StoppingAsync(CancellationToken.None);
-        await fixture.Preflight.StopAsync(CancellationToken.None).WaitAsync(SignalTimeout);
+        await fixture.StopAsync().WaitAsync(SignalTimeout);
 
         Assert.True(lifetime.IsStopping);
         Assert.True(lifetime.Token.IsCancellationRequested);
@@ -526,19 +579,11 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         private readonly MemoryCache _cache;
         private readonly Memo _memo;
 
-        public DocsFixture(
-            IDocHarvester harvester,
-            AppSurfaceDocsHarvestProgressReporter? progress = null,
-            AppSurfaceDocsOptions? options = null,
-            CacheClock? clock = null)
+        public DocsFixture(IDocHarvester harvester)
         {
-            Options = options ?? new AppSurfaceDocsOptions();
-            _cache = new MemoryCache(clock is null
-                ? new MemoryCacheOptions()
-                : new MemoryCacheOptions { Clock = clock });
-            _memo = clock is null
-                ? new Memo(_cache)
-                : new Memo(_cache, TimeSpan.FromSeconds(2), clock);
+            Options = new AppSurfaceDocsOptions();
+            _cache = new MemoryCache(new MemoryCacheOptions());
+            _memo = new Memo(_cache);
             Aggregator = new DocAggregator(
                 [harvester],
                 Options,
@@ -547,16 +592,12 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 new AppSurfaceDocsHtmlSanitizer(),
                 new DocsUrlBuilder(Options),
                 NullLogger<DocAggregator>.Instance,
-                resolveGitLastUpdatedUtcAsync: null,
-                harvestProgress: progress);
+                resolveGitLastUpdatedUtcAsync: null);
         }
 
         public AppSurfaceDocsOptions Options { get; }
 
         public DocAggregator Aggregator { get; }
-
-        public Task DrainScopedRefreshesAsync(CancellationToken cancellationToken = default) =>
-            _memo.DrainScopedBackgroundRefreshesAsync(Aggregator.HarvestLifetime.MemoScope, cancellationToken);
 
         public async ValueTask DisposeAsync()
         {
@@ -566,28 +607,30 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
     }
 
-    private sealed class NamedRuntimeFixture : IAsyncDisposable
+    private sealed class NamedRuntimeFixture(
+        WebApplication app,
+        string repositoryRoot,
+        AppSurfaceDocsRuntime runtime,
+        CountingDisposable resource) : IAsyncDisposable
     {
-        private readonly string _repositoryRoot;
-        private readonly WebApplication _app;
-        private readonly ServiceProvider _reporterServices;
-        private readonly DocsFixture _docs;
+        private Task? _disposal;
 
-        public NamedRuntimeFixture(IDocHarvester harvester, CacheClock? clock = null)
+        public static async Task<NamedRuntimeFixture> StartAsync(IDocHarvester? harvester = null, CacheClock? clock = null)
         {
-            _repositoryRoot = TestPathUtils.PathUnder(
+            var repositoryRoot = TestPathUtils.PathUnder(
                 Path.GetTempPath(),
                 $"appsurface-docs-shutdown-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(_repositoryRoot);
+            Directory.CreateDirectory(repositoryRoot);
             File.WriteAllText(
-                TestPathUtils.PathUnder(_repositoryRoot, "README.md"),
+                TestPathUtils.PathUnder(repositoryRoot, "README.md"),
                 "# Shutdown fixture marker");
 
             var configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["Docs:Source:RepositoryRoot"] = _repositoryRoot,
+                    ["Docs:Source:RepositoryRoot"] = repositoryRoot,
                     ["Docs:Routing:DocsRootPath"] = "/docs",
+                    ["Docs:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled),
                     ["Docs:CacheExpirationMinutes"] = clock is null
                         ? "5"
                         : "0.016666666666666666"
@@ -597,64 +640,56 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             {
                 EnvironmentName = Environments.Development
             });
+            builder.WebHost.UseTestServer();
             var instance = builder.Services.AddAppSurfaceDocs("Public", configuration.GetSection("Docs"));
-            _app = builder.Build();
-            var endpoints = (IEndpointRouteBuilder)_app;
-            instance.MapEndpoints(endpoints);
-            endpoints.FinalizeAppSurfaceDocsInstances();
+            var app = builder.Build();
+            try
+            {
+                var endpoints = (IEndpointRouteBuilder)app;
+                instance.MapEndpoints(endpoints);
+                var registry = app.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+                var resource = new CountingDisposable();
+                if (harvester is null)
+                {
+                    endpoints.FinalizeAppSurfaceDocsInstances();
+                }
+                else
+                {
+                    registry.FinalizeMappings(
+                        endpoints,
+                        runtime => Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]),
+                        new AppSurfaceDocsInstanceRegistry.HarvestTestInputs([harvester], clock));
+                }
 
-            var registry = _app.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
-            RegisteredRuntime = Assert.Single(registry.GetFinalizedRuntimes());
-            Preflight = _app.Services.GetServices<IHostedService>()
-                .OfType<AppSurfaceDocsNamedInstancePreflightService>()
-                .Single();
-
-            _reporterServices = new ServiceCollection().BuildServiceProvider();
-            Progress = new AppSurfaceDocsHarvestProgressReporter(
-                _reporterServices,
-                NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-                RegisteredRuntime.HarvestProgressReporter.StreamChannelName);
-            _docs = new DocsFixture(harvester, Progress, RegisteredRuntime.Options, clock);
-            Resource = new CountingDisposable();
-            Runtime = new AppSurfaceDocsRuntime(
-                RegisteredRuntime.Name,
-                RegisteredRuntime.Options,
-                RegisteredRuntime.DocsUrlBuilder,
-                RegisteredRuntime.RecoveryLinkBuilder,
-                RegisteredRuntime.IdentityResolver,
-                RegisteredRuntime.ThemeResolver,
-                RegisteredRuntime.VersionCatalogService,
-                RegisteredRuntime.SearchQualityReadModel,
-                RegisteredRuntime.HarvestPathPolicy,
-                RegisteredRuntime.FeaturedPageResolver,
-                Progress,
-                _docs.Aggregator,
-                new AppSurfaceDocsHarvestCoordinator(_docs.Aggregator, Progress),
-                RegisteredRuntime.AssetVersioner,
-                ownedResources: [Resource]);
+                var runtime = Assert.Single(registry.GetFinalizedRuntimes());
+                await app.StartAsync().WaitAsync(SignalTimeout);
+                return new NamedRuntimeFixture(app, repositoryRoot, runtime, resource);
+            }
+            catch
+            {
+                await DisposeHostAsync(app, repositoryRoot);
+                throw;
+            }
         }
 
-        public AppSurfaceDocsRuntime RegisteredRuntime { get; }
+        public AppSurfaceDocsRuntime Runtime { get; } = runtime;
 
-        public AppSurfaceDocsNamedInstancePreflightService Preflight { get; }
+        public CountingDisposable Resource { get; } = resource;
 
-        public AppSurfaceDocsHarvestProgressReporter Progress { get; }
+        public Task StopAsync() => app.StopAsync();
 
-        public AppSurfaceDocsRuntime Runtime { get; }
+        public ValueTask DisposeAsync() => new(_disposal ??= DisposeHostAsync(app, repositoryRoot));
 
-        public DocsFixture Docs => _docs;
-
-        public CountingDisposable Resource { get; }
-
-        public async ValueTask DisposeAsync()
+        private static async Task DisposeHostAsync(WebApplication app, string repositoryRoot)
         {
-            await Runtime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
-            await _docs.DisposeAsync();
-            await Preflight.StoppingAsync(CancellationToken.None);
-            await Preflight.StopAsync(CancellationToken.None).WaitAsync(SignalTimeout);
-            await _app.DisposeAsync();
-            _reporterServices.Dispose();
-            Directory.Delete(_repositoryRoot, recursive: true);
+            try
+            {
+                await app.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            }
+            finally
+            {
+                Directory.Delete(repositoryRoot, recursive: true);
+            }
         }
     }
 

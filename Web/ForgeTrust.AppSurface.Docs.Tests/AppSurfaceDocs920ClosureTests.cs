@@ -93,16 +93,11 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         return (providerReferences, peakWorkingSetBytes);
     }
 
-    [Fact]
+    [DiagnosticFact(DiagnosticSelectionVariable)]
     [Trait("Category", "AppSurface920Diagnostic")]
     public async Task Upstream_timer_retention_diagnostic_runs_only_when_selected()
     {
         var selection = Environment.GetEnvironmentVariable(DiagnosticSelectionVariable);
-        if (selection is null)
-        {
-            return;
-        }
-
         var variant = selection switch
         {
             "rate-limiter" => HostVariant.RateLimiter,
@@ -147,16 +142,11 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         Assert.Equal(DiagnosticHostCount, providerReferences.Count);
     }
 
-    [Fact]
+    [DiagnosticFact(CpuModeVariable)]
     [Trait("Category", "AppSurface920Diagnostic")]
     public async Task Warmup_cpu_sample_runs_one_explicit_mode_per_process()
     {
         var selection = Environment.GetEnvironmentVariable(CpuModeVariable);
-        if (selection is null)
-        {
-            return;
-        }
-
         var variant = selection switch
         {
             "background" => HostVariant.Default,
@@ -504,6 +494,18 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
 
     private sealed class AppSurfaceDocs920Startup : WebStartup<AppSurfaceDocs920RootModule>
     {
+    }
+
+    /// <summary>Reports an unselected manual diagnostic as skipped during test discovery.</summary>
+    private sealed class DiagnosticFactAttribute : FactAttribute
+    {
+        public DiagnosticFactAttribute(string selector)
+        {
+            if (Environment.GetEnvironmentVariable(selector) is null)
+            {
+                Skip = $"Set {selector} to run this diagnostic.";
+            }
+        }
     }
 
     private sealed record HostCycleEvidence(

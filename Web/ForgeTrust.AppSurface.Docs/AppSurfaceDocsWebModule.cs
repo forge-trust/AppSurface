@@ -135,7 +135,8 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
     /// still reserves the namespace when every target is unavailable. Install this hook after PathBase setup and before
     /// routing, authentication, authorization, static files and other response writers.
     /// Mounted <see cref="PhysicalFileProvider" /> instances are shared across mounts that point at the same exact tree
-    /// path. Standard Docs hosts release them during runtime disposal after shutdown drains. Call this hook before
+    /// path. Standard Docs hosts release them during runtime disposal after shutdown drains. Hosts with a
+    /// consumer-supplied aggregator release them when the host signals application stopping. Call this hook before
     /// terminal middleware so mounted published-tree requests can short-circuit correctly.
     /// </remarks>
     /// <param name="context">The startup context for the module invocation.</param>
@@ -345,16 +346,20 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         return cache;
     }
 
-    private static void RegisterMountedProviderDisposal(IServiceProvider services, IReadOnlyList<PhysicalFileProvider> providers)
+    /// <summary>Transfers legacy file-provider disposal to the Docs lifetime or the host's stopping signal.</summary>
+    /// <remarks>Use the Docs lifetime only when the active aggregator uses the lifetime managed by DI.</remarks>
+    internal static void RegisterMountedProviderDisposal(IServiceProvider services, IReadOnlyList<IDisposable> providers)
     {
         if (providers.Count == 0)
         {
             return;
         }
 
-        if (services.GetService(typeof(DocAggregator)) is DocAggregator aggregator)
+        if (services.GetService<DocAggregator>() is { } aggregator
+            && services.GetService<AppSurfaceDocsHarvestLifetime>() is { } diLifetime
+            && ReferenceEquals(aggregator.HarvestLifetime, diLifetime))
         {
-            aggregator.HarvestLifetime.Own(providers);
+            diLifetime.Own(providers);
             return;
         }
 
@@ -366,7 +371,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         lifetime.ApplicationStopping.Register(
             static state =>
             {
-                foreach (var provider in (IReadOnlyList<PhysicalFileProvider>)state!)
+                foreach (var provider in (IReadOnlyList<IDisposable>)state!)
                 {
                     provider.Dispose();
                 }
@@ -811,7 +816,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             }
         }
 
-        MapBrandingAssetDirectory(endpoints, options, applyInstanceConventions, runtime.Aggregator.HarvestLifetime);
+        MapBrandingAssetDirectory(endpoints, options, applyInstanceConventions, runtime.OwnedHarvestLifetime);
         MapLegacyAssetRedirect(
             endpoints,
             urls.BuildAssetUrl("search.css"),
