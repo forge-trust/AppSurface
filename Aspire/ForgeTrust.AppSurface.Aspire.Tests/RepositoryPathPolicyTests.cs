@@ -578,8 +578,10 @@ public sealed class RepositoryPathPolicyTests
         Assert.DoesNotContain("Owner: file-owner/FileOwner.csproj", result.StandardError, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task Operation_SelectsGuidanceForProductionAndTestOwnersOfALinkedSource()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Operation_SelectsGuidanceForProductionAndTestOwnersOfALinkedSource(bool sharedBinding)
     {
         const string path = "shared/LinkedGuidance.cs";
         const string project = """
@@ -590,16 +592,18 @@ public sealed class RepositoryPathPolicyTests
               <ItemGroup><Compile Include="../shared/LinkedGuidance.cs" /></ItemGroup>
             </Project>
             """;
+        var testProject = project.Replace("</PropertyGroup>", "<IsTestProject>true</IsTestProject></PropertyGroup>",
+            StringComparison.Ordinal);
+        if (!sharedBinding)
+            testProject = testProject.Replace("</PropertyGroup>", "<DefineConstants>USE_DIRECTORY</DefineConstants></PropertyGroup>",
+                StringComparison.Ordinal);
+
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [path] = "internal static class LinkedGuidance { }",
-                ["production/Linked.Production.csproj"] = project,
-                ["test-owner/Linked.Tests.csproj"] = project.Replace("</PropertyGroup>", """
-                    <IsTestProject>true</IsTestProject>
-                    <DefineConstants>USE_DIRECTORY</DefineConstants>
-                    </PropertyGroup>
-                    """, StringComparison.Ordinal),
+                ["z-production/Linked.Production.csproj"] = project,
+                ["a-test/Linked.Tests.csproj"] = testProject,
             });
         await repository.CreateBranchAsync("linked-helper-guidance", new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -625,12 +629,17 @@ public sealed class RepositoryPathPolicyTests
 
         AssertExitCode(result, 1);
         var diagnosticLines = result.StandardError.Split('\n');
+        var expectedDiagnosticCount = sharedBinding ? 1 : 2;
+        Assert.Equal(expectedDiagnosticCount,
+            diagnosticLines.Count(line => line.StartsWith($"Path policy: {path}:", StringComparison.Ordinal)));
+        Assert.Equal(expectedDiagnosticCount,
+            diagnosticLines.Count(line => line.StartsWith("  For an intentional platform exception, use key path-policy-v1:", StringComparison.Ordinal)));
         var production = Assert.Single(diagnosticLines,
-            line => line.Contains("Owner: production/Linked.Production.csproj|", StringComparison.Ordinal));
+            line => line.Contains("Owner: z-production/Linked.Production.csproj|", StringComparison.Ordinal));
         Assert.Contains("Use PathUtils.PathUnder, preserving the root and every child segment (root, file.txt).",
             production, StringComparison.Ordinal);
         var testOwner = Assert.Single(diagnosticLines,
-            line => line.Contains("Owner: test-owner/Linked.Tests.csproj|", StringComparison.Ordinal));
+            line => line.Contains("Owner: a-test/Linked.Tests.csproj|", StringComparison.Ordinal));
         Assert.Contains("Use TestPathUtils.RelativePath, preserving every relative segment (root, file.txt).",
             testOwner, StringComparison.Ordinal);
     }

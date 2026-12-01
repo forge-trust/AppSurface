@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  COVERAGE_SDK_VERSION: 10.0.402
+
 concurrency:
   group: native-evidence-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.label || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -41,13 +44,10 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
       - name: Select matching SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = '10.0.402'; rollForward = 'disable' } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) 'global.json')
-          if ((dotnet --version) -ne '10.0.402') { throw 'Native validation SDK selection failed' }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Native validation SDK selection failed"
       - name: Restore and build native validation
         id: build
         shell: pwsh

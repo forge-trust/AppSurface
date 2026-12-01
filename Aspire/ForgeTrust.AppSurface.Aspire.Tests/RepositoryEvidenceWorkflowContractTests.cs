@@ -8,6 +8,9 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class RepositoryEvidenceWorkflowContractTests
 {
+    private const string ExactSdkSelectorInvocation = "./.github/scripts/select-exact-coverage-sdk.ps1 "
+        + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE";
+
     private static readonly string[] ExpectedSharedCliSelectors =
     [
         "FullyQualifiedName~ForgeTrust.AppSurface.Cli.Tests.Evidence",
@@ -129,8 +132,6 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     [Fact]
     public void BuildJobsUseTheSharedExactSdkSelector()
     {
-        const string invocation = "./.github/scripts/select-exact-coverage-sdk.ps1 "
-            + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE";
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var expectedJobNames = new[]
         {
@@ -161,7 +162,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
                 "coverage-evidence-plan" => " -FailureMessage \"Coverage planning SDK selection failed\"",
                 _ => "",
             };
-            Assert.Equal(invocation + diagnostic, step["run"].AsScalar());
+            Assert.Equal(ExactSdkSelectorInvocation + diagnostic, step["run"].AsScalar());
         }
 
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
@@ -345,6 +346,28 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ always() }}", FindStep(NativeJob["steps"].AsSequence(), "Preserve evidence inputs, plan, proof, and artifacts")["if"].AsScalar());
         Assert.DoesNotContain("continue-on-error", File.ReadAllText(Path.Join(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows", "native-evidence-validation.yml")), StringComparison.Ordinal);
         Assert.DoesNotContain("paths-ignore", File.ReadAllText(Path.Join(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows", "native-evidence-validation.yml")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NativeWorkflowUsesTheSharedExactSdkSelectorBeforeLockedRestore()
+    {
+        Assert.Equal("10.0.402", _workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar());
+
+        var steps = NativeJob["steps"].AsSequence();
+        var install = FindStep(steps, "Install exact .NET SDK");
+        var select = FindStep(steps, "Select matching SDK");
+        var restore = FindStep(steps, "Restore and build native validation");
+
+        Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", install["with"].AsMapping()["dotnet-version"].AsScalar());
+        Assert.True(IndexOf(steps, install) < IndexOf(steps, select));
+        Assert.True(IndexOf(steps, select) < IndexOf(steps, restore));
+        Assert.Equal("pwsh", select["shell"].AsScalar());
+        Assert.Equal(
+            ExactSdkSelectorInvocation + " -FailureMessage \"Native validation SDK selection failed\"",
+            select["run"].AsScalar());
+        Assert.Contains(
+            "dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode",
+            restore["run"].AsScalar());
     }
 
     [Fact]

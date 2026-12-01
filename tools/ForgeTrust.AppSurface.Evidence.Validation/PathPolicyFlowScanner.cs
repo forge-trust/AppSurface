@@ -512,29 +512,25 @@ internal static partial class PathPolicyRules
 
             internal bool MergeFrom(State other)
             {
-                var changed = false;
-                foreach (var local in _locals.Keys.Concat(other._locals.Keys).Distinct<ILocalSymbol>(SymbolEqualityComparer.Default).ToArray())
-                {
-                    var left = _locals.GetValueOrDefault(local, PathValue.Unknown);
-                    var right = other._locals.GetValueOrDefault(local, PathValue.Unknown);
-                    var merged = PathValue.Merge(left, right);
-                    if (!Equivalent(left, merged))
-                    {
-                        _locals[local] = merged;
-                        changed = true;
-                    }
-                }
+                var localsChanged = MergeValues(_locals, other._locals);
+                var capturesChanged = MergeValues(_captures, other._captures);
+                return localsChanged || capturesChanged;
+            }
 
-                foreach (var capture in _captures.Keys.Concat(other._captures.Keys).Distinct().ToArray())
+            private static bool MergeValues<TKey>(Dictionary<TKey, PathValue> current, Dictionary<TKey, PathValue> incoming)
+                where TKey : notnull
+            {
+                var changed = false;
+                foreach (var key in current.Keys.Concat(incoming.Keys).Distinct(current.Comparer).ToArray())
                 {
-                    var left = _captures.GetValueOrDefault(capture, PathValue.Unknown);
-                    var right = other._captures.GetValueOrDefault(capture, PathValue.Unknown);
+                    var left = current.GetValueOrDefault(key, PathValue.Unknown);
+                    var right = incoming.GetValueOrDefault(key, PathValue.Unknown);
                     var merged = PathValue.Merge(left, right);
-                    if (!Equivalent(left, merged))
-                    {
-                        _captures[capture] = merged;
-                        changed = true;
-                    }
+                    if (Equivalent(left, merged))
+                        continue;
+
+                    current[key] = merged;
+                    changed = true;
                 }
 
                 return changed;

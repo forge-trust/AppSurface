@@ -125,11 +125,21 @@ internal static partial class PathPolicyVerifier
                 .ThenBy(group => group.Key.ExceptionKey, StringComparer.Ordinal))
             {
                 var finding = group.First();
-                var owners = string.Join(", ", group.Select(item => item.Owner.ToString())
-                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+                var guidance = group.GroupBy(Recommendation, StringComparer.Ordinal)
+                    .OrderBy(recommendation => recommendation.Key, StringComparer.Ordinal).ToArray();
+                var header = $"Path policy: {SafeText(finding.Path)}:{finding.Line}:{finding.Column}: {SafeText(finding.Rule)}.";
                 var related = finding.SinkLine is { } sinkLine ? $" Filesystem path argument at line {sinkLine}." : "";
-                Console.Error.WriteLine($"Path policy: {SafeText(finding.Path)}:{finding.Line}:{finding.Column}: {SafeText(finding.Rule)}. " +
-                    $"{SafeText(Recommendation(finding))}{related} Owner: {SafeText(owners)}.");
+                if (guidance.Length == 1)
+                {
+                    var advice = guidance[0];
+                    Console.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
+                }
+                else
+                {
+                    Console.Error.WriteLine(header + related);
+                    foreach (var advice in guidance)
+                        Console.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
+                }
                 Console.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
                     $"and category {SafeText(finding.Rule)} in {PathPolicyExceptions.RepositoryPath}.");
             }
@@ -467,6 +477,10 @@ internal static partial class PathPolicyVerifier
                 || reference.Name.Contains("nunit", StringComparison.OrdinalIgnoreCase)
                 || reference.Name.Contains("mstest", StringComparison.OrdinalIgnoreCase));
     }
+
+    private static string OwnerLabels(IEnumerable<Occurrence> occurrences) =>
+        SafeText(string.Join(", ", occurrences.Select(item => item.Owner.ToString())
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
 
     private static string Recommendation(Occurrence occurrence)
     {
