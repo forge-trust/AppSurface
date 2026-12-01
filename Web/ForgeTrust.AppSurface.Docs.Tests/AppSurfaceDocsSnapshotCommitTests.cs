@@ -76,8 +76,8 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         }
         else
         {
-            Assert.NotNull(download);
-            Assert.Equal(Source, System.Text.Encoding.UTF8.GetString(download.Bytes));
+            var confirmedDownload = Assert.IsType<MarkdownDownloadSource>(download);
+            Assert.Equal(Source, System.Text.Encoding.UTF8.GetString(confirmedDownload.Bytes));
             Assert.Equal(AppSurfaceDocsHarvestRunState.Completed, reporter.CurrentSnapshot.State);
             await visit.Task.WaitAsync(TestTimeout);
         }

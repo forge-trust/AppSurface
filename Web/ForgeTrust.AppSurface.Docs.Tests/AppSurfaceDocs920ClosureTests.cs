@@ -188,7 +188,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         var startupCpuStart = process.TotalProcessorTime;
         var startupWallStart = Stopwatch.GetTimestamp();
         var builder = CreateHostBuilder(variant);
-        var host = builder.Build();
+        using var host = builder.Build();
         var providerReference = new WeakReference(host.Services, trackResurrection: false);
         var started = false;
         TimeSpan? handlerLifetime = null;
@@ -277,16 +277,9 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         }
         finally
         {
-            try
+            if (started)
             {
-                if (started)
-                {
-                    await host.StopAsync();
-                }
-            }
-            finally
-            {
-                host.Dispose();
+                await host.StopAsync();
             }
         }
 

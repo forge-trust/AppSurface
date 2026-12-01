@@ -405,7 +405,7 @@ public class MemoTests : IDisposable
     public async Task GetScopedAsync_DisposeDuringFactorySettlesReceiptAndReleasesDisposedSemaphore()
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var memo = new Memo(cache);
+        using var memo = new Memo(cache);
         var scope = new MemoRefreshScope();
         var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -434,7 +434,6 @@ public class MemoTests : IDisposable
         finally
         {
             releaseFactory.TrySetResult(7);
-            memo.Dispose();
         }
     }
 
