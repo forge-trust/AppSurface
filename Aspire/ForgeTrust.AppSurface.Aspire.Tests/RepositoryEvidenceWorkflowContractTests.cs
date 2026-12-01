@@ -48,6 +48,20 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeEvidenceProgramTests",
     ];
 
+    private static readonly string[] ExpectedDocsAndCachingSelectors =
+    [
+        "FullyQualifiedName~ForgeTrust.AppSurface.Caching.Tests.MemoTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestShutdownTests",
+        "FullyQualifiedName~AppSurfaceDocsSnapshotCommitTests",
+        "FullyQualifiedName~AppSurfaceDocsInstancesTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestCoordinatorTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestProgressReporterTests",
+        "FullyQualifiedName~DocAggregatorTests",
+        "FullyQualifiedName~AppSurfaceDocsWebModuleTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestFailurePreflightServiceTests",
+        "FullyQualifiedName~RecommendationSnapshotTests",
+    ];
+
     private readonly YamlMappingNode _workflow;
     private readonly YamlMappingNode _buildWorkflow;
     private readonly YamlMappingNode _packageWorkflow;
@@ -158,10 +172,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             .Concat(ExpectedSharedCliSelectors.Take(2))
             .Concat(ExpectedCoverageSecurityOnlySelectors.Skip(8))
             .Concat(ExpectedSharedCliSelectors.Skip(2))
+            .Concat(ExpectedDocsAndCachingSelectors)
             .ToArray();
 
         Assert.Equal(expected, selectors);
-        Assert.Equal(1437, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
+        Assert.Equal(1978, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
         var lockedRestore = FindStep(securitySteps, "Restore coverage security tests (locked)")["run"].AsScalar();
         const string loadProjects = "$projects = @(Get-Content -LiteralPath '.github/workflows/native-coverage-test-projects.txt')";
         Assert.Contains(loadProjects, lockedRestore);
