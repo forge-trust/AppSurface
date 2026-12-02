@@ -2,7 +2,7 @@
 
 from pathlib import PurePosixPath
 
-from evidence_ci_artifacts import InvalidEvidence, require
+from evidence_ci_artifacts import require
 
 
 REVIEW_FIELDS = {

@@ -221,14 +221,10 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
                     await RespondReadyAsync(connection.GetStream(), cancellationToken);
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception exception) when (cancellationToken.IsCancellationRequested
+                && exception is (OperationCanceledException or SocketException or ObjectDisposedException))
             {
-            }
-            catch (SocketException) when (cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
-            {
+                // Stopping the listener can interrupt a pending accept or response during measured cleanup.
             }
         }
 
@@ -243,6 +239,7 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
 
             while (!string.IsNullOrEmpty(await reader.ReadLineAsync(cancellationToken)))
             {
+                // Discard the request headers through the terminating blank line.
             }
 
             var status = string.Equals(requestLine, "GET /ready HTTP/1.1", StringComparison.Ordinal)

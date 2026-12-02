@@ -61,6 +61,7 @@ public sealed class EvidencePreparedHostCoverageTests
 
         var result = await prepared.RunAsync((_, _) => ValueTask.FromException<EvidenceHostResourceScope>(
             new IOException("controlled resource startup failure")));
+        await prepared.DisposeAsync();
 
         Assert.Equal(EvidenceExecutionVerdict.Incomplete, result.ExecutionVerdict);
         Assert.Equal(EvidenceClaimKind.None, result.ClaimKind);

@@ -582,6 +582,7 @@ def retain_samples(retained_dir, retained_pairs):
             try:
                 path.unlink()
             except OSError:
+                # Continue rolling back the other samples and preserve the write failure.
                 pass
         if isinstance(error, FileExistsError):
             raise InvalidEvidence("retained-observations-exist") from error
@@ -832,6 +833,7 @@ def write_new_json(path, value):
         try:
             path.unlink()
         except OSError:
+            # Removing a partial report is best effort. Preserve the write failure.
             pass
         raise
 
