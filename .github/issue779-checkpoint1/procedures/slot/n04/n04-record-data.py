@@ -2,10 +2,9 @@
 import hashlib
 import json
 import re
+from check_kernel_record import check_kernel_record
+from check_observation_failure import validate_failure as validate_observation_failure
 
-# Replaced by the renderer from the exact frozen a358 C# enum declarations.
-ENUMS = {'EvidenceControlOperation': ['Ready', 'Stop', 'Wait', 'Exit', 'Run', 'Artifacts', 'Artifact', 'ApplicationStart', 'ResourceWait'], 'EvidenceNativeObservationErrorKind': ['Unknown', 'Admission', 'Accounts', 'OutputPipe', 'ControlLine', 'Cancelled', 'Timeout', 'Io', 'AccessDenied', 'Unsupported', 'Disposed', 'Argument', 'InvalidData', 'InvalidOperation'], 'EvidenceNativeObservationPhase': ['Unknown', 'CallerCancellation', 'ProtectedInput', 'JobDeadline', 'BackendConnect', 'OwnerActivation', 'Plan', 'AccountCreate', 'WorkspaceCreate', 'ListenerBind', 'WorkerCreate', 'WorkerStart', 'ServerCreate', 'ServerLifetime', 'ServerRun', 'ServerCompletion', 'WorkerExit', 'WorkerStop', 'WorkerCompletion', 'BeginTeardown', 'Custody', 'FileVerification', 'CleanupBegin', 'ServerCancel', 'ListenerClose', 'ServerJoin', 'WorkerJoin', 'CleanupCustody', 'AccountsClose', 'WorkerClose', 'CustodyClose', 'WorkspaceClose', 'OwnerFinalCheck', 'ServerLifetimeClose', 'JobClose', 'OwnerClose', 'InputClose', 'BackendClose', 'FinalDeadline', 'ResultCheck'], 'LinuxAccountPreparationStage': ['Unknown', 'NamesAbsent', 'ReserveUtility', 'UtilityCreate', 'UtilityExecute', 'IdentityRead', 'OwnershipVerify', 'CleanupCheck', 'CleanupNameCheck', 'CleanupUtility', 'FinalNamesAbsent', 'FinalOwnershipCheck'], 'LinuxAccountUtilityStage': ['Unknown', 'OwnerCheck', 'Pipes', 'BackendConnect', 'Recipe', 'Start', 'CloseWrites', 'UnitRead', 'TerminalCheck', 'ObservationDelay', 'BeginTeardown', 'Stop', 'GroupRead', 'OutputJoin', 'PipeDispose', 'BackendDispose', 'PhysicalSettlement', 'FinalOwnerCheck'], 'LinuxControlFailureStage': ['Unknown', 'PeerCheck', 'WorkerExitTask', 'RequestLifetime', 'AcceptLoop', 'HandlerJoin', 'CapacityWait', 'Accept', 'AcceptJoin', 'ControlRegistration', 'HandlerDispatch', 'RequestRead', 'RequestClassify', 'CleanupRegistration', 'Stop', 'WaitJoin', 'ReplyGate', 'ReadyAuthorization', 'ReadyClaim', 'ReadyData', 'ResponseData', 'WaitClaim', 'ExitClaim', 'ResponseWrite', 'ConnectionRelease', 'PostWriteCheck', 'ReplyCommit', 'HandlerFailureCommit', 'ReplyGateRelease', 'ControlRelease', 'CleanupRegistrationClose', 'ExitCommit', 'AcceptCancel', 'ListenerClose', 'PendingAcceptJoin', 'HandlersJoin', 'DescendantsStop', 'ControlsJoin', 'FinalCancellation', 'CleanupBound', 'OwnerCheck', 'ProtocolIncomplete', 'WorkerTerminalTaskCompleted', 'ReplyGateClose', 'ListenerState', 'ListenerCancellation', 'ListenerWorkspace', 'ListenerParent', 'ListenerSocketMetadata', 'ListenerSocketName', 'ListenerEndpoint', 'ListenerWorkerSelection', 'ListenerOwnerIdentity', 'ListenerWorkerIdentity', 'ListenerDescriptor', 'ListenerNativeAccept', 'ListenerAcceptedPeer', 'ProcessState', 'ProcessSelection', 'ProcessExpectedSample', 'ProcessExpectedPid', 'ProcessExpectedStartTime', 'ProcessExpectedLiveState', 'ProcessExpectedUid', 'ProcessExpectedGid', 'ProcessExpectedCgroup', 'ProcessInitialContinuity', 'ProcessRepeatedContinuity', 'ProcessReadContinuity', 'ProcessRetainedProcRoot', 'ProcessRetainedProcess', 'ProcessRetainedStatus', 'ProcessRetainedStat', 'ProcessRetainedCgroup', 'ProcessNamedProcRoot', 'ProcessNamedProcess', 'ProcessNamedStatus', 'ProcessNamedStat', 'ProcessNamedCgroup', 'ProcessFirstStatRead', 'ProcessFirstStatParse', 'ProcessStatusRead', 'ProcessStatusParse', 'ProcessCgroupRead', 'ProcessCgroupParse', 'ProcessLastStatRead', 'ProcessLastStatParse', 'ProcessFileSystemInspect', 'ProcessFileSystemType', 'ProcessDirectoryStat', 'ProcessDirectoryInode', 'ProcessDirectoryType', 'ProcessRetainedProcessDeviceMajor', 'ProcessRetainedProcessDeviceMinor', 'ProcessRetainedProcessInode', 'ProcessRetainedProcessUid', 'ProcessRetainedProcessGid', 'ProcessRetainedProcessMode', 'ProcessRetainedProcessMetadata', 'ListenerAdmissionDrain', 'ListenerSocketClose', 'ListenerNamedSocketClose', 'ListenerParentClose', 'ListenerNativeAcceptOperationAborted', 'ListenerNativeAcceptInterrupted', 'ListenerNativeAcceptConnectionAborted', 'ListenerNativeAcceptSocketOther', 'ListenerAcceptedClose'], 'LinuxCustodyNodeKind': ['Generation', 'Control', 'Broker', 'Output', 'RawResults', 'Slot', 'Descriptor', 'Socket', 'Plan', 'Manifest', 'Summary'], 'LinuxCustodyOperation': ['Unknown', 'Platform', 'Settlement', 'AccountOwner', 'NodeSelection', 'Open', 'RetainedStat', 'AncestorPolicy', 'OriginalPolicy', 'BaselineComparison', 'NamedOpen', 'NamedStat', 'NamedComparison', 'InventoryRead', 'InventoryDecode', 'InventoryPolicy', 'InventoryComparison', 'HashRead', 'HashEof', 'HashFinalize', 'HashComparison', 'Chown', 'Chmod', 'TerminalPolicy', 'OriginalOwnerClose', 'FileRead', 'FileVerification', 'AccountRelease', 'RootRecheck', 'Cancellation', 'HolderState', 'OwnerIdentity'], 'LinuxRunAccountFailure': ['InvalidData', 'IdentityMismatch', 'NssFailed', 'UnsupportedPlatform', 'OperationFailed', 'CleanupFailed'], 'LinuxRunAccountOperation': ['CreateUser', 'CreateResultsGroup', 'DeleteUser', 'DeleteGroup'], 'LinuxSystemdStartError': ['Other', 'AccessDenied', 'InvalidArgs', 'NoReply', 'ServiceUnknown', 'UnknownMethod', 'UnitExists', 'LoadFailed', 'NoSuchUnit'], 'SupervisionCustodyFailure': ['None', 'Cancelled', 'SettlementValidationFailed', 'PreflightFailed', 'MutationFailed', 'LocalCloseFailed', 'FinalNativeRecheckFailed']}
-CODES = frozenset(('ASEVD402','ASEVD404','ASEVD407','ASEVD409','ASEVD410','ASEVD420','ASEVD421'))
 ROOT_TERMINAL = b'ASEVD410: The protected empty Observation execution or final cleanup could not be established. Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n'
 def require_data(value):
     if not value: raise ValueError('negative-fixture-data-rejected')
@@ -24,195 +23,8 @@ def decode_data(raw):
 def exact_object(value,keys):
     require_data(type(value) is dict and set(value)==set(keys))
 
-def enum_data(value,name,nullable=False):
-    require_data(value is None and nullable or type(value) is str and value in ENUMS[name])
-
-def code_data(value):
-    require_data(value is None or type(value) is str and value in CODES)
-
-def family(value):
-    enum_data(value['error_kind'],'EvidenceNativeObservationErrorKind')
-    code_data(value['diagnostic_code'])
-
 def validate_failure(value):
-    """Exact v4 serializer member sets and finite values, including null projections."""
-    exact_object(value,('schema','phase','error_kind','diagnostic_code','account_failure','control_failure','custody_failure'))
-    require_data(value['schema']=='evidence-native-observation-failure-v4')
-    enum_data(value['phase'],'EvidenceNativeObservationPhase'); family(value)
-    account=value['account_failure']
-    if account is not None:
-        exact_object(account,('preparation_stage','utility_stage','operation','error_kind','diagnostic_code','account_code','exec_main_code','exec_main_status','dbus_category'))
-        enum_data(account['preparation_stage'],'LinuxAccountPreparationStage')
-        enum_data(account['utility_stage'],'LinuxAccountUtilityStage')
-        enum_data(account['operation'],'LinuxRunAccountOperation',True);family(account)
-        enum_data(account['account_code'],'LinuxRunAccountFailure',True)
-        enum_data(account['dbus_category'],'LinuxSystemdStartError',True)
-        code,status=account['exec_main_code'],account['exec_main_status']
-        require_data(code is None and status is None or type(code) is int and 1<=code<=6 and type(status) is int and 0<=status<=255)
-    control=value['control_failure']
-    if control is not None:
-        require_data(value['phase'] in ('ServerRun','ServerCompletion'))
-        exact_object(control,('stage','operation','error_kind','diagnostic_code'))
-        enum_data(control['stage'],'LinuxControlFailureStage')
-        enum_data(control['operation'],'EvidenceControlOperation',True);family(control)
-    custody=value['custody_failure']
-    if custody is not None:
-        require_data(value['phase'] in ('Custody','CleanupCustody','FileVerification','AccountsClose'))
-        exact_object(custody,('procedure','node_kind','operation','error_kind','diagnostic_code'))
-        enum_data(custody['procedure'],'SupervisionCustodyFailure')
-        enum_data(custody['node_kind'],'LinuxCustodyNodeKind',True)
-        enum_data(custody['operation'],'LinuxCustodyOperation');family(custody)
-    return value
-
-"""Strict detached negative-record consistency checks; no OS access or native authority."""
-import json
-import re
-
-MAX_JSON_BYTES = 4096
-MAX_STREAM_BYTES = 1024 * 1024
-MAX_RECEIVED_LIMIT = 16 * 1024 * 1024
-UINT32_MAX = (1 << 32) - 1
-UINT64_MAX = (1 << 64) - 1
-TOP = frozenset(('schema', 'generation', 'worker_unit', 'process', 'ready', 'terminal',
-                 'cgroup', 'pumps', 'joins', 'observation_only', 'native_authority', 'native_acceptance'))
-
-
-class KernelRecordRejected(ValueError):
-    """Closed data rejection, deliberately retaining no supplied values or cause text."""
-
-
-def _reject():
-    raise KernelRecordRejected('negative-kernel-data-rejected')
-
-
-def _require(value):
-    if not value:
-        _reject()
-
-
-def _uint(value, low, high):
-    _require(type(value) is int and low <= value <= high)
-
-
-def _digest(value):
-    _require(type(value) is str and re.fullmatch('[0-9a-f]{64}', value) is not None)
-
-
-def _object(value, keys):
-    _require(type(value) is dict and set(value) == set(keys))
-
-
-def _pairs(pairs):
-    result = {}
-    folded = set()
-    for key, value in pairs:
-        canonical = key.casefold()
-        _require(canonical not in folded)
-        folded.add(canonical)
-        result[key] = value
-    return result
-
-
-def _stream(value, expected_sha256, expected_bytes):
-    _object(value, ('received_bytes', 'retained_bytes', 'discarded_bytes', 'eof', 'failure', 'sha256'))
-    for key in ('received_bytes', 'retained_bytes'):
-        _uint(value[key], 0, MAX_STREAM_BYTES)
-        _require(value[key] == expected_bytes)
-    _uint(value['discarded_bytes'], 0, 0)
-    _require(value['eof'] is True and value['failure'] == 'None')
-    _digest(value['sha256'])
-    _require(value['sha256'] == expected_sha256)
-
-
-def check_kernel_record(raw, *, expected_generation, expected_uid, expected_gid,
-                        expected_pid, expected_starttime_ticks, expected_descriptor_sha256,
-                        expected_stdout_sha256, expected_stdout_bytes,
-                        expected_stderr_sha256, expected_stderr_bytes):
-    """Return True for detached data consistency only; never issue admission or acceptance.
-
-    ``raw`` is exactly a JSON object of at most 4096 UTF-8 bytes, optionally followed
-    by one LF. Expected values are caller data, not authenticated identities. The
-    original source-built holder and root-private stream capture must independently
-    establish provenance. No path, command, timer, descriptor or mutable lease is
-    consumed or created. Every rejection has one fixed message and no chained cause.
-    Both stream hashes/counts must come from full captured bytes outside this parser.
-    The negative-case terminal is fixed CLD_EXITED(1), status 1; zero and signals reject.
-    """
-    try:
-        _require(type(raw) is bytes and 0 < len(raw) <= MAX_JSON_BYTES + 1)
-        body = raw[:-1] if raw.endswith(b'\n') else raw
-        _require(0 < len(body) <= MAX_JSON_BYTES and body.startswith(b'{') and body.endswith(b'}'))
-        _require(type(expected_generation) is str
-                 and re.fullmatch('[0-9a-f]{32}', expected_generation) is not None
-                 and expected_generation != '0' * 32)
-        _uint(expected_uid, 1, UINT32_MAX - 1)
-        _uint(expected_gid, 1, UINT32_MAX - 1)
-        _uint(expected_pid, 1, (1 << 31) - 1)
-        _uint(expected_starttime_ticks, 1, UINT64_MAX)
-        for value in (expected_descriptor_sha256, expected_stdout_sha256, expected_stderr_sha256):
-            _digest(value)
-        _uint(expected_stdout_bytes, 0, MAX_STREAM_BYTES)
-        _uint(expected_stderr_bytes, 0, MAX_STREAM_BYTES)
-        value = json.loads(body.decode('utf-8', errors='strict'), object_pairs_hook=_pairs,
-                           parse_constant=lambda _: _reject())
-        _object(value, TOP)
-        _require(value['schema'] == 'issue779-negative-kernel-observation-v1')
-        _require(value['generation'] == expected_generation)
-        unit = 'appsurface-evidence-worker-' + expected_generation + '.service'
-        group = '/system.slice/' + unit
-        _require(value['worker_unit'] == unit)
-        process = value['process']
-        _object(process, ('pid', 'starttime_ticks', 'uid4', 'gid4', 'control_group'))
-        _uint(process['pid'], 1, (1 << 31) - 1)
-        _uint(process['starttime_ticks'], 1, UINT64_MAX)
-        _require(process['pid'] == expected_pid and process['starttime_ticks'] == expected_starttime_ticks)
-        for name, expected in (('uid4', expected_uid), ('gid4', expected_gid)):
-            ids = process[name]
-            _require(type(ids) is list and len(ids) == 4)
-            for identity in ids:
-                _uint(identity, 1, UINT32_MAX - 1)
-                _require(identity == expected)
-        _require(process['control_group'] == group)
-        ready = value['ready']
-        _object(ready, ('committed', 'descriptor_sha256'))
-        _require(ready['committed'] is True)
-        _digest(ready['descriptor_sha256'])
-        _require(ready['descriptor_sha256'] == expected_descriptor_sha256)
-        terminal = value['terminal']
-        _object(terminal, ('exec_main_pid', 'exec_main_code', 'exec_main_status', 'active_state', 'sub_state'))
-        _uint(terminal['exec_main_pid'], 1, (1 << 31) - 1)
-        _uint(terminal['exec_main_code'], 1, 1)
-        _uint(terminal['exec_main_status'], 1, 1)
-        _require(terminal['exec_main_pid'] == expected_pid)
-        _require((terminal['active_state'], terminal['sub_state']) in
-                 (('active', 'exited'), ('inactive', 'dead'), ('failed', 'failed')))
-        cg = value['cgroup']
-        _object(cg, ('exists', 'populated', 'frozen', 'device_major', 'device_minor', 'inode'))
-        _require(type(cg['exists']) is bool)
-        if cg['exists']:
-            _require(cg['populated'] is False and cg['frozen'] is False)
-            _uint(cg['device_major'], 0, UINT32_MAX)
-            _uint(cg['device_minor'], 0, UINT32_MAX)
-            _uint(cg['inode'], 1, UINT64_MAX)
-        else:
-            _require(all(cg[k] is None for k in ('populated', 'frozen', 'device_major', 'device_minor', 'inode')))
-        pumps = value['pumps']
-        _object(pumps, ('stdout', 'stderr', 'received_bytes', 'received_byte_limit', 'failure', 'discarded_bytes'))
-        _stream(pumps['stdout'], expected_stdout_sha256, expected_stdout_bytes)
-        _stream(pumps['stderr'], expected_stderr_sha256, expected_stderr_bytes)
-        _uint(pumps['received_bytes'], 0, MAX_RECEIVED_LIMIT)
-        _uint(pumps['received_byte_limit'], 1, MAX_RECEIVED_LIMIT)
-        _uint(pumps['discarded_bytes'], 0, 0)
-        _require(pumps['received_bytes'] == expected_stdout_bytes + expected_stderr_bytes
-                 and pumps['received_bytes'] <= pumps['received_byte_limit'] and pumps['failure'] == 'None')
-        _object(value['joins'], ('startup', 'pending_stop', 'monitor', 'server', 'pumps'))
-        _require(all(x is True for x in value['joins'].values()))
-        _require(value['observation_only'] is True and value['native_authority'] is False
-                 and value['native_acceptance'] is False)
-        return True
-    except (ValueError, TypeError, KeyError, OverflowError, RecursionError, UnicodeError):
-        raise KernelRecordRejected('negative-kernel-data-rejected') from None
-
+    return validate_observation_failure(value, require=require_data)
 
 WORKER_402 = b'ASEVD402: The protected broker identity changed. Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n'
 HELPER_KEYS = ('schema','status','generation','owner_pid','owner_start_ticks','owner_uid4',
@@ -225,10 +37,8 @@ LIVE_KEYS = ('schema','pid','starttime_ticks','uid4','gid4','groups','control_gr
     'no_new_privileges','cap_inheritable','cap_permitted','cap_effective','cap_bounding','cap_ambient')
 DESCRIPTOR_KEYS = ('schema', 'run_id', 'worker_pid', 'broker_pid', 'worker_uid', 'worker_gid', 'subject_uid', 'subject_gid', 'unit', 'cgroup', 'job_deadline_utc', 'tool_root', 'subject_root', 'output_parent', 'output_slot', 'dotnet_path', 'test_output_root', 'policy_file', 'mode', 'socket_path', 'descriptor_path', 'entry_sha256', 'policy_sha256', 'base_revision', 'subject_revision', 'workflow_identity', 'provider', 'platform', 'proof_digest', 'output_parent_identity', 'observation_profile_ids', 'observation_producer_ids', 'paths', 'admission_seconds', 'start_seconds', 'collection_seconds', 'cleanup_seconds', 'stopping_seconds', 'diff_file', 'diff_sha256', 'solution')
 
-
 def closed_uint(value,minimum=1,maximum=(1<<32)-2):
     require_data(type(value) is int and minimum<=value<=maximum)
-
 
 def check_n04_records(root_stderr,helper_stdout,helper_stderr,helper_live_raw,descriptor_raw,*,
                       generation,request_sha256,expected_helper_unit):

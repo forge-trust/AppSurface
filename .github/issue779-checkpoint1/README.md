@@ -214,8 +214,11 @@ umask 077, and writes these five initial 0600 files before calling an adapter:
 `plan.json`, `source.json`, `build-receipt.json`, `procedure-inventory.json`, and
 `execution.json`. The latter binds the fixed workflow identity and fresh input
 generation. Adapters must adopt that exact existing directory and create their
-additional leaves exclusively. Sealed source/tool/runtime trees stay in separate
-root-private retained roots; they must not be copied into the artifact output.
+additional leaves exclusively. The slot and N11/N12 bridges use
+[`binding.verify_dispatcher_inputs`](binding.py) to check the five files and
+their bindings under the original deadline before staging. Sealed source/tool/runtime
+trees stay in separate root-private retained roots; they must not be copied into
+the artifact output.
 
 Every adapter implements these two dispatcher entry points:
 
@@ -226,10 +229,8 @@ Every adapter implements these two dispatcher entry points:
   and `aggregate` call it and require exact row equality; an evidence JSON hash
   alone cannot pass. There is no fallback to a lower-level data validator.
 
-A family's lower-level `validate_evidence` is an internal detached data parser.
-Its signature is family-specific (some require raw build/member bytes and the
-original deadline); the CLI never calls it directly or assumes a three-argument
-shape. It never establishes a native holder or performs a launch.
+Families that define `validate_evidence` use it internally for their own data
+checks. The dispatcher invokes `verify_retained_evidence` for reconciliation.
 
 The context has exactly `source`, `selector`, `capture_path`, `capture_sha256`,
 `build_receipt_path`, `build_receipt_sha256`, `tool_root`, `runtime_root`, `output`,
@@ -264,6 +265,29 @@ projection and final path comparison.
 The [owner-death adapter](procedures/owner-death/README.md) owns the reusable current
 input materializer and N13/N14 bridge. Source changes to a fixed native predicate
 or source/report mapping require an explicit inventory and review update.
+
+## Native coverage replays
+
+The [Linux qualification workflow](../workflows/issue779-checkpoint1-worker.yml)
+keeps the pristine selector runs and their sixteen-control reconciliation. When
+the [Build evidence plan](../../guides/coverage-fan-in.md) selects coverage,
+N04–N16 also run in instrumented matrix jobs on fresh Linux runners. Separate
+runners let each replay use the original privileged paths and preserve the
+pristine fixtures, including quarantined state.
+
+The [coverage driver](observation-coverage.py) retains the existing separate
+supervisor and worker replays for `None`. It instruments only reviewed
+supervisor types for N04–N16 and dispatches the same selector with its original
+environment and limits. The completed native result must bind the exact
+instrumented build and plan. The root-owned supervisor tracker must match the
+path embedded by Coverlet. N13–N15 can complete without flushing a tracker
+when an owner is killed or stopped. That outcome retains the selector result
+and supplies no coverage hits.
+
+The [solution collector](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers)
+accepts the exact, same-attempt selector inventory. Its receipt binds each
+report and completed result to the source capture. The collector merges
+measured reports through the existing solution coverage path.
 
 ## Shared OS audit helper roots
 

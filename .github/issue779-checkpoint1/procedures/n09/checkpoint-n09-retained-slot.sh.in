@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+readonly FIXTURE_SECONDS=600 CLEANUP_RESERVE=30
+readonly NEGATIVE_CASE=N09
+readonly NEGATIVE_CORE_BASE=a358d47ef36939718536b13c27b038faf307299b
+readonly NEGATIVE_SOURCE_CAPTURE_CLEAR=1
+readonly NEGATIVE_FIXTURE_REVIEW_CLEAR=1 CANCELLATION_RAW_TRANSFER_REVIEW_CLEAR=1
+readonly NEGATIVE_PYTHON_TRUST_CLEAR=1 NEGATIVE_ROOT_TERMINAL_CLEAR=1 CANCELLATION_SIGNAL_PROCEDURE_REVIEW_CLEAR=1
+readonly NEGATIVE_KERNEL_PARSER_SHA256=90da0002db90ddb8b769bd3530551f10363ce772bc99327bdd27976be71cf3ab
+readonly CANCELLATION_DATA_PARSER_SHA256=c45238cc3bd129a19af3d04dfa12bc83a82345b130e43f7296808ecee7e5cee6
+readonly CANCELLATION_ADAPTER_SHA256=8b02473ad90695df1840a14af0e02d5d17c3bee79177eb826a228f3345b6ee0f
+readonly N09_PARSER_SHA256=c4039008467aae0e7abbd82a85b7cf551b38c307f19d546236202a5d74b3647e
+readonly MAX_MANIFEST_BYTES=8388608 MAX_ROWS=32768 MAX_NODES=65536
+readonly MAX_INPUT_FILE_BYTES=2147483648 MAX_INPUT_TREE_BYTES=4294967296
+readonly MAX_NODE_JSON_BYTES=4194304 CORE_FILE_BYTES=268435456 CORE_TREE_BYTES=1073741824 CORE_NODES=8192
+projection_parser_root= projection_parser_pins=
+mode=prepare-only; mode_selected=0; phase=work; diagnostic_stage=arguments; diagnostic_failure_reported=0
+source_root= source_manifest= source_manifest_sha256= payload_root= payload_manifest= payload_manifest_sha256=
+runtime_root= runtime_manifest= runtime_manifest_sha256= source_review= source_review_sha256=
+build_receipt= build_receipt_sha256= os_audit= os_audit_sha256= reviewed_script_sha256=
+source_revision= base_revision= workflow_identity= entry= runtime_host= entry_sha256= n02_uid= n02_gid=
+source_nodes= source_nodes_sha256= payload_nodes= payload_nodes_sha256= runtime_nodes= runtime_nodes_sha256= n09_parser_root= n09_parser_sha256= source_capture= source_capture_sha256= binding_validator= binding_validator_sha256= binding_deadline_monotonic=
+fail() { printf 'CHECKPOINT_REJECTED:%s\n' "$1" >&2; exit 1; }
+while (($#)); do
+ case "$1" in
+ --prepare-only|--execute) ((mode_selected==0)) || fail duplicate-mode; mode=${1#--}; mode_selected=1; shift ;;
+ --binding-validator|--binding-validator-sha256|--binding-deadline-monotonic|--n09-parser-root|--n09-parser-sha256|--source-capture|--source-capture-sha256|--projection-parser-root|--projection-parser-pins|--source-root|--source-manifest|--source-manifest-sha256|--source-nodes|--source-nodes-sha256|--payload-root|--payload-manifest|--payload-manifest-sha256|--payload-nodes|--payload-nodes-sha256|--runtime-root|--runtime-manifest|--runtime-manifest-sha256|--runtime-nodes|--runtime-nodes-sha256|--source-review|--source-review-sha256|--build-receipt|--build-receipt-sha256|--os-audit|--os-audit-sha256|--reviewed-script-sha256|--source-revision|--base-revision|--workflow-identity|--entry|--runtime-host|--entry-sha256|--n02-uid|--n02-gid)
+ (($#>=2)) || fail option-value; key=${1#--}; key=${key//-/_}; [[ -z ${!key} ]] || fail duplicate-option
+ printf -v "$key" '%s' "$2"; shift 2 ;;
+ *) fail unknown-option ;;
+ esac
+done
+if [[ $mode == prepare-only && -z $source_root ]]; then
+ printf '%s\n' 'PREPARATION_ONLY:NO_INPUTS_VERIFIED:N01_NOT_RUN:N02_NOT_RUN'; exit 0
+fi
+((NEGATIVE_SOURCE_CAPTURE_CLEAR==1 && NEGATIVE_FIXTURE_REVIEW_CLEAR==1 && CANCELLATION_RAW_TRANSFER_REVIEW_CLEAR==1 && NEGATIVE_PYTHON_TRUST_CLEAR==1 && NEGATIVE_ROOT_TERMINAL_CLEAR==1 && CANCELLATION_SIGNAL_PROCEDURE_REVIEW_CLEAR==1)) || fail negative-source-and-review-pending
+[[ $source_revision =~ ^[0-9a-f]{40}$ ]] || fail current-source-shape
+[[ $OSTYPE == linux* ]] || fail Linux-x64
+for t in dd sha256sum stat find timeout head jq readelf awk sort cmp cp chmod chown install systemd-run systemctl getent setpriv strace date sleep od tr cut cat grep wc readlink uname setsid ps bash mv; do command -v "$t" >/dev/null || fail missing-trusted-tool; done
+monotonic() { local up rest; IFS=' ' read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; printf '%s' "${up%%.*}"; }
+fixture_start=$(monotonic) || fail monotonic-clock
+readonly fixture_start hard_end=$((fixture_start+FIXTURE_SECONDS)) work_end=$((fixture_start+FIXTURE_SECONDS-CLEANUP_RESERVE))
+left() {
+ local now stamp rest end=$work_end
+ [[ $phase != cleanup ]] || end=$hard_end
+ IFS=' ' read -r stamp rest </proc/uptime || return 1
+ [[ $stamp =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+ now=${stamp%%.*}
+ ((now<end)) || return 1
+ printf '%s' "$((end-now))"
+}
+remaining() { left || fail fixture-deadline; }
+@BOUNDED_FAILURE_REPORTING@
+@CHECKPOINT_PREFLIGHT@
+
+for key in source_root source_manifest source_manifest_sha256 source_nodes source_nodes_sha256 payload_root payload_manifest payload_manifest_sha256 payload_nodes payload_nodes_sha256 runtime_root runtime_manifest runtime_manifest_sha256 runtime_nodes runtime_nodes_sha256 source_review source_review_sha256 build_receipt build_receipt_sha256 os_audit os_audit_sha256 source_revision base_revision workflow_identity entry runtime_host entry_sha256 n02_uid n02_gid n09_parser_root n09_parser_sha256 projection_parser_root projection_parser_pins; do [[ -n ${!key} ]] || fail missing-input; done
+[[ $source_revision =~ ^[0-9a-f]{40}$ && $base_revision =~ ^[0-9a-f]{40}$ ]] || fail revisions
+[[ $workflow_identity =~ ^[A-Za-z0-9/._:@-]{1,256}$ ]] || fail workflow
+[[ $entry != /* && $runtime_host != /* && $entry != *..* && $runtime_host != *..* && $runtime_host != *=* ]] || fail relative-entry-runtime
+[[ $n02_uid =~ ^[0-9]+$ && $n02_gid =~ ^[0-9]+$ ]] && ((n02_uid>0 && n02_gid>0 && n02_uid<4294967295 && n02_gid<4294967295)) || fail unprivileged-selection
+# Current source/build binding replaces only the retired packed build reader.
+# The source-owned verifier repeats actual source, CLI/runtime inventories and
+# genuine locked-build log checks; it does not manufacture historical receipts.
+for key in binding_validator binding_validator_sha256 binding_deadline_monotonic source_capture source_capture_sha256; do [[ -n ${!key} ]] || fail current-binding-input; done
+pin_file "$binding_validator" "$binding_validator_sha256" 131072
+pin_file "$source_capture" "$source_capture_sha256" "$MAX_MANIFEST_BYTES"
+pin_file "$build_receipt" "$build_receipt_sha256" "$MAX_MANIFEST_BYTES"
+bounded /usr/bin/python3 -B "$binding_validator" root-verify \
+ --source-capture "$source_capture" --build-receipt "$build_receipt" \
+ --source "$source_revision" --selector N09 --deadline-monotonic "$binding_deadline_monotonic" >/dev/null
+diagnostic_stage=source-input
+verify_tree "$source_root" "$source_manifest" "$source_manifest_sha256" "$source_nodes" "$source_nodes_sha256" source
+diagnostic_stage=tool-input
+verify_tree "$payload_root" "$payload_manifest" "$payload_manifest_sha256" "$payload_nodes" "$payload_nodes_sha256" tool
+diagnostic_stage=runtime-input
+verify_tree "$runtime_root" "$runtime_manifest" "$runtime_manifest_sha256" "$runtime_nodes" "$runtime_nodes_sha256" runtime
+diagnostic_stage=os-input
+pin_file "$source_review" "$source_review_sha256" "$MAX_MANIFEST_BYTES"
+@OS_AUDIT_SCHEMA@
+os_files=$(bounded jq -r '.files[]|[.path,.sha256]|@tsv' "$os_audit")
+negative_os_cache_initialize
+ordinary_os_batch_full_pass initial
+@RUNTIME_ELF_CLOSURE@
+if [[ $mode == prepare-only ]]; then printf '%s\n' 'PREPARATION_INPUT_PINS_MATCHED:N01_NOT_RUN:N02_NOT_RUN'; exit 0; fi
+@FIXTURE_ROOT_PREFLIGHT@
+@FIXTURE_WORKSPACE_LAYOUT@
+launched=0; launch_pid=; observer_pid=; success=0
+declare -A owned_start=()
+# Child PGs are registered immediately. Wait is called ONLY after its original PID has ceased to exist.
+@OWNED_PROCESS_GROUPS@
+@JOIN_OWNED_PROCESS_GROUP_RECHECK@
+cleanup() {
+ local original=$? bad=0 name status=0 cg unit
+ trap - EXIT INT TERM; phase=cleanup
+ # Signals attempted even at the deadline; no new allowance is ever manufactured.
+ for name in observer_pid launch_pid; do signal_owned "$name" || bad=1; done
+ # Reap registered fixture processes before potentially slow systemd cleanup requests.
+ for name in observer_pid launch_pid; do join_owned "$name" || bad=1; done
+ if ((launched)); then
+  try_bounded systemctl kill --kill-whom=all --signal=KILL "$worker" "$owner" >"$log/kill.log" 2>&1 || :
+  try_bounded systemctl stop "$worker" "$owner" >"$log/stop.log" 2>&1 || :
+ fi
+ for unit in "$worker" "$owner"; do
+  cg=/sys/fs/cgroup/system.slice/$unit
+  if [[ -e $cg ]]; then
+   [[ ! -L $cg ]] && [[ $(try_bounded stat -f -c %t "$cg") == 63677270 ]] && try_bounded grep -qx 'populated 0' "$cg/cgroup.events" || bad=1
+  fi
+ done
+ left >/dev/null || bad=1
+ if ((original!=0 || bad!=0 || success!=1)); then printf '%s\n' 'NATIVE_FIXTURE_FAILED:PATHS_AND_ACCOUNTS_PRESERVED'; exit 1; fi
+ # Consistency data is published only after root join, source-owned cleanup record,
+ # independently measured NSS absence, generated-path comparison and the same deadline.
+ [[ -f $private/n09-observation.json && ! -L $private/n09-observation.json ]] || exit 1
+ local h
+ h=$(try_bounded sha256sum "$private/n09-observation.json") || exit 1
+ try_bounded jq -e --arg g "$G" --arg source "$source_revision" --arg base "$base_revision" \
+  '.schema=="issue779-n09-retained-slot-observation-v1" and .generation==$g and .source_revision==$source and .base_revision==$base and .account_ids_absent==true and .worker_cgroup_settled==true and .original_projection_verified==true and .path_comparison.parent_identity_matches==true and .path_comparison.slot_identity_matches==true and .path_comparison.slot_empty==true and .observation_only==true and .native_authority==false and .native_acceptance==false' "$private/n09-observation.json" >/dev/null || exit 1
+ try_bounded jq -jcS -n --arg g "$G" --arg source "$source_revision" --arg base "$base_revision" --arg observation "${h:0:64}" \
+  '{schema:"issue779-n09-retained-slot-fixture-v1",generation:$g,case:"N09",source_revision:$source,base_revision:$base,observation_sha256:$observation,root_launch_exit:1,fixture_processes_joined:true,fresh_generated_groups_empty:true,account_disposition:"closed-and-nss-absent",publication:false,native_acceptance:false,trusted:false}' >"$private/fixture-result.pending" || exit 1
+ try_bounded chmod 600 "$private/fixture-result.pending" || exit 1
+ try_bounded mv -T "$private/fixture-result.pending" "$private/fixture-result.json" || exit 1
+ left >/dev/null || exit 1
+ printf '%s\n' 'N09_RETAINED_SLOT_TERMINAL:NOT_ACCEPTANCE'
+ exit 0
+}
+trap cleanup EXIT; trap 'exit 1' INT TERM
+@STAGE_COPY_TREE@
+# Four immutable, root-selected data/observation modules. No subject path enters import.
+absolute "$projection_parser_root"; ancestor "$projection_parser_root"
+absolute "$projection_parser_pins"; ancestor "${projection_parser_pins%/*}"
+[[ -f $projection_parser_pins && ! -L $projection_parser_pins && $(bounded stat -c '%u:%g:%a:%h' "$projection_parser_pins") == 0:0:444:1 ]] || fail projection-parser-pins-custody
+[[ $(bounded stat -c %s "$projection_parser_pins") -le 2048 ]] || fail projection-parser-pin-bound
+bounded install -d -m 700 "$private/parsers"
+local_parser_count=0
+readonly PROJECTION_MODULE_SHA256=("$NEGATIVE_KERNEL_PARSER_SHA256" "$CANCELLATION_DATA_PARSER_SHA256" "$CANCELLATION_ADAPTER_SHA256")
+readonly PROJECTION_MODULE_NAMES=('check_kernel_record.py' 'check_cancellation_records.py' 'cancellation_adapter.py')
+while IFS=$'\t' read -r module digest extra; do
+ ((local_parser_count<3)) || fail projection-parser-pin-count
+ [[ -z ${extra:-} && $digest == "${PROJECTION_MODULE_SHA256[local_parser_count]}" && $module == "${PROJECTION_MODULE_NAMES[local_parser_count]}" ]] || fail projection-parser-pin-row
+ case "$module" in check_kernel_record.py|check_cancellation_records.py|cancellation_adapter.py) ;; *) fail projection-parser-pin-name;; esac
+pin_file "$projection_parser_root/$module" "$digest" 65536
+ [[ $(bounded stat -c '%u:%g:%a:%h' "$projection_parser_root/$module") == 0:0:444:1 ]] || fail projection-parser-source-custody
+ bounded cp --no-dereference -- "$projection_parser_root/$module" "$private/parsers/$module"
+ bounded chmod 444 "$private/parsers/$module"
+ pin_file "$private/parsers/$module" "$digest" 65536
+ ((local_parser_count+=1))
+done <"$projection_parser_pins"
+((local_parser_count==3)) || fail projection-parser-pin-count
+[[ $(bounded find -P "$private/parsers" -mindepth 1 -maxdepth 1 -type f | bounded wc -l) == 3 ]] || fail projection-parser-member-count
+absolute "$n09_parser_root"; ancestor "$n09_parser_root"
+[[ "$n09_parser_sha256" == "$N09_PARSER_SHA256" ]] || fail n09-parser-pin
+pin_file "$n09_parser_root/check_n09_records.py" "$N09_PARSER_SHA256" 16384
+[[ $(bounded stat -c '%u:%g:%a:%h' "$n09_parser_root/check_n09_records.py") == 0:0:444:1 ]] || fail n09-parser-custody
+bounded cp --no-dereference -- "$n09_parser_root/check_n09_records.py" "$private/parsers/check_n09_records.py"
+bounded chmod 444 "$private/parsers/check_n09_records.py"
+pin_file "$private/parsers/check_n09_records.py" "$N09_PARSER_SHA256" 16384
+
+diagnostic_stage=tool-copy; copy_tree "$payload_root" "$stage/tool"
+diagnostic_stage=runtime-copy; copy_tree "$runtime_root" "$stage/runtime"
+diagnostic_stage=subject-copy; copy_tree "$source_root" "$stage/subject"
+
+@OBSERVATION_REQUEST_PREPARATION@
+absent_accounts; unit_absent "$owner"; unit_absent "$worker"
+@N02_OBSERVATION@
+# Pure data guards use bounded reads; the original fixture owns all commands/deadlines.
+# Existing N01 owner recipe follows unchanged.
+
+printf '%s\n' "$G" >"$guard/armed"; bounded chmod 600 "$guard/armed"
+[[ $(bounded stat -c '%u:%g:%a:%h' "$guard/armed") == 0:0:600:1 ]] || fail armed-guard
+fixed_env=(PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_HOME=/tmp XDG_RUNTIME_DIR=/tmp)
+unsafe='DOTNET_STARTUP_HOOKS DOTNET_ADDITIONAL_DEPS DOTNET_SHARED_STORE DOTNET_ROOT DOTNET_ROOT_X64 DOTNET_HOST_PATH DOTNET_ROLL_FORWARD DOTNET_ROLL_FORWARD_TO_PRERELEASE DOTNET_MULTILEVEL_LOOKUP CORECLR_ENABLE_PROFILING CORECLR_PROFILER CORECLR_PROFILER_PATH CORECLR_PROFILER_PATH_64 COR_ENABLE_PROFILING COR_PROFILER COR_PROFILER_PATH COMPlus_ReadyToRun COMPlus_ZapDisable'
+props=(--property=Type=exec --property=User=0 --property=Group=0 --property=KillMode=control-group --property=Restart=no --property=RemainAfterExit=no --property=SendSIGKILL=yes --property=FinalKillSignal=9 --property=RuntimeMaxSec=240s --property=TimeoutStopSec=5s "--property=ConditionPathExists=$guard/armed" --property=PassEnvironment= "--property=UnsetEnvironment=$unsafe" "--property=Environment=${fixed_env[*]}")
+@SEALED_INPUT_PINS@
+(( $(remaining)>246 && job_deadline_epoch-$(bounded date -u +%s)>245 )) || fail native-life-outside-fixture
+for alternate_python_path in /usr/lib/python312.zip /usr/bin/pyvenv.cfg /usr/pyvenv.cfg; do
+ [[ ! -e $alternate_python_path && ! -L $alternate_python_path ]] || fail negative-python-alternate-prefix
+done
+# Existing OS audit schema must contain this fixed interpreter and COMPLETE fixed stdlib graph.
+# The source-pinned OS audit producer includes this graph; these checks require its exact same-host observations.
+@PYTHON_STDLIB_INITIAL_INVENTORY@
+# Literal file aliases use the exact recorded root-owned chain; directory aliases reject.
+while IFS= read -r python_file; do
+ [[ $python_file == /usr/lib/python3.12/* && $python_file != *$'\t'* && $python_file != *$'\n'* ]] || fail negative-stdlib-name
+ python_hash=$(bounded jq -er --arg p "$python_file" '[.files[]|select(.path==$p)] as $rows | if ($rows|length)==1 then $rows[0].sha256 else error("missing-fixed-pin") end' "$os_audit")
+ verify_os_path "$python_file" "$python_hash"
+ if [[ $(bounded head -c 4 "$python_file" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]]; then
+  python_resolved=$python_file
+  if python_alias=$(negative_os_alias_index "$python_file"); then
+   python_resolved=$(alias_walk "$python_alias")
+  fi
+  bounded jq -e --arg p "$python_resolved" '[.elf[]|select(.path==$p)]|length==1' "$os_audit" >/dev/null || fail negative-stdlib-elf-unreviewed
+ fi
+done <<<"$stdlib_files"
+stdlib_after=$(negative_stdlib_inventory)
+negative_stdlib_exact "$stdlib_expected" "$stdlib_after" || fail negative-stdlib-membership-after
+pin_file "$os_audit" "$os_audit_sha256" 1048576
+remaining >/dev/null
+
+# One root-selected BOOTTIME end; helper receives this same end, never a new stage allowance.
+monotonic_ms() { local up rest frac; IFS=" " read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; frac=${up#*.}000; frac=${frac:0:3}; printf "%s" "$((10#${up%%.*}*1000+10#$frac))"; }
+cancellation_root_start_ms=$(monotonic_ms) || fail cancellation-clock
+cancellation_end_ms=$((cancellation_root_start_ms+240000)); ((cancellation_end_ms<work_end*1000)) || fail cancellation-original-root-bound
+readonly cancellation_root_start_ms cancellation_end_ms
+diagnostic_stage=n09
+launched=1
+(ulimit -f 8192; exec setsid timeout --signal=KILL "$(remaining)" systemd-run --quiet --wait --pipe --unit="$owner" "${props[@]}" /usr/bin/env -i "${fixed_env[@]}" "$host" "$managed" evidence supervise --request "$request" >"$log/n01.stdout" 2>"$log/n01.stderr") & launch_pid=$!
+pin_owned_pg "$launch_pid"
+
+
+# Root owns the only SIGINT, through its retained original-worker pidfd.
+# This Bash fixture must never signal a supplied PID or infer delivery from a syscall result.
+negative_launch=0
+join_owned launch_pid || negative_launch=$?
+remaining >/dev/null
+if [[ $negative_launch != 1 || -n $launch_pid || -s $log/n01.stdout ]]; then
+ launch_retired=0; [[ -n $launch_pid ]] || launch_retired=1
+ root_stdout_empty=0; [[ -s $log/n01.stdout ]] || root_stdout_empty=1
+ printf 'NEGATIVE_LAUNCH_JOIN:%d:%d:%d\n' "$negative_launch" "$launch_retired" "$root_stdout_empty" >&2
+ fail cancellation-root-outcome
+fi
+[[ $(bounded stat -c '%u:%g:%a:%h' "$log/n01.stderr") == 0:0:600:1 && $(bounded stat -c %s "$log/n01.stderr") -le 114688 ]] || fail cancellation-root-log-bound
+# systemd-run --wait returned after original root exit and pipe EOF; join_owned also
+# confirms the registered launch process group is absent. Check source units before parsing.
+for unit in "$owner" "$worker"; do
+ cg=/sys/fs/cgroup/system.slice/$unit
+ if [[ -e $cg ]]; then
+  [[ ! -L $cg && $(bounded stat -f -c %t "$cg") == 63677270 ]] || fail n09-cgroup-type
+  bounded grep -qx 'populated 0' "$cg/cgroup.events" || fail n09-cgroup-populated
+  bounded grep -qx 'frozen 0' "$cg/cgroup.events" || fail n09-cgroup-frozen
+ fi
+done
+for module in check_kernel_record.py check_cancellation_records.py cancellation_adapter.py check_n09_records.py; do
+ [[ -f $private/parsers/$module && ! -L $private/parsers/$module && $(bounded stat -c '%u:%g:%a:%h' "$private/parsers/$module") == 0:0:444:1 ]] || fail n09-parser-private-custody
+done
+# Validate the seven actual source lines, then the original five-line cancellation
+# projection, followed by independent no-follow generated-path and NSS observations.
+bounded /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent PYTHONHASHSEED=0 /usr/bin/python3.12 -I -B - \
+ "$private" "$G" "$source_revision" "$base_revision" "$entry_sha256" "$policy_sha" <<'PY' >"$private/n09-observation.json"
+import hashlib, json, os, pwd, grp, stat, sys
+private, generation, source, base, entry_sha, policy_sha = sys.argv[1:]
+sys.path.insert(0, os.path.join(private, 'parsers'))
+import check_n09_records as n09
+import cancellation_adapter as adapter
+
+def reject(): raise SystemExit(65)
+
+def read_descriptor(generation):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    runfd = os.open('/run', flags)
+    try:
+        if os.fstat(runfd).st_uid != 0: reject()
+        workfd = os.open('appsurface-evidence-' + generation, flags, dir_fd=runfd)
+        try:
+            ws = os.fstat(workfd)
+            if ws.st_uid != 0 or ws.st_gid != 0 or stat.S_IMODE(ws.st_mode) != 0o700: reject()
+            workerfd = os.open('worker', flags, dir_fd=workfd)
+            try:
+                worker_dir = os.fstat(workerfd)
+                if (worker_dir.st_uid != 0 or worker_dir.st_gid != 0
+                        or stat.S_IMODE(worker_dir.st_mode) != 0o700): reject()
+                fd = os.open('worker-control.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=workerfd)
+                try:
+                    before = os.fstat(fd)
+                    if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+                            or stat.S_IMODE(before.st_mode) != 0o400 or before.st_nlink != 1 or before.st_size > 65536): reject()
+                    data = bytearray()
+                    while True:
+                        part = os.read(fd, min(16384, 65537 - len(data)))
+                        if not part: break
+                        data.extend(part)
+                        if len(data) > 65536: reject()
+                    after = os.fstat(fd)
+                    if (len(data) != before.st_size or (before.st_dev, before.st_ino, before.st_size) !=
+                            (after.st_dev, after.st_ino, after.st_size) or
+                            (before.st_uid, before.st_gid, before.st_mode, before.st_nlink) !=
+                            (after.st_uid, after.st_gid, after.st_mode, after.st_nlink)): reject()
+                    return bytes(data)
+                finally: os.close(fd)
+            finally: os.close(workerfd)
+        finally: os.close(workfd)
+    finally: os.close(runfd)
+
+raw_path = os.path.join(private, 'logs', 'n01.stderr')
+fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    raw = os.read(fd, 114689)
+    if len(raw) > 114688 or os.read(fd, 1): reject()
+finally: os.close(fd)
+split = n09.split_root_stderr(raw, generation=generation)
+descriptor, _ = adapter._parse_original(b''.join(split['original_root_lines']), read_descriptor(generation),
+    case='N09', generation=generation, source=source, base=base, entry_sha=entry_sha, policy_sha=policy_sha)
+if descriptor['schema'] != 'evidence-worker-linux-v1' or descriptor['run_id'] != 'csharp/' + generation: reject()
+path_check = n09.verify_post_settlement_paths(generation=generation,
+    expected_worker_uid=descriptor['worker_uid'], expected_worker_gid=descriptor['worker_gid'],
+    parsed_slot=split['slot_record'])
+cleanup = split['cleanup_record']
+if cleanup['generation'] != generation or cleanup['schema'] != 'issue779-cancellation-root-cleanup-v1': reject()
+names = ('evw' + generation[:28], 'evs' + generation[:28], 'evr' + generation[:28])
+for name in names:
+    try: pwd.getpwnam(name); reject()
+    except KeyError: pass
+    try: grp.getgrnam(name); reject()
+    except KeyError: pass
+for uid in (descriptor['worker_uid'], descriptor['subject_uid']):
+    try: pwd.getpwuid(uid); reject()
+    except KeyError: pass
+for gid in (descriptor['worker_gid'], descriptor['subject_gid'], cleanup['results_gid']):
+    try: grp.getgrgid(gid); reject()
+    except KeyError: pass
+result = {'schema':'issue779-n09-retained-slot-observation-v1','case':'N09','generation':generation,
+    'source_revision':source,'base_revision':base,
+    'allocation_record_sha256':hashlib.sha256(raw.splitlines(keepends=True)[0]).hexdigest(),
+    'cleanup_record_sha256':hashlib.sha256(raw.splitlines(keepends=True)[5]).hexdigest(),
+    'results_gid':cleanup['results_gid'],'account_ids_absent':True,'worker_cgroup_settled':True,
+    'original_projection_verified':True,'path_comparison':path_check,'observation_only':True,
+    'native_authority':False,'native_acceptance':False}
+sys.stdout.write(json.dumps(result, sort_keys=True, separators=(',',':')) + '\n')
+PY
+bounded chmod 600 "$private/n09-observation.json"
+[[ $(bounded stat -c '%u:%g:%a:%h' "$private/n09-observation.json") == 0:0:600:1 && $(bounded stat -c %s "$private/n09-observation.json") -le 4096 ]] || fail n09-observation-bound
+remaining >/dev/null
+success=1

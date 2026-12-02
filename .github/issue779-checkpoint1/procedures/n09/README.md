@@ -24,9 +24,19 @@ capture/build verifier, and adds the current sixth bootstrap environment entry.
 `verify_retained_evidence(context, *, deadline)` starts no process. It reopens the
 original `native-private.tar`, both actual command records and both stream files
 per command, including zero-byte streams, then repeats the original N09 archive,
-raw projection and cleanup predicates. A JSON envelope or reconstructed archive
-is insufficient. The original archive has its separate 33,619,968-byte bound;
-individual logs keep their 8 MiB bound.
+raw projection and cleanup predicates. The adapter loads the
+[canonical archive reader](../parsers/inspect_retained_archive.py) from the
+current capture and supplies the N09 member allowlist and caps. The original
+archive has its separate 33,619,968-byte bound. Individual logs have an 8 MiB
+bound.
+
+N09 installs the shared [slot-record parser](../parsers/check_n09_records.py)
+and [cancellation-record parser](../parsers/check_cancellation_records.py)
+under their existing reviewed filenames. Retained evidence uses the same
+capture-verified slot-record parser.
+N09 renders its [retainer](retain-native.sh.in) through the
+[retainer materializer](../retainer_source.py) and uses the verified digest
+to invoke the installed `retain-native.sh`.
 
 The internal `validate_evidence` requires the actual capture, build and archive
 bytes plus the original deadline. It checks data consistency only. No detached
@@ -35,7 +45,7 @@ admission, acceptance, catalogue entry or Trusted eligibility.
 
 ## Evidence limits
 
-The historical-to-current shell diff is retained alongside the source. Original
-parsers, dispatch and retainer bytes remain unchanged. The two portable controls
-exercise current-source/base binding and raw observation/path guard data. Fresh
+The historical-to-current shell diff is retained alongside the source. The
+portable controls exercise current-source/base binding, raw observation and
+path guard data, and the archive reader's source pin. Fresh
 Linux N09 execution on the final source remains a prerequisite for a passing row.

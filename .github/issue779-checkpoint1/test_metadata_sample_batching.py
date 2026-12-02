@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = (ROOT / "procedures/slot/checkpoint-none.sh",
@@ -42,7 +44,7 @@ class MetadataSampleBatchingTests(unittest.TestCase):
     def invoke(self, script, action="pin_file", *, before=BEFORE, after=BEFORE,
                digest=HASH, limit=4, ancestor_sample="0:755", unsafe_path="",
                target=None):
-        source = script.read_text()
+        source = read_fixture_text(script)
         helpers = "\n".join(function(source, name)
                             for name in ("lexical", "absolute", "sha", "pin_file", "ancestor"))
         program = "set -euo pipefail\n" + helpers + r'''
@@ -173,7 +175,7 @@ class AliasComponentSampleTests(unittest.TestCase):
 
     def invoke(self, script, *, sample="0:755", malformed_at="", changed_link=False,
                wrong_target=False, expired=False, projection=None):
-        source = script.read_text()
+        source = read_fixture_text(script)
         helpers = "\n".join(function(source, name)
                             for name in ("lexical", "normalize_os_target", "alias_walk"))
         # macOS ships Bash 3, where nounset rejects an initialized empty array.

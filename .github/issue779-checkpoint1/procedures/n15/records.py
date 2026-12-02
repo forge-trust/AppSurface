@@ -1,5 +1,5 @@
 """Original N15 retained archive predicates with explicit current source metadata."""
-import hashlib,io,json,re,tarfile,types
+import hashlib,json,re,types
 from datetime import datetime
 class Rejected(ValueError):pass
 def require(ok,category):
@@ -16,62 +16,6 @@ import time
 PARSER_SHA='d06806ea5248709c96e8d1cce0f6b97b1ae4029296609669e1cb88f3c6ec9fb3'
 
 
-ARCHIVE_CAP = 33619968
-
-DISPATCH = r'''
-set -euo pipefail; umask 077
-# This is the existing audited payload-file envelope, not the per-log budget.
-ulimit -f 262144
-fixture_stdout_pid=; fixture_stderr_pid=
-fixture_stdout_fifo=; fixture_stderr_fifo=
-fixture_stdout_fifo_owned=0; fixture_stderr_fifo_owned=0
-finish_fixture_capture() {
- local status=$1 pump_status=0 pid
- trap - EXIT
- for pid in "$fixture_stdout_pid" "$fixture_stderr_pid"; do
-  [[ -n $pid ]] || continue
-  pump_status=0; wait "$pid" || pump_status=$?
-  if ((status==0 && pump_status!=0)); then status=$pump_status; fi
- done
- if ((fixture_stdout_fifo_owned)); then
-  rm -f -- "$fixture_stdout_fifo" || { ((status!=0)) || status=1; }
- fi
- if ((fixture_stderr_fifo_owned)); then
-  rm -f -- "$fixture_stderr_fifo" || { ((status!=0)) || status=1; }
- fi
- # The prearmed root utility timer owns this entire join, including partial
- # setup. A missing/failed pump or any earlier fixture failure cannot pass.
- exit "$status"
-}
-capture_fixture() {
- local stdout=$1 stderr=$2 fixture_status=0
- shift 2
- fixture_stdout_fifo=$stdout.pipe; fixture_stderr_fifo=$stderr.pipe
- trap 'finish_fixture_capture "$?"' EXIT
- # Each FIFO is created exclusively in the fixed root-owned private control
- # directory. Retain every ordinary background child immediately for wait.
- mkfifo -m 600 -- "$fixture_stdout_fifo"; fixture_stdout_fifo_owned=1
- mkfifo -m 600 -- "$fixture_stderr_fifo"; fixture_stderr_fifo_owned=1
- (trap - EXIT; ulimit -f 8192; ulimit -c 0; set -C; exec cat <"$fixture_stdout_fifo" >"$stdout") &
- fixture_stdout_pid=$!
- (trap - EXIT; ulimit -f 8192; ulimit -c 0; set -C; exec cat <"$fixture_stderr_fifo" >"$stderr") &
- fixture_stderr_pid=$!
- "$@" >"$fixture_stdout_fifo" 2>"$fixture_stderr_fifo" || fixture_status=$?
- finish_fixture_capture "$fixture_status"
-}
-[[ $1 =~ ^[0-9a-f]{32}$ ]]; g=$1; hash=$2; shift 2
-root=/var/lib/appsurface-evidence-input-$g
-[[ ! -L /run/appsurface-evidence-fixture && ! -L /var/lib/appsurface-evidence-fixture ]]
-[[ $(/usr/bin/stat -c '%u:%g:%a' -- /run/appsurface-evidence-fixture) == 0:0:755 ]]
-[[ $(/usr/bin/stat -c '%u:%g:%a' -- /run/appsurface-evidence-fixture/$g) == 0:0:700 ]]
-[[ $(/usr/bin/stat -c '%u:%g:%a' -- /var/lib/appsurface-evidence-fixture/$g) == 0:0:555 ]]
-[[ $(/usr/bin/stat -c '%u:%g:%a' -- "$root/control") == 0:0:700 ]]
-/usr/bin/jq -ncS --arg g "$g" '{schema:"issue779-native-dispatch-marker-v2",generation:$g,fixture_parent_prepared:true}' >"$root/control/fixture-dispatch-marker.json"
-printf '%s  %s\n' "$hash" "$root/reviewed/checkpoint-n15-pending-start-death.sh" | /usr/bin/sha256sum --check --strict --status
-capture_fixture "$root/control/fixture-stdout.log" "$root/control/fixture-stderr.log" /usr/bin/bash --noprofile --norc "$root/reviewed/checkpoint-n15-pending-start-death.sh" "$@"
-/usr/bin/cat -- "$root/control/fixture-stdout.log"
-'''
-
 ARCHIVE_NAMES = {
  'fixture-stdout.log','fixture-stderr.log','retention-selection.json',
  'logs/n15.stdout','logs/n15.stderr','partial.json','reactivation-measurement.json','retry.stdout','retry.stderr',
@@ -87,31 +31,8 @@ CAPS={'fixture-stdout.log':8388608,'fixture-stderr.log':8388608,'retention-selec
  'request.json':65536,'request-policy.sha256':4096,
  'logs/kill.log':8388608,'logs/stop.log':8388608}
 
-def inspect_archive(data):
-    require(type(data) is bytes and 0 < len(data) <= ARCHIVE_CAP, 'archive-size')
-    values={}; total=0
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as tar:
-            members=tar.getmembers()
-            require(0 < len(members) <= len(ARCHIVE_NAMES), 'archive-entry-count')
-            names=[]; entries=[]
-            for member in members:
-                name=member.name
-                require(name in ARCHIVE_NAMES and name not in values and member.isfile() and member.mode==0o600 and member.uid==member.gid==member.mtime==0 and not member.issym() and not member.islnk() and not member.linkname and not member.pax_headers and not member.uname and not member.gname and member.size<=CAPS[name], 'archive-member')
-                names.append(name)
-                stream=tar.extractfile(member); require(stream is not None, 'archive-read')
-                raw=stream.read(CAPS[name]+1); require(len(raw)==member.size and len(raw)<=CAPS[name], 'archive-member-size')
-                total+=len(raw); require(total<=32*1024*1024, 'archive-expanded-size')
-                values[name]=raw; entries.append((name,raw))
-            require(names==sorted(names), 'archive-member-order')
-            canonical=io.BytesIO()
-            with tarfile.open(fileobj=canonical,mode='w:',format=tarfile.USTAR_FORMAT) as rebuilt:
-                for name,content in entries:
-                    info=tarfile.TarInfo(name); info.size=len(content); info.mode=0o600; info.uid=info.gid=info.mtime=0
-                    rebuilt.addfile(info,io.BytesIO(content))
-            require(canonical.getvalue()==data, 'archive-noncanonical')
-    except (tarfile.TarError, OSError, EOFError):
-        raise Rejected('archive-invalid')
+def inspect_archive(data, *, read_canonical_members):
+    values = read_canonical_members(data, ARCHIVE_NAMES, CAPS, need=require)
     require('retention-selection.json' in values, 'retention-selection-missing')
     selection=decode_data(values['retention-selection.json'])
     require(type(selection) is dict and set(selection)=={'schema','selection_status','data_file_count','data_bytes','missing_fixed_file_count'} and selection.get('schema')=='issue779-native-retention-selection-v1', 'retention-selection-shape')

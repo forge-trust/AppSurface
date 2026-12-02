@@ -1,7 +1,6 @@
 {
   "api": [
     "execute(context,*,deadline)->single case row",
-    "validate_evidence(context,evidence_raw,*,capture_raw)->envelope row only",
     "verify_retained_evidence(context,*,deadline)->actual retained record verification row"
   ],
   "builds_executed": false,
@@ -11,28 +10,24 @@
   "entry": "procedures/n12/adapter.py",
   "files": {
     "README.md": {
-      "bytes": 11086,
-      "sha256": "80c48a298f3410e4a93d32733119c13c98e335db69bda1bedeec521ff434dca8"
+      "bytes": 11065,
+      "sha256": "c59d77a251a10961c2f58badcbffce5889766eab1fb89ee766c26e8dd0d43090"
     },
     "adapter.py": {
-      "bytes": 4422,
-      "sha256": "fb0a0063db123b06f1949850ad6612a4f425efffa4d843bb37bc33090a2829f7"
+      "bytes": 1691,
+      "sha256": "8dcaed19af9cb7b98bdff5c06306701e783927818d8c3e9bcd3315c5d84cae32"
     },
-    "checkpoint-n12-data-integration.sh": {
-      "bytes": 102104,
-      "sha256": "def1da515a484cfea503eb24e56a71a616734d5cf3290880d4623f76d0d598b1"
+    "checkpoint-n12-data-integration.sh.in": {
+      "bytes": 19877,
+      "sha256": "e70ec0464752f4299e36f9c73331159f9b46bb74d799e604ef18258b0a371a55"
     },
-    "dispatch.sh": {
-      "bytes": 2492,
-      "sha256": "9909a73fe7bc4ce37cb74273c6c1a23119c1753e52e23030576266c885c14294"
+    "dispatch.sh.in": {
+      "bytes": 636,
+      "sha256": "4341d3bd0e7e6a74a9cbd1e59cca27af7bf41bdb5decb58b9b4f353de354f737"
     },
     "records.py": {
-      "bytes": 16958,
-      "sha256": "bfa79c978b4131f313472090ea902535ea7f6149913b97175e068c61388f11cf"
-    },
-    "retain-native.sh": {
-      "bytes": 12384,
-      "sha256": "30e643a42b4d0d65fb77d07f34a0efdd811328240d25f4f30b8c0d11714b909f"
+      "bytes": 13461,
+      "sha256": "395be780f12c7bea665863f3a27b05e4cfaedfdf8e98b01327da880c4f0056dd"
     }
   },
   "git_mutations": false,
@@ -51,6 +46,34 @@
     }
   },
   "incremental_prepared_utc": "2026-10-19T08:45:22.591601+00:00",
+  "materialized_checkpoint": {
+    "installed_path": "checkpoint-n12-data-integration.sh",
+    "prior_file": {
+      "bytes": 102104,
+      "sha256": "def1da515a484cfea503eb24e56a71a616734d5cf3290880d4623f76d0d598b1"
+    },
+    "sha256": "0b4b7aeaafd53ffe1680191254d2565f24b35347cc58da6c631c48c5e414a257",
+    "source_inventory": "../inventory.json#/ports/N12/procedures",
+    "source_renderer": "../fixture_source.py"
+  },
+  "materialized_dispatcher": {
+    "installed_mode": "0444",
+    "installed_path": "dispatch.sh",
+    "sha256": "9909a73fe7bc4ce37cb74273c6c1a23119c1753e52e23030576266c885c14294",
+    "source_inventory": "../inventory.json#/ports/N12/procedures",
+    "source_renderer": "../dispatcher_source.py"
+  },
+  "materialized_retainer": {
+    "installed_mode": "0500",
+    "installed_path": "retain-native.sh",
+    "prior_file": {
+      "bytes": 12384,
+      "sha256": "30e643a42b4d0d65fb77d07f34a0efdd811328240d25f4f30b8c0d11714b909f"
+    },
+    "sha256": "30e643a42b4d0d65fb77d07f34a0efdd811328240d25f4f30b8c0d11714b909f",
+    "source_inventory": "../inventory.json#/ports/N12/procedures",
+    "source_renderer": "../retainer_source.py"
+  },
   "native_execution": false,
   "native_suffix_invariance": [
     "diagnostic_stage=root-layout",
@@ -160,7 +183,44 @@
     "procedures/slot/helpers.py",
     "procedures/native_process.py",
     "procedures/os_audit.py",
-    "procedures/n11/bridge.py"
+    "procedures/n11/bridge.py",
+    "procedures/fixture_source.py",
+    "procedures/checkpoint-fixtures.json",
+    "procedures/fragments/verify-tree-unbatched.sh",
+    "procedures/fragments/verify-tree.sh",
+    "procedures/fragments/validate-node-inventory.sh",
+    "procedures/fragments/batch-parse-snapshot.sh",
+    "procedures/fragments/ordinary-os-batch-full-pass.sh",
+    "procedures/fragments/owned-process-groups.sh",
+    "procedures/retainer_source.py",
+    "procedures/slot/retain-none.sh.in",
+    "procedures/fragments/retainer-prefix.sh",
+    "procedures/dispatcher_source.py",
+    "procedures/fragments/dispatcher-prefix.sh",
+    "procedures/fragments/retainer-suffix.sh",
+    "procedures/fragments/retainer-setup.sh",
+    "procedures/fragments/retainer-exit.sh",
+    "procedures/parsers/check_n03_result.py",
+    "procedures/fragments/n03-run-body.sh.in",
+    "procedures/fragments/n03-n01-run.sh",
+    "procedures/fragments/ordinary-os-audit-definitions.sh",
+    "procedures/fragments/ordinary-os-audit-input.sh",
+    "procedures/fragments/normal-exit-preflight.sh.in",
+    "procedures/fragments/normal-exit-staging.sh",
+    "procedures/fragments/os-audit-schema.sh",
+    "procedures/fragments/runtime-elf-closure.sh",
+    "procedures/fragments/observation-request-preparation.sh",
+    "procedures/fragments/n02-observation.sh",
+    "procedures/fragments/fixture-root-preflight.sh",
+    "procedures/fragments/fixture-workspace-layout.sh",
+    "procedures/fragments/batch-scratch-snapshot.sh",
+    "procedures/fragments/ordinary-os-batch-lookups.sh",
+    "procedures/fragments/ordinary-os-batch-parse-snapshot.sh",
+    "procedures/fragments/stage-copy-tree.sh",
+    "procedures/fragments/bounded-failure-reporting.sh.in",
+    "procedures/fragments/join-owned-process-group.sh",
+    "procedures/fragments/observation-policy-staging.sh",
+    "procedures/parsers/inspect_retained_archive.py"
   ],
   "source49_metadata_sampling": {
     "clocks_unchanged": true,

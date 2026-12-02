@@ -24,6 +24,8 @@ CONTEXT = {"source", "selector", "capture_path", "capture_sha256", "build_receip
            "build_receipt_sha256", "tool_root", "runtime_root", "output", "generation",
            "binding_validator", "binding_validator_sha256", "workflow_identity"}
 PARSER = "procedures/parsers/check_n10_pending_start.py"
+ARCHIVE_READER = "procedures/parsers/inspect_retained_archive.py"
+RUNNER = "procedures/native_process.py"
 MAX_ARCHIVE = 33619968
 
 
@@ -31,14 +33,48 @@ def need(ok, category):
     binding.require(ok, "n10-" + category)
 
 
+def read_pinned(rel, capture, *, deadline, category="source-module"):
+    """Read one bounded C1-relative file and bind it to the complete capture."""
+    raw = binding.read(C1 / rel, 131072, deadline=deadline)
+    need(binding.digest(raw) == capture["files"][PREFIX + rel]["sha256"], category)
+    return raw
+
+
 def load(rel, capture, *, deadline):
     """Import only fixed bounded bytes bound to this complete current capture."""
-    raw = binding.read(C1 / rel, 131072, deadline=deadline)
-    need(binding.digest(raw) == capture["files"][PREFIX + rel]["sha256"], "source-module")
+    raw = read_pinned(rel, capture, deadline=deadline)
     module = types.ModuleType("c1_n10_" + Path(rel).stem)
     module.__file__ = str(C1 / rel)
     exec(compile(raw, module.__file__, "exec", dont_inherit=True), module.__dict__)
     return module
+
+
+def checkpoint_source(capture, *, deadline):
+    materializer = load("procedures/fixture_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, deadline=deadline, category="procedure-binding")
+
+    return materializer.materialize("N10", source)
+
+
+def dispatch_source(capture, *, deadline):
+    materializer = load("procedures/dispatcher_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, deadline=deadline, category="procedure-binding")
+
+    return materializer.materialize("N10", source)
+
+
+def install_retainer(capture, save, reviewed, *, deadline):
+    """Install the capture-bound N10 retainer and return its rendered digest."""
+    materializer = load("procedures/retainer_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, deadline=deadline, category="procedure-binding")
+
+    return materializer.install("N10", source, save, reviewed)
 
 
 def inputs(context, *, deadline, actual):
@@ -109,19 +145,20 @@ def validate_evidence(context, evidence_raw, *, capture_raw, build_raw, archive_
          and value["workflow_identity"] == context["workflow_identity"]
          and value["source_capture_sha256"] == binding.digest(capture_raw)
          and value["build_receipt_sha256"] == binding.digest(build_raw)
-         and value["procedure_sha256"] == capture["files"][PREFIX + LOCAL + SHELL]["sha256"]
+         and value["procedure_sha256"] == binding.digest(checkpoint_source(capture, deadline=deadline))
          and type(value["base_revision"]) is str and re.fullmatch("[0-9a-f]{40}", value["base_revision"]), "evidence-identity")
     need(type(archive_raw) is bytes and binding.integer(value["archive_bytes"], 1, MAX_ARCHIVE)
          and value["archive_bytes"] == len(archive_raw)
          and value["archive_sha256"] == binding.digest(archive_raw), "archive-binding")
     utilities = load("procedures/slot/bridge.py", capture, deadline=deadline)
-    utilities.validate_commands(value["commands"])
+    utilities.validate_commands(value["commands"], capture, deadline=deadline)
     records = load(LOCAL + "records.py", capture, deadline=deadline)
     parser_raw = binding.read(C1 / PARSER, 131072, deadline=deadline)
     parser_sha = binding.digest(parser_raw)
     need(parser_sha == capture["files"][PREFIX + PARSER]["sha256"], "parser-binding")
     artifacts = node_artifacts(value["nodes"], capture, build)
-    members = records.inspect_archive(archive_raw)
+    archive_reader = load(ARCHIVE_READER, capture, deadline=deadline)
+    members = records.inspect_archive(archive_raw, read_canonical_members=archive_reader.read_canonical_members)
     result, _, _ = records.validate_n10_archive(members, parser_raw, value["fixture_generation"],
         context["build_receipt_sha256"], context["workflow_identity"], artifacts,
         context["source"], value["base_revision"], context["capture_sha256"], parser_sha)
@@ -140,7 +177,7 @@ def verify_retained_evidence(context, *, deadline):
     raw = binding.read(output / "N10-evidence.json", deadline=deadline)
     value = binding.decode(raw)
     utilities = load("procedures/slot/bridge.py", capture, deadline=deadline)
-    utilities.verify_command_logs(output, value["commands"], deadline=deadline)
+    utilities.verify_command_logs(output, value["commands"], capture, deadline=deadline)
     archive = binding.read(output / "native-private.tar", MAX_ARCHIVE, deadline=deadline)
     return validate_evidence(context, raw, capture_raw=capture_raw, build_raw=build_raw,
                              archive_raw=archive, deadline=deadline)
@@ -178,11 +215,23 @@ def execute(context, *, deadline):
     control, retained = prepared["control"], prepared["retained"]
     reviewed = retained / "reviewed"
     reviewed.mkdir(mode=0o700)
-    for name in (SHELL, "dispatch.sh", "retain-native.sh", "adapter.py", "records.py", "process.py"):
-        raw = binding.read(HERE / name, 131072, deadline=deadline)
-        need(binding.digest(raw) == capture["files"][PREFIX + LOCAL + name]["sha256"], "procedure-binding")
+    checkpoint = checkpoint_source(capture, deadline=deadline)
+    procedure_sha = binding.digest(checkpoint)
+    owner.save(reviewed / SHELL, checkpoint)
+    os.chmod(reviewed / SHELL, 0o444)
+    dispatch_raw = dispatch_source(capture, deadline=deadline)
+    owner.save(reviewed / "dispatch.sh", dispatch_raw)
+    os.chmod(reviewed / "dispatch.sh", 0o444)
+    retainer_sha = install_retainer(capture, owner.save, reviewed, deadline=deadline)
+    reviewed_sources = (
+        ("adapter.py", LOCAL + "adapter.py"),
+        ("records.py", LOCAL + "records.py"),
+        ("process.py", RUNNER),
+    )
+    for name, rel in reviewed_sources:
+        raw = read_pinned(rel, capture, deadline=deadline, category="procedure-binding")
         owner.save(reviewed / name, raw)
-        os.chmod(reviewed / name, 0o500 if name == "retain-native.sh" else 0o444)
+        os.chmod(reviewed / name, 0o444)
     parser_raw = binding.read(C1 / PARSER, 131072, deadline=deadline)
     parser_sha = capture["files"][PREFIX + PARSER]["sha256"]
     need(binding.digest(parser_raw) == parser_sha, "parser-binding")
@@ -201,7 +250,6 @@ def execute(context, *, deadline):
         timeout=min(15, deadline - time.monotonic()), check=False)
     need(parent.returncode == 0 and re.fullmatch(b"[0-9a-f]{40}\n", parent.stdout), "current-parent")
     base = parent.stdout.decode().strip()
-    procedure_sha = capture["files"][PREFIX + LOCAL + SHELL]["sha256"]
     fixture = ["--execute", "--reviewed-script-sha256", procedure_sha]
     for role, flag in (("source", "source"), ("tool", "payload"), ("runtime", "runtime")):
         map_path, node_path = control / (role + ".tsv"), control / (role + "-nodes.json")
@@ -218,7 +266,7 @@ def execute(context, *, deadline):
         "--source-count", str(capture["count"]), "--root-projection", str(control / "build-receipt.json"),
         "--root-projection-sha256", context["build_receipt_sha256"]]
     need(deadline - time.monotonic() > 665, "original-fixture-retention-reserve")
-    native = load(LOCAL + "process.py", capture, deadline=deadline)
+    native = load(RUNNER, capture, deadline=deadline)
     commands = output / "commands"
     commands.mkdir(mode=0o700)
     runner = native.Runner(commands, deadline)
@@ -236,7 +284,7 @@ def execute(context, *, deadline):
         end = min(deadline - 5, time.monotonic() + 30)
         _, marker = runner.run(native.ROOT_PREFIX + [str(reviewed / "retain-native.sh"), "--execute",
             "--generation", context["generation"], "--deadline-monotonic-ms", native.root_deadline(end),
-            "--reviewed-script-sha256", capture["files"][PREFIX + LOCAL + "retain-native.sh"]["sha256"]], end)
+            "--reviewed-script-sha256", retainer_sha], end)
         need(marker.startswith(b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES="), "retention-marker")
         archive = binding.read(control / "native.tar", MAX_ARCHIVE, deadline=end)
         utilities = load("procedures/slot/bridge.py", capture, deadline=deadline)
@@ -248,7 +296,8 @@ def execute(context, *, deadline):
         raise original_error
     need(archive is not None, "retention-missing")
     records = load(LOCAL + "records.py", capture, deadline=deadline)
-    members = records.inspect_archive(archive)
+    archive_reader = load(ARCHIVE_READER, capture, deadline=deadline)
+    members = records.inspect_archive(archive, read_canonical_members=archive_reader.read_canonical_members)
     need("n10-fixture-result.json" in members, "retained-fixture-result")
     fixture_result = records.decode_data(members["n10-fixture-result.json"])
     need(type(fixture_result) is dict and type(fixture_result.get("generation")) is str

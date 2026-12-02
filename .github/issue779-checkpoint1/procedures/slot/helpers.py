@@ -32,9 +32,12 @@ def load_current(path, capture, source_root, binding, *, deadline):
     raw = binding.read(path, deadline=deadline)
     require(binding.digest(raw) == capture["files"][relative]["sha256"], "module-binding")
     spec = importlib.util.spec_from_file_location("c1_" + path.stem, path)
-    require(spec is not None and spec.loader is not None, "module-loader")
+    require(
+        spec is not None and spec.loader is not None and spec.origin is not None,
+        "module-loader",
+    )
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    exec(compile(raw, spec.origin, "exec", dont_inherit=True), module.__dict__)
     return module
 
 

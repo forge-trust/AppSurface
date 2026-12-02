@@ -1,0 +1,58 @@
+#!/usr/bin/bash
+# Root OS data collector only. Externally verify/install BEFORE Bash interpretation.
+# A zero collector exit never overrides the original fixture result or proves settlement.
+# Fixed dispatch marker, created by main after the one-generation workspace is staged:
+# {"schema":"issue779-native-dispatch-marker-v2","generation":"32lowerhex",
+#  "fixture_parent_prepared":true}
+# The marker is continuity data; this script independently checks the exact generation child.
+@RETAINER_SETUP@
+bounded /usr/bin/jq -e --arg g "${v[generation]}" '
+ type=="object" and keys==["fixture_parent_prepared","generation","schema"] and
+ .schema=="issue779-native-dispatch-marker-v2" and .generation==$g and .fixture_parent_prepared==true
+ ' "$marker" >/dev/null
+@RETAINER_EXIT@
+bounded /usr/bin/mkdir -m 0700 -- "$stage" "$stage/logs"
+parent=/run/appsurface-evidence-fixture
+status=parent-absent; selected=; parent_before=; child_before=
+if [[ -e $parent || -L $parent ]]; then
+ protected_parent "$parent"; [[ $(bounded /usr/bin/stat -c '%u:%g:%a' -- "$parent") == 0:0:755 ]] || fail fixture-parent-custody
+ parent_before=$(identity "$parent")
+ bounded /usr/bin/bash -o pipefail -c '/usr/bin/find -P "$1" -mindepth 1 -maxdepth 1 -printf "%f\t%y\t%U\t%G\t%m\n" | /usr/bin/head -c 4097' -- "$parent" >"$control/fixture-children.txt"
+ [[ $(bounded /usr/bin/stat -c %s -- "$control/fixture-children.txt") -le 4096 ]] || fail fixture-selection-bound
+ count=$(bounded /usr/bin/wc -l <"$control/fixture-children.txt")
+ ((count<=1)) || fail nonunique-fixture-namespace
+ if ((count==0)); then status=parent-empty
+ else
+  IFS=$'\t' read -r name kind uid gid mode extra <"$control/fixture-children.txt"
+  [[ $name == "${v[generation]}" && $kind == d && $uid == 0 && $gid == 0 && $mode == 700 && -z ${extra-} ]] || fail fixture-child-custody
+  selected=$parent/$name; protected_parent "$selected"; child_before=$(identity "$selected"); status=one-namespace
+ fi
+ [[ $(identity "$parent") == "$parent_before" ]] || fail fixture-selection-changed
+fi
+# No discovery below these fixed names. Missing files are retained as missing counts.
+inner=(logs/n15.stdout logs/n15.stderr owner-launch.stdout partial.json reactivation-measurement.json retry.stdout retry.stderr worker-before.txt worker-after.txt owner-before.txt retry-owner.txt account-cleanup.json n15-final-record.json n15-record-summary.json request.json request-policy.sha256 logs/kill.log logs/stop.log)
+
+declare -a sources=() targets=() identities=() hashes=()
+total=0; present=0; missing=0
+add_file() {
+ local from=$1 relative=$2 before size hash cap=$FILE_CAP
+ check
+ if [[ ! -e $from && ! -L $from ]]; then missing=$((missing+1)); return; fi
+ case "$relative" in
+  logs/n15.stdout|retry.stdout) cap=65536 ;;
+  owner-launch.stdout) cap=65536 ;;
+  logs/n15.stderr|retry.stderr) cap=114688 ;;
+  partial.json|n15-final-record.json|account-cleanup.json) cap=65536 ;;
+  reactivation-measurement.json|n15-record-summary.json) cap=4096 ;;
+  worker-before.txt|worker-after.txt|owner-before.txt|retry-owner.txt) cap=16384 ;;
+  request.json) cap=65536 ;;
+  request-policy.sha256) cap=4096 ;;
+ esac
+ file_fact "$from" "$cap"; before=$(identity "$from"); size=$(bounded /usr/bin/stat -c %s -- "$from")
+ ((total+size<=TOTAL_CAP)) || fail retained-total-bound
+ hash=$(bounded /usr/bin/sha256sum -- "$from"); hash=${hash:0:64}
+ [[ $(identity "$from") == "$before" ]] || fail source-changed
+ sources+=("$from"); targets+=("$relative"); identities+=("$before"); hashes+=("$hash")
+ total=$((total+size)); present=$((present+1))
+}
+@RETAINER_SUFFIX@

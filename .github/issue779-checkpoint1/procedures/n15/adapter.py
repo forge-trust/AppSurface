@@ -23,8 +23,9 @@ PREFIX = ".github/issue779-checkpoint1/"
 LOCAL = "procedures/n15/"
 SHELL = "checkpoint-n15-pending-start-death.sh"
 PARSER = "procedures/parsers/check_n15_records.py"
+ARCHIVE_READER = "procedures/parsers/inspect_retained_archive.py"
 INSTALL = (SHELL, "observe_n15_pending_start.py", "n15-guard-reactivation-retry.sh",
-           "finalize_n15_observation.py", "retain-native.sh")
+           "finalize_n15_observation.py")
 CONTEXT = {"source", "selector", "capture_path", "capture_sha256", "build_receipt_path",
            "build_receipt_sha256", "tool_root", "runtime_root", "output", "generation",
            "binding_validator", "binding_validator_sha256", "workflow_identity"}
@@ -35,14 +36,38 @@ def need(ok, reason):
     binding.require(ok, "n15-" + reason)
 
 
+def read_pinned(rel, capture, reason, *, deadline):
+    raw = binding.read(C1 / rel, 131072, deadline=deadline)
+    need(binding.digest(raw) == capture["files"][PREFIX + rel]["sha256"], reason)
+    return raw
+
+
 def load(rel, capture, *, deadline):
     """Execute only the exact fixed module bytes matched to the full current capture."""
-    raw = binding.read(C1 / rel, 131072, deadline=deadline)
-    need(binding.digest(raw) == capture["files"][PREFIX + rel]["sha256"], "module-source")
+    raw = read_pinned(rel, capture, "module-source", deadline=deadline)
     module = types.ModuleType("c1_n15_" + Path(rel).stem)
     module.__file__ = str(C1 / rel)
     exec(compile(raw, module.__file__, "exec", dont_inherit=True), module.__dict__)
     return module
+
+
+def dispatch_source(capture, *, deadline):
+    materializer = load("procedures/dispatcher_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, "current-procedure", deadline=deadline)
+
+    return materializer.materialize("N15", source)
+
+
+def install_retainer(capture, save, reviewed, *, deadline):
+    """Install the capture-bound N15 retainer and return its rendered digest."""
+    materializer = load("procedures/retainer_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, "current-procedure", deadline=deadline)
+
+    return materializer.install("N15", source, save, reviewed)
 
 
 def _inputs(context, *, deadline, actual):
@@ -115,7 +140,8 @@ def verify_retained_evidence(context, *, deadline):
     records = load(LOCAL + "records.py", capture, deadline=deadline)
     parser_raw = binding.read(C1 / PARSER, 131072, deadline=deadline)
     need(binding.digest(parser_raw) == capture["files"][PREFIX + PARSER]["sha256"], "parser-binding")
-    members = records.inspect_archive(archive)
+    archive_reader = load(ARCHIVE_READER, capture, deadline=deadline)
+    members = records.inspect_archive(archive, read_canonical_members=archive_reader.read_canonical_members)
     records.validate_n15_archive(members, parser_raw, context["generation"], context["build_receipt_sha256"],
         context["workflow_identity"], deadline, value["original_job_deadline_utc"],
         context["source"], context["capture_sha256"], value["base_revision"])
@@ -142,8 +168,8 @@ def execute(context, *, deadline):
     os.umask(0o077)
     capture_raw, build_raw, capture, build = _inputs(context, deadline=deadline, actual=True)
     for name in ("adapter.py", "materialize.py", "records.py", "process.py", *INSTALL):
-        raw = binding.read(HERE / name, 131072, deadline=deadline)
-        need(binding.digest(raw) == capture["files"][PREFIX + LOCAL + name]["sha256"], "current-procedure")
+        read_pinned(LOCAL + name, capture, "current-procedure", deadline=deadline)
+    dispatch = dispatch_source(capture, deadline=deadline).decode()
     output = Path(context["output"])
     need(output.resolve(strict=True) == output and stat.S_IMODE(output.stat().st_mode) == 0o700
          and output.stat().st_uid == output.stat().st_gid == 0
@@ -156,7 +182,8 @@ def execute(context, *, deadline):
     for name in INSTALL:
         raw = binding.read(HERE / name, 131072, deadline=deadline)
         owner.save(reviewed / name, raw)
-        os.chmod(reviewed / name, 0o500 if name == "retain-native.sh" else 0o444)
+        os.chmod(reviewed / name, 0o444)
+    retainer_sha = install_retainer(capture, owner.save, reviewed, deadline=deadline)
     parser_raw = binding.read(C1 / PARSER, 131072, deadline=deadline)
     need(binding.digest(parser_raw) == capture["files"][PREFIX + PARSER]["sha256"], "current-parser")
     owner.save(reviewed / "check_n15_records.py", parser_raw)
@@ -181,7 +208,7 @@ def execute(context, *, deadline):
     runner.phase = "actual-csharp-n15-owner-launch-observe-and-replay"
     original_error = None
     try:
-        runner.run(native.ROOT_PREFIX + ["-c", records.DISPATCH, "--", context["generation"],
+        runner.run(native.ROOT_PREFIX + ["-c", dispatch, "--", context["generation"],
             capture["files"][PREFIX + LOCAL + SHELL]["sha256"], *fixture], min(deadline - 5, original_job_end))
     except BaseException as error:
         original_error = error
@@ -192,7 +219,7 @@ def execute(context, *, deadline):
         retain_end = min(deadline - 5, time.monotonic() + 30)
         runner.run(native.ROOT_PREFIX + [str(reviewed / "retain-native.sh"), "--execute",
             "--generation", context["generation"], "--deadline-monotonic-ms", native.root_deadline(retain_end),
-            "--reviewed-script-sha256", capture["files"][PREFIX + LOCAL + "retain-native.sh"]["sha256"]], retain_end)
+            "--reviewed-script-sha256", retainer_sha], retain_end)
         archive_path = control / "native.tar"
         before = archive_path.lstat()
         need(stat.S_ISREG(before.st_mode) and before.st_uid == before.st_gid == 0

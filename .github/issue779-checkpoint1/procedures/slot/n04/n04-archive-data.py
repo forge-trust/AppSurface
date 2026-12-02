@@ -1,52 +1,17 @@
 """Detached N04 consistency adapter after the runner's canonical USTAR inspection.
 
 No function authenticates an actor, reads proc/NSS, grants authority or accepts a native case.
-The fixed sibling parser is loaded from captured SHA-matching bytes for DATA use only.
-Its checksum is continuity data, not pre-execution OS/root trust. Privileged consumers
-must establish the reviewed tool/image/custody prerequisites separately before interpretation.
+The caller supplies the fixed sibling parser after verifying its captured bytes.
+Privileged consumers must establish the reviewed tool, image and custody prerequisites
+separately before interpretation.
 """
-import hashlib
-import os
-from pathlib import Path
 import re
-import stat
-import types
 
-SOURCE = '5b4ed381badb91de47d793715d05b6ae7737e39e'
-BASE = '4dd992ec1bc2df8220c73149115c5b478edb0085'
-PARSER_SHA256 = 'eba48c40d6f35001ba30fa7cf733d87dea0a12e23e9c55f11675a6e514f88784'
 REJECTION = 'N04 canonical archive data rejected.'
 
 def _require(value):
     if not value:
         raise ValueError(REJECTION)
-
-def _load_fixed_parser():
-    path = Path(__file__).with_name('n04-record-data.py')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        before = os.fstat(fd)
-        _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= 65536)
-        raw = b''
-        while len(raw) <= 65536:
-            block = os.read(fd, min(65536, 65537 - len(raw)))
-            if not block:
-                break
-            raw += block
-        after = os.fstat(fd)
-        named = os.lstat(path)
-        identity = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-        _require(len(raw) == before.st_size and len(raw) <= 65536
-                 and identity(before) == identity(after) == identity(named)
-                 and hashlib.sha256(raw).hexdigest() == PARSER_SHA256)
-    finally:
-        os.close(fd)
-    module = types.ModuleType('n04_fixed_record_data')
-    module.__file__ = str(path)
-    exec(compile(raw, str(path), 'exec'), module.__dict__)
-    return module
-
-record_data = _load_fixed_parser()
 
 # Exact 13 selected names and caps from the frozen root retainer/fixture contract.
 CAPS = {
@@ -89,7 +54,7 @@ def _same(left, right):
         return len(left) == len(right) and all(_same(a, b) for a, b in zip(left, right))
     return left == right
 
-def _validate(values, expected_source, expected_base):
+def _validate(values, records, expected_source, expected_base):
     _require(type(expected_source) is str and re.fullmatch('[0-9a-f]{40}', expected_source) is not None)
     _require(type(expected_base) is str and re.fullmatch('[0-9a-f]{40}', expected_base) is not None)
     _require(type(values) is dict and '_retained_raw' in values
@@ -104,7 +69,7 @@ def _validate(values, expected_source, expected_base):
     # Cap every required raw member BEFORE any decoding. Other canonical members belong to
     # the runner's existing retainer whitelist; this function does not issue canonical custody.
     _require(all(len(raw[name]) <= cap for name, cap in CAPS.items()))
-    decoded = {name: record_data.decode_data(raw[name]) for name in PARSED_NAMES}
+    decoded = {name: records.decode_data(raw[name]) for name in PARSED_NAMES}
     _require(all(name in values and _same(values[name], decoded[name]) for name in PARSED_NAMES))
     result = decoded['fixture-result.json']
     _require(type(result) is dict and set(result) == FIXTURE_KEYS)
@@ -131,7 +96,7 @@ def _validate(values, expected_source, expected_base):
     _require(type(consistency) is dict and _digest(consistency.get('request_sha256')))
     # Request bytes are NOT retained. This digest is detached consistency plus authenticated
     # fixture provenance. request-policy.sha256 is deliberately not treated as request bytes/SHA.
-    replay = record_data.check_n04_records(
+    replay = records.check_n04_records(
         raw['logs/n01.stderr'], raw['logs/n04-helper.stdout'], raw['logs/n04-helper.stderr'],
         raw['n04-helper-live.json'], raw['n04-descriptor.json'],
         generation=result['generation'], request_sha256=consistency['request_sha256'],
@@ -156,13 +121,14 @@ def _validate(values, expected_source, expected_base):
         'native_authority': False, 'native_acceptance': False,
     }
 
-def validate_n04_archive(values, expected_source=SOURCE, expected_base=BASE):
+def validate_n04_archive(values, *, records, expected_source, expected_base):
     """Validate source-bound detached consistency; canonical inspection/provenance remains external.
 
-    All malformed/missing/type/decoder failures become one fixed rejection without input echo.
+    The runner supplies the capture-verified `records` module. Malformed, missing, or
+    undecodable data produces one fixed rejection without input echo.
     The returned summary is DATA, not actual NSS, request-byte, syscall, peer or custody proof.
     """
     try:
-        return _validate(values, expected_source, expected_base)
+        return _validate(values, records, expected_source, expected_base)
     except Exception:
         raise ValueError(REJECTION) from None

@@ -54,9 +54,16 @@ and the existing source-parameterized parser API, without adding admission data.
 N15's original utility runner is retained locally in `process.py`: its 11 extracted
 definitions are AST-equal to the original, including explicit no-follow/exclusive
 0600 diagnostic stream creation and independent utility guards/timers/group join.
-`retain-native.sh` is byte-identical. Original dispatch/FIFO joins and canonical tar
-checks are retained in `records.py`. This local runner avoids substituting the
-older shared runner's stream-open implementation.
+The [retainer materializer](../retainer_source.py) renders
+[`retain-native.sh`](retain-native.sh.in) byte for byte with the
+[shared retainer fragments](../slot/README.md#shared-fixture-sources), checks the
+original digest, and installs it with mode `0500`. The template defines N15's
+prepared-parent marker and generation checks. The [dispatcher renderer](../dispatcher_source.py)
+reconstructs the original command and FIFO joins from captured source for in-memory
+execution. The adapter uses the [capture-pinned archive reader](../parsers/inspect_retained_archive.py)
+with the N15 allowlist and member caps. [N15's record validator](records.py)
+checks the retention selection and case records. The local runner retains N15's
+stream-open implementation.
 
 ## Retained evidence and failures
 

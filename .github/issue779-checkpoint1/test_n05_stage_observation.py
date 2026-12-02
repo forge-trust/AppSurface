@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 SCRIPT = Path(__file__).resolve().parent / "procedures/slot/checkpoint-n05.sh"
 STAGES = ("declaration-cache", "ordinary-os-initial", "elf-closure",
@@ -49,7 +51,7 @@ remaining() {
  printf '203'
 }
 '''
-            program += observation_function(SCRIPT.read_text())
+            program += observation_function(read_fixture_text(SCRIPT))
             program += r'''
 if [[ $CLOSE_STDERR == yes ]]; then exec 2>&-; fi
 fixture_stage_observation "$EVENT" "$STAGE"
@@ -114,7 +116,7 @@ printf 'observer-returned\n'
         self.assertEqual(["clock", "remaining"], calls)
 
     def test_all_six_stage_pairs_surround_the_existing_work_in_order(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         calls = re.findall(r"^fixture_stage_observation (begin|end) ([a-z-]+)$",
                            source, re.MULTILINE)
         self.assertEqual([(event, stage) for stage in STAGES for event in ("begin", "end")], calls)

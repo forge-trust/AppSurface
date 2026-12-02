@@ -128,14 +128,6 @@ def valid_rel(s):
             "\\" not in s and not any(ord(c) < 32 or ord(c) == 127 for c in s) and
             all(p not in ("", ".", "..") and len(p) <= 255 for p in s.split("/")))
 
-def is_sha(s):
-    return isinstance(s, str) and re.fullmatch(r"[0-9a-f]{64}", s) is not None
-
-def validate_workflow_identity(value):
-    need(re.fullmatch(r"github-actions-[0-9]{1,20}-[1-9][0-9]{0,3}", value) is not None,
-         "workflow-identity-shape")
-    return value
-
 def calculate_work_deadline(now_wall, now_boot_ms, utc_epoch, deadline_ms):
     remain_wall = utc_epoch - now_wall
     remain_boot = (deadline_ms - now_boot_ms) / 1000
@@ -147,13 +139,6 @@ def calculate_work_deadline(now_wall, now_boot_ms, utc_epoch, deadline_ms):
                    JOB_CLEANUP_SECONDS * 1000)
     need(work_end > now_boot_ms, "original-cleanup-reserve")
     return work_end
-
-def write_all(fd, data):
-    view = memoryview(data)
-    while view:
-        written = os.write(fd, view)
-        need(written > 0, "short-write")
-        view = view[written:]
 
 def parse_deadline(value):
     need(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value) is not None,
@@ -206,13 +191,6 @@ def copy_role(src, dst, nodes, deadline_ms):
         os.chown(target, 0, 0, follow_symlinks=False)
         os.chmod(target, 0o555, follow_symlinks=False)
     return
-
-def walk_files(root):
-    out = set()
-    for base, dirs, files in os.walk(root, followlinks=False):
-        for d in dirs: need(not (Path(base)/d).is_symlink(), "materialized-symlink")
-        for f in files: out.add(Path(base)/f)
-    return out
 
 def verify_materialized(root, nodes, deadline_ms, allow_policy=False, policy_path=None):
     expected = set(nodes["files"])

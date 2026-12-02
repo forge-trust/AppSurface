@@ -595,41 +595,14 @@ internal sealed class LinuxEmptyObservationControlServer
                 if (request is EvidenceStopControlRequest)
                 {
                     stage = LinuxControlFailureStage.Stop;
-                    var stopTask = _sequence.StopAsync(CleanupToken());
-#if EVIDENCE_PRIVATE_ACCEPTED_WORK
-                if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled)
-                {
-                    _n16StopStarted.TrySetResult();
-#if EVIDENCE_PRIVATE_N16
-                    ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone.StopStarted);
-#endif
-                }
-#endif
-                    await stopTask.ConfigureAwait(false);
+                    await PrepareStopReplyAsync(CleanupToken()).ConfigureAwait(false);
                 }
                 // WAIT joins only an already owned STOP, outside response ordering. It never starts
                 // containment itself or holds the reply gate while that original procedure is pending.
                 else if (request is EvidenceWaitControlRequest)
                 {
                     stage = LinuxControlFailureStage.WaitJoin;
-#if EVIDENCE_PRIVATE_ACCEPTED_WORK
-                if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled && Volatile.Read(ref _n16WorkClaimed) == 1)
-                {
-                    lock (_n16Gate)
-                        if (_n16Work?.IsCompleted == false && _ledger.ActiveWorkloads == 1 && _ledger.ActiveControls >= 3)
-                            Volatile.Write(ref _n16ControlsOverlapped, 1);
-#if EVIDENCE_PRIVATE_N16
-                    if (Volatile.Read(ref _n16ControlsOverlapped) == 1)
-                        ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone.ControlsOverlapped);
-#endif
-                    _n16WaitStarted.TrySetResult();
-#if EVIDENCE_PRIVATE_N16
-                    ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone.WaitStarted);
-#endif
-                    await _n16StopStarted.Task.WaitAsync(io.Token).ConfigureAwait(false);
-                }
-#endif
-                    await _sequence.JoinStartedStopAsync().ConfigureAwait(false);
+                    await PrepareWaitReplyAsync(io.Token).ConfigureAwait(false);
                 }
 #if EVIDENCE_PRIVATE_ACCEPTED_WORK
             else if (request is EvidenceAcceptedBlockedWorkControlRequest)
@@ -833,6 +806,43 @@ internal sealed class LinuxEmptyObservationControlServer
                 stage == LinuxControlFailureStage.ListenerClose ? _listener.FirstFailure : null);
             throw;
         }
+    }
+
+    private async Task PrepareStopReplyAsync(CancellationToken cleanupToken)
+    {
+        var stopTask = _sequence.StopAsync(cleanupToken);
+#if EVIDENCE_PRIVATE_ACCEPTED_WORK
+        if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled)
+        {
+            _n16StopStarted.TrySetResult();
+#if EVIDENCE_PRIVATE_N16
+            ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone.StopStarted);
+#endif
+        }
+#endif
+        await stopTask.ConfigureAwait(false);
+    }
+
+    private async Task PrepareWaitReplyAsync(CancellationToken ioToken)
+    {
+#if EVIDENCE_PRIVATE_ACCEPTED_WORK
+        if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled && Volatile.Read(ref _n16WorkClaimed) == 1)
+        {
+            lock (_n16Gate)
+                if (_n16Work?.IsCompleted == false && _ledger.ActiveWorkloads == 1 && _ledger.ActiveControls >= 3)
+                    Volatile.Write(ref _n16ControlsOverlapped, 1);
+#if EVIDENCE_PRIVATE_N16
+            if (Volatile.Read(ref _n16ControlsOverlapped) == 1)
+                ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone.ControlsOverlapped);
+#endif
+            _n16WaitStarted.TrySetResult();
+#if EVIDENCE_PRIVATE_N16
+            ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone.WaitStarted);
+#endif
+            await _n16StopStarted.Task.WaitAsync(ioToken).ConfigureAwait(false);
+        }
+#endif
+        await _sequence.JoinStartedStopAsync().ConfigureAwait(false);
     }
 
     private Task<SupervisionControlJoinFacts> StopEmptyDescendantsAsync(CancellationToken token)

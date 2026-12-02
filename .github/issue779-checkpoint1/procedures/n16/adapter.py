@@ -27,7 +27,7 @@ PARSER = "procedures/parsers/check_n16_records.py"
 CUSTODY = "procedures/n16/n16_retained_custody.py"
 RESOURCES = ("procedures/owner-death/adapter.py", "procedures/owner-death/workspace.py",
              "procedures/native_process.py", "procedures/os_audit.py", "procedures/n16/records.py",
-             SHELL, PARSER, CUSTODY, "procedures/n16/adapter.py")
+             PARSER, CUSTODY, "procedures/n16/adapter.py")
 CONTEXT = {"source", "selector", "capture_path", "capture_sha256", "build_receipt_path",
            "build_receipt_sha256", "tool_root", "runtime_root", "output", "generation",
            "binding_validator", "binding_validator_sha256", "workflow_identity"}
@@ -41,14 +41,37 @@ def need(ok, category):
     binding.require(ok, "n16-" + category)
 
 
+def read_pinned(rel, capture, category, *, deadline):
+    raw = binding.read(BASE / rel, 131072, deadline=deadline)
+    need(binding.digest(raw) == capture["files"][PREFIX + rel]["sha256"], category)
+    return raw
+
+
 def load(rel, capture, *, deadline):
     """Compile only the bytes just read and matched to the complete current capture."""
-    raw = binding.read(BASE / rel, 131072, deadline=deadline)
-    need(binding.digest(raw) == capture["files"][PREFIX + rel]["sha256"], "module-source")
+    raw = read_pinned(rel, capture, "module-source", deadline=deadline)
     module = types.ModuleType("c1_n16_" + Path(rel).stem)
     module.__file__ = str(BASE / rel)
     exec(compile(raw, module.__file__, "exec", dont_inherit=True), module.__dict__)
     return module
+
+
+def checkpoint_source(capture, *, deadline):
+    materializer = load("procedures/fixture_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, "resource-source", deadline=deadline)
+
+    return materializer.materialize("N16", source)
+
+
+def dispatch_source(capture, *, deadline):
+    materializer = load("procedures/dispatcher_source.py", capture, deadline=deadline)
+
+    def source(rel):
+        return read_pinned(rel, capture, "resource-source", deadline=deadline)
+
+    return materializer.materialize("N16", source)
 
 
 # The dispatcher verifies current source before loading this fixed adapter. These
@@ -93,7 +116,7 @@ def artifacts(nodes):
             for role, node in nodes.items()}
 
 
-def validate_evidence(context, evidence_raw, *, capture_raw):
+def validate_evidence(context, evidence_raw, *, capture_raw, deadline=None):
     """Pure retained-data reconciliation; detached models establish no native facts."""
     capture = binding.validate_capture(binding.decode(capture_raw), context["source"])
     need(binding.digest(capture_raw) == context["capture_sha256"], "capture-hash")
@@ -107,7 +130,10 @@ def validate_evidence(context, evidence_raw, *, capture_raw):
          and value["workflow_identity"] == context["workflow_identity"]
          and value["source_capture_sha256"] == context["capture_sha256"]
          and value["build_receipt_sha256"] == context["build_receipt_sha256"], "evidence-identity")
-    need(value["procedure_sha256"] == capture["files"][PREFIX + SHELL]["sha256"]
+    if deadline is None:
+        deadline = time.monotonic() + 10
+    checkpoint = checkpoint_source(capture, deadline=deadline)
+    need(value["procedure_sha256"] == binding.digest(checkpoint)
          and binding.digest(_RECORD_RAW) == capture["files"][PREFIX + "procedures/n16/records.py"]["sha256"]
          and binding.digest(_PARSER_RAW) == capture["files"][PREFIX + PARSER]["sha256"], "evidence-procedure")
     need(type(value["base_revision"]) is str and binding.HEX40.fullmatch(value["base_revision"]), "base-revision")
@@ -163,7 +189,7 @@ def verify_retained_evidence(context, *, deadline):
         data = binding.read(leaf, LEAVES[name], deadline=deadline)
         need(len(data) == row["bytes"] and binding.digest(data) == row["sha256"], "actual-retained-leaf")
     capture_raw = binding.read(context["capture_path"], deadline=deadline)
-    return validate_evidence(context, raw, capture_raw=capture_raw)
+    return validate_evidence(context, raw, capture_raw=capture_raw, deadline=deadline)
 
 
 FAILURE_DIAGNOSTIC_CAPS = {"fixture-stdout.log": LEAVES["fixture-stdout.log"],
@@ -371,7 +397,10 @@ def execute(context, *, deadline):
          and context["binding_validator_sha256"] == capture["files"][PREFIX + "binding.py"]["sha256"]
          and context["tool_root"] == build["tool"]["root"] and context["runtime_root"] == build["runtime"]["root"], "fixed-source-root")
     for rel in RESOURCES:
-        need(binding.digest(binding.read(BASE / rel, 131072, deadline=deadline)) == capture["files"][PREFIX + rel]["sha256"], "resource-source")
+        read_pinned(rel, capture, "resource-source", deadline=deadline)
+    checkpoint = checkpoint_source(capture, deadline=deadline)
+    dispatch = dispatch_source(capture, deadline=deadline).decode()
+    procedure_sha = binding.digest(checkpoint)
     output = Path(context["output"])
     need(output.resolve(strict=True) == output and stat.S_IMODE(output.stat().st_mode) == 0o700
          and output.stat().st_uid == output.stat().st_gid == 0
@@ -383,7 +412,9 @@ def execute(context, *, deadline):
     retained, control = prepared["retained"], prepared["control"]
     reviewed = retained / "reviewed"
     reviewed.mkdir(mode=0o700)
-    for rel in (SHELL, PARSER, CUSTODY):
+    stage.save(reviewed / Path(SHELL).name, checkpoint)
+    os.chmod(reviewed / Path(SHELL).name, 0o444)
+    for rel in (PARSER, CUSTODY):
         raw = binding.read(BASE / rel, 131072, deadline=deadline)
         stage.save(reviewed / Path(rel).name, raw)
         os.chmod(reviewed / Path(rel).name, 0o444)
@@ -404,7 +435,7 @@ def execute(context, *, deadline):
     need(parent.returncode == 0 and len(parent.stdout) <= 41, "actual-git-parent")
     base = parent.stdout.decode("ascii").strip()
     need(binding.HEX40.fullmatch(base), "actual-git-parent")
-    args = ["--execute", "--reviewed-script-sha256", capture["files"][PREFIX + SHELL]["sha256"]]
+    args = ["--execute", "--reviewed-script-sha256", procedure_sha]
     for role, flag in (("source", "source"), ("tool", "payload"), ("runtime", "runtime")):
         for suffix, path in (("root", prepared["roots"][role]), ("manifest", control / (role + ".tsv")), ("nodes", control / (role + "-nodes.json"))):
             args += ["--" + flag + "-" + suffix, str(path)]
@@ -424,8 +455,8 @@ def execute(context, *, deadline):
     runner.phase = "actual-csharp-n16"
     run_dispatch_with_failure_retention(
         runner,
-        process.ROOT_PREFIX + ["-c", process.DISPATCH, "--", context["generation"],
-                               capture["files"][PREFIX + SHELL]["sha256"], *args],
+        process.ROOT_PREFIX + ["-c", dispatch, "--", context["generation"],
+                               procedure_sha, *args],
         control, output, deadline=deadline)
     private_parent = Path("/run/appsurface-evidence-fixture")
     need(private_parent.resolve(strict=True) == private_parent and private_parent.stat().st_uid == private_parent.stat().st_gid == 0
@@ -448,10 +479,10 @@ def execute(context, *, deadline):
     value = {"schema": "issue779-checkpoint1-n16-evidence-v1", "source": context["source"], "selector": "N16",
              "input_generation": context["generation"], "workflow_identity": context["workflow_identity"],
              "source_capture_sha256": context["capture_sha256"], "build_receipt_sha256": context["build_receipt_sha256"],
-             "procedure_sha256": capture["files"][PREFIX + SHELL]["sha256"], "base_revision": base,
+             "procedure_sha256": procedure_sha, "base_revision": base,
              "build_raw": base64.b64encode(build_raw).decode("ascii"), "nodes": prepared["nodes"], "files": actual}
     evidence_raw = binding.canonical(value)
-    row = validate_evidence(context, evidence_raw, capture_raw=capture_raw)
+    row = validate_evidence(context, evidence_raw, capture_raw=capture_raw, deadline=deadline)
     stage.save(output / "N16-evidence.json", evidence_raw)
     need(verify_retained_evidence(context, deadline=deadline) == row, "retained-reconciliation")
     return row

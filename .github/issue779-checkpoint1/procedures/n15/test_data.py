@@ -21,6 +21,7 @@ def module(name, path):
 
 f = module("n15_finalizer_detached", HERE / "finalize_n15_observation.py")
 r = module("n15_archive_detached", HERE / "records.py")
+archive_reader = module("retained_archive_reader_detached", HERE.parent / "parsers/inspect_retained_archive.py")
 p = module("n15_parser_detached", HERE.parent / "parsers/check_n15_records.py")
 GEN = "0123456789abcdef0123456789abcdef"
 
@@ -107,12 +108,13 @@ class N15DataControls(unittest.TestCase):
             entry.uid = entry.gid = entry.mtime = 0
             archive.addfile(entry, io.BytesIO(body))
         raw = buffer.getvalue()
-        values = r.inspect_archive(raw)
+        values = r.inspect_archive(raw, read_canonical_members=archive_reader.read_canonical_members)
         self.assertEqual({"retention-selection.json"}, set(values))
         with self.assertRaises(r.Rejected):
             r.validate_n15_archive(values, b"not-a-parser", GEN, "1" * 64, "github-actions-1-1", 1.0,
                                    "2026-10-19T08:00:00Z", "2" * 40, "3" * 64, "4" * 40)
-        with self.assertRaises(r.Rejected): r.inspect_archive(raw + b"unexpected")
+        with self.assertRaisesRegex(r.Rejected, "archive-noncanonical"):
+            r.inspect_archive(raw + b"unexpected", read_canonical_members=archive_reader.read_canonical_members)
 
 
 if __name__ == "__main__":

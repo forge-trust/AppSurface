@@ -472,10 +472,9 @@ def capture(private, generation, source, base, entry_sha, policy_sha,
             and private == "/run/appsurface-evidence-fixture/" + generation)
     capture_owner = NativeCapture(end_ms)
     result = None
-    checkpoint = "initial"
+    checkpoint = "root-ancestors"
     try:
         c = capture_owner
-        checkpoint = "root-ancestors"
         c.check()
         root = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         c.fds.append(root)

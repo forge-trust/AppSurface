@@ -3,6 +3,8 @@ from pathlib import Path
 import subprocess
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 SCRIPT = Path(__file__).parent / "procedures/slot/checkpoint-n04.sh"
 FIT = "(( $(remaining)>246 && job_deadline_epoch-$(bounded date -u +%s)>245 )) || fail native-life-outside-fixture"
@@ -10,7 +12,7 @@ FIT = "(( $(remaining)>246 && job_deadline_epoch-$(bounded date -u +%s)>245 )) |
 
 class N04PrelaunchLifetimeTests(unittest.TestCase):
     def invoke(self, work_remaining, job_remaining):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         start = source.index("readonly n04_root_start_ms n04_end_ms\n")
         end = source.index("diagnostic_stage=n01\n", start)
         prelaunch = source[start:end]
@@ -53,7 +55,7 @@ n04_root_start_ms=1000; n04_end_ms=241000
                          (result.returncode, result.stdout, result.stderr))
 
     def test_early_check_is_retained_and_final_check_follows_all_audit_work(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         first = source.index(FIT)
         last = source.rindex(FIT)
         audit_end = source.index('pin_file "$os_audit" "$os_audit_sha256" 1048576',

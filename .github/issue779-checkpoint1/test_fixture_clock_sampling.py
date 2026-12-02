@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = (
@@ -23,7 +25,7 @@ SCRIPTS = (
 
 def extracted_left(path):
     """Copy the actual function, changing exactly its fixed read redirection."""
-    text = path.read_text()
+    text = read_fixture_text(path)
     matches = re.findall(r"(?ms)^left\(\) \{\n.*?^\}\n", text)
     if len(matches) != 1 or matches[0].count("</proc/uptime") != 1:
         raise AssertionError("one original left clock read required")
@@ -38,7 +40,8 @@ class FixtureClockSamplingTests(unittest.TestCase):
         initial = "readonly fixture_start=100 hard_end=700 work_end=670\n"
         initial_function = ""
         if original_initial_sample:
-            matches = re.findall(r"(?m)^monotonic\(\) \{[^\n]*\}\n", path.read_text())
+            text = read_fixture_text(path)
+            matches = re.findall(r"(?m)^monotonic\(\) \{[^\n]*\}\n", text)
             self.assertEqual(1, len(matches))
             self.assertEqual(1, matches[0].count("</proc/uptime"))
             initial_function = matches[0].replace("monotonic()", "initial_sample()", 1).replace(

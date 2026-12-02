@@ -2,6 +2,10 @@ name: Issue 779 current CSharp worker controls
 
 on:
   workflow_call:
+    inputs:
+      measure-selectors:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,7 +15,7 @@ env:
 
 jobs:
   worker-selector:
-    name: Current CSharp worker ${{ matrix.selector }}
+    name: Current CSharp worker ${{ matrix.selector }}${{ matrix.instrumented && ' (coverage replay)' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.selector == 'None' && 100 || 50 }}
     strategy:
@@ -19,6 +23,10 @@ jobs:
       max-parallel: 8
       matrix:
         selector: ["None", N04, N05, N06, N07, N08, N09, N10, N11, N12, N13, N14, N15, N16]
+        instrumented: ${{ fromJSON(inputs.measure-selectors && '[false,true]' || '[false]') }}
+        exclude:
+          - selector: "None"
+            instrumented: true
     env:
       C1_SELECTOR: ${{ matrix.selector }}
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -188,6 +196,7 @@ jobs:
             --tool "$C1_INPUTS/tool" --output "$C1_EVIDENCE/build.json" \
             > "$C1_EVIDENCE/publisher.log" 2>&1
       - name: Prepare a source-bound plan without granting native authority
+        if: ${{ !matrix.instrumented }}
         shell: bash
         run: |
           set -euo pipefail
@@ -197,6 +206,7 @@ jobs:
             --runtime "$C1_RUNTIME" --build-receipt "$C1_EVIDENCE/build.json" \
             --output "$C1_EVIDENCE/plan" > "$C1_EVIDENCE/preparation.log" 2>&1
       - name: Execute the fixed genuine Linux procedure with its original clocks
+        if: ${{ !matrix.instrumented }}
         shell: bash
         run: |
           set -euo pipefail
@@ -209,13 +219,13 @@ jobs:
             --workflow-identity "github-actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             > "$C1_EVIDENCE/native-driver.log" 2>&1
       - name: Recheck current source after builds and native work
-        if: always()
+        if: always() && !matrix.instrumented
         shell: bash
         run: |
           python3 -B .github/issue779-checkpoint1/capture-source.py "$C1_SOURCE" "$C1_EVIDENCE/source.json" --verify
       - name: Validate bounded private artifacts
         id: retention
-        if: always()
+        if: always() && !matrix.instrumented
         shell: bash
         run: |
           set -euo pipefail
@@ -223,7 +233,7 @@ jobs:
           sudo --non-interactive chown -R --no-dereference "$(id -u):$(id -g)" "$C1_EVIDENCE"
           timeout --signal=KILL 35 python3 -B .github/issue779-checkpoint1/check-retention.py "$C1_EVIDENCE"
       - name: Retain current selector receipts and private diagnostics
-        if: always() && steps.retention.outcome == 'success'
+        if: always() && !matrix.instrumented && steps.retention.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: issue779-checkpoint1-selector-${{ matrix.selector }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -232,7 +242,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       - name: Measure supervisor and worker coverage in separate native replays
-        if: ${{ matrix.selector == 'None' }}
+        if: ${{ matrix.selector == 'None' || matrix.instrumented }}
         shell: bash
         run: |
           set -euo pipefail
@@ -241,10 +251,10 @@ jobs:
           timeout --signal=KILL 90 dotnet tool install coverlet.console --version 10.0.1 --tool-path "$C1_INPUTS/coverage-tool"
           timeout --signal=KILL 2550 python3 -B .github/issue779-checkpoint1/observation-coverage.py capture
       - name: Preserve same-attempt Observation native coverage
-        if: ${{ matrix.selector == 'None' && success() }}
+        if: ${{ success() && (matrix.selector == 'None' || matrix.instrumented) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: observation-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          name: observation-coverage-${{ matrix.selector }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/observation-coverage
           retention-days: 1
           if-no-files-found: error

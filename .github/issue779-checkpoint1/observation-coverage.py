@@ -1,8 +1,8 @@
-"""Measure supervisor and worker coverage in separate replays of the successful None selector.
+"""Measure the fixed Observation selectors without changing pristine qualification.
 
-The qualification run and its receipts stay pristine. Each replay instruments
-a fixed set of types. Reports supply coverage data and grant no Observation,
-package, or release authority.
+None repeats both roles after pristine qualification. The negative selectors
+repeat supervisor execution on separate fresh runners. Reports supply coverage
+data and grant no Observation, package, or release authority.
 """
 
 import base64
@@ -42,6 +42,13 @@ ROOT_TYPES = (
     "LinuxSystemdBackend",
     "LinuxWorkerProcess",
 )
+# These types are reached only by the root owner, including the private
+# qualification paths. Keep the shared entrypoint outside the root probes.
+SELECTOR_ROOT_TYPES = ROOT_TYPES + (
+    "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner",
+    "LinuxN10PendingStartCheckpoint", "LinuxN12LeaderExitObservation",
+)
+OWNER_DEATH_SELECTORS = ("N13", "N14", "N15")
 # These types are reached by worker execution after ConnectAsync, so neither
 # the unauthenticated N03 probe nor the root host initializes this tracker.
 WORKER_NAMESPACE = "ForgeTrust.AppSurface.Evidence.Contracts"
@@ -66,16 +73,75 @@ def paths():
 
 
 def capture():
-    """Verify both native replays and publish one source-bound Cobertura report."""
+    """Verify the selector's native replay before publishing run-bound coverage."""
     inputs, evidence, work = paths()
     source = os.environ["C1_SOURCE"]
-    if os.environ["C1_SELECTOR"] != "None":
-        raise ValueError("The coverage replay requires the successful None selector.")
+    selector = os.environ["C1_SELECTOR"]
+    binding.require(selector in binding.SELECTORS, "coverage-selector")
     deadline = time.monotonic() + 90
     pristine = binding.read(evidence / "source.json", deadline=deadline)
     build_raw = binding.read(evidence / "build.json", deadline=deadline)
     build = binding.decode(build_raw)
-    binding.verify_build(build, pristine, source, "None", deadline=deadline)
+    binding.verify_build(build, pristine, source, selector, deadline=deadline)
+    if selector == "None":
+        retain_pristine_fixture(evidence, pristine, build_raw, deadline)
+
+    work.mkdir(mode=0o700)
+    hits = work / "hits"
+    hits.mkdir(mode=0o700)
+    if selector == "None":
+        supervisor = work / "supervisor.json"
+        measure(inputs, "supervisor", "json", supervisor, hits, MODULE, ROOT_TYPES)
+        verify_replay(work, pristine, selector)
+        binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
+        worker = work / "worker"
+        worker.mkdir(mode=0o700)
+        report = worker / "coverage.cobertura.xml"
+        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE, WORKER_TYPES,
+                "--single-hit", "--merge-with", str(supervisor))
+        replay_raw = verify_replay(worker, pristine, selector)
+        flushed = True
+    else:
+        report = work / "coverage.cobertura.xml"
+        measure(inputs, "supervisor", "cobertura", report, hits, MODULE, SELECTOR_ROOT_TYPES)
+        replay_raw = verify_replay(work, pristine, selector)
+        # The root-owned dispatch completed even for intentional owner death.
+        # A missing flush is accounted for explicitly, without any inferred hits.
+        flushed = binding.read(work / "supervisor-flush", 2, deadline=time.monotonic() + 5)
+        binding.require(flushed == b"1" or (flushed == b"0" and selector in OWNER_DEATH_SELECTORS),
+                        "coverage-supervisor-flush")
+        flushed = flushed == b"1"
+
+    deadline = time.monotonic() + 90
+    binding.verify_build(build, pristine, source, selector, deadline=deadline)
+    raw = binding.read(report, maximum=MAX_REPORT, deadline=deadline) if flushed else None
+    if raw is not None:
+        verify_report(raw, selector)
+    identity = binding.decode(pristine)
+    output = Path(os.environ["RUNNER_TEMP"]) / "observation-coverage"
+    output.mkdir(mode=0o700)
+    with (output / "result.json").open("xb") as stream:
+        stream.write(replay_raw)
+    if raw is not None:
+        with (output / report.name).open("xb") as stream:
+            stream.write(raw)
+    save(output / "receipt.json", {
+        "schemaVersion": 2,
+        "selector": selector,
+        "commit": source,
+        "tree": identity["tree"],
+        "sdk": build["sdk_version"],
+        "repository": os.environ["GITHUB_REPOSITORY"],
+        "runId": os.environ["GITHUB_RUN_ID"],
+        "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        "sourceCaptureSha256": binding.digest(pristine),
+        "replayResultSha256": binding.digest(replay_raw),
+        "reportSha256": hashlib.sha256(raw).hexdigest() if raw is not None else None,
+    })
+
+
+def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
+    """Keep the verified pristine None fixture before reusing its reserved path."""
     original_result = binding.decode(binding.read(evidence / "native" / "result.json", deadline=deadline))
     binding.validate_result(original_result, pristine)
     binding.require(original_result["selector"] == "None"
@@ -85,39 +151,6 @@ def capture():
     fixture_hash = binding.digest(binding.read(fixture, 4096, deadline=deadline))
     subprocess.run([*SUDO, SCRIPT, "retain-completed-fixture", fixture_hash],
                    check=True, timeout=10, stdin=subprocess.DEVNULL)
-
-    work.mkdir(mode=0o700)
-    hits = work / "hits"
-    hits.mkdir(mode=0o700)
-    supervisor = work / "supervisor.json"
-    measure(inputs, "supervisor", "json", supervisor, hits, MODULE, ROOT_TYPES)
-    verify_replay(work, pristine)
-    binding.verify_build(build, pristine, source, "None", deadline=time.monotonic() + 90)
-    worker = work / "worker"
-    worker.mkdir(mode=0o700)
-    report = worker / "coverage.cobertura.xml"
-    measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE, WORKER_TYPES,
-            "--single-hit", "--merge-with", str(supervisor))
-    verify_replay(worker, pristine)
-    deadline = time.monotonic() + 90
-    binding.verify_build(build, pristine, source, "None", deadline=deadline)
-    raw = binding.read(report, maximum=MAX_REPORT, deadline=deadline)
-    verify_report(raw)
-    identity = binding.decode(pristine)
-    output = Path(os.environ["RUNNER_TEMP"]) / "observation-coverage"
-    output.mkdir(mode=0o700)
-    with (output / report.name).open("xb") as stream:
-        stream.write(raw)
-    save(output / "receipt.json", {
-        "schemaVersion": 1,
-        "commit": source,
-        "tree": identity["tree"],
-        "sdk": build["sdk_version"],
-        "repository": os.environ["GITHUB_REPOSITORY"],
-        "runId": os.environ["GITHUB_RUN_ID"],
-        "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
-        "reportSha256": hashlib.sha256(raw).hexdigest(),
-    })
 
 
 def measure(inputs, role, format_name, report, temp, namespace, types, *options):
@@ -131,24 +164,29 @@ def measure(inputs, role, format_name, report, temp, namespace, types, *options)
                    stdin=subprocess.DEVNULL)
 
 
-def verify_replay(work, pristine):
+def verify_replay(work, pristine, selector):
     deadline = time.monotonic() + 90
-    result = binding.decode(binding.read(work / "result.json", deadline=deadline))
+    raw = binding.read(work / "result.json", deadline=deadline)
+    result = binding.decode(raw)
     binding.validate_result(result, pristine)
-    binding.require(result["selector"] == "None"
+    binding.require(result["selector"] == selector
                     and result["build_receipt_sha256"] == binding.digest(binding.read(work / "build.json", deadline=deadline))
                     and result["plan_sha256"] == binding.digest(binding.read(work / "plan" / "plan.json", deadline=deadline)),
                     "coverage-replay-binding")
+    return raw
 
 
-def verify_report(raw):
+def verify_report(raw, selector):
     classes = ET.fromstring(raw).findall("./packages/package/classes/class")
-    for namespace, types in ((MODULE, ROOT_TYPES), (WORKER_NAMESPACE, WORKER_TYPES)):
+    roles = ((MODULE, SELECTOR_ROOT_TYPES),)
+    if selector == "None":
+        roles = ((MODULE, ROOT_TYPES), (WORKER_NAMESPACE, WORKER_TYPES))
+    for namespace, types in roles:
         names = tuple(namespace + "." + name for name in types)
         if not any(node.get("name", "").startswith(names)
                    and any(int(line.get("hits", "0")) > 0 for line in node.findall("./lines/line"))
                    for node in classes):
-            raise ValueError("The native report must contain positive hits for both replay roles.")
+            raise ValueError("The native report must contain positive hits for each measured replay role.")
 
 
 def replay(role):
@@ -157,6 +195,9 @@ def replay(role):
     if role == "worker":
         work = work / "worker"
     source = os.environ["C1_SOURCE"]
+    selector = os.environ["C1_SELECTOR"]
+    binding.require(selector in binding.SELECTORS and (role != "worker" or selector == "None"),
+                    "coverage-selector")
     deadline = time.monotonic() + 90
     tool = inputs / "tool"
     build = binding.decode(binding.read(evidence / "build.json", deadline=deadline))
@@ -172,7 +213,7 @@ def replay(role):
     save(work / "build.json", build)
     subprocess.run(["/usr/bin/python3", "-B", DRIVER, "prepare",
                     "--source-capture", str(evidence / "source.json"), "--source", source,
-                    "--selector", "None", "--tool", str(tool), "--runtime", str(inputs / "runtime"),
+                    "--selector", selector, "--tool", str(tool), "--runtime", str(inputs / "runtime"),
                     "--build-receipt", str(work / "build.json"), "--output", str(work / "plan")],
                    check=True, timeout=150, stdin=subprocess.DEVNULL)
     suffix = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
@@ -190,6 +231,9 @@ def replay(role):
     # The input tree stays runner-owned. Transfer only the single joined root
     # process's bounded hit file before the unprivileged Coverlet reads it.
     hits = work / "hits"
+    if selector != "None":
+        return_selector_hits(work, tool, hits, selector, workflow)
+        return
     matches = [path.name for path in hits.iterdir()
                if worker_hits.HIT_NAME.fullmatch(path.name)]
     if len(matches) != 1:
@@ -198,6 +242,21 @@ def replay(role):
         subprocess.run([*SUDO, SCRIPT, "return-hits",
                         str(hits), matches[0], str(os.getuid()), str(os.getgid())],
                        check=True, timeout=10, stdin=subprocess.DEVNULL, stdout=result)
+
+
+def return_selector_hits(work, tool, hits, selector, workflow):
+    """Take only the exact tracker named by this instrumented supervisor image."""
+    image = binding.read(tool / (MODULE + ".dll"), maximum=MAX_REPORT, deadline=time.monotonic() + 5)
+    leaf = worker_hits.hit_leaf(image, hits)
+    with (work / "supervisor-transfer.json").open("xb") as transfer:
+        subprocess.run([*SUDO, SCRIPT, "return-hits", str(hits), leaf, str(os.getuid()), str(os.getgid()),
+                        selector, workflow], check=True, timeout=10, stdin=subprocess.DEVNULL, stdout=transfer)
+    payload = binding.decode(binding.read(work / "supervisor-transfer.json", deadline=time.monotonic() + 5))
+    binding.exact(payload, ("result", "flushed"), "coverage-supervisor-transfer")
+    binding.require(type(payload["flushed"]) is bool, "coverage-supervisor-flush")
+    save(work / "result.json", payload["result"])
+    with (work / "supervisor-flush").open("xb") as state:
+        state.write(b"1" if payload["flushed"] else b"0")
 
 
 def replay_worker(root_command, work, tool, plan, native, workflow):
@@ -219,9 +278,10 @@ def replay_worker(root_command, work, tool, plan, native, workflow):
         hit.write(raw)
 
 
-def return_hits(directory, leaf, uid, gid):
+def return_hits(directory, leaf, uid, gid, selector="None", workflow=None):
     """Return one genuine process-exit hit file through opened, non-followed descriptors."""
     if (os.geteuid() != 0 or not worker_hits.HIT_NAME.fullmatch(leaf)
+            or selector not in binding.SELECTORS
             or not (0 < uid < 2**31 and 0 < gid < 2**31)):
         raise ValueError("Unsupported native hit transfer.")
     root = binding.absolute(directory)
@@ -233,13 +293,35 @@ def return_hits(directory, leaf, uid, gid):
         raise ValueError("Unsafe native replay directory.")
     deadline = time.monotonic() + 5
     result = binding.read(native / "result.json", deadline=deadline)
-    fixture = binding.read(native / "retained" / "fixture-result.json", 4096, deadline=deadline)
+    if selector != "None":
+        parsed = binding.decode(result)
+        binding.validate_result(parsed, binding.read(native / "source.json", deadline=deadline))
+        execution = binding.decode(binding.read(native / "execution.json", 4096, deadline=deadline))
+        binding.require(parsed["selector"] == selector
+                        and re.fullmatch(r"github-actions-[1-9][0-9]*-[1-9][0-9]*", workflow or "")
+                        and execution["workflow_identity"] == workflow, "coverage-replay-workflow")
+    flushed = release_root_hit(root, leaf, uid, gid, selector in OWNER_DEATH_SELECTORS)
+    if selector == "None":
+        fixture = binding.read(native / "retained" / "fixture-result.json", 4096, deadline=deadline)
+        retain_completed_fixture(binding.digest(fixture))
+        sys.stdout.buffer.write(result)
+    else:
+        sys.stdout.buffer.write(binding.canonical({"result": parsed, "flushed": flushed}))
+
+
+def release_root_hit(root, leaf, uid, gid, allow_absent):
+    """Return a joined root tracker to Coverlet, allowing absence only after owner death."""
     anchor = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         parent = os.fstat(anchor)
         if parent.st_uid != uid or parent.st_gid != gid or stat.S_IMODE(parent.st_mode) != 0o700:
             raise ValueError("Unsafe native hit directory.")
-        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=anchor)
+        try:
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=anchor)
+        except FileNotFoundError:
+            if allow_absent:
+                return False
+            raise
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
@@ -247,12 +329,11 @@ def return_hits(directory, leaf, uid, gid):
                 raise ValueError("Unsafe native hit file.")
             os.fchown(fd, uid, gid)
             os.fchmod(fd, 0o600)
+            return True
         finally:
             os.close(fd)
     finally:
         os.close(anchor)
-    retain_completed_fixture(binding.digest(fixture))
-    sys.stdout.buffer.write(result)
 
 
 def retain_completed_fixture(expected_hash):
@@ -299,8 +380,8 @@ def main():
         capture()
     elif command == "replay" and args in (["supervisor"], ["worker"]):
         replay(args[0])
-    elif command == "return-hits" and len(args) == 4:
-        return_hits(args[0], args[1], int(args[2]), int(args[3]))
+    elif command == "return-hits" and (len(args) == 4 or (len(args) == 6 and args[4] != "None")):
+        return_hits(args[0], args[1], int(args[2]), int(args[3]), *args[4:])
     elif command == "retain-completed-fixture" and len(args) == 1:
         retain_completed_fixture(args[0])
     else:

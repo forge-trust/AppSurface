@@ -57,8 +57,11 @@ unchanged request phase budgets, including its 60-second cleanup field. The
 30-second private-retention operation remains inside the original outer clock.
 Utility guard closure, client waits, process-group absence, and root utility
 cgroup joins remain required even when the original fixture fails.
+N10 uses the [shared native process runner](../native_process.py) and retains
+the captured runner bytes under the existing reviewed `process.py` filename.
 
-The [full shell](checkpoint-n10-pending-start.sh) still requires the actual
+The [shell template](checkpoint-n10-pending-start.sh.in) renders the same script
+through the [shared materializer](../fixture_source.py). It requires the actual
 StartTransientUnit reply and pending-start observation, exactly two calls to the
 original Stop delegate, the latched `StartCancelled` failure, no accepted running
 identity, pump joins and error-free EOF, and the final empty cgroup sample. The
@@ -74,11 +77,11 @@ execution readback and aggregation. It starts no process. It reopens the actual
 archive, each original command JSON, and exactly both stdout/stderr files for
 each utility, then repeats the original archive and record predicates. The
 archive writer is the bounded, exclusive
-[`save_archive`](../slot/bridge.py) API: 33,619,968 bytes maximum. The original
-archive parser requires at most 32 MiB of expanded fixed-name regular members,
-0600 mode and zero owner/group/time metadata, sorted unique names, and an exact
-USTAR repack byte comparison. Diagnostic-only or incomplete archives cannot
-produce a passing N10 row.
+[`save_archive`](../slot/bridge.py) API with a 33,619,968-byte limit. The
+[capture-pinned archive reader](../parsers/inspect_retained_archive.py) enforces
+the original N10 caps, including the 32 MiB expanded limit, and compares the
+canonical USTAR bytes to the retained input. N10's record validator checks the
+retention selection, collision diagnostics, and case records.
 
 `validate_evidence(context, evidence_raw, *, capture_raw, build_raw, archive_raw,
 deadline)` is the lower-level data parser. It is not the aggregate entry point:
@@ -110,10 +113,15 @@ procedure; detached metadata never grants runtime authority.
 
 [`port-manifest.json`](port-manifest.json) records relative historical paths,
 historical/current hashes, and mechanical preservation checks.
-The current shell, dispatch literal, retainer, and
+The current shell, dispatch literal, retainer sources, and
 [strict N10 parser](../parsers/check_n10_pending_start.py) are pinned by the
 current procedure inventory. The port manifest records the source-only N10
 changes and the stdlib declaration-cache and repeated root-fit guard follow-up.
+The [retainer materializer](../retainer_source.py) combines the
+[N10 template](retain-native.sh.in) with the
+[shared retainer fragments](../slot/README.md#shared-fixture-sources).
+The template defines N10's dispatch marker and file selection. The materializer
+verifies the original script digest before installing it with mode `0500`.
 
 [`test_n10.py`](../../test_n10.py) defines detached data controls for Stop/join
 failure precedence, fixture identity and custody, closed diagnostics, all twelve

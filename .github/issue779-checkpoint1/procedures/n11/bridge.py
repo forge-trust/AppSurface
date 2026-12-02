@@ -5,7 +5,6 @@ schema. Only raw actual private records can pass the readable record validators.
 """
 from pathlib import Path
 import hashlib
-import io
 import json
 import os
 import pwd
@@ -13,17 +12,14 @@ import re
 import stat
 import subprocess
 import sys
-import tarfile
 import time
 import types
 
 HERE = Path(__file__).resolve().parent
 C1 = HERE.parents[1]
 CASES = {"N11": "checkpoint-n11.sh", "N12": "checkpoint-n12-data-integration.sh"}
-INPUTS = {"plan.json", "source.json", "build-receipt.json", "procedure-inventory.json", "execution.json"}
 MAX_JSON = 8 * 1024**2
 MAX_ARCHIVE = 33619968
-MAX_TOTAL = 33554432 + 4096
 
 
 def need(ok, code):
@@ -130,52 +126,62 @@ def save_archive(path, raw, *, deadline):
     remaining(deadline)
 
 
-def validate_commands(commands):
-    """Require two terminal command records and both exact bounded stream rows.
-
-    This checks detached data only. Missing, duplicate and malformed stream rows
-    cannot bypass the actual retained-file reads in verify_commands.
-    """
-    need(type(commands) is list and len(commands) == 2, "packet-command-count")
-    for ordinal, row in enumerate(commands):
-        need(type(row) is dict and type(row.get("ordinal")) is int and row["ordinal"] == ordinal
-             and type(row.get("exit")) is int and row["exit"] == 0 and row.get("waited") is True
-             and row.get("group_absent") is True and row.get("forced_cleanup") is False
-             and row.get("timed_out") is False and row.get("failure") is None
-             and row.get("root_utility_cgroup_empty") is True, "packet-command-terminal")
-        logs = row.get("logs")
-        need(type(logs) is list and len(logs) == 2, "packet-command-stream-count")
-        names = []
-        for log in logs:
-            need(type(log) is dict and set(log) == {"name", "bytes", "sha256"}
-                 and type(log["name"]) is str and type(log["bytes"]) is int
-                 and 0 <= log["bytes"] <= MAX_JSON and type(log["sha256"]) is str
-                 and re.fullmatch("[0-9a-f]{64}", log["sha256"]), "packet-command-stream")
-            names.append(log["name"])
-        need(set(names) == {f"{ordinal:02d}-stdout.log", f"{ordinal:02d}-stderr.log"},
-             "packet-command-stream-names")
+def _command_receipts(capture, *, deadline):
+    return load(C1 / "procedures/command_receipts.py", capture, C1.parents[1], deadline=deadline)
 
 
-def verify_commands(output, commands, *, deadline):
-    """Read both actual streams, including empty files, under the original deadline."""
-    validate_commands(commands)
-    for row in commands:
-        ordinal = row["ordinal"]
-        saved = decode(read(output / "commands" / f"command-{ordinal:02d}.json", MAX_JSON, deadline=deadline))
-        need(saved == row, "aggregate-command-record")
-        for log in row["logs"]:
-            raw = read(output / "commands" / log["name"], MAX_JSON, deadline=deadline)
-            need(log["sha256"] == sha(raw) and log["bytes"] == len(raw), "aggregate-command-log")
+def validate_commands(commands, capture, *, deadline):
+    _command_receipts(capture, deadline=deadline).validate(commands, need=need)
+
+
+def verify_commands(output, commands, capture, *, deadline):
+    _command_receipts(capture, deadline=deadline).verify(
+        output, commands, need=need, read=read, decode=decode, deadline=deadline)
+
+
+def read_pinned_source(path, capture, source_root, code, *, deadline):
+    rel = Path(path).relative_to(source_root).as_posix()
+    raw = read(path, 131072, deadline=deadline)
+    need(sha(raw) == capture["files"][rel]["sha256"], code)
+    return raw
 
 
 def load(path, capture, source_root, *, deadline):
-    rel = Path(path).relative_to(source_root).as_posix()
-    raw = read(path, 131072, deadline=deadline)
-    need(sha(raw) == capture["files"][rel]["sha256"], "source-module")
+    raw = read_pinned_source(path, capture, source_root, "source-module", deadline=deadline)
     module = types.ModuleType("c1_fixed_" + Path(path).stem)
     module.__file__ = str(path)
     exec(compile(raw, str(path), "exec", dont_inherit=True), module.__dict__)
     return module
+
+
+def checkpoint_source(case, source_root, capture, *, deadline):
+    """Render the fixed N11 or N12 script through the capture-bound source reader."""
+    need(case in CASES, "checkpoint-selector")
+    materializer = load(C1 / "procedures/fixture_source.py", capture, source_root, deadline=deadline)
+
+    def source(rel):
+        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
+
+    return materializer.materialize(case, source)
+
+
+def dispatch_source(case, source_root, capture, *, deadline):
+    materializer = load(C1 / "procedures/dispatcher_source.py", capture, source_root, deadline=deadline)
+
+    def source(rel):
+        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
+
+    return materializer.materialize(case, source)
+
+
+def install_retainer(case, source_root, capture, save, reviewed, *, deadline):
+    """Install the original N11 or N12 retainer from verified source bytes."""
+    materializer = load(C1 / "procedures/retainer_source.py", capture, source_root, deadline=deadline)
+
+    def source(rel):
+        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
+
+    return materializer.install(case, source, save, reviewed)
 
 
 def prerequisites(context, *, deadline):
@@ -193,24 +199,9 @@ def prerequisites(context, *, deadline):
     need(sha(read(context["binding_validator"], 131072, deadline=deadline)) == context["binding_validator_sha256"], "binding-sha")
     binding.verify_build(build, cap_raw, context["source"], context["selector"], deadline=deadline)
     need(build["tool"]["root"] == context["tool_root"] and build["runtime"]["root"] == context["runtime_root"], "root-selection")
-    output = binding.absolute(context["output"])
-    first = output.lstat()
-    need(output.resolve(strict=True) == output and stat.S_ISDIR(first.st_mode)
-         and first.st_uid == first.st_gid == 0 and stat.S_IMODE(first.st_mode) == 0o700
-         and first.st_nlink >= 2 and set(os.listdir(output)) == INPUTS, "dispatcher-output")
-    inputs = {}
-    for leaf in INPUTS:
-        s = (output / leaf).lstat()
-        need(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == s.st_gid == 0
-             and stat.S_IMODE(s.st_mode) == 0o600, "dispatcher-input-custody")
-        inputs[leaf] = read(output / leaf, MAX_JSON, deadline=deadline)
-    need(inputs["source.json"] == cap_raw and inputs["build-receipt.json"] == build_raw, "dispatcher-input-copy")
-    plan, execution = decode(inputs["plan.json"]), decode(inputs["execution.json"])
-    need(plan["source"] == context["source"] and plan["selector"] == context["selector"]
-         and plan["source_capture_sha256"] == context["capture_sha256"]
-         and plan["build_receipt_sha256"] == context["build_receipt_sha256"]
-         and plan["procedure_inventory_sha256"] == sha(inputs["procedure-inventory.json"])
-         and execution == {"generation": context["generation"], "workflow_identity": context["workflow_identity"]}, "dispatcher-plan")
+    output = binding.verify_dispatcher_inputs(
+        context, cap_raw, build_raw, deadline=deadline, read_input=read, decode_input=decode, need=need,
+    )
     owner = load(C1 / "procedures/owner-death/adapter.py", capture, source_root, deadline=deadline)
     prepared = owner.prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw,
                                               deadline=deadline, source_sealed=False)
@@ -222,27 +213,6 @@ def prerequisites(context, *, deadline):
         timeout=min(15, remaining(deadline)), check=False)
     need(base.returncode == 0 and re.fullmatch(b"[0-9a-f]{40}\\n", base.stdout), "current-parent")
     return binding, owner, capture, build, prepared, peer, base.stdout.decode().strip(), output
-
-
-def unpack(raw, allowed):
-    """Validate and read the original bounded USTAR packet without filesystem extraction."""
-    need(type(raw) is bytes and 0 < len(raw) <= MAX_ARCHIVE, "archive-bound")
-    values, names, total = {}, [], 0
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
-        for member in archive:
-            need(member.name in allowed and member.name not in values and member.isfile()
-                 and member.mode == 0o600 and member.uid == member.gid == member.mtime == 0
-                 and not member.linkname and not member.pax_headers and not member.uname and not member.gname
-                 and 0 <= member.size <= MAX_JSON, "archive-node")
-            total += member.size
-            need(total <= MAX_TOTAL and len(values) < len(allowed), "archive-total")
-            with archive.extractfile(member) as f:
-                data = f.read(member.size + 1)
-            need(len(data) == member.size, "archive-short")
-            values[member.name] = data
-            names.append(member.name)
-    need(names == sorted(names) and "retention-selection.json" in values, "archive-order")
-    return values
 
 
 def record_modules(case_root, capture, source_root, *, deadline):
@@ -282,19 +252,25 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
          and packet["build_receipt_sha256"] == context["build_receipt_sha256"], "packet-source")
     source_root = Path(build["source_root"])
     case_root = C1 / "procedures" / case.lower()
-    rel = (case_root / CASES[case]).relative_to(source_root).as_posix()
-    need(packet["procedure_sha256"] == capture["files"][rel]["sha256"], "packet-procedure")
+    need(packet["procedure_sha256"] == sha(checkpoint_source(case, source_root, capture, deadline=deadline)),
+         "packet-procedure")
     need(type(packet["files"]) is dict and set(packet["files"]) == set(raw_members), "packet-files")
     for name, raw in raw_members.items():
         need(packet["files"][name] == {"bytes": len(raw), "sha256": sha(raw)}, "packet-retained-bytes")
     need(type(archive_raw) is bytes and packet["archive_sha256"] == sha(archive_raw), "packet-archive")
     records = load(case_root / "records.py", capture, source_root, deadline=deadline)
-    need(unpack(archive_raw, records.ARCHIVE_NAMES) == raw_members, "packet-raw-archive-members")
+    retention = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
+                     source_root, deadline=deadline)
+    need(retention.unpack_members(archive_raw, records.ARCHIVE_NAMES, need=need) == raw_members,
+         "packet-raw-archive-members")
     modules = record_modules(case_root, capture, source_root, deadline=deadline) if case == "N11" else {}
+    n03 = load(C1 / "procedures/parsers/check_n03_result.py", capture, source_root, deadline=deadline)
     args = {"source": context["source"], "base": packet["base_revision"],
-            "entry_sha": build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"]}
+            "entry_sha": build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"],
+            "n03": n03}
     if case == "N11":
-        args.update(record_checker=modules["check_stall_record"], stall_capture=modules["stall_capture"])
+        args.update(record_checker=modules["check_stall_record"], stall_capture=modules["stall_capture"],
+                    inspect_retention=retention.inspect_retention)
     records.validate(archive_raw, **args)
     need(re.fullmatch("[0-9a-f]{40}", packet["base_revision"]), "packet-base")
     request_name = "original-request.json" if case == "N11" else None
@@ -302,7 +278,7 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
         request = decode(raw_members[request_name])
         need(request["base_revision"] == packet["base_revision"] and request["subject_revision"] == context["source"]
              and request["workflow_identity"] == context["workflow_identity"], "packet-request-binding")
-    validate_commands(packet["commands"])
+    validate_commands(packet["commands"], capture, deadline=deadline)
     return {"case": case, "passed": True, "skipped": False,
             "procedure_sha256": packet["procedure_sha256"], "evidence_sha256": sha(canonical(packet))}
 
@@ -314,15 +290,19 @@ def execute_case(context, *, deadline):
     case_root = C1 / "procedures" / case.lower()
     reviewed = prepared["retained"] / "reviewed"
     reviewed.mkdir(mode=0o700)
-    names = [CASES[case], "retain-native.sh", "dispatch.sh"]
+    checkpoint = checkpoint_source(case, source_root, capture, deadline=deadline)
+    owner.save(reviewed / CASES[case], checkpoint)
+    os.chmod(reviewed / CASES[case], 0o444)
+    install_retainer(case, source_root, capture, owner.save, reviewed, deadline=deadline)
+    dispatch_raw = dispatch_source(case, source_root, capture, deadline=deadline)
+    owner.save(reviewed / "dispatch.sh", dispatch_raw)
+    os.chmod(reviewed / "dispatch.sh", 0o444)
     if case == "N11":
-        names += ["root_stall_frame.py", "check_stall_record.py", "stall_capture.py", "capture_stall.py", "parser-pins.tsv"]
-    for name in names:
-        raw = read(case_root / name, 131072, deadline=deadline)
-        rel = (case_root / name).relative_to(source_root).as_posix()
-        need(sha(raw) == capture["files"][rel]["sha256"], "installed-procedure")
-        owner.save(reviewed / name, raw)
-        os.chmod(reviewed / name, 0o500 if name == "retain-native.sh" else 0o444)
+        names = ("root_stall_frame.py", "check_stall_record.py", "stall_capture.py", "capture_stall.py", "parser-pins.tsv")
+        for name in names:
+            raw = read_pinned_source(case_root / name, capture, source_root, "installed-procedure", deadline=deadline)
+            owner.save(reviewed / name, raw)
+            os.chmod(reviewed / name, 0o444)
     audit_module = load(C1 / "procedures/os_audit.py", capture, source_root, deadline=deadline)
     audit_owner = audit_module.Audit(min(deadline - 5, time.monotonic() + 60))
     audit_owner.initialize_tools()
@@ -337,7 +317,7 @@ def execute_case(context, *, deadline):
     uid, gid = original_actor.st_uid, original_actor.st_gid
     need(pwd.getpwuid(uid).pw_gid == gid, "n02-actual-source-actor")
     need(0 < uid < 2**32-1 and 0 < gid < 2**32-1, "n02-real-credentials")
-    fixture = ["--execute", "--reviewed-script-sha256", capture["files"][(case_root / CASES[case]).relative_to(source_root).as_posix()]["sha256"]]
+    fixture = ["--execute", "--reviewed-script-sha256", sha(checkpoint)]
     for role, flag in (("source", "source"), ("tool", "payload"), ("runtime", "runtime")):
         map_path, node_path = control / (role + ".tsv"), control / (role + "-nodes.json")
         fixture += ["--" + flag + "-root", str(prepared["roots"][role]),
@@ -384,7 +364,9 @@ def execute_case(context, *, deadline):
             raise fixture_error
     need(archive is not None, "retention-missing")
     records = load(case_root / "records.py", capture, source_root, deadline=deadline)
-    values = unpack(archive, records.ARCHIVE_NAMES)
+    retention = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
+                     source_root, deadline=deadline)
+    values = retention.unpack_members(archive, records.ARCHIVE_NAMES, need=need)
     save_archive(output / "native-private.tar", archive, deadline=deadline)
     retained = output / "retained"
     retained.mkdir(mode=0o700)
@@ -415,6 +397,6 @@ def verify_packet(context, *, deadline):
                    Path(build["source_root"]), deadline=deadline)
     need(set(packet["files"]) <= records.ARCHIVE_NAMES, "aggregate-fixed-leaves")
     values = {name: read(output / "retained" / name, MAX_JSON, deadline=deadline) for name in packet["files"]}
-    verify_commands(output, packet["commands"], deadline=deadline)
+    verify_commands(output, packet["commands"], capture, deadline=deadline)
     archive = read(output / "native-private.tar", MAX_ARCHIVE, deadline=deadline)
     return validate_packet(context, packet, capture_raw, build_raw, values, archive_raw=archive, deadline=deadline)

@@ -42,12 +42,11 @@ allowance is introduced. A fixture failure stays failed even if retention succee
 
 ## Evidence and reconciliation
 
-`validate_evidence(context,evidence_raw,*,capture_raw)` checks only the bounded
-current-source envelope. It establishes no physical fact. The mandatory
-`verify_retained_evidence(context,*,deadline)` rereads actual retained leaves,
-command metadata and logs and repeats all original readable record predicates
-in [records.py](records.py). Run and aggregate must require both exact rows equal;
-execute also performs retained reconciliation itself before returning.
+`verify_retained_evidence(context, *, deadline)` binds the packet to the current
+source and rereads the retained leaves, command metadata, and logs. It repeats
+the record checks in [records.py](records.py). Run and aggregate compare the
+verified row with the recorded case row. Execute also verifies the retained
+files before returning.
 
 N12-evidence.json binds the original USTAR digest and every unchanged
 raw member. The actual collector writes control/native.tar; its stdout is only a
@@ -79,8 +78,9 @@ No all16-ready or coverage-gain claim is made.
 
 ## Metadata sampling without repeated subprocesses
 
-The actual [N12 shell](checkpoint-n12-data-integration.sh) and
-[None shell](../slot/checkpoint-none.sh) use the same `pin_file(path, hash,
+The [N12 shell template](checkpoint-n12-data-integration.sh.in) renders through
+the [shared materializer](../fixture_source.py). The installed script and
+[None fixture template](../slot/checkpoint-none.sh.in) use the same `pin_file(path, hash,
 byte_limit)` and `ancestor(path)` functions. `pin_file` parses size and link count
 from its existing complete before sample (`device:inode:size:hex-mode:links:uid:gid`)
 instead of starting separate `stat` commands for those two fields. It requires

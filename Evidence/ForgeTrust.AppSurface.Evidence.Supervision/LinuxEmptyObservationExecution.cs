@@ -61,6 +61,7 @@ internal static class LinuxEmptyObservationExecution
         }
         var failed = false;
         var cleanupFailed = false;
+        var resourceCloser = new ResourceCloser(currentPhase => phase = currentPhase, Record);
 #if EVIDENCE_PRIVATE_N07
         var n07FailureProjectionWriteAttempted = false;
 #endif
@@ -437,26 +438,22 @@ internal static class LinuxEmptyObservationExecution
                         .ConfigureAwait(false);
                 }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            if (custody is not null)
-                try
-                {
-                    phase = EvidenceNativeObservationPhase.AccountsClose;
-                    await custody.CloseAccountsAsync(cleanupToken).ConfigureAwait(false);
+            if (custody is { } ownedCustody)
+            {
+                if (await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
+                    () => new ValueTask(ownedCustody.CloseAccountsAsync(cleanupToken))).ConfigureAwait(false))
                     accountsClosedUnderCustody = true;
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            else if (accounts is not null)
-                try { phase = EvidenceNativeObservationPhase.AccountsClose; await accounts.CloseAsync(cleanupToken).ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            }
+            else if (accounts is { } ownedAccounts)
+                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
+                    () => new ValueTask(ownedAccounts.CloseAsync(cleanupToken))).ConfigureAwait(false);
             // Transfer already closes original owners. Rejoining their same tasks is harmless and ensures
             // earlier setup failures also attempt every local close, without bypassing account custody.
-            if (worker is not null)
-                try { phase = EvidenceNativeObservationPhase.WorkerClose; await worker.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.CustodyClose; custody?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.WorkspaceClose; workspace?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            if (worker is { } ownedWorker)
+                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.WorkerClose,
+                    ownedWorker.DisposeAsync).ConfigureAwait(false);
+            resourceCloser.Close(EvidenceNativeObservationPhase.CustodyClose, () => custody?.Dispose());
+            resourceCloser.Close(EvidenceNativeObservationPhase.WorkspaceClose, () => workspace?.Dispose());
             if (owner is not null)
                 try
                 {
@@ -467,16 +464,11 @@ internal static class LinuxEmptyObservationExecution
                     finalCloseAllowance = owner.CleanupRemaining;
                 }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.ServerLifetimeClose; serverLifetime?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.JobClose; job?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.OwnerClose; owner?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.InputClose; input?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            try { phase = EvidenceNativeObservationPhase.BackendClose; backend?.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            resourceCloser.Close(EvidenceNativeObservationPhase.ServerLifetimeClose, () => serverLifetime?.Dispose());
+            resourceCloser.Close(EvidenceNativeObservationPhase.JobClose, () => job?.Dispose());
+            resourceCloser.Close(EvidenceNativeObservationPhase.OwnerClose, () => owner?.Dispose());
+            resourceCloser.Close(EvidenceNativeObservationPhase.InputClose, () => input?.Dispose());
+            resourceCloser.Close(EvidenceNativeObservationPhase.BackendClose, () => backend?.Dispose());
             // Native owners are now closed, so bind the final publication check to the remaining
             // monotonic interval captured immediately before their closes; no new allowance is created.
             // Disposing the owner deliberately cancels borrowers; that expected cancellation is not
@@ -485,7 +477,7 @@ internal static class LinuxEmptyObservationExecution
                 try { phase = EvidenceNativeObservationPhase.FinalDeadline; RequireFinalClose(TimeProvider.System, finalCloseStarted, finalCloseAllowance); }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
         }
-        if (cleanupFailed)
+        if (cleanupFailed || resourceCloser.Failed)
         {
 #if EVIDENCE_PRIVATE_N16
             throw failures.RejectedWithN16Progress(n16ProgressDiagnostic);
@@ -589,6 +581,60 @@ internal static class LinuxEmptyObservationExecution
         var elapsed = clock.GetElapsedTime(startedAt);
         if (elapsed < TimeSpan.Zero || elapsed >= remaining) throw Rejected();
         token.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>Shares phase recording and the failure latch across the original cleanup closes.</summary>
+    internal sealed class ResourceCloser
+    {
+        private readonly Action<EvidenceNativeObservationPhase> _setPhase;
+        private readonly Action<Exception> _record;
+
+        /// <summary>Creates a closer using the execution's phase setter and first-fault recorder.</summary>
+        /// <param name="setPhase">The phase setter used immediately before each close attempt.</param>
+        /// <param name="record">The existing cleanup failure recorder.</param>
+        internal ResourceCloser(Action<EvidenceNativeObservationPhase> setPhase, Action<Exception> record)
+        {
+            _setPhase = setPhase;
+            _record = record;
+        }
+
+        /// <summary>Whether any recoverable resource close failed.</summary>
+        internal bool Failed { get; private set; }
+
+        /// <summary>Closes one synchronous resource and records recoverable errors for later rejection.</summary>
+        /// <param name="closePhase">The stage assigned before the close attempt.</param>
+        /// <param name="close">The original synchronous close operation.</param>
+        internal void Close(EvidenceNativeObservationPhase closePhase, Action close)
+        {
+            _setPhase(closePhase);
+            try { close(); }
+            catch (Exception error) when (Recoverable(error)) { RecordFailure(error); }
+        }
+
+        /// <summary>Closes one asynchronous resource and reports whether that close succeeded.</summary>
+        /// <param name="closePhase">The stage assigned before the close attempt.</param>
+        /// <param name="close">The original asynchronous close operation.</param>
+        /// <returns><see langword="true"/> after successful closure, otherwise <see langword="false"/>.</returns>
+        internal async ValueTask<bool> CloseAsync(EvidenceNativeObservationPhase closePhase, Func<ValueTask> close)
+        {
+            _setPhase(closePhase);
+            try
+            {
+                await close().ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception error) when (Recoverable(error))
+            {
+                RecordFailure(error);
+                return false;
+            }
+        }
+
+        private void RecordFailure(Exception error)
+        {
+            _record(error);
+            Failed = true;
+        }
     }
 
     private static bool Recoverable(Exception error) =>

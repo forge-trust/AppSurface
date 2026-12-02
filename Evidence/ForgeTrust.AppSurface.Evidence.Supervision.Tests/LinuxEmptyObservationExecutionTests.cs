@@ -47,6 +47,35 @@ public sealed class LinuxEmptyObservationExecutionTests
         Assert.Equal(cancelled.Token, error.CancellationToken);
     }
 
+    [Fact]
+    public async Task RecoverableCloseFailureRetainsPhaseAndRejectionWhileLaterCloseRuns()
+    {
+        var phase = EvidenceNativeObservationPhase.Unknown;
+        var recordedPhase = EvidenceNativeObservationPhase.Unknown;
+        Exception? recordedError = null;
+        var closeError = new IOException("close failed");
+        var resourceCloser = new LinuxEmptyObservationExecution.ResourceCloser(
+            closePhase => phase = closePhase,
+            error => { recordedPhase = phase; recordedError = error; });
+
+        var failedCloseSucceeded = await resourceCloser.CloseAsync(
+            EvidenceNativeObservationPhase.WorkerClose,
+            () => ValueTask.FromException(closeError));
+
+        Assert.False(failedCloseSucceeded);
+        Assert.Equal(EvidenceNativeObservationPhase.WorkerClose, recordedPhase);
+        Assert.Same(closeError, recordedError);
+        Assert.True(resourceCloser.Failed);
+
+        var laterCloseRan = false;
+        resourceCloser.Close(EvidenceNativeObservationPhase.JobClose, () => laterCloseRan = true);
+
+        Assert.True(laterCloseRan);
+        Assert.Equal(EvidenceNativeObservationPhase.JobClose, phase);
+        Assert.Equal(EvidenceNativeObservationPhase.WorkerClose, recordedPhase);
+        Assert.True(resourceCloser.Failed);
+    }
+
     private sealed class Clock : TimeProvider
     {
         private long _timestamp;

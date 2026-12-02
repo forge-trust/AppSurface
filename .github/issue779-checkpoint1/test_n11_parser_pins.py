@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+from fixture_test_support import read_fixture_text
 import re
 import shlex
 import subprocess
@@ -13,7 +14,7 @@ NAMES = ("root_stall_frame.py", "check_stall_record.py", "stall_capture.py", "ca
 
 
 def native_pin_block():
-    source = (ROOT / "checkpoint-n11.sh").read_text()
+    source = read_fixture_text(ROOT / "checkpoint-n11.sh")
     start = source.index("readonly STALL_MODULE_SHA256=(")
     end = source.index("((local_parser_count==4)) || fail stall-parser-pin-count", start)
     return source[start:end] + "((local_parser_count==4)) || fail stall-parser-pin-count\n"

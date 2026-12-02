@@ -5,7 +5,7 @@ Original record/identity/EOF/stop checks remain mandatory. Current N11 additiona
 distinguishes strict post-root-custody removal from the historical quarantine
 observation; neither detached branch grants native authority.
 """
-import hashlib, io, json, re, tarfile
+import hashlib, json, re
 
 class Rejected(ValueError):
     pass
@@ -40,7 +40,6 @@ NEGATIVE_CAPS = {
     'n06-worker.stdout':0, 'n06-worker.stderr':2048,
 }
 
-KEYS = {"asevd402_observed", "broker_exit", "broker_pid", "control", "descriptor_supplied", "kernel_peer_bound_to_owned_worker", "native_acceptance", "owned_process_groups_joined", "ready_request_observed", "request_bytes", "schema", "sent_bytes", "source_commit", "status", "stream_custody", "systemd_worker_authority", "worker_exit", "worker_pid", "worker_stdout_bytes"}
 NEGATIVE_CAPS.update({'logs/n11-launch-timing.json': 1024, 'signal.json': 1024, 'kernel.json': 4097, 'joined-streams.json': 98304, 'root-failure.json': 1024, 'worker.stdout': 0, 'worker.stderr': 65536, 'worker-control.json': 65536, 'filesystem-nss-observation.json': 8192, 'cancellation-capture.json': 8192, 'stall-capture.json': 8192, 'stall-capture.stderr': 1024, 'original-failed-settlement.json': 65536, 'original-request.json': 8192, 'root.stderr': 71680, 'logs/n01.stdout': 0, 'logs/n01.stderr': 114688})
 
 def validate_filesystem_observation(observation, *, generation, descriptor, consistency_schema,
@@ -125,7 +124,8 @@ def validate_filesystem_observation(observation, *, generation, descriptor, cons
             'n11-observed-group-identities')
     return True
 
-def validate(raw, *, source, base, entry_sha, record_checker, stall_capture):
+def validate(raw, *, source, base, entry_sha, record_checker, stall_capture,
+             n03, inspect_retention):
     SOURCE=source
     FIXTURE_BASE_REVISION=base
     CANDIDATE_ENTRY_SHA=entry_sha
@@ -147,42 +147,9 @@ def validate(raw, *, source, base, entry_sha, record_checker, stall_capture):
         return json.loads(raw.decode('utf-8'),object_pairs_hook=unique_pairs,
                           parse_constant=lambda _:require_data(False))
 
-    def exact_object(value,keys):
-        require_data(type(value) is dict and set(value)==set(keys))
-
-    def inspect_retention(data,allowed):
-        """Canonical bounded USTAR whitelist inspection only, not a native result verifier."""
-        require_data(type(data) is bytes and 0<len(data)<=33619968)
-        names=[];total=0;values={};entries=[]
-        with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as archive:
-            for member in archive:
-                require_data(member.name in allowed and member.name not in names and member.isfile()
-                             and member.mode==0o600 and member.uid==member.gid==member.mtime==0
-                             and not member.linkname and not member.pax_headers and not member.uname and not member.gname
-                             and 0<=member.size<=NEGATIVE_CAPS.get(member.name,4096 if member.name in ('fixture-result.json','retention-selection.json','logs/n03/result.json','logs/n03/worker-live.json','logs/n03/broker-live.json','logs/n03/broker-live-after.json') else 8388608))
-                names.append(member.name);total+=member.size;require_data(total<=33554432+4096 and len(names)<=len(allowed))
-                stream=archive.extractfile(member);require_data(stream is not None)
-                with stream: content=stream.read(member.size+1)
-                require_data(len(content)==member.size);values[member.name]=content;entries.append((member.name,content))
-        require_data(names==sorted(names) and 'retention-selection.json' in values)
-        selection=decode_data(values['retention-selection.json'])
-        exact_object(selection,('schema','selection_status','data_file_count','data_bytes','missing_fixed_file_count'))
-        require_data(selection['schema']=='issue779-native-retention-selection-v1'
-                     and selection['selection_status'] in ('parent-absent','parent-empty','one-namespace')
-                     and type(selection['data_file_count']) is int and selection['data_file_count']==len(names)-1
-                     and type(selection['data_bytes']) is int and selection['data_bytes']==total-len(values['retention-selection.json'])
-                     and type(selection['missing_fixed_file_count']) is int and selection['missing_fixed_file_count']>=0)
-        canonical=io.BytesIO()
-        with tarfile.open(fileobj=canonical,mode='w:',format=tarfile.USTAR_FORMAT) as rebuilt:
-            for name,content in entries:
-                info=tarfile.TarInfo(name);info.size=len(content);info.mode=0o600;info.uid=info.gid=info.mtime=0
-                rebuilt.addfile(info,io.BytesIO(content))
-        require_data(canonical.getvalue()==data)
-        return values
-
     def inspect_archive(data):
         """Inspect bounded root-retained canonical bytes; raw data remains private."""
-        raw = inspect_retention(data, ARCHIVE_NAMES)
+        raw = inspect_retention(data, ARCHIVE_NAMES, NEGATIVE_CAPS)
         selected = ('fixture-result.json', 'retention-selection.json', 'stall-capture.json', 'logs/n03/result.json',
                     'logs/n03/worker-live.json', 'logs/n03/broker-live.json', 'logs/n03/broker-live-after.json')
         require_data(all(len(raw[name]) <= (8192 if name == 'stall-capture.json' else 4096) for name in selected if name in raw))
@@ -335,47 +302,16 @@ def validate(raw, *, source, base, entry_sha, record_checker, stall_capture):
             account_disposition=result['account_disposition'],
             original_record=decode_data(original_records['original-failed-settlement.json']))
 
-    def require_n03_result(raw, source):
-        def reject():
-            raise ValueError("n03-closed-data-rejected")
-        def unique(rows):
-            result = {}
-            for key, value in rows:
-                if key in result: reject()
-                result[key] = value
-            return result
-        def invalid_constant(value):
-            reject()
-        if not isinstance(raw, bytes) or not 0 < len(raw) <= 4096 or raw[-1:] != b"\n": reject()
-        value = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
-        if not isinstance(value, dict) or set(value) != KEYS: reject()
-        expected = {"schema":"issue779-n03-peer-observation-v1", "control":"N03", "status":"observed", "source_commit":source, "worker_exit":1, "broker_exit":0, "worker_stdout_bytes":0, "asevd402_observed":True, "kernel_peer_bound_to_owned_worker":True, "request_bytes":0, "sent_bytes":0, "ready_request_observed":False, "descriptor_supplied":False, "owned_process_groups_joined":True, "native_acceptance":False, "systemd_worker_authority":False, "stream_custody":"private-files-after-original-process-reap"}
-        if any(type(value[k]) is not type(v) or value[k] != v for k,v in expected.items()): reject()
-        if any(type(value[k]) is not int or not 0 < value[k] <= 2147483647 for k in ("worker_pid", "broker_pid")): reject()
-        if value["worker_pid"] == value["broker_pid"]: reject()
-        # Caller must independently require fixture numeric0, exact three case receipt,
-        # authenticated archive/custody, raw peer trace and live identity bindings.
-        return value
-
     def validate_n03_archive(values):
         raw = values.get('_retained_raw')
         require(type(raw) is dict and type(raw.get('logs/n03/result.json')) is bytes
                 and 'logs/n03/result.json' in values, 'n03-result-missing')
         original = raw['logs/n03/result.json']
-        result = require_n03_result(original, SOURCE)
+        result = n03.require_n03_result(original, SOURCE)
         require(result == values['logs/n03/result.json']
                 and values['fixture-result.json']['n03_result_sha256']
                 == values.get('n03-result-sha256') == sha(original), 'n03-result-binding')
-        fields={'schema','pid','start_ticks','uid4','gid4','cgroup','exact_managed_argv','image_pinned','empty_groups','no_new_privs','effective_capabilities_zero'}
-        for name,pid in [('worker-live.json',result['worker_pid']),('broker-live.json',result['broker_pid']),('broker-live-after.json',result['broker_pid'])]:
-            row=values.get('logs/n03/'+name)
-            require(type(row) is dict and set(row)==fields and row['schema']=='issue779-n03-owned-image-sample-v1' and type(row['pid']) is int and row['pid']==pid and type(row['start_ticks']) is str and re.fullmatch('[1-9][0-9]*',row['start_ticks']) and row['exact_managed_argv'] is True and row['image_pinned'] is True and row['empty_groups'] is True and type(row['no_new_privs']) is int and row['no_new_privs']==1 and row['effective_capabilities_zero'] is True, 'n03-live-binding')
-            for field in ('uid4','gid4'):
-                parts=row[field].split(':');require(len(parts)==4 and all(re.fullmatch('[1-9][0-9]*',x) for x in parts) and len(set(parts))==1,'n03-credentials')
-            require(re.fullmatch(r'0::/system.slice/issue779-native-tool-[0-9a-f]{32}-[0-9]+\.service',row['cgroup']), 'n03-cgroup')
-        require(values['logs/n03/broker-live.json']==values['logs/n03/broker-live-after.json'], 'n03-broker-continuity')
-        worker=values['logs/n03/worker-live.json'];broker=values['logs/n03/broker-live.json']
-        require(worker['uid4']!=broker['uid4'] and worker['gid4']==broker['gid4']=='65534:65534:65534:65534' and worker['cgroup']==broker['cgroup'], 'n03-selection-continuity')
+        n03.require_n03_live_records(values, result, require=require)
 
     def validate_required_archive(values):
         """Validate every required retained control before recording an N11 case result.

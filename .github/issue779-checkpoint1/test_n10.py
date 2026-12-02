@@ -21,6 +21,7 @@ def data_module(name, path):
 
 m = data_module("n10_parser_detached", ROOT / "procedures/parsers/check_n10_pending_start.py")
 r = data_module("n10_records_detached", ROOT / "procedures/n10/records.py")
+archive_reader = data_module("retained_archive_reader_detached", ROOT / "procedures/parsers/inspect_retained_archive.py")
 a = data_module("n10_adapter_detached", ROOT / "procedures/n10/adapter.py")
 GEN = "11111111222233334444555555555555"
 UNIT = "appsurface-evidence-worker-" + GEN + ".service"
@@ -131,11 +132,12 @@ class N10DataTests(unittest.TestCase):
             entry.uid = entry.gid = entry.mtime = 0
             archive.addfile(entry, io.BytesIO(raw_json))
         raw = buffer.getvalue()
-        values = r.inspect_archive(raw)
+        values = r.inspect_archive(raw, read_canonical_members=archive_reader.read_canonical_members)
         self.assertEqual({"retention-selection.json"}, set(values))
         with self.assertRaises(r.Rejected):
             r.validate_n10_archive(values, b"not-parser", GEN, SHA, "github-actions-1-1", {}, SOURCE, BASE, SHA, SHA)
-        with self.assertRaises(r.Rejected): r.inspect_archive(raw + b"unexpected")
+        with self.assertRaisesRegex(r.Rejected, "archive-noncanonical"):
+            r.inspect_archive(raw + b"unexpected", read_canonical_members=archive_reader.read_canonical_members)
 
     def test_truthful_node_projection_then_one_hash_mode_or_membership_mutation(self):
         source = {"files": {"one.cs": {"sha256": SHA, "mode": "0644", "git_blob": "6" * 40}}}
@@ -197,7 +199,7 @@ class N10DataTests(unittest.TestCase):
                 entry.size, entry.mode = len(raw), 0o600
                 entry.uid = entry.gid = entry.mtime = 0
                 archive.addfile(entry, io.BytesIO(raw))
-        values = r.inspect_archive(buffer.getvalue())
+        values = r.inspect_archive(buffer.getvalue(), read_canonical_members=archive_reader.read_canonical_members)
         args = (parser_raw, GEN, SHA, "github-actions-1-1", facts, SOURCE, BASE, SHA, parser_sha)
         actual, actual_summary, _ = r.validate_n10_archive(values, *args)
         self.assertEqual(fixture, actual)

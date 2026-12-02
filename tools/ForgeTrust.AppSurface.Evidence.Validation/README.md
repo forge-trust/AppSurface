@@ -208,20 +208,23 @@ acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `G
 
 The CI collector can also accept `--observation-coverage-directory <absolute-directory>`. This option is
 limited to `collect-coverage` and requires `--coverage-cli` so the already installed same-source candidate
-CLI performs the merge. The directory must contain exactly `coverage.cobertura.xml` and `receipt.json`, as
-unlinked regular files. The closed schema-v1 receipt contains only `schemaVersion`, `commit`, `tree`, `sdk`,
-`repository`, `runId`, `runAttempt` and `reportSha256`; all identity fields match the current checkout and
-workflow attempt, the SDK is `10.0.402`, and the lowercase SHA-256 binds the report bytes. Intake is accepted
+CLI performs the merge. The directory must contain the exact [Observation selector set](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md#native-coverage-replays)
+as separate `observation-coverage-{selector}-{runId}-{runAttempt}` directories. Each contains unlinked
+`receipt.json` and `result.json` files, plus `coverage.cobertura.xml` when the replay flushed hits. The closed
+schema-v2 receipt binds the selector, commit, tree, SDK, repository, run, attempt, source capture hash,
+completed result hash, and Cobertura report hash. All selectors share the same source capture hash.
+The SDK is `10.0.402`. For N13–N15, a null report hash records a completed owner-death replay without
+a hit-file flush and supplies no coverage. Intake is accepted
 only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout. The bounded XML reader
 rejects DTDs, processing instructions, external references, source paths outside the checkout, any module other than Supervision, and class filenames outside
 `Evidence/ForgeTrust.AppSurface.Evidence.Supervision/`. At least one class-level source line must have a hit.
 
 The ordinary collector first validates every test project in the current solution inventory against the
 successful timings and canonical raw report paths. Only then does it copy those raw project shards plus the
-Observation report into a fresh temporary source tree and merge that set through `coverage merge`; the
+measured Observation reports into a fresh temporary source tree and merges that set through `coverage merge`. The
 already-aggregated ReportGenerator report is never an input. Promotion requires exact preservation of the
 original line and branch denominators and no regression in covered counts. The original aggregate remains
-at `coverage/coverage-original.cobertura.xml`, and the exact supplement report and receipt remain under
+at `coverage/coverage-original.cobertura.xml`, and the exact selector results, reports and receipts remain under
 `coverage/observation-coverage-supplement/`. Temporary merge staging is removed after the candidate output
 passes validation. The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
 gates consume the same primary report. The unchanged timings file remains intact, and the ordinary

@@ -1,0 +1,11 @@
+@OS_AUDIT_SCHEMA@
+fixture_stage_observation begin declaration-cache
+initialize_alias_declarations
+initialize_ordinary_os_declarations
+fixture_stage_observation end declaration-cache
+fixture_stage_observation begin ordinary-os-initial
+ordinary_os_batch_full_pass initial
+fixture_stage_observation end ordinary-os-initial
+fixture_stage_observation begin elf-closure
+@RUNTIME_ELF_CLOSURE@
+fixture_stage_observation end elf-closure

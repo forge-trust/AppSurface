@@ -37,16 +37,3 @@ def verify_retained_evidence(context, *, deadline):
     if len(raw) > 8 * 1024**2 or hashlib.sha256(raw).hexdigest() != context["capture_sha256"]:
         raise ValueError("slot-capture-binding")
     return bridge(raw).verify_packet(context, deadline=deadline)
-
-
-def validate_evidence(context, evidence_raw, *, capture_raw, build_raw=None, raw_members=None, archive_raw=None, deadline=None):
-    """Validate bytes only with all actual retained inputs and an original deadline.
-
-    Aggregate callers use verify_retained_evidence to open every fixed retained
-    file and command log. A detached envelope cannot pass this API.
-    """
-    if build_raw is None or raw_members is None or archive_raw is None or deadline is None:
-        raise ValueError("slot-actual-retained-inputs-required")
-    selected = bridge(capture_raw)
-    return selected.validate_packet(context, selected.decode(evidence_raw), capture_raw, build_raw,
-                                    raw_members, archive_raw=archive_raw, deadline=deadline)

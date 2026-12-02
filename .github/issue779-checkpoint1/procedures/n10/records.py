@@ -1,5 +1,5 @@
 """Original N10 canonical archive and retained-data predicates; no native factory."""
-import hashlib,io,json,re,tarfile,types
+import hashlib,json,re,types
 from datetime import datetime
 class Rejected(ValueError):pass
 def require(ok,category):
@@ -12,8 +12,6 @@ def unique(rows):
 def sha(raw):return hashlib.sha256(raw).hexdigest()
 
 
-ARCHIVE_CAP = 33619968
-
 ARCHIVE_NAMES = {
  'fixture-stdout.log','fixture-stderr.log','retention-selection.json',
  'logs/n10.stdout','logs/n10.stderr','n10-record-summary.json','n10-fixture-result.json','n10-unit-collision.json',
@@ -24,31 +22,8 @@ CAPS={'fixture-stdout.log':8388608,'fixture-stderr.log':8388608,'retention-selec
  'n10-fixture-result.json':4096,'n10-unit-collision.json':4096,'request.json':65536,'request-policy.sha256':4096,
  'logs/kill.log':8388608,'logs/stop.log':8388608}
 
-def inspect_archive(data):
-    require(type(data) is bytes and 0 < len(data) <= ARCHIVE_CAP, 'archive-size')
-    values={}; total=0
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as tar:
-            members=tar.getmembers()
-            require(0 < len(members) <= len(ARCHIVE_NAMES), 'archive-entry-count')
-            names=[]; entries=[]
-            for member in members:
-                name=member.name
-                require(name in ARCHIVE_NAMES and name not in values and member.isfile() and member.mode==0o600 and member.uid==member.gid==member.mtime==0 and not member.issym() and not member.islnk() and not member.linkname and not member.pax_headers and not member.uname and not member.gname and member.size<=CAPS[name], 'archive-member')
-                names.append(name)
-                stream=tar.extractfile(member); require(stream is not None, 'archive-read')
-                raw=stream.read(CAPS[name]+1); require(len(raw)==member.size and len(raw)<=CAPS[name], 'archive-member-size')
-                total+=len(raw); require(total<=32*1024*1024, 'archive-expanded-size')
-                values[name]=raw; entries.append((name,raw))
-            require(names==sorted(names), 'archive-member-order')
-            canonical=io.BytesIO()
-            with tarfile.open(fileobj=canonical,mode='w:',format=tarfile.USTAR_FORMAT) as rebuilt:
-                for name,content in entries:
-                    info=tarfile.TarInfo(name); info.size=len(content); info.mode=0o600; info.uid=info.gid=info.mtime=0
-                    rebuilt.addfile(info,io.BytesIO(content))
-            require(canonical.getvalue()==data, 'archive-noncanonical')
-    except (tarfile.TarError, OSError, EOFError):
-        raise Rejected('archive-invalid')
+def inspect_archive(data, *, read_canonical_members):
+    values = read_canonical_members(data, ARCHIVE_NAMES, CAPS, need=require)
     require('retention-selection.json' in values, 'retention-selection-missing')
     selection=decode_data(values['retention-selection.json'])
     require(type(selection) is dict and set(selection)=={'schema','selection_status','data_file_count','data_bytes','missing_fixed_file_count'} and selection.get('schema')=='issue779-native-retention-selection-v1', 'retention-selection-shape')

@@ -3,7 +3,9 @@
 These are data checks only. The root dispatch and actual numeric terminal are
 independently required; no detached record creates a native owner or admission.
 """
-import base64, hashlib, io, json, math, os, re, stat, sys, tarfile, types
+import hashlib
+import json
+import re
 
 n09_record_parser = None
 
@@ -61,42 +63,9 @@ def decode_data(raw):
     return json.loads(raw.decode('utf-8'),object_pairs_hook=unique_pairs,
                       parse_constant=lambda _:require_data(False))
 
-def exact_object(value,keys):
-    require_data(type(value) is dict and set(value)==set(keys))
-
-def inspect_retention(data,allowed):
-    """Canonical bounded USTAR whitelist inspection only, not a native result verifier."""
-    require_data(type(data) is bytes and 0<len(data)<=33619968)
-    names=[];total=0;values={};entries=[]
-    with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as archive:
-        for member in archive:
-            require_data(member.name in allowed and member.name not in names and member.isfile()
-                         and member.mode==0o600 and member.uid==member.gid==member.mtime==0
-                         and not member.linkname and not member.pax_headers and not member.uname and not member.gname
-                         and 0<=member.size<=NEGATIVE_CAPS.get(member.name,4096 if member.name in ('fixture-result.json','retention-selection.json') else 8388608))
-            names.append(member.name);total+=member.size;require_data(total<=33554432+4096 and len(names)<=len(allowed))
-            stream=archive.extractfile(member);require_data(stream is not None)
-            with stream: content=stream.read(member.size+1)
-            require_data(len(content)==member.size);values[member.name]=content;entries.append((member.name,content))
-    require_data(names==sorted(names) and 'retention-selection.json' in values)
-    selection=decode_data(values['retention-selection.json'])
-    exact_object(selection,('schema','selection_status','data_file_count','data_bytes','missing_fixed_file_count'))
-    require_data(selection['schema']=='issue779-native-retention-selection-v1'
-                 and selection['selection_status'] in ('parent-absent','parent-empty','one-namespace')
-                 and type(selection['data_file_count']) is int and selection['data_file_count']==len(names)-1
-                 and type(selection['data_bytes']) is int and selection['data_bytes']==total-len(values['retention-selection.json'])
-                 and type(selection['missing_fixed_file_count']) is int and selection['missing_fixed_file_count']>=0)
-    canonical=io.BytesIO()
-    with tarfile.open(fileobj=canonical,mode='w:',format=tarfile.USTAR_FORMAT) as rebuilt:
-        for name,content in entries:
-            info=tarfile.TarInfo(name);info.size=len(content);info.mode=0o600;info.uid=info.gid=info.mtime=0
-            rebuilt.addfile(info,io.BytesIO(content))
-    require_data(canonical.getvalue()==data)
-    return values
-
-def inspect_archive(data):
+def inspect_archive(data, *, inspect_retention):
     """Inspect bounded root-retained bytes; decode JSON members and preserve log bytes."""
-    raw = inspect_retention(data, ARCHIVE_NAMES)
+    raw = inspect_retention(data, ARCHIVE_NAMES, NEGATIVE_CAPS)
     selected = ('fixture-result.json', 'n09-observation.json', 'retention-selection.json')
     require_data(all(len(raw[name]) <= 4096 for name in ('fixture-result.json', 'retention-selection.json') if name in raw)
                  and ('logs/n01.stderr' not in raw or len(raw['logs/n01.stderr']) <= 114688))
@@ -183,11 +152,11 @@ def validate_negative_archive(values):
             'native_authority': False, 'native_acceptance': False}
 
 
-def validate(raw, *, source, base, entry_sha, parser):
+def validate(raw, *, source, base, entry_sha, parser, inspect_retention):
     """Check actual retained members with the fixed current source/base/parser."""
     global SOURCE, N09_BASE_REVISION, CANDIDATE_ENTRY_SHA, n09_record_parser
     SOURCE, N09_BASE_REVISION, CANDIDATE_ENTRY_SHA = source, base, entry_sha
     n09_record_parser = parser
-    values = inspect_archive(raw)
+    values = inspect_archive(raw, inspect_retention=inspect_retention)
     validate_negative_archive(values)
     return values

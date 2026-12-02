@@ -4,11 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fixture_test_support import read_fixture_text
+
 
 class N04JoinDiagnosticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        source = (Path(__file__).parent / "procedures/slot/checkpoint-n04.sh").read_text()
+        source = read_fixture_text(Path(__file__).parent / "procedures/slot/checkpoint-n04.sh")
         start = source.index("if [[ $n04_helper_exit != 0 || $negative_launch != 1")
         end = source.index("\nfi", start) + 3
         cls.block = source[start:end]

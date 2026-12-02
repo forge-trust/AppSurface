@@ -16,6 +16,31 @@ spec = importlib.util.spec_from_file_location("c1_publish_helpers", Path(__file_
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
 
+slot_helpers_spec = importlib.util.spec_from_file_location(
+    "c1_slot_helpers", Path(__file__).parent / "procedures/slot/helpers.py")
+slot_helpers = importlib.util.module_from_spec(slot_helpers_spec)
+slot_helpers_spec.loader.exec_module(slot_helpers)
+
+
+class CurrentModuleLoading(unittest.TestCase):
+    def test_executes_the_verified_buffer_with_its_source_origin(self):
+        with tempfile.TemporaryDirectory(prefix="c1-current-module-") as temporary:
+            source_root = Path(temporary).resolve()
+            path = source_root / "owner-death" / "adapter.py"
+            raw = b'VALUE = "verified fixture"\n'
+            relative = path.relative_to(source_root).as_posix()
+            capture = {"files": {relative: {"sha256": hashlib.sha256(raw).hexdigest()}}}
+            deadline = time.monotonic() + 30
+
+            with patch.object(binding, "read", return_value=raw) as read:
+                module = slot_helpers.load_current(
+                    path, capture, source_root, binding, deadline=deadline)
+
+            read.assert_called_once_with(path, deadline=deadline)
+            self.assertEqual(module.VALUE, "verified fixture")
+            self.assertEqual(module.__file__, str(path))
+            self.assertEqual(module.__spec__.origin, str(path))
+
 
 class HelperPublicationControls(unittest.TestCase):
     def setUp(self):
@@ -63,7 +88,6 @@ class HelperPublicationControls(unittest.TestCase):
         if argv[1] == "publish":
             target = Path(argv[argv.index("-o") + 1])
             target.mkdir(mode=0o755)
-            entry_name = Path(argv[2]).stem + ".dll"
             if Path(argv[2]).parts[-2] == "peer":
                 entry_name = "NativePeerBroker.dll"
             else:

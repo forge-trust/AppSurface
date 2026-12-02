@@ -12,19 +12,23 @@
   },
   "files": {
     "README.md": {
-      "bytes": 5559,
+      "bytes": 6099,
       "mode": "0644",
-      "sha256": "78fbaaca9d07ac9a06dd6a78f49aab8048a38e28b8f3579bac004f6cc5d658a9"
+      "sha256": "9c57c5343bebdb7c9a46b60b8fe06f1b4f9234db14d1c7888c565bebe9aced50"
     },
     "adapter.py": {
-      "bytes": 14065,
+      "bytes": 15019,
       "mode": "0644",
-      "sha256": "6959ec36d23b3ee280a930325f229a5c310bd56e57fded0aea9b8059bae426b0"
+      "sha256": "de55e2158c1ce8326234e3349894db40d8591d5df79072b442129ed8b62d9774"
     },
     "checkpoint-n15-pending-start-death.sh": {
       "bytes": 11855,
       "mode": "0644",
       "sha256": "86ceef068c85dd506264fd98f471ff855cf448e32bae62259acc8f772a5e85ec"
+    },
+    "dispatch.sh.in": {
+      "bytes": 961,
+      "sha256": "0e125ad55dbc431a2c977539742dbefb72c5223848e982b0acad2f20d7ee49dc"
     },
     "finalize_n15_observation.py": {
       "bytes": 15872,
@@ -52,19 +56,19 @@
       "sha256": "3437be3c1bce9d01d9a3cb8b8dd73072178b16042fe0e75e1a638a1b26d8e501"
     },
     "records.py": {
-      "bytes": 20927,
+      "bytes": 16420,
       "mode": "0644",
-      "sha256": "8c3a73c7f58136b5ab147880d7c757c2d310c53729917089a3e90eefbceb29be"
-    },
-    "retain-native.sh": {
-      "bytes": 12118,
-      "mode": "0644",
-      "sha256": "6ba3f76b69e95eb1084e22f4745da1f28dd93bcf7b7a59ac27fe47b8597d461c"
+      "sha256": "a4eae2542f661bae2ab30d98510bc3e0c54f4a647e58ead83ff6ecb910978401"
     },
     "test_data.py": {
-      "bytes": 6642,
+      "bytes": 6920,
       "mode": "0644",
-      "sha256": "ccd6ec0fc42896fed57e077f53fd6569ff81464f19711b676ee11e106ec25417"
+      "sha256": "c1af36d264bfb1d7b353338685200e566c478348eaf44cb5f3235b403136ac5a"
+    },
+    "retain-native.sh.in": {
+      "bytes": 3573,
+      "mode": "0644",
+      "sha256": "6689728fefe2d3b45e4eec913e320aa70d8c817200a7bb019bd3ca77fe7da4e8"
     }
   },
   "historical_case_root": "packet/cases/N15/tooling/.github/issue779-csharp-native/",
@@ -101,6 +105,24 @@
       "bytes": 83635,
       "sha256": "b8d2a51179b9fee75e16db3bdfc74486d02ce244dba19fff12bfdbe2595fe676"
     }
+  },
+  "materialized_dispatcher": {
+    "delivery": "in-memory",
+    "sha256": "8a44ace4c3b37a68f9c8c41ac94b9f04e6c903670024dc4aa22bf406658eae8f",
+    "source_inventory": "../inventory.json#/ports/N15/procedures",
+    "source_renderer": "../dispatcher_source.py"
+  },
+  "materialized_retainer": {
+    "installed_mode": "0500",
+    "installed_path": "retain-native.sh",
+    "prior_file": {
+      "bytes": 12118,
+      "mode": "0644",
+      "sha256": "6ba3f76b69e95eb1084e22f4745da1f28dd93bcf7b7a59ac27fe47b8597d461c"
+    },
+    "sha256": "6ba3f76b69e95eb1084e22f4745da1f28dd93bcf7b7a59ac27fe47b8597d461c",
+    "source_inventory": "../inventory.json#/ports/N15/procedures",
+    "source_renderer": "../retainer_source.py"
   },
   "native_executed": false,
   "original_cleanup_seconds": 60,
@@ -189,6 +211,11 @@
   "required_helpers": [],
   "retainer_byte_equal": true,
   "schema": "issue779-n15-current-native-port-v1",
+  "shared_archive_reader": {
+    "source": "procedures/parsers/inspect_retained_archive.py",
+    "comparison_scope": "inspect_archive AST equality records the original port before extraction of the shared member scan",
+    "prior_records_sha256": "6fdc64a11e9dade6cc76a412bafdf6c927d87fa12dcdb59896c9310a3f0d256b"
+  },
   "source44_followup": {
     "fresh_linux_required": true,
     "native_execution": false,

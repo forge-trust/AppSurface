@@ -5,7 +5,6 @@ schema. Only raw actual private records can pass the readable record validators.
 """
 from pathlib import Path
 import hashlib
-import io
 import json
 import os
 import pwd
@@ -13,17 +12,21 @@ import re
 import stat
 import subprocess
 import sys
-import tarfile
 import time
 import types
 
 HERE = Path(__file__).resolve().parent
 C1 = HERE.parents[1]
-CASES = {"None": "checkpoint-none.sh", **{f"N{i:02d}": f"checkpoint-n{i:02d}.sh" for i in range(4, 9)}}
-INPUTS = {"plan.json", "source.json", "build-receipt.json", "procedure-inventory.json", "execution.json"}
+CASES = ("None", "N04", "N05", "N06", "N07", "N08")
+INDEXED_CASES = ("N05", "N06")
+KERNEL_PARSER = C1 / "procedures/parsers/check_kernel_record.py"
+CANCELLATION_PARSER = C1 / "procedures/parsers/check_cancellation_records.py"
+N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
+RETAINED_ARCHIVE_PARSER = C1 / "procedures/parsers/inspect_retained_archive.py"
+OBSERVATION_FAILURE_PARSER = C1 / "procedures/parsers/check_observation_failure.py"
+MAX_PROCEDURE = 131072
 MAX_JSON = 8 * 1024**2
 MAX_ARCHIVE = 33619968
-MAX_TOTAL = 33554432 + 4096
 
 
 def need(ok, code):
@@ -86,14 +89,62 @@ def read(path, cap, *, deadline):
         os.close(fd)
 
 
-def load(path, capture, source_root, *, deadline):
+def read_pinned_source(path, capture, source_root, code, *, deadline, cap=MAX_PROCEDURE):
     rel = Path(path).relative_to(source_root).as_posix()
-    raw = read(path, 131072, deadline=deadline)
-    need(sha(raw) == capture["files"][rel]["sha256"], "source-module")
+    raw = read(path, cap, deadline=deadline)
+    need(sha(raw) == capture["files"][rel]["sha256"], code)
+    return raw
+
+
+def load(path, capture, source_root, *, deadline):
+    cap = 64 * 1024 if path == HERE / "n04/n04-record-data.py" else MAX_PROCEDURE
+    raw = read_pinned_source(path, capture, source_root, "source-module", deadline=deadline, cap=cap)
     module = types.ModuleType("c1_fixed_" + Path(path).stem)
     module.__file__ = str(path)
     exec(compile(raw, str(path), "exec", dont_inherit=True), module.__dict__)
     return module
+
+
+def checkpoint_source(case, source_root, capture, *, deadline):
+    """Rebuild the original fixture using only captured template, fragments and selector data."""
+    materializer = load(C1 / "procedures/fixture_source.py", capture, source_root, deadline=deadline)
+
+    def source(rel):
+        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
+
+    return materializer.materialize(case, source)
+
+
+def dispatch_source(case, source_root, capture, *, deadline):
+    materializer = load(C1 / "procedures/dispatcher_source.py", capture, source_root, deadline=deadline)
+
+    def source(rel):
+        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
+
+    return materializer.materialize(case, source)
+
+
+def install_retainer(case, source_root, capture, save, reviewed, *, deadline):
+    """Install the original retainer bytes from the fixed, capture-bound sources."""
+    materializer = load(C1 / "procedures/retainer_source.py", capture, source_root, deadline=deadline)
+
+    def source(rel):
+        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
+
+    return materializer.install(case, source, save, reviewed)
+
+
+def load_records(case, capture, source_root, *, deadline):
+    name = "records-n05-n06.py" if case in INDEXED_CASES else "records-" + case.lower() + ".py"
+    paths = {"check_n03_result": N03_RESULT_PARSER}
+    if case in ("N04", "N05", "N06", "N07"):
+        paths["check_kernel_record"] = KERNEL_PARSER
+    if case in INDEXED_CASES:
+        paths["check_observation_failure"] = OBSERVATION_FAILURE_PARSER
+    if case != "None":
+        paths["inspect_retained_archive"] = RETAINED_ARCHIVE_PARSER
+    paths["slot_records"] = HERE / name
+    return load_modules(paths, capture, source_root, deadline=deadline)["slot_records"]
 
 
 def save_archive(path, raw, *, deadline):
@@ -148,24 +199,9 @@ def prerequisites(context, *, deadline):
     need(sha(read(context["binding_validator"], 131072, deadline=deadline)) == context["binding_validator_sha256"], "binding-sha")
     binding.verify_build(build, cap_raw, context["source"], context["selector"], deadline=deadline)
     need(build["tool"]["root"] == context["tool_root"] and build["runtime"]["root"] == context["runtime_root"], "root-selection")
-    output = binding.absolute(context["output"])
-    first = output.lstat()
-    need(output.resolve(strict=True) == output and stat.S_ISDIR(first.st_mode)
-         and first.st_uid == first.st_gid == 0 and stat.S_IMODE(first.st_mode) == 0o700
-         and first.st_nlink >= 2 and set(os.listdir(output)) == INPUTS, "dispatcher-output")
-    inputs = {}
-    for leaf in INPUTS:
-        s = (output / leaf).lstat()
-        need(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == s.st_gid == 0
-             and stat.S_IMODE(s.st_mode) == 0o600, "dispatcher-input-custody")
-        inputs[leaf] = read(output / leaf, MAX_JSON, deadline=deadline)
-    need(inputs["source.json"] == cap_raw and inputs["build-receipt.json"] == build_raw, "dispatcher-input-copy")
-    plan, execution = decode(inputs["plan.json"]), decode(inputs["execution.json"])
-    need(plan["source"] == context["source"] and plan["selector"] == context["selector"]
-         and plan["source_capture_sha256"] == context["capture_sha256"]
-         and plan["build_receipt_sha256"] == context["build_receipt_sha256"]
-         and plan["procedure_inventory_sha256"] == sha(inputs["procedure-inventory.json"])
-         and execution == {"generation": context["generation"], "workflow_identity": context["workflow_identity"]}, "dispatcher-plan")
+    output = binding.verify_dispatcher_inputs(
+        context, cap_raw, build_raw, deadline=deadline, read_input=read, decode_input=decode, need=need,
+    )
     owner = load(C1 / "procedures/owner-death/adapter.py", capture, source_root, deadline=deadline)
     prepared = owner.prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw,
                                               deadline=deadline, source_sealed=False)
@@ -179,42 +215,26 @@ def prerequisites(context, *, deadline):
     return binding, owner, capture, build, prepared, peer, base.stdout.decode().strip(), output
 
 
-def unpack(raw, allowed):
-    """Validate and read the original bounded USTAR packet without filesystem extraction."""
-    need(type(raw) is bytes and 0 < len(raw) <= MAX_ARCHIVE, "archive-bound")
-    values, names, total = {}, [], 0
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
-        for member in archive:
-            need(member.name in allowed and member.name not in values and member.isfile()
-                 and member.mode == 0o600 and member.uid == member.gid == member.mtime == 0
-                 and not member.linkname and not member.pax_headers and not member.uname and not member.gname
-                 and 0 <= member.size <= MAX_JSON, "archive-node")
-            total += member.size
-            need(total <= MAX_TOTAL and len(values) < len(allowed), "archive-total")
-            with archive.extractfile(member) as f:
-                data = f.read(member.size + 1)
-            need(len(data) == member.size, "archive-short")
-            values[member.name] = data
-            names.append(member.name)
-    need(names == sorted(names) and "retention-selection.json" in values, "archive-order")
-    return values
-
-
 def slot_modules(case, capture, source_root, *, deadline):
-    """Load only the selected, source-bound detached byte validators.
-
-    Sibling imports are scoped to this load and restored afterward. These
-    parsers can reject inconsistent bytes; none can create a native owner.
-    """
+    """Load only the selected, source-bound detached byte validators."""
     selected = {"N04": ("n04-record-data", "n04-archive-data"),
                 "N07": ("n07-record-data", "n07-archive-data"),
-                "N08": ("check_kernel_record", "check_cancellation_records", "cancellation_adapter",
-                        "check_cancellation_archive")}.get(case, ())
-    previous = {name: sys.modules.get(name) for name in selected}
+                "N08": ("cancellation_adapter", "check_cancellation_archive")}.get(case, ())
+    paths = {"check_kernel_record": KERNEL_PARSER} if case in ("N04", "N08") else {}
+    if case == "N04":
+        paths["check_observation_failure"] = OBSERVATION_FAILURE_PARSER
+    if case == "N08":
+        paths["check_cancellation_records"] = CANCELLATION_PARSER
+    paths.update({name: HERE / case.lower() / (name + ".py") for name in selected})
+    return load_modules(paths, capture, source_root, deadline=deadline)
+
+
+def load_modules(paths, capture, source_root, *, deadline):
+    """Scope sibling imports to fixed, capture-bound modules in dependency order."""
+    previous = {name: sys.modules.get(name) for name in paths}
     modules = {}
     try:
-        for name in selected:
-            path = HERE / case.lower() / (name + ".py")
+        for name, path in paths.items():
             module = load(path, capture, source_root, deadline=deadline)
             sys.modules[name] = module
             modules[name] = module
@@ -237,22 +257,23 @@ def additional_arguments(case, context, prepared, binding, capture, source_root,
         flags += [prefix + "root", str(helper["root"]), prefix + "map", str(helper["map"]),
                   prefix + "map-sha256", helper["map_sha256"], prefix + "nodes", str(helper["nodes"]),
                   prefix + "nodes-sha256", helper["nodes_sha256"], prefix + "entry-sha256", helper["entry_sha256"]]
-    names = {"N07": ("n07-record-data.py", "n07-helper-live.py"),
-             "N08": ("check_kernel_record.py", "check_cancellation_records.py", "cancellation_adapter.py",
-                     "capture_cancellation.py")}.get(case, ())
-    if names:
+    sources = {
+        "N07": (HERE / "n07/n07-record-data.py", HERE / "n07/n07-helper-live.py"),
+        "N08": (KERNEL_PARSER, CANCELLATION_PARSER, HERE / "n08/cancellation_adapter.py",
+                HERE / "n08/capture_cancellation.py"),
+    }.get(case, ())
+    if sources:
         pins = []
-        for name in names:
-            path = HERE / case.lower() / name
-            raw = read(path, 131072, deadline=deadline)
-            need(sha(raw) == capture["files"][path.relative_to(source_root).as_posix()]["sha256"], "fixed-parser-binding")
-            target = reviewed / name
+        for path in sources:
+            raw = read_pinned_source(path, capture, source_root, "fixed-parser-binding", deadline=deadline)
+            target = reviewed / path.name
             with target.open("xb") as stream:
                 os.chmod(target, 0o444)
                 stream.write(raw)
-            pins.append(name + "\t" + sha(raw) + "\n")
+            pins.append(path.name + "\t" + sha(raw) + "\n")
         if case == "N07":
-            flags += ["--n07-parser", str(reviewed / names[0]), "--n07-live-parser", str(reviewed / names[1])]
+            flags += ["--n07-parser", str(reviewed / sources[0].name),
+                      "--n07-live-parser", str(reviewed / sources[1].name)]
         else:
             pin_file = reviewed / "parser-pins.tsv"
             with pin_file.open("xb") as stream:
@@ -273,84 +294,62 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
          and packet["selector"] == case and packet["input_generation"] == context["generation"]
          and packet["source_capture_sha256"] == context["capture_sha256"]
          and packet["build_receipt_sha256"] == context["build_receipt_sha256"], "packet-source")
-    validate_commands(packet["commands"])
+    validate_commands(packet["commands"], capture, deadline=deadline)
     source_root = Path(build["source_root"])
-    case_root = HERE
-    rel = (case_root / CASES[case]).relative_to(source_root).as_posix()
-    need(packet["procedure_sha256"] == capture["files"][rel]["sha256"], "packet-procedure")
+    need(packet["procedure_sha256"] == sha(checkpoint_source(case, source_root, capture, deadline=deadline)),
+         "packet-procedure")
     need(type(packet["files"]) is dict and set(packet["files"]) == set(raw_members), "packet-files")
     for name, raw in raw_members.items():
         need(packet["files"][name] == {"bytes": len(raw), "sha256": sha(raw)}, "packet-retained-bytes")
     need(type(archive_raw) is bytes and packet["archive_sha256"] == sha(archive_raw), "packet-archive")
-    records = load(HERE / ("records-" + case.lower() + ".py"), capture, source_root, deadline=deadline)
-    need(unpack(archive_raw, records.ARCHIVE_NAMES) == raw_members, "packet-raw-archive-members")
+    records = load_records(case, capture, source_root, deadline=deadline)
+    archive_reader = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
+                          source_root, deadline=deadline)
+    need(archive_reader.unpack_members(archive_raw, records.ARCHIVE_NAMES, need=need) == raw_members,
+         "packet-raw-archive-members")
     need(re.fullmatch("[0-9a-f]{40}", packet["base_revision"]), "packet-base")
     modules = slot_modules(case, capture, source_root, deadline=deadline)
+    options = {"case": case} if case in INDEXED_CASES else {}
     records.validate(archive_raw, source=context["source"], base=packet["base_revision"],
-        entry_sha=build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"], modules=modules)
+        entry_sha=build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"],
+        modules=modules, **options)
     cases = ("N01", "N02", "N03") if case == "None" else (case,)
     rows = [{"case": name, "passed": True, "skipped": False,
              "procedure_sha256": packet["procedure_sha256"], "evidence_sha256": sha(canonical(packet))} for name in cases]
     return rows if case == "None" else rows[0]
 
 
-def validate_commands(commands):
-    """Require both bounded stream records for each settled native utility.
-
-    This checks retained data shape only. The aggregate must additionally reread
-    each command record and both actual stream files, including empty files.
-    """
-    need(type(commands) is list and len(commands) == 2, "packet-command-count")
-    for ordinal, row in enumerate(commands):
-        need(type(row) is dict and type(row.get("ordinal")) is int
-             and row["ordinal"] == ordinal and type(row.get("exit")) is int
-             and row["exit"] == 0 and row.get("waited") is True
-             and row.get("group_absent") is True and row.get("forced_cleanup") is False
-             and row.get("timed_out") is False and "failure" in row
-             and row["failure"] is None and row.get("root_utility_cgroup_empty") is True,
-             "packet-command-terminal")
-        logs = row.get("logs")
-        need(type(logs) is list and len(logs) == 2, "packet-command-stream-count")
-        expected = {f"{ordinal:02d}-stdout.log", f"{ordinal:02d}-stderr.log"}
-        seen = set()
-        for log in logs:
-            need(type(log) is dict and set(log) == {"name", "bytes", "sha256"}
-                 and type(log["name"]) is str and log["name"] in expected
-                 and log["name"] not in seen and type(log["bytes"]) is int
-                 and 0 <= log["bytes"] <= MAX_JSON and type(log["sha256"]) is str
-                 and re.fullmatch("[0-9a-f]{64}", log["sha256"]) is not None,
-                 "packet-command-stream")
-            seen.add(log["name"])
-        need(seen == expected, "packet-command-stream-set")
+def _command_receipts(capture, *, deadline):
+    return load(C1 / "procedures/command_receipts.py", capture, C1.parents[1], deadline=deadline)
 
 
-def verify_command_logs(output, commands, *, deadline):
-    """Reread each ordinal's fixed stdout/stderr after complete shape checks."""
-    validate_commands(commands)
-    for row in commands:
-        ordinal = row["ordinal"]
-        saved = decode(read(output / "commands" / f"command-{ordinal:02d}.json", MAX_JSON, deadline=deadline))
-        need(saved == row, "aggregate-command-record")
-        for log in row["logs"]:
-            raw = read(output / "commands" / log["name"], MAX_JSON, deadline=deadline)
-            need(log["sha256"] == sha(raw) and log["bytes"] == len(raw), "aggregate-command-log")
+def _need_command(ok, code):
+    """Keep the slot diagnostic for an invalid stream name set."""
+    need(ok, "packet-command-stream" if code == "packet-command-stream-names" else code)
+
+
+def validate_commands(commands, capture, *, deadline):
+    _command_receipts(capture, deadline=deadline).validate(commands, need=_need_command)
+
+
+def verify_command_logs(output, commands, capture, *, deadline):
+    _command_receipts(capture, deadline=deadline).verify(
+        output, commands, need=_need_command, read=read, decode=decode, deadline=deadline)
 
 
 def execute_case(context, *, deadline):
     binding, owner, capture, build, prepared, peer, base, output = prerequisites(context, deadline=deadline)
     source_root, control = Path(build["source_root"]), prepared["control"]
     case = context["selector"]
-    case_root = HERE
     reviewed = prepared["retained"] / "reviewed"
     reviewed.mkdir(mode=0o700)
-    names = [CASES[case], "retain-" + case.lower() + ".sh", "dispatch-" + case.lower() + ".sh"]
-    for name in names:
-        raw = read(case_root / name, 131072, deadline=deadline)
-        rel = (case_root / name).relative_to(source_root).as_posix()
-        need(sha(raw) == capture["files"][rel]["sha256"], "installed-procedure")
-        installed = "checkpoint-n01-n02-v5.sh" if name == CASES[case] else "retain-native.sh" if name.startswith("retain-") else "dispatch.sh"
-        owner.save(reviewed / installed, raw)
-        os.chmod(reviewed / installed, 0o500 if installed == "retain-native.sh" else 0o444)
+    checkpoint = checkpoint_source(case, source_root, capture, deadline=deadline)
+    owner.save(reviewed / "checkpoint-n01-n02-v5.sh", checkpoint)
+    os.chmod(reviewed / "checkpoint-n01-n02-v5.sh", 0o444)
+    install_retainer(case, source_root, capture, owner.save, reviewed, deadline=deadline)
+    dispatch_raw = dispatch_source(case, source_root, capture, deadline=deadline)
+    owner.save(reviewed / "dispatch.sh", dispatch_raw)
+    os.chmod(reviewed / "dispatch.sh", 0o444)
     audit_module = load(C1 / "procedures/os_audit.py", capture, source_root, deadline=deadline)
     extra_flags = additional_arguments(case, context, prepared, binding, capture, source_root, reviewed, deadline=deadline)
     extra_roots = [extra_flags[extra_flags.index("--" + case.lower() + "-helper-root") + 1]] if case in ("N04", "N07") else []
@@ -368,7 +367,7 @@ def execute_case(context, *, deadline):
     uid, gid = original_actor.st_uid, original_actor.st_gid
     need(pwd.getpwuid(uid).pw_gid == gid, "n02-actual-source-actor")
     need(0 < uid < 2**32-1 and 0 < gid < 2**32-1, "n02-real-credentials")
-    fixture = ["--execute", "--reviewed-script-sha256", capture["files"][(case_root / CASES[case]).relative_to(source_root).as_posix()]["sha256"]]
+    fixture = ["--execute", "--reviewed-script-sha256", sha(checkpoint)]
     for role, flag in (("source", "source"), ("tool", "payload"), ("runtime", "runtime")):
         map_path, node_path = control / (role + ".tsv"), control / (role + "-nodes.json")
         fixture += ["--" + flag + "-root", str(prepared["roots"][role]),
@@ -414,8 +413,10 @@ def execute_case(context, *, deadline):
         if fixture_error is not None:
             raise fixture_error
     need(archive is not None, "retention-missing")
-    records = load(HERE / ("records-" + case.lower() + ".py"), capture, source_root, deadline=deadline)
-    values = unpack(archive, records.ARCHIVE_NAMES)
+    records = load_records(case, capture, source_root, deadline=deadline)
+    archive_reader = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
+                          source_root, deadline=deadline)
+    values = archive_reader.unpack_members(archive, records.ARCHIVE_NAMES, need=need)
     save_archive(output / "native-private.tar", archive, deadline=deadline)
     retained = output / "retained"
     retained.mkdir(mode=0o700)
@@ -442,10 +443,9 @@ def verify_packet(context, *, deadline):
     capture_raw = read(context["capture_path"], MAX_JSON, deadline=deadline)
     build_raw = read(context["build_receipt_path"], MAX_JSON, deadline=deadline)
     capture, build = decode(capture_raw), decode(build_raw)
-    records = load(HERE / ("records-" + context["selector"].lower() + ".py"), capture,
-                   Path(build["source_root"]), deadline=deadline)
+    records = load_records(context["selector"], capture, Path(build["source_root"]), deadline=deadline)
     need(set(packet["files"]) <= records.ARCHIVE_NAMES, "aggregate-fixed-leaves")
     values = {name: read(output / "retained" / name, MAX_JSON, deadline=deadline) for name in packet["files"]}
-    verify_command_logs(output, packet["commands"], deadline=deadline)
+    verify_command_logs(output, packet["commands"], capture, deadline=deadline)
     archive = read(output / "native-private.tar", MAX_ARCHIVE, deadline=deadline)
     return validate_packet(context, packet, capture_raw, build_raw, values, archive_raw=archive, deadline=deadline)

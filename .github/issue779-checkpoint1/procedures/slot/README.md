@@ -33,6 +33,26 @@ internal `validate_packet` requires the actual `archive_raw` bytes and checks
 their hash and member projection before applying the original data predicates.
 Reconstructing a different archive from JSON is insufficient.
 
+The slot and N11/N12 bridges load the [retained-archive reader](../parsers/inspect_retained_archive.py)
+from the current capture. Its member reader returns raw member bytes using the
+fixture's allowlist and the bridge's archive, member, and payload caps. The
+per-case validators then apply their original record checks. N04–N08 and N11
+also use this module to validate canonical USTAR bytes with their own caps,
+as does the [N09 adapter](../n09/README.md).
+The slot's archive validators for N04–N08 share the projection of the six
+bounded JSON members and the digest of the original N03 result bytes.
+N04 also decodes its own fixture records.
+The [closed N03 result parser](../parsers/check_n03_result.py)
+checks the result schema, source revision, and worker and broker continuity
+for the slot, N11, and N12 cases. N04, N05/N06, and N08 share the
+parser's binding of the raw result member and its digest. The
+[v4 failure-record validator](../parsers/check_observation_failure.py)
+checks the closed failure shape and allowed enum and diagnostic values for
+N04, N05, and N06. The N07 native fixture and detached archive check use the
+pinned standalone N07 parser. The archive check binds the validated failure
+line to the retained member bytes. The bridges verify the parser bytes against
+the capture before loading them.
+
 `save_archive(path, raw, *, deadline)` accepts only the fixed
 `native-private.tar` leaf under a caller-owned private directory. Its exclusive
 no-follow 0600 write retains the opened FD through fsync and file identity/size
@@ -83,6 +103,113 @@ source-variable changes or attempts to reassign the snapshot fail closed. The
 comparison from each live script and exercise it with ordinary values under a
 nonroot shell; they do not run the native procedure or claim an EUID/native pass.
 
+### Shared fixture sources
+
+All slot selectors use the same [dispatcher template](dispatch.sh.in). The
+[dispatcher renderer](../dispatcher_source.py) verifies its captured template
+and [shared output capture and join code](../fragments/dispatcher-prefix.sh),
+then verifies the complete original digest before the bridge installs it.
+
+The [retainer materializer](../retainer_source.py) verifies the captured template,
+[shared prefix](../fragments/retainer-prefix.sh), and shared
+[setup](../fragments/retainer-setup.sh), [exit handling](../fragments/retainer-exit.sh),
+and [archive-writing suffix](../fragments/retainer-suffix.sh). It verifies the
+full script digest before installing `retain-native.sh` with mode `0500`. N05 and
+N06 share one retainer template. The `None` selector and N12 share another.
+
+The [fixture materializer](../fixture_source.py) reads the pinned shell template,
+[selector data](../checkpoint-fixtures.json), and the shared
+[tree and OS checks](../fragments). The slot bridge and the N09, N10, N11, N12,
+and N16 adapters use the same materializer.
+All checkpoint templates share the [owned process-group helpers](../fragments/owned-process-groups.sh).
+N08, N10–N12, and N16 also share their [process-group join](../fragments/join-owned-process-group.sh).
+N05, N06, and N09 share a [join with an additional deadline check](../fragments/join-owned-process-group-recheck.sh)
+after a failed process identity read.
+All checkpoints share the [bounded failure reporter](../fragments/bounded-failure-reporting.sh.in).
+The renderer preserves the original `python-trust` stage label for N08, N10,
+and N16.
+They share the [root preflight](../fragments/fixture-root-preflight.sh) and
+[workspace layout](../fragments/fixture-workspace-layout.sh), with the N04 and
+N07 coordinator names declared between those blocks in their templates.
+The [batch scratch and snapshot helpers](../fragments/batch-scratch-snapshot.sh)
+are inserted after the outer preflight fragments. The surrounding preflight
+sets the deadline for each snapshot.
+The [ordinary OS batch lookups](../fragments/ordinary-os-batch-lookups.sh)
+and [ordinary OS snapshot parser](../fragments/ordinary-os-batch-parse-snapshot.sh)
+are shared by the checkpoint preflight, the normal-exit fixtures, and N05/N06.
+N07 keeps its own batch definitions in its template.
+All checkpoint templates use the same [staging copier](../fragments/stage-copy-tree.sh)
+when staging the tool, runtime, and subject trees.
+They also share the [OS audit schema and pin checks](../fragments/os-audit-schema.sh).
+The [ELF closure checks](../fragments/runtime-elf-closure.sh) are shared by
+`None`, N04, N07–N12, and N16. N05 and N06 retain their own ELF dependency check
+and phase samples in their [template](checkpoint-n05-n06.sh.in).
+N04, N08, N09, N10, N11, and N16 also share the
+[checkpoint preflight](../fragments/checkpoint-preflight.sh.in), which
+the materializer expands before inserting the tree and OS checks.
+The preflight and the N05, N06, and N07 templates share their
+[OS alias declaration](../fragments/negative-os-alias-declarations.sh) and
+[OS declaration cache initialization](../fragments/negative-os-cache-initialize.sh) functions.
+N04, N05, N06, N07, N08, and N11 share the
+[N03 prerequisite](../fragments/n03-prerequisite.sh). Calls and phase samples
+stay in the selector templates.
+The prerequisite and the normal-exit templates use the same
+[N03 function body](../fragments/n03-run-body.sh.in). The renderer uses each
+selector's original result framing. It emits a trailing LF in the prerequisite
+paths and omits it for `None` and N12.
+`None` and N12 share their [platform and tree preflight](../fragments/normal-exit-preflight.sh.in),
+[staging and N03 event validation](../fragments/normal-exit-staging.sh), and
+[N03 and N01 invocation and join code](../fragments/n03-n01-run.sh).
+The materializer expands the normal-exit preflight before inserting the tree checks.
+Each template supplies its own N03 entry guard and post-join assertions.
+The [request preparation](../fragments/observation-request-preparation.sh) is
+shared by `None`, N04–N09, and N12. Those selectors and N11 share the
+[N02 observation checks](../fragments/n02-observation.sh). Per-selector unit
+checks and phase transitions stay at their original call sites.
+All checkpoints share [policy staging and tree verification](../fragments/observation-policy-staging.sh).
+Each fixture keeps its original request and deadline calculations.
+N04, N08–N11, and N16 share the [prelaunch input pins](../fragments/sealed-input-pins.sh).
+N08, N10, and N16 share the [post-run Python and ELF checks](../fragments/post-run-python-closure.sh.in),
+with parser custody checks in their respective templates.
+N04–N11 and N16 share the [initial Python stdlib inventory](../fragments/python-stdlib-initial-inventory.sh).
+Each template supplies its own per-file hash and ELF checks.
+`None` and N12 also share their
+[OS audit declarations and parsers](../fragments/ordinary-os-audit-definitions.sh)
+and [OS and ELF input sequence](../fragments/ordinary-os-audit-input.sh).
+
+The materializer expands the shared blocks in fixed order before and after
+validating the selector data. Each block remains at its original position in
+the rendered script, including the original deadline logic. The N05 and N06
+data rows also supply the original payload and its SHA-256. The bridge fills the fixed slots in memory,
+verifies the complete script hash, and installs those exact bytes at the
+existing protected fixture path. Reconciliation derives the same hash from
+the captured inputs. The fixture's self-check, invocation, deadlines, and
+case assertions use the original script bytes.
+
+When changing a fixture intentionally, update its rendered
+hash along with the current-source inventory pins. The port manifest retains
+the original source hashes separately from the materialized fixture hashes.
+Its `source_inventory` reference points to the selector's current sources in
+the [procedure inventory](../inventory.json). The `source_renderer` reference
+identifies the renderer that selects the exact inputs for a checkpoint,
+dispatcher, or retainer.
+N05 and N06 share a [record validator](records-n05-n06.py). The bridge passes the
+fixed selector to the validator so the result's control field and retained
+archive contents are checked for that case. The affected slot record validators
+and the N09 adapter use the same
+[detached kernel-record parser](../parsers/check_kernel_record.py). The bridges
+load or install it from the current capture under its existing parser name.
+N08 and N09 also share the
+[cancellation-record parser](../parsers/check_cancellation_records.py).
+For N04, the bridge verifies the record module within its 64 KiB bound and
+passes that module to the archive validator.
+
+The slot and N11/N12 bridges load the same
+[command-receipt validator](../command_receipts.py) from the current capture.
+Each successful command must declare `failure: null` and both fixed stream
+records. Readback uses the bridge's bounded reader and original deadline to
+verify the command record and both retained files, including empty streams.
+
 ## N03 prerequisite record framing
 
 The N04, N05, N06 and N08 publishers serialize the original closed N03 result
@@ -104,7 +231,7 @@ check, and compares the complete stdlib membership before and after the scan.
 Only repeated JSON declaration lookup is removed; no filesystem observations are
 cached. A missing cache row rejects as `negative-stdlib-file-unpinned`. This
 bounded parsing optimization does not establish why an earlier N08 run reached
-its original-root time guard. See the [N08 procedure](checkpoint-n08.sh) and
+its original-root time guard. See the [N08 procedure template](checkpoint-n08.sh.in) and
 [source-preparation contract](../../README.md#stdlib-declaration-lookup).
 
 The [N08 declaration controls](../../test_n08_stdlib_declarations.py) exercise the
@@ -208,7 +335,7 @@ empty/oversized tables, duplicate paths and missing or inconsistent alias files.
 It caches no filesystem observation.
 
 `ordinary_os_batch_full_pass(initial|final)` uses the same implementation as the
-[N06 fixture](checkpoint-n06.sh). Every ordinary file and all its ancestors,
+[N06 fixture](#shared-fixture-sources). Every ordinary file and all its ancestors,
 including `/`, appear in an exact ordered physical `stat` snapshot before and
 after checking all file hashes. The snapshots require root ownership, no group
 or other write bits, correct directory/file types, single-link regular files,
@@ -231,7 +358,7 @@ native authority. Fresh Linux execution is required to establish N01 completion.
 
 ### Fresh deadline sampling without a shell child
 
-`left()` in the initial fixture, [N05](checkpoint-n05.sh), [N06](checkpoint-n06.sh),
+`left()` in the initial fixture, the [N05 and N06 fixtures](#shared-fixture-sources),
 and [N12](../n12/README.md#complete-os-passes-and-fresh-clock-sampling)
 reads `/proc/uptime` with the Bash `read` builtin, validates the same decimal
 uptime grammar and truncates the fractional part exactly as `monotonic()` did.

@@ -26,16 +26,16 @@ FAN_MARK_FILESYSTEM = 0x00000100
 FAN_CLOSE_WRITE = 0x00000008
 
 
-def hit_leaf(image):
+def hit_leaf(image, directory=Path("/tmp")):
     # The pinned Coverlet console embeds the original absolute hit path as a
     # UTF-16 IL user string. Require one exact tracker path in this module.
-    prefix = ("/tmp/" + MODULE + "_").encode("utf-16le")
+    prefix = str(directory / (MODULE + "_")).encode("utf-16le")
     matches = re.findall(re.escape(prefix) + b"((?:[0-9a-f-]\x00){36})", image)
     if len(matches) != 1:
-        raise ValueError("The instrumented worker must have one private /tmp hit path.")
+        raise ValueError("The instrumented module must have one exact hit path.")
     leaf = MODULE + "_" + matches[0].decode("utf-16le")
     if not HIT_NAME.fullmatch(leaf):
-        raise ValueError("Invalid Coverlet worker hit path.")
+        raise ValueError("Invalid Coverlet hit path.")
     return leaf
 
 

@@ -16,7 +16,7 @@
     "historical_runner_sha256": "3f52f701dd9bdc5047c23e057dc46d69a5aff2b92f9989dca73bca2317e91348",
     "native_execution": false,
     "ported_path": "records-none.py",
-    "ported_sha256": "7225f76b94359c66553297f6897657f6e744b1a3ee9d239ca13794523818c850",
+    "ported_sha256": "838eaa51b8dc1a5e309c4b8dade2213e18ede143d9a152370a33d4d7fa803434",
     "selector": "None"
   },
   {
@@ -66,9 +66,11 @@
     ],
     "historical_runner_sha256": "d2a58803e5f962cb6bff3fd4ff6bb4e47093221010fb580a35afcdc4180bc203",
     "incremental_correction": "validate_n03_archive binds retained raw member and decoded projection; enclosing closed negative schema has no n03_result_sha256 field; live prerequisites retained",
+    "kernel_parser_source": "procedures/parsers/check_kernel_record.py",
     "native_execution": false,
     "ported_path": "records-n04.py",
-    "ported_sha256": "08180917361a32fafc1eb81d9028aa963b093a16dc9daa5dc4b66cc0a279dcd2",
+    "ported_sha256": "9f10cbbeb59bcb142d2f15aca75199159f1b3bf43da7ee11567b8f56819d2da2",
+    "ported_sha256_at_handoff": "08180917361a32fafc1eb81d9028aa963b093a16dc9daa5dc4b66cc0a279dcd2",
     "selector": "N04"
   },
   {
@@ -128,9 +130,11 @@
     ],
     "historical_runner_sha256": "8c1612830d793e9d9d36fe277d148963ffbf07963d909e2fb6d38355aff4f074",
     "incremental_correction": "validate_n03_archive binds retained raw member and decoded projection; enclosing closed negative schema has no n03_result_sha256 field; live prerequisites retained",
+    "kernel_parser_source": "procedures/parsers/check_kernel_record.py",
     "native_execution": false,
-    "ported_path": "records-n05.py",
-    "ported_sha256": "1b05c3fbfb9c121f035320a1f418ea83cbe62f822b81ed26f52f2933693e1e3f",
+    "ported_path": "records-n05-n06.py",
+    "ported_sha256": "7b4addf5916bc65c45f881ab012b699bfef498c6932105365d8409833f3a8c01",
+    "ported_sha256_at_handoff": "1b05c3fbfb9c121f035320a1f418ea83cbe62f822b81ed26f52f2933693e1e3f",
     "selector": "N05"
   },
   {
@@ -190,9 +194,11 @@
     ],
     "historical_runner_sha256": "1d51e0f76ae8495b7483b233f9327f1d6da4a35389c836f092614194ad27c818",
     "incremental_correction": "validate_n03_archive binds retained raw member and decoded projection; enclosing closed negative schema has no n03_result_sha256 field; live prerequisites retained",
+    "kernel_parser_source": "procedures/parsers/check_kernel_record.py",
     "native_execution": false,
-    "ported_path": "records-n06.py",
-    "ported_sha256": "9a02e1837071b311c31d4c6875169a43043059fbb56dcefd3a3df25577edd9e7",
+    "ported_path": "records-n05-n06.py",
+    "ported_sha256": "7b4addf5916bc65c45f881ab012b699bfef498c6932105365d8409833f3a8c01",
+    "ported_sha256_at_handoff": "9a02e1837071b311c31d4c6875169a43043059fbb56dcefd3a3df25577edd9e7",
     "selector": "N06"
   },
   {
@@ -245,12 +251,15 @@
       "validate_n03_archive"
     ],
     "historical_runner_sha256": "be4a319fb9c0c1cecef0c3c8f99aff7ee256c79448119d906c6a035895e1fa65",
+    "kernel_parser_source": "procedures/parsers/check_kernel_record.py",
     "native_execution": false,
     "ported_path": "records-n07.py",
-    "ported_sha256": "770c0f1a3496a216e77332ba05a4f83b790206f45e88ff6445096c7aeff95812",
+    "ported_sha256": "f34b6ac14e8f05ec8f33be0aff4d21173eab174c0efbea9280fb175585d57366",
+    "ported_sha256_at_handoff": "770c0f1a3496a216e77332ba05a4f83b790206f45e88ff6445096c7aeff95812",
     "selector": "N07"
   },
   {
+    "cancellation_parser_source": "procedures/parsers/check_cancellation_records.py",
     "extracted_definitions": [
       "Rejected",
       "require",
@@ -274,9 +283,10 @@
     ],
     "historical_runner_sha256": "65a7ebd27a3c65e16f78ea99118d8d611f8df81e771517b229b8a9ac8275c971",
     "incremental_correction": "validate_n03_archive binds retained raw member and decoded projection; enclosing closed negative schema has no n03_result_sha256 field; live prerequisites retained",
+    "kernel_parser_source": "procedures/parsers/check_kernel_record.py",
     "native_execution": false,
     "ported_path": "records-n08.py",
-    "ported_sha256": "5a6df85f088a509fcf2ea6de5780e2dcc2c9a3eef6016e2cf27e64834f58bf76",
+    "ported_sha256": "090f492e5f720027076886201548e357df725ea71e5178c2696f2cd7a1ff3a6a",
     "selector": "N08"
   }
 ]

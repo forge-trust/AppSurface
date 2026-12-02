@@ -60,20 +60,23 @@ class ObservationCoverageTests(unittest.TestCase):
             self.assertEqual(binding.digest(b"joined pristine fixture"), args[-1])
             return
         artifact = Path(args[args.index("--output") + 1])
+        selector = os.environ["C1_SELECTOR"]
         worker = artifact.parent.name == "worker"
         self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
-        self.assertEqual(len(coverage.WORKER_TYPES if worker else coverage.ROOT_TYPES), args.count("--include"))
+        types = coverage.WORKER_TYPES if worker else (
+            coverage.ROOT_TYPES if selector == "None" else coverage.SELECTOR_ROOT_TYPES)
+        self.assertEqual(len(types), args.count("--include"))
         self.assertEqual(worker, "--single-hit" in args)
         self.assertEqual("**/obj/**/LibraryImports.g.cs", args[args.index("--exclude-by-file") + 1])
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
-        artifact.write_bytes(NATIVE_REPORT if worker else b"{}")
+        artifact.write_bytes(NATIVE_REPORT if worker or selector != "None" else b"{}")
         work = artifact.parent
         (work / "plan").mkdir()
         (work / "build.json").write_bytes(b"instrumented build")
         (work / "plan" / "plan.json").write_bytes(b"instrumented plan")
         coverage.save(work / "result.json", {
-            "selector": "None", "build_receipt_sha256": binding.digest(b"instrumented build"),
+            "selector": selector, "build_receipt_sha256": binding.digest(b"instrumented build"),
             "plan_sha256": binding.digest(b"instrumented plan"),
         })
 
@@ -83,13 +86,59 @@ class ObservationCoverageTests(unittest.TestCase):
               patch.object(subprocess, "run", side_effect=self.fake_coverlet)):
             coverage.capture()
         byte_content = (self.artifact / "coverage.cobertura.xml").read_bytes()
+        replay = (self.artifact / "result.json").read_bytes()
         self.assertEqual(byte_content, NATIVE_REPORT)
+        self.assertEqual((self.replay / "worker" / "result.json").read_bytes(), replay)
         self.assertEqual(verify.call_count, 3)
         self.assertEqual(binding.decode((self.artifact / "receipt.json").read_bytes()), {
-            "schemaVersion": 1, "commit": self.commit, "tree": self.tree,
+            "schemaVersion": 2, "selector": "None", "commit": self.commit, "tree": self.tree,
             "sdk": "10.0.402", "repository": "forge-trust/AppSurface",
             "runId": "101", "runAttempt": "2", "reportSha256": binding.digest(byte_content),
+            "sourceCaptureSha256": binding.digest((self.evidence / "source.json").read_bytes()),
+            "replayResultSha256": binding.digest(replay),
         })
+
+    def capture_negative_selector(self, selector, flushed, *, completed_selector=None):
+        def run(args, **kwargs):
+            self.fake_coverlet(args, **kwargs)
+            (self.replay / "supervisor-flush").write_bytes(flushed)
+            if completed_selector:
+                path = self.replay / "result.json"
+                value = binding.decode(path.read_bytes())
+                path.write_bytes(binding.canonical({**value, "selector": completed_selector}))
+
+        with (patch.dict(os.environ, {"C1_SELECTOR": selector}),
+              patch.object(coverage, "retain_pristine_fixture") as retain,
+              patch.object(binding, "verify_build") as verify,
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=run) as command):
+            coverage.capture()
+        retain.assert_not_called()
+        command.assert_called_once()
+        self.assertEqual([selector, selector], [call.args[3] for call in verify.call_args_list])
+
+    def test_negative_selector_binds_the_exact_completed_supervisor_replay(self):
+        self.capture_negative_selector("N04", b"1")
+        receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
+        self.assertEqual("N04", receipt["selector"])
+        self.assertEqual(binding.digest(NATIVE_REPORT), receipt["reportSha256"])
+        self.assertEqual(binding.digest((self.replay / "result.json").read_bytes()), receipt["replayResultSha256"])
+
+    def test_owner_death_without_a_flush_records_no_coverage_report(self):
+        self.capture_negative_selector("N13", b"0")
+        receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
+        self.assertIsNone(receipt["reportSha256"])
+        self.assertEqual({"receipt.json", "result.json"}, {path.name for path in self.artifact.iterdir()})
+
+    def test_missing_flush_on_other_selectors_fails_closed(self):
+        with self.assertRaisesRegex(binding.Rejected, "coverage-supervisor-flush"):
+            self.capture_negative_selector("N04", b"0")
+        self.assertFalse(self.artifact.exists())
+
+    def test_a_different_selector_cannot_supply_hits(self):
+        with self.assertRaisesRegex(binding.Rejected, "coverage-replay-binding"):
+            self.capture_negative_selector("N04", b"1", completed_selector="N05")
+        self.assertFalse(self.artifact.exists())
 
     def test_pristine_result_with_a_stale_build_digest_cannot_start_replay(self):
         actual_build = self.evidence / "build.json"
@@ -162,7 +211,7 @@ class ObservationCoverageTests(unittest.TestCase):
         with (patch.object(binding, "verify_build"),
               patch.object(binding, "validate_result"),
               patch.object(subprocess, "run", side_effect=drop_worker)):
-            with self.assertRaisesRegex(ValueError, "positive hits for both"):
+            with self.assertRaisesRegex(ValueError, "positive hits"):
                 coverage.capture()
         self.assertFalse(self.artifact.exists())
 
@@ -178,6 +227,23 @@ class WorkerHitCustodyTests(unittest.TestCase):
         for image in (b"PE" + expected * 2, b"PE", expected.replace(b"4\x00", b"-\x00", 1)):
             with self.subTest(image=image), self.assertRaises(ValueError):
                 worker_hits.hit_leaf(image)
+
+    def test_supervisor_tracker_must_name_the_exact_replay_directory(self):
+        directory = Path("/run/runner/coverage-replay/hits")
+        path = str(directory / self.leaf).encode("utf-16le")
+        self.assertEqual(self.leaf, worker_hits.hit_leaf(b"PE" + path, directory))
+        with self.assertRaises(ValueError):
+            worker_hits.hit_leaf(path, directory.parent)
+
+    def test_root_handoff_only_allows_a_missing_tracker_when_explicitly_expected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(coverage.release_root_hit(root, self.leaf, os.getuid(), os.getgid(), True))
+            with self.assertRaises(FileNotFoundError):
+                coverage.release_root_hit(root, self.leaf, os.getuid(), os.getgid(), False)
+            (root / self.leaf).symlink_to(root / "missing-target")
+            with self.assertRaises(OSError):
+                coverage.release_root_hit(root, self.leaf, os.getuid(), os.getgid(), True)
 
     def test_nonpositive_malformed_or_multi_hit_counters_are_rejected(self):
         worker_hits.validate_hits(self.raw)

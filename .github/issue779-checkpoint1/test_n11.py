@@ -20,6 +20,8 @@ import time
 import unittest
 from unittest import mock
 
+from fixture_test_support import COMMAND_RECEIPTS, command_receipt_capture, fixture_inputs, read_fixture_text
+
 
 BRIDGE_PATH = Path(__file__).resolve().parent / "procedures/n11/bridge.py"
 SPEC = importlib.util.spec_from_file_location("n11_retention_data", BRIDGE_PATH)
@@ -71,7 +73,7 @@ class NonRootPrerequisiteEnvironmentTests(unittest.TestCase):
             probe.write_text("import json,os,sys;print(json.dumps({'environment':dict(os.environ),'arguments':sys.argv[1:]}))")
             for script in scripts:
                 with self.subTest(script=script.name):
-                    lines = [line for line in script.read_text().splitlines()
+                    lines = [line for line in read_fixture_text(script).splitlines()
                              if "strace -f" in line and '>"$log/n02.stdout"' in line]
                     self.assertEqual(1, len(lines))
                     self.assertIn('setpriv --reuid="$n02_uid" --regid="$n02_gid" --clear-groups', lines[0])
@@ -93,15 +95,24 @@ class NonRootPrerequisiteEnvironmentTests(unittest.TestCase):
 
 
 class N11RetentionDataTests(unittest.TestCase):
+
+    def setUp(self):
+        self.capture = command_receipt_capture()
+
+    def validate_commands(self, rows):
+        return bridge.validate_commands(rows, self.capture, deadline=time.monotonic() + 5)
+
+    def verify_commands(self, output, rows, *, deadline):
+        bridge.verify_commands(output, rows, self.capture, deadline=deadline)
     def test_both_empty_streams_are_valid_data(self):
         rows = command_rows()
-        self.assertIsNone(bridge.validate_commands(rows))
+        self.assertIsNone(self.validate_commands(rows))
         rows[0]["logs"].reverse()
-        self.assertIsNone(bridge.validate_commands(rows))
+        self.assertIsNone(self.validate_commands(rows))
 
     def test_missing_duplicate_and_foreign_streams_are_rejected(self):
         good = command_rows()
-        bridge.validate_commands(good)
+        self.validate_commands(good)
         for logs in ([], good[0]["logs"][:1], [good[0]["logs"][0]] * 2,
                      [*good[0]["logs"], good[0]["logs"][0]],
                      [{**good[0]["logs"][0], "name": "01-stdout.log"}, good[0]["logs"][1]]):
@@ -109,7 +120,7 @@ class N11RetentionDataTests(unittest.TestCase):
                 bad = copy.deepcopy(good)
                 bad[0]["logs"] = logs
                 with self.assertRaises(ValueError):
-                    bridge.validate_commands(bad)
+                    self.validate_commands(bad)
 
     def test_stream_field_types_bounds_and_hash_are_rejected(self):
         for field, value in (("bytes", True), ("bytes", -1), ("bytes", bridge.MAX_JSON + 1),
@@ -117,14 +128,14 @@ class N11RetentionDataTests(unittest.TestCase):
                              ("sha256", None), ("name", "../../stdout.log"), ("name", 0)):
             with self.subTest(field=field, value=value):
                 rows = command_rows()
-                bridge.validate_commands(rows)
+                self.validate_commands(rows)
                 rows[0]["logs"][0][field] = value
                 with self.assertRaises(ValueError):
-                    bridge.validate_commands(rows)
+                    self.validate_commands(rows)
         rows = command_rows()
         rows[0]["logs"][0]["unexpected"] = False
         with self.assertRaises(ValueError):
-            bridge.validate_commands(rows)
+            self.validate_commands(rows)
 
     def test_bad_terminal_and_boolean_numeric_fields_are_rejected(self):
         for field, value in (("ordinal", True), ("ordinal", 1), ("exit", False), ("exit", 1),
@@ -134,34 +145,40 @@ class N11RetentionDataTests(unittest.TestCase):
                 rows = command_rows()
                 rows[0][field] = value
                 with self.assertRaises(ValueError):
-                    bridge.validate_commands(rows)
+                    self.validate_commands(rows)
+
+    def test_terminal_receipt_requires_an_explicit_null_failure(self):
+        rows = command_rows()
+        del rows[0]["failure"]
+        with self.assertRaisesRegex(ValueError, "packet-command-terminal$"):
+            self.validate_commands(rows)
 
     def test_actual_empty_logs_must_exist_on_reconciliation(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory).resolve()
             rows = command_rows()
             retain_commands(output, rows)
-            bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+            self.verify_commands(output, rows, deadline=time.monotonic() + 5)
             (output / "commands/01-stderr.log").unlink()
             with self.assertRaises(FileNotFoundError):
-                bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+                self.verify_commands(output, rows, deadline=time.monotonic() + 5)
 
     def test_actual_changed_stream_or_command_row_rejects(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory).resolve()
             rows = command_rows()
             retain_commands(output, rows)
-            bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+            self.verify_commands(output, rows, deadline=time.monotonic() + 5)
             path = output / "commands/00-stdout.log"
             path.write_bytes(b"changed")
             with self.assertRaises(ValueError):
-                bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+                self.verify_commands(output, rows, deadline=time.monotonic() + 5)
             path.write_bytes(b"")
             changed = copy.deepcopy(rows[0])
             changed["waited"] = False
             (output / "commands/command-00.json").write_bytes(bridge.canonical(changed))
             with self.assertRaises(ValueError):
-                bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+                self.verify_commands(output, rows, deadline=time.monotonic() + 5)
 
     def test_actual_symlink_and_hardlink_streams_reject(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,11 +191,11 @@ class N11RetentionDataTests(unittest.TestCase):
             sentinel.write_bytes(b"")
             path.symlink_to(sentinel)
             with self.assertRaises(ValueError):
-                bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+                self.verify_commands(output, rows, deadline=time.monotonic() + 5)
             path.unlink()
             os.link(sentinel, path)
             with self.assertRaises(ValueError):
-                bridge.verify_commands(output, rows, deadline=time.monotonic() + 5)
+                self.verify_commands(output, rows, deadline=time.monotonic() + 5)
             self.assertEqual(b"", sentinel.read_bytes())
 
     def test_reconciliation_does_not_renew_expired_deadline(self):
@@ -187,7 +204,7 @@ class N11RetentionDataTests(unittest.TestCase):
             rows = command_rows()
             retain_commands(output, rows)
             with self.assertRaisesRegex(ValueError, "original-deadline"):
-                bridge.verify_commands(output, rows, deadline=time.monotonic() - 1)
+                self.verify_commands(output, rows, deadline=time.monotonic() - 1)
 
     def test_archive_above_leaf_cap_is_retained_byte_exact(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -240,16 +257,36 @@ class N11RetentionDataTests(unittest.TestCase):
 
     def test_unpacked_members_do_not_reconstruct_original_archive(self):
         raw, members = archive_data()
-        self.assertEqual(members, bridge.unpack(raw, set(members)))
+        parser_path = bridge.C1 / "procedures/parsers/inspect_retained_archive.py"
+        source_root = bridge.C1.parents[1]
+        parser_raw = parser_path.read_bytes()
+        rel = parser_path.relative_to(source_root).as_posix()
+        capture = {"files": {rel: {"sha256": bridge.sha(parser_raw)}}}
+        archive_reader = bridge.load(parser_path, capture, source_root, deadline=time.monotonic() + 5)
+        self.assertEqual(members, archive_reader.unpack_members(raw, set(members), need=bridge.need))
         # Extra zero record padding is a valid representation of the same USTAR
         # members. Custody binds the actual bytes, not a Python reserialization.
         different_bytes = raw + b"\0" * 10240
-        self.assertEqual(members, bridge.unpack(different_bytes, set(members)))
+        self.assertEqual(members, archive_reader.unpack_members(different_bytes, set(members), need=bridge.need))
         self.assertNotEqual(bridge.sha(raw), bridge.sha(different_bytes))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory).resolve() / "native-private.tar"
             bridge.save_archive(path, different_bytes, deadline=time.monotonic() + 5)
             self.assertEqual(different_bytes, path.read_bytes())
+
+    def test_shared_archive_reader_preserves_pinned_load_and_n11_error_prefixes(self):
+        parser_path = bridge.C1 / "procedures/parsers/inspect_retained_archive.py"
+        source_root = bridge.C1.parents[1]
+        parser_raw = parser_path.read_bytes()
+        rel = parser_path.relative_to(source_root).as_posix()
+        capture = {"files": {rel: {"sha256": bridge.sha(parser_raw)}}}
+        archive_reader = bridge.load(parser_path, capture, source_root, deadline=time.monotonic() + 5)
+        raw, _ = archive_data()
+        with self.assertRaisesRegex(ValueError, "c1-stall-descendant-archive-node$"):
+            archive_reader.unpack_members(raw, set(), need=bridge.need)
+        capture["files"][rel]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "c1-stall-descendant-source-module$"):
+            bridge.load(parser_path, capture, source_root, deadline=time.monotonic() + 5)
 
     def test_actual_packet_and_aggregate_forward_original_archive_before_sentinel_rejection(self):
         """Exercise real retention wiring; the fixed record sentinel NEVER returns success."""
@@ -271,10 +308,18 @@ def validate(raw, **expected):
             records_path.parent.mkdir(parents=True)
             records_path.write_bytes(sentinel_source)
             output.mkdir(mode=0o700)
-            capture = {"source": "a" * 40, "files": {
-                records_path.relative_to(source_root).as_posix(): {"sha256": bridge.sha(sentinel_source)},
-                ".github/issue779-checkpoint1/procedures/n12/checkpoint-n12-data-integration.sh":
-                    {"sha256": "b" * 64}}}
+            files = {records_path.relative_to(source_root).as_posix(): {"sha256": bridge.sha(sentinel_source)}}
+            n03_parser = "procedures/parsers/check_n03_result.py"
+            retained_archive_parser = "procedures/parsers/inspect_retained_archive.py"
+            for rel in (*fixture_inputs("N12"), COMMAND_RECEIPTS, n03_parser, retained_archive_parser):
+                raw = (bridge.C1 / rel).read_bytes()
+                path = current_c1 / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                files[path.relative_to(source_root).as_posix()] = {"sha256": bridge.sha(raw)}
+            capture = {"source": "a" * 40, "files": files}
+            checkpoint = read_fixture_text(
+                bridge.C1 / "procedures/n12/checkpoint-n12-data-integration.sh").encode("utf-8")
             capture_raw = bridge.canonical(capture)
             build_raw = bridge.canonical({"source_root": str(source_root), "tool": {"files": {
                 "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll": {"sha256": "c" * 64}}}})
@@ -297,7 +342,7 @@ def validate(raw, **expected):
                 "selector": "N12", "input_generation": context["generation"],
                 "source_capture_sha256": context["capture_sha256"],
                 "build_receipt_sha256": context["build_receipt_sha256"], "base_revision": "f" * 40,
-                "procedure_sha256": "b" * 64, "archive_sha256": bridge.sha(original_archive),
+                "procedure_sha256": bridge.sha(checkpoint), "archive_sha256": bridge.sha(original_archive),
                 "files": {name: {"bytes": len(raw), "sha256": bridge.sha(raw)} for name, raw in members.items()},
                 "commands": rows}
             evidence_path = output / "N12-evidence.json"
@@ -327,8 +372,11 @@ def validate(raw, **expected):
                 self.assertIs(actual_archive_reads[0], aggregate.exception.archive_raw)
                 self.assertEqual(original_archive, aggregate.exception.archive_raw)
                 self.assertEqual(packet["archive_sha256"], bridge.sha(aggregate.exception.archive_raw))
-                self.assertEqual({"source": context["source"], "base": "f" * 40, "entry_sha": "c" * 64},
-                                 aggregate.exception.expected)
+                expected = aggregate.exception.expected
+                parser = expected.pop("n03")
+                self.assertEqual(str(current_c1 / n03_parser), parser.require_n03_result.__code__.co_filename)
+                self.assertEqual(str(current_c1 / n03_parser), parser.require_n03_live_records.__code__.co_filename)
+                self.assertEqual({"source": context["source"], "base": "f" * 40, "entry_sha": "c" * 64}, expected)
                 # Same members, different original bytes: digest rejection must
                 # happen before the records sentinel can be reached.
                 archive_path.write_bytes(canonical_archive)

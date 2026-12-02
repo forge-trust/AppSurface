@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,7 @@ FIXED_ENVIRONMENT = (
 )
 MAX_JSON = 8 * 1024 * 1024
 MAX_LOG = 8 * 1024 * 1024
+DISPATCHER_INPUTS = {"plan.json", "source.json", "build-receipt.json", "procedure-inventory.json", "execution.json"}
 MAX_FILE = 2 * 1024 * 1024 * 1024
 MAX_TREE = 4 * 1024 * 1024 * 1024
 MAX_NODES = 65536
@@ -163,6 +165,33 @@ def read(path, maximum=MAX_JSON, *, deadline):
         return bytes(body)
     finally:
         os.close(fd)
+
+
+def verify_dispatcher_inputs(context, cap_raw, build_raw, *, deadline, read_input, decode_input, need):
+    """Verify the fixed dispatcher handoff and return its existing output directory.
+
+    The bridge supplies its bounded reader, decoder, and rejection callback.
+    The original deadline governs each read. Call before creating staging files.
+    """
+    output = absolute(context["output"])
+    first = output.lstat()
+    need(output.resolve(strict=True) == output and stat.S_ISDIR(first.st_mode)
+         and first.st_uid == first.st_gid == 0 and stat.S_IMODE(first.st_mode) == 0o700
+         and first.st_nlink >= 2 and set(os.listdir(output)) == DISPATCHER_INPUTS, "dispatcher-output")
+    inputs = {}
+    for leaf in DISPATCHER_INPUTS:
+        s = (output / leaf).lstat()
+        need(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == s.st_gid == 0
+             and stat.S_IMODE(s.st_mode) == 0o600, "dispatcher-input-custody")
+        inputs[leaf] = read_input(output / leaf, MAX_JSON, deadline=deadline)
+    need(inputs["source.json"] == cap_raw and inputs["build-receipt.json"] == build_raw, "dispatcher-input-copy")
+    plan, execution = decode_input(inputs["plan.json"]), decode_input(inputs["execution.json"])
+    need(plan["source"] == context["source"] and plan["selector"] == context["selector"]
+         and plan["source_capture_sha256"] == context["capture_sha256"]
+         and plan["build_receipt_sha256"] == context["build_receipt_sha256"]
+         and plan["procedure_inventory_sha256"] == digest(inputs["procedure-inventory.json"])
+         and execution == {"generation": context["generation"], "workflow_identity": context["workflow_identity"]}, "dispatcher-plan")
+    return output
 
 
 def file_digest(path, expected_bytes, *, deadline):
@@ -798,7 +827,7 @@ def root_verify(args):
     pins, authorize a unit, or renew the caller's absolute monotonic deadline.
     """
     deadline = args.deadline_monotonic
-    require(type(deadline) is float and deadline == deadline
+    require(type(deadline) is float and math.isfinite(deadline)
             and 0 < deadline - time.monotonic() <= 900, "root-binding-deadline")
     capture_raw = read(args.source_capture, deadline=deadline)
     build_raw = read(args.build_receipt, deadline=deadline)

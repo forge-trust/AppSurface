@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "procedures/slot/checkpoint-n04.sh"
@@ -56,7 +58,7 @@ class N04StdlibDeclarationTests(unittest.TestCase):
     def setUp(self):
         if subprocess.run(["/usr/bin/jq", "--version"], capture_output=True).returncode != 0:
             self.skipTest("jq is required by the production audit parser")
-        self.source = self.script.read_text(encoding="utf-8")
+        self.source = read_fixture_text(self.script)
         self.loop = self.source[
             self.source.index('stdlib_expected=$(bounded jq -er'):
             self.source.index("stdlib_after=$(negative_stdlib_inventory)")

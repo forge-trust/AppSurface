@@ -117,12 +117,11 @@ allowance is introduced. A fixture failure stays failed even if retention succee
 
 ## Evidence and reconciliation
 
-`validate_evidence(context,evidence_raw,*,capture_raw)` checks only the bounded
-current-source envelope. It establishes no physical fact. The mandatory
-`verify_retained_evidence(context,*,deadline)` rereads actual retained leaves,
-command metadata and logs and repeats all original readable record predicates
-in [records.py](records.py). Run and aggregate must require both exact rows equal;
-execute also performs retained reconciliation itself before returning.
+`verify_retained_evidence(context, *, deadline)` binds the packet to the current
+source and rereads the retained leaves, command metadata, and logs. It repeats
+the record checks in [records.py](records.py). Run and aggregate compare the
+verified row with the recorded case row. Execute also verifies the retained
+files before returning.
 
 N11-evidence.json binds the original USTAR digest and every unchanged
 raw member. The actual collector writes control/native.tar; its stdout is only a

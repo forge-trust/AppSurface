@@ -7,13 +7,16 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 ROOT = Path(__file__).resolve().parent
 CASES = ("N04", "N05", "N06", "N08")
 SOURCE = "a" * 40
 
 
 def publisher_block(case):
-    source = (ROOT / ("procedures/slot/checkpoint-" + case.lower() + ".sh")).read_text()
+    path = ROOT / ("procedures/slot/checkpoint-" + case.lower() + ".sh")
+    source = read_fixture_text(path)
     marker = 'try_bounded jq -cS -n --arg source "$source_revision" --argjson worker "$sampled_pid" --argjson broker "$broker_actual_pid"'
     start = source.index(marker)
     end = source.index("  printf 'N03_OBSERVATION_TERMINAL", start)
@@ -23,7 +26,9 @@ def publisher_block(case):
 class N03RecordFramingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("strict_n08_record_data", ROOT / "procedures/slot/records-n08.py")
+        spec = importlib.util.spec_from_file_location(
+            "strict_n03_record_data", ROOT / "procedures/parsers/check_n03_result.py"
+        )
         cls.records = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.records)
 

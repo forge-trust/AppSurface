@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = (ROOT / "procedures/slot/checkpoint-none.sh",
@@ -31,7 +33,7 @@ def alias(literal):
 class AliasDeclarationLookupTests(unittest.TestCase):
     def invoke(self, script, aliases, action, *, count="", expired=False,
                changed=False, wrong_hash=False, projection_failure=False):
-        source = script.read_text()
+        source = read_fixture_text(script)
         block = source[source.index("os_declaration_alias_ready=0"):
                        source.index("\nfor key in ", source.index("os_declaration_alias_ready=0"))]
         program = "set -euo pipefail\nif ((BASH_VERSINFO[0]<4)); then set +u; fi\n"
@@ -169,7 +171,7 @@ esac
 
     def test_initialization_is_after_full_schema_and_before_unchanged_two_physical_passes(self):
         for script in SCRIPTS:
-            source = script.read_text()
+            source = read_fixture_text(script)
             schema = source.index("' \"$os_audit\" >/dev/null || fail OS-audit-schema")
             initialize = source.index("\ninitialize_alias_declarations\n")
             self.assertLess(schema, initialize)

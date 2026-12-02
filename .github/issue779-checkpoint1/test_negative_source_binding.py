@@ -5,6 +5,8 @@ import re
 import subprocess
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = tuple(HERE / f"procedures/slot/checkpoint-n{number:02d}.sh"
@@ -29,7 +31,7 @@ class NegativeSourceBindingTests(unittest.TestCase):
     def test_snapshot_is_after_root_binding_and_before_source_diagnostic(self):
         for path in SCRIPTS:
             with self.subTest(script=path.name):
-                script = path.read_text()
+                script = read_fixture_text(path)
                 lines = script.splitlines()
                 root_verify = [i for i, line in enumerate(lines) if "root-verify \\" in line]
                 self.assertEqual(len(root_verify), 1)
@@ -50,7 +52,7 @@ class NegativeSourceBindingTests(unittest.TestCase):
         changed = "b" * 40
         for path in SCRIPTS:
             with self.subTest(script=path.name):
-                comparison = live_guard_comparison(path.read_text())
+                comparison = live_guard_comparison(read_fixture_text(path))
                 command = ("set -eu; source_revision=$1; " + DECLARATION +
                            "; source_revision=$2; [[ " + comparison + " ]] ")
                 matching = subprocess.run(["bash", "-c", command, "source-control", original, original],
@@ -65,7 +67,7 @@ class NegativeSourceBindingTests(unittest.TestCase):
         changed = "b" * 40
         for path in SCRIPTS:
             with self.subTest(script=path.name):
-                comparison = live_guard_comparison(path.read_text())
+                comparison = live_guard_comparison(read_fixture_text(path))
                 command = ("set -eu; source_revision=$1; " + DECLARATION +
                            "; NEGATIVE_SOURCE_REVISION=$2; [[ " + comparison + " ]] ")
                 result = subprocess.run(["bash", "-c", command, "source-control", original, changed],

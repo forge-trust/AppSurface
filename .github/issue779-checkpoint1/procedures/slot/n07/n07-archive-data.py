@@ -77,6 +77,7 @@ def validate_n07_archive(values, *, records, expected_source, expected_base):
     require(raw['logs/n01.stdout'] == raw['n07-worker.stdout'] == stdout == b'')
     require(raw['logs/n07-helper.stderr'] == b''
             and raw['logs/n07-helper.stdout'] == raw['n07-helper-result.json'])
+    # check_records already validated the ordinary failure line bound here.
     require(all(raw[name] == value for name, value in zip(
         ('n07-worker-raw.json', 'n07-root-failure.json', 'n07-ordinary-failure.json', 'n07-root-terminal.txt'), lines)))
     require(raw['n07-worker.stderr'] == stderr and raw['n07-precleanup-frame.json'] == frame)
@@ -105,5 +106,4 @@ def validate_n07_archive(values, *, records, expected_source, expected_base):
                               {'exec_main_pid': live['pid'], 'exec_main_code': 1, 'exec_main_status': 0})
     else:
         require(all(selected[name] == '0' for name in ('ExecMainPID', 'ExecMainCode', 'ExecMainStatus')))
-    records.validate_failure(records.decode(lines[2], 1025))
     return result

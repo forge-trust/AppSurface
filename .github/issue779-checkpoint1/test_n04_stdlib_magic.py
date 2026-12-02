@@ -5,13 +5,15 @@ import sys
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 
 SCRIPT = Path(__file__).parent / 'procedures/slot/checkpoint-n04.sh'
 
 
 class N04StdlibMagicTests(unittest.TestCase):
     def setUp(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         start = source.index(' python_magic=$(bounded od ')
         end = source.index('  python_resolved=$python_file', start)
         # Execute the exact production read, whitespace normalization and decision.

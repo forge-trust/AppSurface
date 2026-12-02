@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+readonly FIXTURE_SECONDS=600 CLEANUP_RESERVE=30
+readonly NEGATIVE_CASE=N11
+readonly MAX_MANIFEST_BYTES=8388608 MAX_ROWS=32768 MAX_NODES=65536
+readonly MAX_INPUT_FILE_BYTES=2147483648 MAX_INPUT_TREE_BYTES=4294967296
+readonly MAX_NODE_JSON_BYTES=4194304 CORE_FILE_BYTES=268435456 CORE_TREE_BYTES=1073741824 CORE_NODES=8192
+stall_parser_root= stall_parser_pins=
+binding_validator= binding_validator_sha256= binding_deadline_monotonic=
+mode=prepare-only; mode_selected=0; phase=work; diagnostic_stage=arguments; diagnostic_failure_reported=0
+source_capture= source_capture_sha256= source_root= source_manifest= source_manifest_sha256= payload_root= payload_manifest= payload_manifest_sha256=
+runtime_root= runtime_manifest= runtime_manifest_sha256= source_review= source_review_sha256=
+build_receipt= build_receipt_sha256= os_audit= os_audit_sha256= reviewed_script_sha256=
+source_revision= base_revision= workflow_identity= entry= runtime_host= entry_sha256= n02_uid= n02_gid=
+source_nodes= source_nodes_sha256= payload_nodes= payload_nodes_sha256= runtime_nodes= runtime_nodes_sha256=
+n03_helper_root= n03_helper_map= n03_helper_map_sha256= n03_helper_nodes= n03_helper_nodes_sha256= n03_helper_entry_sha256= n03_helper_generation=
+n03_exit= n03_result_sha256=
+readonly N03_BROKER_NAME=_apt N03_WORKER_NAME=nobody N03_SHARED_GROUP=nogroup N03_STARTUP_KIB=262144
+fail() { printf 'CHECKPOINT_REJECTED:%s\n' "$1" >&2; exit 1; }
+while (($#)); do
+ case "$1" in
+ --prepare-only|--execute) ((mode_selected==0)) || fail duplicate-mode; mode=${1#--}; mode_selected=1; shift ;;
+ --binding-validator|--binding-validator-sha256|--binding-deadline-monotonic|--stall-parser-root|--stall-parser-pins|--source-capture|--source-capture-sha256|--source-root|--source-manifest|--source-manifest-sha256|--source-nodes|--source-nodes-sha256|--payload-root|--payload-manifest|--payload-manifest-sha256|--payload-nodes|--payload-nodes-sha256|--runtime-root|--runtime-manifest|--runtime-manifest-sha256|--runtime-nodes|--runtime-nodes-sha256|--source-review|--source-review-sha256|--build-receipt|--build-receipt-sha256|--os-audit|--os-audit-sha256|--reviewed-script-sha256|--source-revision|--base-revision|--workflow-identity|--entry|--runtime-host|--entry-sha256|--n02-uid|--n02-gid|--n03-helper-root|--n03-helper-map|--n03-helper-map-sha256|--n03-helper-nodes|--n03-helper-nodes-sha256|--n03-helper-entry-sha256|--n03-helper-generation)
+ (($#>=2)) || fail option-value; key=${1#--}; key=${key//-/_}; [[ -z ${!key} ]] || fail duplicate-option
+ printf -v "$key" '%s' "$2"; shift 2 ;;
+ *) fail unknown-option ;;
+ esac
+done
+if [[ $mode == prepare-only && -z $source_root ]]; then
+ printf '%s\n' 'PREPARATION_ONLY:NO_INPUTS_VERIFIED:N11_NOT_RUN'; exit 0
+fi
+[[ $OSTYPE == linux* ]] || fail Linux-x64
+for t in dd sha256sum stat find timeout head jq readelf awk sort cmp cp chmod chown install systemd-run systemctl getent setpriv strace date sleep od tr cut cat grep wc readlink uname setsid ps bash mv; do command -v "$t" >/dev/null || fail missing-trusted-tool; done
+monotonic() { local up rest; IFS=' ' read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; printf '%s' "${up%%.*}"; }
+n11_owner_runtime_seconds() {
+ local utc=$1 mono=$2 work=$3 available runtime
+ [[ $utc =~ ^[1-9][0-9]{0,2}$ && $mono =~ ^[1-9][0-9]{0,2}$ && $work =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+ ((utc<=240 && mono<=240 && work<=570)) || return 1
+ available=$utc
+ ((mono>=available)) || available=$mono
+ # Five seconds of the existing fixture allowance remain for observer kill/reap.
+ work=$((work-5)); ((work>=available)) || available=$work
+ # Owner stopping (5s) and bootstrap rounding/dispatch (5s) fit inside that remainder.
+ runtime=$((available-5-5))
+ # Preserve all declared admission/start/cleanup/stopping allowances (10+30+60+5).
+ ((runtime>=105 && runtime<=240)) || return 1
+ printf '%s' "$runtime"
+}
+fixture_start=$(monotonic) || fail monotonic-clock
+readonly fixture_start hard_end=$((fixture_start+FIXTURE_SECONDS)) work_end=$((fixture_start+FIXTURE_SECONDS-CLEANUP_RESERVE))
+left() {
+ local now stamp rest end=$work_end
+ [[ $phase != cleanup ]] || end=$hard_end
+ # Bash dynamic scope carries the private N03 startup bound through all nested helpers/substitutions.
+ if [[ $phase != cleanup && ${n03_startup_active:-0} == 1 ]]; then
+  [[ ${n03_startup_end:-} =~ ^[0-9]+$ ]] || return 1
+  ((n03_startup_end>=end)) || end=$n03_startup_end
+ fi
+ if [[ $phase != cleanup && ${n11_capture_active:-0} == 1 ]]; then
+  [[ ${n11_observer_end:-} =~ ^[0-9]+$ ]] || return 1
+  ((n11_observer_end>=end)) || end=$n11_observer_end
+ fi
+ IFS=' ' read -r stamp rest </proc/uptime || return 1
+ [[ $stamp =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+ now=${stamp%%.*}
+ ((now<end)) || return 1
+ printf '%s' "$((end-now))"
+}
+remaining() { left || fail fixture-deadline; }
+@BOUNDED_FAILURE_REPORTING@
+@CHECKPOINT_PREFLIGHT@
+
+for key in binding_validator binding_validator_sha256 binding_deadline_monotonic source_capture source_capture_sha256 source_root source_manifest source_manifest_sha256 source_nodes source_nodes_sha256 payload_root payload_manifest payload_manifest_sha256 payload_nodes payload_nodes_sha256 runtime_root runtime_manifest runtime_manifest_sha256 runtime_nodes runtime_nodes_sha256 build_receipt build_receipt_sha256 os_audit os_audit_sha256 source_revision base_revision workflow_identity entry runtime_host entry_sha256 n02_uid n02_gid; do [[ -n ${!key} ]] || fail missing-input; done
+[[ $source_revision =~ ^[0-9a-f]{40}$ && $base_revision =~ ^[0-9a-f]{40}$ ]] || fail revisions
+[[ $workflow_identity =~ ^[A-Za-z0-9/._:@-]{1,256}$ ]] || fail workflow
+[[ $entry != /* && $runtime_host != /* && $entry != *..* && $runtime_host != *..* && $runtime_host != *=* ]] || fail relative-entry-runtime
+[[ $n02_uid =~ ^[0-9]+$ && $n02_gid =~ ^[0-9]+$ ]] && ((n02_uid>0 && n02_gid>0 && n02_uid<4294967295 && n02_gid<4294967295)) || fail unprivileged-selection
+# Current full-source/actual locked-restore+publish boundary. This does not
+# replace any copied-tree/kernel/OS assertion below and cannot renew the clock.
+pin_file "$source_capture" "$source_capture_sha256" "$MAX_NODE_JSON_BYTES"
+pin_file "$build_receipt" "$build_receipt_sha256" "$MAX_NODE_JSON_BYTES"
+pin_file "$binding_validator" "$binding_validator_sha256" 131072
+bounded /usr/bin/python3 -I -S -B "$binding_validator" root-verify \
+ --source-capture "$source_capture" --build-receipt "$build_receipt" \
+ --source "$source_revision" --selector N11 \
+ --deadline-monotonic "$binding_deadline_monotonic" >/dev/null || fail current-source-build-binding
+bounded jq -e --arg source "$source_revision" --slurpfile nodes "$source_nodes" '
+ .schema=="issue779-checkpoint2-source-v1" and .source==$source and
+ (.files|type)=="object" and (.files|keys)==($nodes[0].files|keys) and
+ all(.files|to_entries[]; . as $e | $nodes[0].files[$e.key].sha256==$e.value.sha256 and
+ $nodes[0].files[$e.key].mode==$e.value.mode)
+' "$source_capture" >/dev/null || fail current-copied-source-map
+readonly NEGATIVE_SOURCE_REVISION=$source_revision
+diagnostic_stage=source-input
+verify_tree "$source_root" "$source_manifest" "$source_manifest_sha256" "$source_nodes" "$source_nodes_sha256" source
+diagnostic_stage=tool-input
+verify_tree "$payload_root" "$payload_manifest" "$payload_manifest_sha256" "$payload_nodes" "$payload_nodes_sha256" tool
+diagnostic_stage=runtime-input
+verify_tree "$runtime_root" "$runtime_manifest" "$runtime_manifest_sha256" "$runtime_nodes" "$runtime_nodes_sha256" runtime
+diagnostic_stage=os-input
+@OS_AUDIT_SCHEMA@
+os_files=$(bounded jq -r '.files[]|[.path,.sha256]|@tsv' "$os_audit")
+negative_os_cache_initialize
+ordinary_os_batch_full_pass initial
+@RUNTIME_ELF_CLOSURE@
+if [[ $mode == prepare-only ]]; then printf '%s\n' 'PREPARATION_INPUT_PINS_MATCHED:N01_NOT_RUN:N02_NOT_RUN'; exit 0; fi
+@FIXTURE_ROOT_PREFLIGHT@
+@FIXTURE_WORKSPACE_LAYOUT@
+launched=0; launch_pid=; observer_pid=; success=0
+declare -A owned_start=()
+# Child PGs are registered immediately. Wait is called ONLY after its original PID has ceased to exist.
+@OWNED_PROCESS_GROUPS@
+@JOIN_OWNED_PROCESS_GROUP@
+cleanup() {
+ local original=$? bad=0 name status=0 cg unit account_disposition
+ trap - EXIT INT TERM; phase=cleanup
+ # Signals attempted even at the deadline; no new allowance is ever manufactured.
+ for name in observer_pid launch_pid; do signal_owned "$name" || bad=1; done
+ # Reap registered fixture processes before potentially slow systemd cleanup requests.
+ for name in observer_pid launch_pid; do join_owned "$name" || bad=1; done
+ if ((launched)); then
+  try_bounded systemctl kill --kill-whom=all --signal=KILL "$worker" "$owner" >"$log/kill.log" 2>&1 || :
+  try_bounded systemctl stop "$worker" "$owner" >"$log/stop.log" 2>&1 || :
+ fi
+ for unit in "$worker" "$owner"; do
+  cg=/sys/fs/cgroup/system.slice/$unit
+  if [[ -e $cg ]]; then
+   [[ ! -L $cg ]] && [[ $(try_bounded stat -f -c %t "$cg") == 63677270 ]] && try_bounded grep -qx 'populated 0' "$cg/cgroup.events" || bad=1
+  fi
+ done
+ left >/dev/null || bad=1
+ if ((original!=0 || bad!=0 || success!=1)); then printf '%s\n' 'NATIVE_FIXTURE_FAILED:PATHS_AND_ACCOUNTS_PRESERVED'; exit 1; fi
+ # Positive fixture data is published only after root joins, fresh group checks,
+ # original filesystem/NSS capture and the same final fixture deadline.
+ [[ -f $private/stall-capture.json && ! -L $private/stall-capture.json ]] || exit 1
+ # The source-bound observer validates either complete original quarantine or
+ # complete sealed-root custody. Never infer cleanup from the pre-custody frame.
+ account_disposition=$(try_bounded jq -er '
+  if .consistency.schema=="issue779-n11-settled-callback-failure-data-v1" then "removed-under-root-custody"
+  elif .consistency.schema=="issue779-n11-detached-data-consistency-v1" then "preserved-quarantined"
+  else error("capture-consistency") end' "$private/stall-capture.json") || exit 1
+ local h
+ h=$(try_bounded sha256sum "$private/stall-capture.json") || exit 1
+ try_bounded jq -jcS -n --arg g "$G" --arg case "$NEGATIVE_CASE" --arg source "$source_revision" --arg base "$base_revision" --arg capture "${h:0:64}" --arg n03 "$n03_result_sha256" --arg disposition "$account_disposition" \
+  '{schema:"issue779-n11-stall-fixture-v1",generation:$g,case:$case,source_revision:$source,base_revision:$base,capture_sha256:$capture,n03_result_sha256:$n03,root_launch_exit:1,fixture_processes_joined:true,fresh_generated_groups_empty:true,account_disposition:$disposition,native_acceptance:false,trusted:false}' >"$private/fixture-result.pending" || exit 1
+ try_bounded chmod 600 "$private/fixture-result.pending" || exit 1
+ try_bounded mv -T "$private/fixture-result.pending" "$private/fixture-result.json" || exit 1
+ left >/dev/null || exit 1
+ printf '%s\n' 'STALL_OBSERVATION_TERMINAL:NOT_ACCEPTANCE'
+ exit 0
+}
+trap cleanup EXIT; trap 'exit 1' INT TERM
+@STAGE_COPY_TREE@
+# Four immutable, root-selected data/observation modules. No subject path enters import.
+absolute "$stall_parser_root"; ancestor "$stall_parser_root"
+absolute "$stall_parser_pins"; ancestor "${stall_parser_pins%/*}"
+[[ -f $stall_parser_pins && ! -L $stall_parser_pins && $(bounded stat -c '%u:%g:%a:%h' "$stall_parser_pins") == 0:0:444:1 ]] || fail stall-parser-pins-custody
+[[ $(bounded stat -c %s "$stall_parser_pins") -le 2048 ]] || fail stall-parser-pin-bound
+bounded install -d -m 700 "$private/parsers"
+local_parser_count=0
+readonly STALL_MODULE_SHA256=('e1c88d24ee1d6a28c9ca9d1904c7f9fc7d777caac6dcfd765ce905c9990d635d' 'acdb66d1491c01311c005a8a4e10f62e790d5cf18b5e9cc9a1adb918e5b43c79' '030ce96e2400afa954df8a45e45eecccede6158afbe1442f4c585e80b0bc19af' 'b43878c0e35e7c56abbc42f4cec7adcc6236ba016ad8795714e7ea4efb22b741')
+readonly STALL_MODULE_NAMES=('root_stall_frame.py' 'check_stall_record.py' 'stall_capture.py' 'capture_stall.py')
+while IFS=$'\t' read -r module digest extra; do
+ ((local_parser_count<4)) || fail stall-parser-pin-count
+ [[ -z ${extra:-} && $digest == "${STALL_MODULE_SHA256[local_parser_count]}" && $module == "${STALL_MODULE_NAMES[local_parser_count]}" ]] || fail stall-parser-pin-row
+ case "$module" in root_stall_frame.py|check_stall_record.py|stall_capture.py|capture_stall.py) ;; *) fail stall-parser-pin-name;; esac
+ pin_file "$stall_parser_root/$module" "$digest" 65536
+ [[ $(bounded stat -c '%u:%g:%a:%h' "$stall_parser_root/$module") == 0:0:444:1 ]] || fail stall-parser-source-custody
+ bounded cp --no-dereference -- "$stall_parser_root/$module" "$private/parsers/$module"
+ bounded chmod 444 "$private/parsers/$module"
+ pin_file "$private/parsers/$module" "$digest" 65536
+ ((local_parser_count+=1))
+done <"$stall_parser_pins"
+((local_parser_count==4)) || fail stall-parser-pin-count
+[[ $(bounded find -P "$private/parsers" -mindepth 1 -maxdepth 1 -type f | bounded wc -l) == 4 ]] || fail stall-parser-member-count
+
+diagnostic_stage=tool-copy; copy_tree "$payload_root" "$stage/tool"
+diagnostic_stage=runtime-copy; copy_tree "$runtime_root" "$stage/runtime"
+diagnostic_stage=subject-copy; copy_tree "$source_root" "$stage/subject"
+
+@OBSERVATION_POLICY_STAGING@
+# Complete the fixed Python trust preparation before creating this job request.
+# No selected request, owner, account or unit exists yet; all verification remains
+# within the original fixture work deadline. N02/N03 stay inside the job interval.
+for alternate_python_path in /usr/lib/python312.zip /usr/bin/pyvenv.cfg /usr/pyvenv.cfg; do
+ [[ ! -e $alternate_python_path && ! -L $alternate_python_path ]] || fail negative-python-alternate-prefix
+done
+# Existing OS audit schema must contain this fixed interpreter and COMPLETE fixed stdlib graph.
+# The source-pinned OS audit producer includes this graph; these checks require its exact same-host observations.
+@PYTHON_STDLIB_INITIAL_INVENTORY@
+# Literal file aliases use the exact recorded root-owned chain; directory aliases reject.
+while IFS= read -r python_file; do
+ [[ $python_file == /usr/lib/python3.12/* && $python_file != *$'\t'* && $python_file != *$'\n'* ]] || fail negative-stdlib-name
+ python_hash=$(bounded jq -er --arg p "$python_file" '[.files[]|select(.path==$p)] as $rows | if ($rows|length)==1 then $rows[0].sha256 else error("missing-fixed-pin") end' "$os_audit")
+ verify_os_path "$python_file" "$python_hash"
+ if [[ $(bounded head -c 4 "$python_file" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]]; then
+  python_resolved=$python_file
+  if python_alias=$(negative_os_alias_index "$python_file"); then
+   python_resolved=$(alias_walk "$python_alias")
+  fi
+  bounded jq -e --arg p "$python_resolved" '[.elf[]|select(.path==$p)]|length==1' "$os_audit" >/dev/null || fail negative-stdlib-elf-unreviewed
+ fi
+done <<<"$stdlib_files"
+stdlib_after=$(negative_stdlib_inventory)
+negative_stdlib_exact "$stdlib_expected" "$stdlib_after" || fail negative-stdlib-membership-after
+pin_file "$os_audit" "$os_audit_sha256" 1048576
+remaining >/dev/null
+
+# UTC is sampled once and capped inside the SAME monotonic work interval, not reset after N02.
+job_started_boottime=$(monotonic) || fail stall-clock
+readonly job_deadline_boottime=$((job_started_boottime+240))
+job_deadline_epoch=$(( $(bounded date -u +%s) + 240 ))
+job_deadline=$(bounded date -u -d "@$job_deadline_epoch" +%Y-%m-%dT%H:%M:%SZ)
+request=$private/request.json
+bounded jq -jcS -n --arg tool "$stage/tool" --arg runtime "$stage/runtime" --arg host "$host" --arg entry "$managed" --arg subject "$stage/subject" --arg base "$base_revision" --arg source "$source_revision" --arg workflow "$workflow_identity" --arg deadline "$job_deadline" '{schema:"evidence-supervisor-linux-v1",mode:"observation",tool_root:$tool,runtime_root:$runtime,runtime_host:$host,entry_path:$entry,policy_file:($tool+"/fixture-policy.json"),subject_root:$subject,base_revision:$base,subject_revision:$source,workflow_identity:$workflow,paths:["docs/designs/issue-779-csharp-supervision-core.md"],observation_profile_ids:["empty"],observation_producer_ids:[],job_deadline_utc:$deadline,admission_seconds:10,start_seconds:30,collection_seconds:10,cleanup_seconds:60,stopping_seconds:5}' >"$request"
+bounded chmod 600 "$request"; [[ $(bounded stat -c '%u:%g:%a:%h' "$request") == 0:0:600:1 && $(bounded stat -c %s "$request") -le 65536 ]] || fail request-shape
+bounded jq -e 'length==20' "$request" >/dev/null || fail request-fields
+bounded sha256sum "$request" "$stage/tool/fixture-policy.json" >"$private/request-policy.sha256"
+absent_accounts() {
+ local n code
+ for n in "${names[0]}" "${names[1]}"; do code=0; try_bounded getent passwd "$n" >/dev/null || code=$?; [[ $code == 2 ]] || fail NSS-passwd-not-absent; remaining >/dev/null; done
+ for n in "${names[@]}"; do code=0; try_bounded getent group "$n" >/dev/null || code=$?; [[ $code == 2 ]] || fail NSS-group-not-absent; remaining >/dev/null; done
+}
+unit_absent() { local state; state=$(bounded systemctl show "$1" -p LoadState --value); [[ $state == not-found ]] || fail unit-collision; }
+absent_accounts; unit_absent "$owner"; unit_absent "$worker"
+@N02_OBSERVATION@
+@N03_PREREQUISITE@
+n03_run "$n03_helper_root" "$n03_helper_map" "$n03_helper_map_sha256" "$n03_helper_nodes" "$n03_helper_nodes_sha256" "$n03_helper_entry_sha256" "$N03_BROKER_NAME" "$N03_WORKER_NAME" "$N03_SHARED_GROUP" "$N03_STARTUP_KIB" "$n03_helper_generation"
+n03_exit=0
+n03_result_sha256=$(bounded sha256sum "$log/n03/result.json"); n03_result_sha256=${n03_result_sha256:0:64}
+remaining >/dev/null
+# Existing N01 owner recipe follows unchanged.
+
+fixed_env=(PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_HOME=/tmp XDG_RUNTIME_DIR=/tmp)
+unsafe='DOTNET_STARTUP_HOOKS DOTNET_ADDITIONAL_DEPS DOTNET_SHARED_STORE DOTNET_ROOT DOTNET_ROOT_X64 DOTNET_HOST_PATH DOTNET_ROLL_FORWARD DOTNET_ROLL_FORWARD_TO_PRERELEASE DOTNET_MULTILEVEL_LOOKUP CORECLR_ENABLE_PROFILING CORECLR_PROFILER CORECLR_PROFILER_PATH CORECLR_PROFILER_PATH_64 COR_ENABLE_PROFILING COR_PROFILER COR_PROFILER_PATH COMPlus_ReadyToRun COMPlus_ZapDisable'
+@SEALED_INPUT_PINS@
+# One harness-selected observer cutoff, capped by work_end; not the C# monotonic job deadline.
+# The retained request/descriptor UTC deadline remains the unchanged C# job input.
+monotonic_ms() { local up rest frac; IFS=" " read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; frac=${up#*.}000; frac=${frac:0:3}; printf "%s" "$((10#${up%%.*}*1000+10#$frac))"; }
+fixture_observer_start_boottime_ms=$(monotonic_ms) || fail stall-clock
+fixture_observer_end_boottime_ms=$((job_deadline_boottime*1000))
+((fixture_observer_end_boottime_ms<=work_end*1000)) || fixture_observer_end_boottime_ms=$((work_end*1000))
+((fixture_observer_start_boottime_ms<fixture_observer_end_boottime_ms)) || fail fixture-observer-work-bound
+readonly fixture_observer_start_boottime_ms fixture_observer_end_boottime_ms
+# Select only from the original request and fixture remainders after every prelaunch audit.
+n11_now_boottime=$(monotonic) || fail stall-clock
+n11_now_epoch=$(bounded date -u +%s)
+n11_remaining_utc_seconds=$((job_deadline_epoch-n11_now_epoch))
+n11_remaining_boottime_seconds=$((job_deadline_boottime-n11_now_boottime))
+n11_remaining_work_seconds=$(remaining)
+n11_runtime_seconds=$(n11_owner_runtime_seconds "$n11_remaining_utc_seconds" \
+ "$n11_remaining_boottime_seconds" "$n11_remaining_work_seconds") || fail native-life-outside-fixture
+readonly n11_remaining_utc_seconds n11_remaining_boottime_seconds n11_remaining_work_seconds n11_runtime_seconds
+# These are the exact original inputs supplied above, not renewed allowances or completion evidence.
+n11_request_hash=$(bounded sha256sum "$request"); n11_request_hash=${n11_request_hash:0:64}
+bounded jq -ncS --arg g "$G" --arg source "$source_revision" --arg owner "$owner" --arg request "$n11_request_hash" \
+ --argjson utc_now "$n11_now_epoch" --argjson utc_end "$job_deadline_epoch" \
+ --argjson boot_now "$n11_now_boottime" --argjson boot_end "$job_deadline_boottime" \
+ --argjson utc_left "$n11_remaining_utc_seconds" --argjson boot_left "$n11_remaining_boottime_seconds" \
+ --argjson work_left "$n11_remaining_work_seconds" --argjson runtime "$n11_runtime_seconds" '
+ {schema:"issue779-n11-launch-timing-v1",generation:$g,source:$source,owner_unit:$owner,request_sha256:$request,
+  utc_sample_epoch_seconds:$utc_now,utc_deadline_epoch_seconds:$utc_end,
+  boottime_sample_seconds:$boot_now,boottime_deadline_seconds:$boot_end,
+  utc_remaining_seconds:$utc_left,boottime_remaining_seconds:$boot_left,fixture_remaining_seconds:$work_left,
+  selected_runtime_seconds:$runtime,observer_reserve_seconds:5,stop_reserve_seconds:5,
+  dispatch_reserve_seconds:5,timeout_stop_seconds:5,native_authority:false,native_acceptance:false}
+ ' >"$log/n11-launch-timing.json"
+bounded chmod 600 "$log/n11-launch-timing.json"
+[[ $(bounded stat -c '%u:%g:%a:%h' "$log/n11-launch-timing.json") == 0:0:600:1 \
+ && $(bounded stat -c %s "$log/n11-launch-timing.json") -le 1024 ]] || fail stall-launch-timing-bound
+pin_file "$request" "$n11_request_hash" 8192
+printf '%s\n' "$G" >"$guard/armed"; bounded chmod 600 "$guard/armed"
+[[ $(bounded stat -c '%u:%g:%a:%h' "$guard/armed") == 0:0:600:1 ]] || fail armed-guard
+props=(--property=Type=exec --property=User=0 --property=Group=0 --property=KillMode=control-group --property=Restart=no --property=RemainAfterExit=no --property=SendSIGKILL=yes --property=FinalKillSignal=9 "--property=RuntimeMaxSec=${n11_runtime_seconds}s" --property=TimeoutStopSec=5s "--property=ConditionPathExists=$guard/armed" --property=PassEnvironment= "--property=UnsetEnvironment=$unsafe" "--property=Environment=${fixed_env[*]}")
+diagnostic_stage=n11
+launched=1
+(ulimit -f 8192; exec setsid timeout --signal=KILL "$(remaining)" systemd-run --quiet --wait --pipe --unit="$owner" "${props[@]}" /usr/bin/env -i "${fixed_env[@]}" "$host" "$managed" evidence supervise --request "$request" >"$log/n01.stdout" 2>"$log/n01.stderr") & launch_pid=$!
+pin_owned_pg "$launch_pid"
+
+
+# The original admitted factory blocks synchronously. Only the original C# lifecycle/root
+# may stop it. Any outer fixture timeout or emergency kill remains a failed control.
+negative_launch=0
+join_owned launch_pid || negative_launch=$?
+remaining >/dev/null
+[[ $negative_launch == 1 && ! -s $log/n01.stdout ]] || fail stall-root-outcome
+[[ $(bounded stat -c '%u:%g:%a:%h' "$log/n01.stderr") == 0:0:600:1 && $(bounded stat -c %s "$log/n01.stderr") -le 71679 ]] || fail stall-root-log-bound
+# Complete bytes and joins must come from the original root collector after actual
+# exit and EOF. The adapter preserves failure and rechecks fixed quarantine/cgroups/NSS.
+for module in root_stall_frame.py check_stall_record.py stall_capture.py capture_stall.py; do
+ [[ -f $private/parsers/$module && ! -L $private/parsers/$module && $(bounded stat -c '%u:%g:%a:%h' "$private/parsers/$module") == 0:0:444:1 ]] || fail stall-parser-private-custody
+ done
+# Synchronous NSS is not cancellable inside Python. The fixture owns and joins
+# the helper's actual original PG under the SAME fixture observer BOOTTIME cutoff.
+# Reserve five seconds from that existing end for kill/reap, never reset it.
+n11_observer_end=$((fixture_observer_end_boottime_ms/1000)); n11_capture_active=1
+stall_capture_now_ms=$(monotonic_ms) || fail stall-capture-clock
+stall_capture_seconds=$(((fixture_observer_end_boottime_ms-stall_capture_now_ms)/1000-5))
+((stall_capture_seconds>0)) || fail fixture-observer-deadline
+(ulimit -f 64; exec setsid timeout --signal=KILL "$stall_capture_seconds" /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent PYTHONHASHSEED=0 /usr/bin/python3.12 -I -B "$private/parsers/capture_stall.py" \
+ "$private" "$G" "$source_revision" "$base_revision" "$entry_sha256" "$policy_sha" "$runtime_host" "$workflow_identity" "$fixture_observer_end_boottime_ms" >"$private/stall-capture.json" 2>"$private/stall-capture.stderr") & observer_pid=$!
+pin_owned_pg "$observer_pid"
+stall_capture_status=0
+join_owned observer_pid || stall_capture_status=$?
+((stall_capture_status==0 && $(monotonic_ms)<fixture_observer_end_boottime_ms)) || fail fixture-observer-deadline-or-helper-failure
+n11_capture_active=0
+bounded chmod 600 "$private/stall-capture.json"
+[[ $(bounded stat -c '%u:%g:%a:%h' "$private/stall-capture.json") == 0:0:600:1 && $(bounded stat -c %s "$private/stall-capture.json") -le 8192 ]] || fail stall-capture-bound
+bounded jq -e '
+ .schema=="issue779-n11-private-capture-v1" and
+ .observation_only==true and .native_authority==false and .native_acceptance==false and
+ .observer_deadline_kind=="fixture-observer-boottime" and
+ (.record_files|type=="object" and (keys|sort)==[
+  "filesystem-nss-observation.json","original-failed-settlement.json",
+  "original-request.json","root-failure.json","root.stderr",
+  "worker-control.json","worker.stderr","worker.stdout"] and
+  all(to_entries[]; (.value|type=="object" and (keys|sort)==["bytes","sha256"] and
+    (.bytes|type=="number" and .>=0 and .<=71679 and floor==.) and
+    (.sha256|type=="string" and test("^[0-9a-f]{64}$")))))
+' "$private/stall-capture.json" >/dev/null || fail stall-capture-retained-record-closure
+remaining >/dev/null
+success=1

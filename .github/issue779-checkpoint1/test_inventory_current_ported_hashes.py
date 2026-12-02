@@ -31,9 +31,11 @@ class CurrentPortedInventoryTests(unittest.TestCase):
         original_read = driver.binding.read
         inventory_path = ROOT / "procedures/inventory.json"
         inventory = json.loads(inventory_path.read_bytes())
+        template_path = "procedures/slot/checkpoint-n05-n06.sh.in"
         row = next(item for item in inventory["files"]
-                   if item.get("ported_path") == "procedures/slot/checkpoint-n05.sh")
-        row["ported_sha256"] = "a8450c625bd8eeeae70b2bc9856227b0d4c2d33f7b854888b7308045c7058e7b"
+                   if item.get("ported_path") == template_path)
+        live_digest = driver.binding.digest((ROOT / template_path).read_bytes())
+        row["ported_sha256"] = ("0" if live_digest[0] != "0" else "1") + live_digest[1:]
 
         def read(path, *args, **kwargs):
             if Path(path) == inventory_path:
@@ -44,6 +46,16 @@ class CurrentPortedInventoryTests(unittest.TestCase):
             with self.assertRaises(driver.binding.Rejected) as rejected:
                 driver.inventory_raw(time.monotonic() + 10)
         self.assertEqual(str(rejected.exception), "procedure-file-binding")
+
+    def test_slot_and_family_adapters_load_through_the_dispatcher(self):
+        deadline = time.monotonic() + 10
+        _, inventory = driver.inventory_raw(deadline)
+        for selector in ("None", "N11", "N12"):
+            with self.subTest(selector=selector):
+                adapter = driver.adapter(selector, inventory, deadline=deadline)
+                expected = ROOT / "procedures" / driver.ADAPTERS[selector]
+                self.assertEqual(str(expected), adapter.execute.__code__.co_filename)
+                self.assertEqual(str(expected), adapter.verify_retained_evidence.__code__.co_filename)
 
 
 if __name__ == "__main__":

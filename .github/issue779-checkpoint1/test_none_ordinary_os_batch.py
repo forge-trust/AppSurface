@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "procedures/slot/checkpoint-none.sh"
 HASH_A = "a" * 64
@@ -39,7 +41,7 @@ def audit(files=None, aliases=None):
 class NoneOrdinaryOsBatchTests(unittest.TestCase):
     def invoke_cache(self, value, action="positive", *, clock_fail=0,
                      count_override="", rows_override=""):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         program = "set -euo pipefail\nif ((BASH_VERSINFO[0]<4)); then set +u; fi\n" + function(source, "lexical") + "\n" + function(source, "sha") + "\n"
         program += declarations(source) + r'''
 fail() { printf '%s\n' "$1" >&2; exit 1; }
@@ -114,7 +116,7 @@ esac
                 self.assertEqual(expected, result.stderr)
 
     def test_alias_batch_reuses_the_existing_physical_verifier(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         batch = source[source.index("# BEGIN ordinary-os-batch candidate definitions"):
                        source.index("# END ordinary-os-batch candidate definitions")]
         program = "set -euo pipefail\nif ((BASH_VERSINFO[0]<4)); then set +u; fi\n" + function(source, "lexical") + "\n" + function(source, "sha") + "\n"
@@ -138,7 +140,7 @@ ordinary_os_batch_verify_aliases
                          (result.returncode, result.stdout, result.stderr))
 
     def test_snapshot_parser_reads_detached_nul_rows_from_real_fds(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         block = source[source.index("# BEGIN ordinary-os-batch candidate definitions"):
                        source.index("# END ordinary-os-batch candidate definitions")]
         names = ("ordinary_os_batch_leaf_index", "ordinary_os_batch_decimal_at_most",
@@ -181,7 +183,7 @@ if [[ -n $POST ]]; then exec 3<"$POST"; ordinary_os_batch_parse_snapshot post 3;
         self.assertEqual(b"fixture-deadline\n", self.run_parser(program,[outer,root,leaf],clock_fail=1).stderr)
 
     def test_snapshot_groups_more_than_32_short_paths_but_splits_at_argv_byte_bound(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         snapshot = function(source, "ordinary_os_batch_snapshot")
         program = "set -euo pipefail\n" + snapshot + r'''
 fail() { printf '%s\n' "$1" >&2; exit 1; }
@@ -211,9 +213,10 @@ ordinary_os_batch_snapshot "$SINK" 9
         for relative in ("procedures/slot/checkpoint-n06.sh",
                          "procedures/slot/checkpoint-n05.sh",
                          "procedures/n12/checkpoint-n12-data-integration.sh"):
-            source = (ROOT / relative).read_text()
+            path = ROOT / relative
+            source = read_fixture_text(path)
             snapshot = function(source, "ordinary_os_batch_snapshot")
-            selected_program = program.replace(function(SCRIPT.read_text(), "ordinary_os_batch_snapshot"), snapshot)
+            selected_program = program.replace(function(read_fixture_text(SCRIPT), "ordinary_os_batch_snapshot"), snapshot)
             with tempfile.TemporaryDirectory(prefix="c1-stat-batch-bound-") as temporary:
                 calls = Path(temporary) / "calls.tsv"
                 dispatched = Path(temporary) / "dispatched.bin"
@@ -255,7 +258,7 @@ ordinary_os_batch_snapshot "$SINK" 9
                 env=env,capture_output=True,timeout=3)
 
     def test_observation_helper_has_fixed_names_and_keeps_both_clock_checks(self):
-        source = SCRIPT.read_text()
+        source = read_fixture_text(SCRIPT)
         program = "set -euo pipefail\n" + function(source, "fixture_stage_observation") + r'''
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 monotonic() { printf 'clock\n' >>"$CALLS"; printf '110\n'; }
@@ -297,8 +300,8 @@ printf 'returned\n'
             self.assertEqual(sample, calls.count("remaining"))
 
     def test_batch_block_is_existing_n06_and_all_original_guards_remain(self):
-        source = SCRIPT.read_text()
-        reference = (ROOT / "procedures/slot/checkpoint-n06.sh").read_text()
+        source = read_fixture_text(SCRIPT)
+        reference = read_fixture_text(ROOT / "procedures/slot/checkpoint-n06.sh")
         start, end = "# BEGIN ordinary-os-batch candidate definitions", "# END ordinary-os-batch candidate definitions"
         block = lambda text: text[text.index(start):text.index(end) + len(end)]
         normalized = lambda text: text.replace("while ((i<${#osb_node_paths[@]} && ${#chunk[@]}<32)); do",
@@ -306,7 +309,9 @@ printf 'returned\n'
         self.assertEqual(normalized(block(reference)), normalized(block(source)))
         for relative in ("procedures/slot/checkpoint-n05.sh",
                          "procedures/n12/checkpoint-n12-data-integration.sh"):
-            self.assertEqual(block(reference), block((ROOT / relative).read_text()))
+            path = ROOT / relative
+            text = read_fixture_text(path)
+            self.assertEqual(block(reference), block(text))
         self.assertEqual(1, source.count("\nordinary_os_batch_full_pass initial\n"))
         self.assertEqual(1, source.count("\nordinary_os_batch_full_pass final\n"))
         self.assertLess(source.index("fixture_stage_observation end elf-closure\n"),

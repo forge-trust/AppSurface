@@ -5,11 +5,13 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_test_support import read_fixture_text
+
 ROOT = Path(__file__).resolve().parent
 
 
 def join_function():
-    source = (ROOT / "procedures/slot/checkpoint-n04.sh").read_text()
+    source = read_fixture_text(ROOT / "procedures/slot/checkpoint-n04.sh")
     start = source.index("join_owned() {")
     return source[start:source.index("\n}", start) + 2]
 

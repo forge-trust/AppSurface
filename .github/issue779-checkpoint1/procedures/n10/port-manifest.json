@@ -32,46 +32,41 @@
   },
   "files": {
     "README.md": {
-      "bytes": 8126,
+      "bytes": 8740,
       "mode": "0644",
       "path": "README.md",
-      "sha256": "da4c03d809d82f7587d5aeac0d42584aa263200b65dc6c9909be85db432b84d2"
+      "sha256": "7796a70407c1f81f3ee502fccf72b651dbde027b5a46edfc1dff242ac4947a6d"
     },
     "adapter.py": {
-      "bytes": 17439,
+      "bytes": 19340,
       "mode": "0644",
-      "sha256": "3505639bc19203a58d7c99a8bccd847df43e7a94786641951fd428e610e69e51"
+      "sha256": "bce440ed395ce127e9b84b46dfb738376b370fd9fc79ca78774042f2c98c9639"
     },
-    "checkpoint-n10-pending-start.sh": {
-      "bytes": 88978,
+    "checkpoint-n10-pending-start.sh.in": {
+      "bytes": 34719,
       "mode": "0644",
-      "path": "checkpoint-n10-pending-start.sh",
-      "sha256": "0a8a4acea577ee24fb8a8ffbb454f5dabc14136b990cbfa9c3df77936db9f314"
+      "path": "checkpoint-n10-pending-start.sh.in",
+      "sha256": "4d5de80e8277374ec880a1dd219f0a19eabd3846653faf7061569bd7c3aa7016"
     },
-    "dispatch.sh": {
-      "bytes": 2579,
+    "dispatch.sh.in": {
+      "bytes": 723,
       "mode": "0644",
-      "sha256": "529606af45fa486d0bbc2fd7fcc0de7a28bb34d5e96914e6fb35b48969feff9f"
-    },
-    "process.py": {
-      "bytes": 18212,
-      "mode": "0644",
-      "sha256": "c0cf2afe8cd275586422cabe4520db56d6a9c0307ab980c336d6e13cb7bd6b38"
+      "sha256": "f283a5e6a38a5f5b4d540affc20624afb6a7f7ae494e70dd3bd6dd9e297b524e"
     },
     "records.py": {
-      "bytes": 13847,
+      "bytes": 12177,
       "mode": "0644",
-      "sha256": "5fcc48ff45b1915468a657aaeef5d34010b645575eb772a10b509d4c1ca2bfa0"
-    },
-    "retain-native.sh": {
-      "bytes": 11724,
-      "mode": "0644",
-      "sha256": "2f4defe92bb4dd97b51435d456b8cbfb10a6c5c90afca8bf782f8a6500144024"
+      "sha256": "b739bd7e69889834e634ac9843cd094681a4237d03a308c0bca1105c66ee26f2"
     },
     "test_n10_stdlib_declarations.py": {
       "bytes": 2738,
       "mode": "0644",
       "sha256": "82ad4f361237d95ec962a2b375d6c765fac425fe43e066a405d21533019e3c06"
+    },
+    "retain-native.sh.in": {
+      "bytes": 3179,
+      "mode": "0644",
+      "sha256": "7fb8e3410a55a2c153b081cb566bc0a25d99a0de975de5a5680ac23d99a5a1ba"
     }
   },
   "historical_case_root": "packet/cases/N10/tooling/.github/issue779-csharp-native/",
@@ -96,6 +91,37 @@
       "mode": "0600",
       "sha256": "46ac8c56bf7f8c509bb66a83b8c25954a2dfed6dcec2727d1936b13b5015ef42"
     }
+  },
+  "materialized_checkpoint": {
+    "installed_path": "checkpoint-n10-pending-start.sh",
+    "prior_file": {
+      "bytes": 88978,
+      "mode": "0644",
+      "path": "checkpoint-n10-pending-start.sh",
+      "sha256": "0a8a4acea577ee24fb8a8ffbb454f5dabc14136b990cbfa9c3df77936db9f314"
+    },
+    "sha256": "0a8a4acea577ee24fb8a8ffbb454f5dabc14136b990cbfa9c3df77936db9f314",
+    "source_inventory": "../inventory.json#/ports/N10/procedures",
+    "source_renderer": "../fixture_source.py"
+  },
+  "materialized_dispatcher": {
+    "installed_mode": "0444",
+    "installed_path": "dispatch.sh",
+    "sha256": "529606af45fa486d0bbc2fd7fcc0de7a28bb34d5e96914e6fb35b48969feff9f",
+    "source_inventory": "../inventory.json#/ports/N10/procedures",
+    "source_renderer": "../dispatcher_source.py"
+  },
+  "materialized_retainer": {
+    "installed_mode": "0500",
+    "installed_path": "retain-native.sh",
+    "prior_file": {
+      "bytes": 11724,
+      "mode": "0644",
+      "sha256": "2f4defe92bb4dd97b51435d456b8cbfb10a6c5c90afca8bf782f8a6500144024"
+    },
+    "sha256": "2f4defe92bb4dd97b51435d456b8cbfb10a6c5c90afca8bf782f8a6500144024",
+    "source_inventory": "../inventory.json#/ports/N10/procedures",
+    "source_renderer": "../retainer_source.py"
   },
   "native_executed": false,
   "original_bounds": {
@@ -143,10 +169,26 @@
   },
   "required_helpers": [],
   "schema": "issue779-n10-current-native-port-v1",
+  "shared_archive_reader": {
+    "source": "procedures/parsers/inspect_retained_archive.py",
+    "comparison_scope": "inspect_archive AST equality records the original port before extraction of the shared member scan",
+    "prior_records_sha256": "5fcc48ff45b1915468a657aaeef5d34010b645575eb772a10b509d4c1ca2bfa0"
+  },
   "shared_harness": {
     "path": "test_n04_stdlib_declarations.py",
     "role": "reused detached N04 stdlib declaration-loop harness; no native facts",
     "sha256": "ac59391254feab14f3f8aea57f245e6f64a154f2f6c832a18e800a3cca7c610e"
+  },
+  "shared_process_runner": {
+    "bytes": 18234,
+    "installed_path": "process.py",
+    "prior_file": {
+      "bytes": 18212,
+      "mode": "0644",
+      "sha256": "c0cf2afe8cd275586422cabe4520db56d6a9c0307ab980c336d6e13cb7bd6b38"
+    },
+    "sha256": "af80bbe83e172fccb53ebf4a11eda3be0bd78301686a44812bb80bf32365c222",
+    "source": "procedures/native_process.py"
   },
   "source44_followup": {
     "fresh_linux_required": true,
