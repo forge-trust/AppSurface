@@ -52,13 +52,15 @@ internal static partial class PathPolicyVerifier
             .ToDictionary(path => path.Path, path => path.PreviousPath!, StringComparer.Ordinal);
         var added = range.Paths.Where(path => path.Kind is "added" or "copied")
             .Select(path => path.Path).ToHashSet(StringComparer.Ordinal);
-        var sourcePaths = range.Paths.Select(path => path.Path).Where(path => IsSource(path) && headFiles.ContainsKey(path))
+        var directlyChangedSources = range.Paths.Select(path => path.Path)
+            .Where(path => IsSource(path) && headFiles.ContainsKey(path)).ToArray();
+        var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
-        var requiredPaths = sourcePaths.Concat(exceptions.Entries.Select(entry => entry.Path))
-            .ToHashSet(StringComparer.Ordinal);
-        var changedOwners = await ExpandAffectedSourcesAsync(repository, range, headFiles, baseFiles, sourcePaths, cancellationToken);
+        var (discoveredSources, changedOwners) = await ExpandAffectedSourcesAsync(
+            repository, range, headFiles, baseFiles, cancellationToken);
+        var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
-        var afterPaths = sourcePaths.Concat(requiredPaths)
+        var afterPaths = pathsToCompare.Concat(requiredPaths)
             .Distinct(StringComparer.Ordinal).ToArray();
 
         foreach (var path in requiredPaths)
@@ -84,11 +86,11 @@ internal static partial class PathPolicyVerifier
                 headRoot, scratch, cancellationToken);
             var head = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
-            sourcePaths.UnionWith(head.Where(item => headOwners.Contains(item.Owner.EntryPath))
+            pathsToCompare.UnionWith(head.Where(item => headOwners.Contains(item.Owner.EntryPath))
                 .Select(item => item.Path).Where(headFiles.ContainsKey));
             // Pairing only needs base contexts for files with head findings to account for.
             var beforePaths = head.Select(item => item.Path)
-                .Where(path => sourcePaths.Contains(path) && !added.Contains(path))
+                .Where(path => pathsToCompare.Contains(path) && !added.Contains(path))
                 .Select(path => renamed.GetValueOrDefault(path, path))
                 .Where(path => IsSource(path) && baseFiles.ContainsKey(path))
                 .Distinct(StringComparer.Ordinal).ToArray();
@@ -108,7 +110,7 @@ internal static partial class PathPolicyVerifier
             var approved = ValidateExceptions(exceptions, head);
             var baseByPath = before.ToLookup(item => item.Path, StringComparer.Ordinal);
             var violations = new List<Occurrence>();
-            foreach (var file in head.Where(item => sourcePaths.Contains(item.Path)).GroupBy(item => item.Path, StringComparer.Ordinal))
+            foreach (var file in head.Where(item => pathsToCompare.Contains(item.Path)).GroupBy(item => item.Path, StringComparer.Ordinal))
             {
                 var oldName = renamed.GetValueOrDefault(file.Key, file.Key);
                 var old = added.Contains(file.Key) ? [] : baseByPath[oldName].ToArray();
@@ -179,10 +181,12 @@ internal static partial class PathPolicyVerifier
             throw new InvalidOperationException("Checked-out HEAD changed while the path policy was running. Rerun from the new head.");
     }
 
-    private static async Task<HashSet<string>> ExpandAffectedSourcesAsync(string repository, RepositoryChangeSet range,
+    private static async Task<(HashSet<string> Sources, HashSet<string> Owners)> ExpandAffectedSourcesAsync(
+        string repository, RepositoryChangeSet range,
         IReadOnlyDictionary<string, RepositoryTreeBlob> headFiles, IReadOnlyDictionary<string, RepositoryTreeBlob> baseFiles,
-        HashSet<string> paths, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
+        var sources = new HashSet<string>(StringComparer.Ordinal);
         var owners = new HashSet<string>(StringComparer.Ordinal);
         var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
             ? new[] { change.Path, previous } : new[] { change.Path }).Distinct(StringComparer.Ordinal);
@@ -194,7 +198,7 @@ internal static partial class PathPolicyVerifier
             if (extension == ".csproj") owners.Add(path);
             if (IsRepositoryWideCompilerInput(path, extension, directoryBuildInput))
             {
-                paths.UnionWith(headFiles.Keys.Where(IsSource));
+                sources.UnionWith(headFiles.Keys.Where(IsSource));
                 continue;
             }
             if (directoryBuildInput || fileName is "global.json" or ".editorconfig"
@@ -205,7 +209,7 @@ internal static partial class PathPolicyVerifier
                 var separator = path.LastIndexOf('/');
                 var prefix = separator < 0 ? "" : path[..(separator + 1)];
                 var scopedFiles = headFiles.Keys.Where(candidate => candidate.StartsWith(prefix, StringComparison.Ordinal));
-                paths.UnionWith(scopedFiles.Where(IsSource));
+                sources.UnionWith(scopedFiles.Where(IsSource));
                 // Directory build inputs also affect linked sources and includes outside their owners' directories.
                 if (directoryBuildInput)
                     owners.UnionWith(scopedFiles.Where(candidate => IsSource(candidate)
@@ -220,9 +224,9 @@ internal static partial class PathPolicyVerifier
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.HeadCommit, path, cancellationToken) : "";
             if (PathPolicyCompilation.HasLeadingFileBasedDirective(after.Split('\n'))) owners.Add(path);
             if (!BindingDeclarations(before).SequenceEqual(BindingDeclarations(after), StringComparer.Ordinal))
-                paths.UnionWith(headFiles.Keys.Where(IsSource));
+                sources.UnionWith(headFiles.Keys.Where(IsSource));
         }
-        return owners;
+        return (sources, owners);
     }
 
     private static bool IsRepositoryWideCompilerInput(string path, string extension, bool directoryBuildInput) =>
@@ -288,11 +292,12 @@ internal static partial class PathPolicyVerifier
                 var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
                     ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
                 var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
-                var binding = string.Join("|", finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
+                var pairingKey = string.Join("|", finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
                     Tokens(finding.Source), finding.Sink is null ? "" : Tokens(finding.Sink));
                 var site = (Site(finding.Source), finding.Sink is null ? "" : Site(finding.Sink));
                 var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
-                result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor, binding, finding.Binding, site,
+                result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor,
+                    PairingKey: pairingKey, ApiBinding: finding.Binding, site,
                     finding.Source.SpanStart, location.Line + 1, location.Character + 1,
                     finding.Sink?.SpanStart, finding.Sink?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
                     finding.Segments));
@@ -382,9 +387,9 @@ internal static partial class PathPolicyVerifier
         bool unchangedText, CancellationToken cancellationToken)
     {
         var result = new HashSet<Occurrence>();
-        var baseGroups = before.ToLookup(item => (item.Owner, item.Binding));
+        var baseGroups = before.ToLookup(item => (item.Owner, item.PairingKey));
         IReadOnlyList<Hunk>? hunks = unchangedText ? [] : null;
-        foreach (var current in after.GroupBy(item => (Owner: BaseOwner(item.Owner, renamed), item.Binding)))
+        foreach (var current in after.GroupBy(item => (Owner: BaseOwner(item.Owner, renamed), item.PairingKey)))
         {
             var old = baseGroups[current.Key].ToList();
             if (old.Count == 0) continue;
@@ -505,17 +510,17 @@ internal static partial class PathPolicyVerifier
 
     private readonly record struct Hunk(int OldStart, int OldCount, int NewStart, int NewCount);
     private readonly record struct Position(string Path, int Start, int? SinkStart, string Rule);
-    private readonly record struct BoundPosition(Position Position, string Binding);
+    private readonly record struct BoundPosition(Position Position, string ApiBinding);
     private readonly record struct OccurrenceAnchor(string Rule, PathPolicySyntaxIdentity Source,
         (string Tokens, string Statement)? Sink, string? SinkBinding);
     private enum PathHelper { ProductionPathUnder, TestPathUnder, TestRelativePath }
     private sealed record Occurrence(string Path, PathPolicyOwner Owner, PathHelper Helper, string Rule, string ExceptionKey,
         string? CompatibilityKey, OccurrenceAnchor Anchor,
-        string Binding, string SemanticBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
+        string PairingKey, string ApiBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
         IReadOnlyList<string>? Segments)
     {
         internal Position Position => new(Path, Start, SinkStart, Rule);
-        internal BoundPosition BoundPosition => new(Position, SemanticBinding);
+        internal BoundPosition BoundPosition => new(Position, ApiBinding);
 
         internal IEnumerable<(string Category, string Key, BoundPosition BoundPosition)> ExceptionIdentities()
         {

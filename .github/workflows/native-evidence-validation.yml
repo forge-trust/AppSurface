@@ -289,7 +289,11 @@ jobs:
     steps:
       - name: Fail unless all three native lanes passed verification
         if: ${{ needs.native-evidence.result != 'success' }}
-        run: exit 1
+        env:
+          NATIVE_EVIDENCE_RESULT: ${{ needs.native-evidence.result }}
+        run: |
+          printf 'native-evidence: %s\n' "$NATIVE_EVIDENCE_RESULT"
+          exit 1
       - name: Confirm all native lanes passed verification
         if: ${{ needs.native-evidence.result == 'success' }}
         run: echo 'All native evidence lanes passed manifest verification.'

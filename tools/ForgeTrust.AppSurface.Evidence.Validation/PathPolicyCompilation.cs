@@ -228,7 +228,7 @@ internal static class PathPolicyCompilation
         return new(projectPath, contexts);
     }
 
-    private static async Task<EvaluationOutput> RunEvaluationAsync(string snapshotRoot, string projectPath,
+    private static Task<EvaluationOutput> RunEvaluationAsync(string snapshotRoot, string projectPath,
         string? targetFramework, string dotnet, string logs, CancellationToken cancellationToken)
     {
         var relativeProject = RelativePath(snapshotRoot, projectPath);
@@ -243,12 +243,8 @@ internal static class PathPolicyCompilation
         UseFixtureBuildContext(relativeProject, arguments);
 
         var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-        var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
-            EvaluationTimeout, cancellationToken).ConfigureAwait(false);
-        if (process.ExitCode != 0)
-            throw ProcessFailure("MSBuild item evaluation", relativeProject, process);
-
-        return ParseEvaluation(process.StandardOutput);
+        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"), EvaluationTimeout,
+            operation: "MSBuild item evaluation", owner: relativeProject, cancellationToken);
     }
 
     private static async Task<LoadedProjectContext> LoadProjectContextAsync(string snapshotRoot, string projectPath,
@@ -320,18 +316,15 @@ internal static class PathPolicyCompilation
         arguments.Add("-p:NonExistentFile=" + forceOutput);
         return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
 
-        async Task<EvaluationOutput> BuildAsync(string log, string operationName)
+        Task<EvaluationOutput> BuildAsync(string log, string operationName)
         {
             var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-            var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, log),
-                CompilationTimeout, cancellationToken).ConfigureAwait(false);
-            if (process.ExitCode != 0)
-                throw ProcessFailure(operationName, owner, process);
-            return ParseEvaluation(process.StandardOutput);
+            return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(logs, log), CompilationTimeout,
+                operation: operationName, owner: owner, cancellationToken);
         }
     }
 
-    private static async Task<EvaluationOutput> EvaluateScriptAsync(string snapshotRoot, string scriptPath,
+    private static Task<EvaluationOutput> EvaluateScriptAsync(string snapshotRoot, string scriptPath,
         string dotnet, string scratch, string logs, CancellationToken cancellationToken)
     {
         var scriptRelative = RelativePath(snapshotRoot, scriptPath);
@@ -345,12 +338,8 @@ internal static class PathPolicyCompilation
         UseFixtureBuildContext(scriptRelative, arguments);
 
         var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-        var process = await RunProcessAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
-            EvaluationTimeout, cancellationToken).ConfigureAwait(false);
-        if (process.ExitCode != 0)
-            throw ProcessFailure("File-based SDK item evaluation", scriptRelative, process);
-
-        return ParseEvaluation(process.StandardOutput);
+        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"), EvaluationTimeout,
+            operation: "File-based SDK item evaluation", owner: scriptRelative, cancellationToken);
     }
 
     private static async Task<LoadedProjectContext> CreateLoadedContextAsync(PathPolicyOwner owner, EvaluationOutput output,
@@ -757,18 +746,23 @@ internal static class PathPolicyCompilation
     private static string Hash(string value)
         => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..16];
 
-    private static async Task<PackedProofProcess.Result> RunProcessAsync(string stage, System.Diagnostics.ProcessStartInfo start,
-        string logPath, TimeSpan timeout, CancellationToken cancellationToken)
+    private static async Task<EvaluationOutput> RunSdkEvaluationAsync(string stage, System.Diagnostics.ProcessStartInfo start,
+        string logPath, TimeSpan timeout, string operation, string owner, CancellationToken cancellationToken)
     {
+        PackedProofProcess.Result process;
         try
         {
-            return await PackedProofProcess.RunAsync(stage, start, logPath, cancellationToken, timeout)
+            process = await PackedProofProcess.RunAsync(stage, start, logPath, cancellationToken, timeout)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new InvalidOperationException($"Compiler context stage '{stage}' timed out after {timeout}.");
         }
+
+        if (process.ExitCode != 0)
+            throw ProcessFailure(operation, owner, process);
+        return ParseEvaluation(process.StandardOutput);
     }
 
     private static InvalidOperationException ProcessFailure(string operation, string owner, PackedProofProcess.Result process)

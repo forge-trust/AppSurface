@@ -390,7 +390,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(["native-evidence"], gate["needs"].AsSequence().Select(job => job.AsScalar()));
         Assert.Equal("${{ always() }}", gate["if"].AsScalar());
         var gateSteps = gate["steps"].AsSequence();
-        Assert.Contains("needs.native-evidence.result != 'success'", FindStep(gateSteps, "Fail unless all three native lanes passed verification")["if"].AsScalar());
+        var failGate = FindStep(gateSteps, "Fail unless all three native lanes passed verification");
+        Assert.Contains("needs.native-evidence.result != 'success'", failGate["if"].AsScalar());
+        Assert.Equal("${{ needs.native-evidence.result }}", failGate["env"].AsMapping()["NATIVE_EVIDENCE_RESULT"].AsScalar());
+        Assert.Contains("\"$NATIVE_EVIDENCE_RESULT\"", failGate["run"].AsScalar());
+        Assert.EndsWith("exit 1", failGate["run"].AsScalar().TrimEnd());
 
         Assert.Equal("${{ always() }}", FindStep(NativeJob["steps"].AsSequence(), "Preserve evidence inputs, plan, proof, and artifacts")["if"].AsScalar());
         Assert.DoesNotContain("continue-on-error", File.ReadAllText(Path.Join(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows", "native-evidence-validation.yml")), StringComparison.Ordinal);
@@ -566,7 +570,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageUploadFiles);
         Assert.Contains("coverage-fanin/composed/coverage.cobertura.xml", coverageUploadFiles);
         Assert.Contains("coverage/coverage.cobertura.xml", coverageUploadFiles);
+    }
 
+    [Fact]
+    public void CoverageManifestGateRequiresPathPolicyAndSelectedEvidence()
+    {
+        var jobs = _buildWorkflow["jobs"].AsMapping();
         var manifestGate = jobs["coverage-manifest-gate"].AsMapping();
         Assert.Equal("${{ always() }}", manifestGate["if"].AsScalar());
         Assert.Equal(["coverage-evidence-plan", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build", "path-policy"],
@@ -574,7 +583,24 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.False(manifestGate.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var gateSteps = manifestGate["steps"].AsSequence();
         var failGate = FindStep(gateSteps, "Fail unless planning, selected native evidence, and the build passed");
-        Assert.Equal("exit 1", failGate["run"].AsScalar());
+        var gateFailureScript = failGate["run"].AsScalar();
+        var gateFailureEnvironment = failGate["env"].AsMapping();
+        foreach (var (job, variable) in new[]
+        {
+            ("coverage-evidence-plan", "PLAN_RESULT"),
+            ("coverage-security-platform", "NATIVE_RESULT"),
+            ("packed-durable-consumers", "PACKED_CONSUMERS_RESULT"),
+            ("coverage-collection", "COLLECTION_RESULT"),
+            ("build", "BUILD_RESULT"),
+            ("path-policy", "PATH_POLICY_RESULT")
+        })
+        {
+            Assert.Equal($"${{{{ needs.{job}.result }}}}", gateFailureEnvironment[variable].AsScalar());
+            Assert.Contains($"\"{job}: ${variable}", gateFailureScript);
+        }
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.requires_native_coverage }}", gateFailureEnvironment["NATIVE_REQUIRED"].AsScalar());
+        Assert.Contains("${NATIVE_REQUIRED:-unknown}", gateFailureScript);
+        Assert.EndsWith("exit 1", gateFailureScript.TrimEnd());
         const string expectedFailureCondition =
             "${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || " +
             "needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || " +

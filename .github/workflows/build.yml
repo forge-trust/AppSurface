@@ -1311,7 +1311,23 @@ jobs:
     steps:
       - name: Fail unless planning, selected native evidence, and the build passed
         if: ${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
-        run: exit 1
+        env:
+          PLAN_RESULT: ${{ needs.coverage-evidence-plan.result }}
+          NATIVE_REQUIRED: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage }}
+          NATIVE_RESULT: ${{ needs.coverage-security-platform.result }}
+          PACKED_CONSUMERS_RESULT: ${{ needs.packed-durable-consumers.result }}
+          COLLECTION_RESULT: ${{ needs.coverage-collection.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PATH_POLICY_RESULT: ${{ needs.path-policy.result }}
+        run: |
+          printf '%s\n' \
+            "coverage-evidence-plan: $PLAN_RESULT" \
+            "coverage-security-platform: $NATIVE_RESULT (required: ${NATIVE_REQUIRED:-unknown})" \
+            "packed-durable-consumers: $PACKED_CONSUMERS_RESULT" \
+            "coverage-collection: $COLLECTION_RESULT" \
+            "build: $BUILD_RESULT" \
+            "path-policy: $PATH_POLICY_RESULT"
+          exit 1
       - name: Confirm the selected coverage evidence gate passed
         run: echo 'The selected coverage evidence gate passed.'
 
