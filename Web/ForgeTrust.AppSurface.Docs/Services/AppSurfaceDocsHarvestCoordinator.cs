@@ -101,15 +101,18 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         string? supersededRunId = null;
         lock (_gate)
         {
-            _lifetime.ThrowIfStopping();
             if (_activeHarvest is null || _activeHarvest.IsCompleted)
             {
                 _pendingRebuild = false;
-                _aggregator.InvalidateCache();
-                _activeHarvest = StartHarvestLocked();
+                if (!TryStartRebuildLocked())
+                {
+                    _lifetime.ThrowIfStopping();
+                }
+
                 return AppSurfaceDocsHarvestRebuildRequestResult.Started;
             }
 
+            _lifetime.ThrowIfStopping();
             if (_pendingRebuild)
             {
                 result = AppSurfaceDocsHarvestRebuildRequestResult.AlreadyQueued;
@@ -177,6 +180,21 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         return _lifetime.RunAsync(() => Task.Run(() => _aggregator.GetHarvestHealthAsync()));
     }
 
+    private bool TryStartRebuildLocked()
+    {
+        if (!_lifetime.TryRun(() =>
+            {
+                _aggregator.InvalidateCache();
+                return Task.Run(() => _aggregator.GetHarvestHealthAsync());
+            }, out var task))
+        {
+            return false;
+        }
+
+        _activeHarvest = task;
+        return true;
+    }
+
     private async Task RunQueuedRebuildAfterAsync(Task<DocHarvestHealthSnapshot> activeHarvest)
     {
         try
@@ -203,8 +221,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
             }
 
             _pendingRebuild = false;
-            _aggregator.InvalidateCache();
-            _activeHarvest = StartHarvestLocked();
+            TryStartRebuildLocked();
         }
     }
 

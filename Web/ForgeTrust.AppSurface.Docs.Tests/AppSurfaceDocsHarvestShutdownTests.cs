@@ -24,6 +24,88 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 {
     private static readonly TimeSpan SignalTimeout = TimeSpan.FromSeconds(5);
 
+    [Fact]
+    public async Task DirectoryCleanup_WaitsForSuccessfulHostDisposal()
+    {
+        var repositoryRoot = CreateTemporaryRepositoryRoot();
+        var disposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = AppSurfaceDocsTestDirectoryCleanup.DeleteAfterHostDisposalAsync(disposal.Task, repositoryRoot);
+
+        try
+        {
+            Assert.False(cleanup.IsCompleted);
+            Assert.True(Directory.Exists(repositoryRoot));
+        }
+        finally
+        {
+            disposal.TrySetResult();
+            await cleanup.WaitAsync(SignalTimeout);
+        }
+
+        Assert.False(Directory.Exists(repositoryRoot));
+    }
+
+    [Fact]
+    public async Task DirectoryCleanup_WhenHostDisposalFaults_CleansDirectoryAndPreservesDisposalFailure()
+    {
+        var repositoryRoot = CreateTemporaryRepositoryRoot();
+        var disposalFailure = new InvalidOperationException("Host disposal failed.");
+        var disposal = Task.FromException(disposalFailure);
+        var cleanup = AppSurfaceDocsTestDirectoryCleanup.DeleteAfterHostDisposalAsync(disposal, repositoryRoot);
+
+        var observedFailure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            AppSurfaceDocsTestDirectoryCleanup.WaitForHostDisposalAndCleanupAsync(
+                disposal,
+                cleanup,
+                SignalTimeout));
+
+        Assert.Same(disposalFailure, observedFailure);
+        Assert.False(Directory.Exists(repositoryRoot));
+    }
+
+    [Fact]
+    public async Task DirectoryCleanup_WhenWatchdogExpires_DeletesAfterDisposalSettles()
+    {
+        var repositoryRoot = CreateTemporaryRepositoryRoot();
+        var disposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = AppSurfaceDocsTestDirectoryCleanup.DeleteAfterHostDisposalAsync(disposal.Task, repositoryRoot);
+
+        try
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                AppSurfaceDocsTestDirectoryCleanup.WaitForHostDisposalAndCleanupAsync(
+                    disposal.Task,
+                    cleanup,
+                    TimeSpan.Zero));
+
+            Assert.False(disposal.Task.IsCompleted);
+            Assert.True(Directory.Exists(repositoryRoot));
+        }
+        finally
+        {
+            disposal.TrySetResult();
+            await cleanup.WaitAsync(SignalTimeout);
+        }
+
+        Assert.False(Directory.Exists(repositoryRoot));
+    }
+
+    [Fact]
+    public async Task DirectoryCleanup_WhenSuccessfulDisposalCannotDeleteDirectory_ReportsCleanupFailure()
+    {
+        var missingRoot = TestPathUtils.PathUnder(
+            Path.GetTempPath(),
+            $"appsurface-docs-shutdown-missing-{Guid.NewGuid():N}");
+        var disposal = Task.CompletedTask;
+        var cleanup = AppSurfaceDocsTestDirectoryCleanup.DeleteAfterHostDisposalAsync(disposal, missingRoot);
+
+        await Assert.ThrowsAsync<DirectoryNotFoundException>(() =>
+            AppSurfaceDocsTestDirectoryCleanup.WaitForHostDisposalAndCleanupAsync(
+                disposal,
+                cleanup,
+                SignalTimeout));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -37,6 +119,12 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             [$"{AppSurfaceDocsOptions.SectionName}:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled)
         });
         builder.Services.AddControllersWithViews();
+        var memoResolutions = 0;
+        builder.Services.AddTransient<IMemo>(services =>
+        {
+            Interlocked.Increment(ref memoResolutions);
+            return new Memo(services.GetRequiredService<IMemoryCache>());
+        });
         if (useCustomAggregator)
         {
             builder.Services.AddSingleton(services => new DocAggregator(
@@ -61,6 +149,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
 
         Assert.Equal(1, provider.DisposeCount);
+        Assert.Equal(1, memoResolutions);
     }
 
     [Fact]
@@ -71,20 +160,42 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         var harvester = new DelegateHarvester((_, _) => releaseHarvest.Task);
         await using var fixture = new DocsFixture(harvester);
         using var requestCancellation = new CancellationTokenSource();
-
         var canceledRead = fixture.Aggregator.GetDocsAsync(requestCancellation.Token);
-        await harvester.FirstCallStarted.Task.WaitAsync(SignalTimeout);
-        var survivingRead = fixture.Aggregator.GetDocsAsync();
+        Task<IReadOnlyList<DocNode>>? survivingRead = null;
 
-        requestCancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledRead);
-        Assert.False(survivingRead.IsCompleted);
+        try
+        {
+            await harvester.FirstCallStarted.Task.WaitAsync(SignalTimeout);
+            survivingRead = fixture.Aggregator.GetDocsAsync();
 
-        releaseHarvest.TrySetResult([new DocNode("Ready", "README.md", "<p>Ready</p>")]);
-        var docs = await survivingRead.WaitAsync(SignalTimeout);
+            requestCancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledRead);
+            Assert.False(survivingRead.IsCompleted);
 
-        Assert.Equal("Ready", Assert.Single(docs).Title);
-        Assert.Equal(1, harvester.CallCount);
+            releaseHarvest.TrySetResult([new DocNode("Ready", "README.md", "<p>Ready</p>")]);
+            var docs = await survivingRead.WaitAsync(SignalTimeout);
+
+            Assert.Equal("Ready", Assert.Single(docs).Title);
+            Assert.Equal(1, harvester.CallCount);
+        }
+        finally
+        {
+            requestCancellation.Cancel();
+            releaseHarvest.TrySetResult([new DocNode("Ready", "README.md", "<p>Ready</p>")]);
+
+            try
+            {
+                await canceledRead.WaitAsync(SignalTimeout);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            if (survivingRead is not null)
+            {
+                await survivingRead.WaitAsync(SignalTimeout);
+            }
+        }
     }
 
     [Fact]
@@ -224,8 +335,10 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
     }
 
-    [Fact]
-    public async Task LegacyDiOwner_StopDrainsAStaleRefreshHeldAcrossCancellation()
+    [Theory]
+    [InlineData(ServiceLifetime.Singleton)]
+    [InlineData(ServiceLifetime.Transient)]
+    public async Task LegacyDiOwner_StopDrainsAStaleRefreshHeldAcrossCancellation(ServiceLifetime memoLifetime)
     {
         var clock = new CacheClock();
         var refreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -259,7 +372,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             }
         });
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
-        using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
+        var memoResolutions = 0;
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development
@@ -270,7 +383,11 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             [$"{AppSurfaceDocsOptions.SectionName}:Routing:DocsRootPath"] = "/docs",
             [$"{AppSurfaceDocsOptions.SectionName}:CacheExpirationMinutes"] = "0.016666666666666666"
         });
-        builder.Services.AddSingleton<IMemo>(memo);
+        builder.Services.Add(ServiceDescriptor.Describe(typeof(IMemo), _ =>
+        {
+            Interlocked.Increment(ref memoResolutions);
+            return new Memo(cache, TimeSpan.FromSeconds(2), clock);
+        }, memoLifetime));
         builder.Services.AddControllersWithViews();
         builder.Services.AddAppSurfaceDocs();
         builder.Services.RemoveAll<IDocHarvester>();
@@ -284,6 +401,8 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         var preflight = app.Services.GetServices<IHostedService>()
             .OfType<AppSurfaceDocsHarvestFailurePreflightService>()
             .Single();
+        Assert.Equal(1, memoResolutions);
+        Task? stop = null;
         Task? disposal = null;
 
         try
@@ -300,7 +419,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             Assert.Equal(2, harvester.CallCount);
 
             await preflight.StoppingAsync(CancellationToken.None);
-            var stop = preflight.StopAsync(CancellationToken.None);
+            stop = preflight.StopAsync(CancellationToken.None);
             await cancellationObserved.Task.WaitAsync(SignalTimeout);
             disposal = app.DisposeAsync().AsTask();
             Assert.False(refreshExited.Task.IsCompleted);
@@ -315,6 +434,11 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         finally
         {
             releaseRefresh.TrySetResult();
+            if (stop is not null)
+            {
+                await stop.WaitAsync(SignalTimeout);
+            }
+
             if (disposal is not null)
             {
                 await disposal.WaitAsync(SignalTimeout);
@@ -439,6 +563,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         finally
         {
             release.TrySetResult(true);
+            await stop.WaitAsync(SignalTimeout);
         }
 
         var warning = Assert.Single(logger.Entries);
@@ -448,12 +573,10 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     }
 
     [Theory]
-    [InlineData(0, false)]
-    [InlineData(50, false)]
-    [InlineData(1000, true)]
+    [InlineData(0)]
+    [InlineData(50)]
     public async Task DisposeAsync_WhenShutdownWaitEnds_ReleasesOwnedResourcesOnceAfterWorkExits(
-        int timeoutMilliseconds,
-        bool cancelWait)
+        int timeoutMilliseconds)
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
         using var memo = new Memo(cache);
@@ -476,15 +599,10 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 workExited.TrySetResult();
             }
         }));
-        await workStarted.Task.WaitAsync(SignalTimeout);
 
         try
         {
-            if (cancelWait)
-            {
-                await lifetime.StopAsync(new CancellationToken(canceled: true)).WaitAsync(SignalTimeout);
-            }
-
+            await workStarted.Task.WaitAsync(SignalTimeout);
             await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
 
             Assert.False(workExited.Task.IsCompleted);
@@ -504,6 +622,67 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             await resource.Disposed.Task.WaitAsync(SignalTimeout);
             await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
         }
+    }
+
+    [Fact]
+    public async Task DisposeAsync_AfterCanceledStopWait_RemainsPendingUntilWorkExits()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, NullLogger.Instance);
+        var resource = new CountingDisposable();
+        var workStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stopCancellation = new CancellationTokenSource();
+        Task? stop = null;
+        Task? disposal = null;
+
+        lifetime.Own([resource]);
+        lifetime.SetShutdownTimeout(TimeSpan.FromSeconds(30));
+        Assert.True(lifetime.TryStart(async () =>
+        {
+            workStarted.TrySetResult();
+            try
+            {
+                await releaseWork.Task;
+            }
+            finally
+            {
+                workExited.TrySetResult();
+            }
+        }));
+
+        try
+        {
+            await workStarted.Task.WaitAsync(SignalTimeout);
+            stop = lifetime.StopAsync(stopCancellation.Token);
+            Assert.False(stop.IsCompleted);
+
+            stopCancellation.Cancel();
+            await stop.WaitAsync(SignalTimeout);
+
+            disposal = lifetime.DisposeAsync().AsTask();
+            Assert.False(disposal.IsCompleted);
+            Assert.False(workExited.Task.IsCompleted);
+            Assert.Equal(0, resource.DisposeCount);
+        }
+        finally
+        {
+            stopCancellation.Cancel();
+            releaseWork.TrySetResult();
+            await workExited.Task.WaitAsync(SignalTimeout);
+
+            if (stop is not null)
+            {
+                await stop.WaitAsync(SignalTimeout);
+            }
+
+            disposal ??= lifetime.DisposeAsync().AsTask();
+            await disposal.WaitAsync(SignalTimeout);
+        }
+
+        Assert.Equal(1, resource.DisposeCount);
     }
 
     [Fact]
@@ -561,17 +740,31 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
         reporter.UseLifetime(lifetime);
 
-        await reporter.BeginRunAsync(Array.Empty<string>());
-        await hub.PublishStarted.Task.WaitAsync(SignalTimeout);
-        var stop = lifetime.StopAsync(CancellationToken.None);
+        Task? stop = null;
+        try
+        {
+            await reporter.BeginRunAsync(Array.Empty<string>());
+            await hub.PublishStarted.Task.WaitAsync(SignalTimeout);
+            stop = lifetime.StopAsync(CancellationToken.None);
 
-        Assert.False(stop.IsCompleted);
-        hub.Release.TrySetResult();
-        await stop.WaitAsync(SignalTimeout);
+            Assert.False(stop.IsCompleted);
+            hub.Release.TrySetResult();
+            await stop.WaitAsync(SignalTimeout);
 
-        Assert.Equal(1, hub.PublishCount);
-        await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
-        Assert.Equal(1, hub.PublishCount);
+            Assert.Equal(1, hub.PublishCount);
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            Assert.Equal(1, hub.PublishCount);
+        }
+        finally
+        {
+            hub.Release.TrySetResult();
+            if (stop is not null)
+            {
+                await stop.WaitAsync(SignalTimeout);
+            }
+
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+        }
     }
 
     private sealed class DocsFixture : IAsyncDisposable
@@ -667,7 +860,15 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             }
             catch
             {
-                await DisposeHostAsync(app, repositoryRoot);
+                try
+                {
+                    await DisposeHostAsync(app, repositoryRoot);
+                }
+                catch
+                {
+                    // Preserve the setup failure while DisposeHostAsync completes deferred directory cleanup.
+                }
+
                 throw;
             }
         }
@@ -682,15 +883,25 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
         private static async Task DisposeHostAsync(WebApplication app, string repositoryRoot)
         {
-            try
-            {
-                await app.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
-            }
-            finally
-            {
-                Directory.Delete(repositoryRoot, recursive: true);
-            }
+            var disposal = app.DisposeAsync().AsTask();
+            var directoryCleanup = AppSurfaceDocsTestDirectoryCleanup.DeleteAfterHostDisposalAsync(
+                disposal,
+                repositoryRoot);
+            await AppSurfaceDocsTestDirectoryCleanup.WaitForHostDisposalAndCleanupAsync(
+                disposal,
+                directoryCleanup,
+                SignalTimeout);
         }
+    }
+
+    private static string CreateTemporaryRepositoryRoot()
+    {
+        var repositoryRoot = TestPathUtils.PathUnder(
+            Path.GetTempPath(),
+            $"appsurface-docs-shutdown-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(repositoryRoot);
+        File.WriteAllText(TestPathUtils.PathUnder(repositoryRoot, "README.md"), "# Cleanup fixture");
+        return repositoryRoot;
     }
 
     private sealed class DelegateHarvester(

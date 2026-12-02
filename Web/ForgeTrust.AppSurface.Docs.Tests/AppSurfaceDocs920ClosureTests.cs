@@ -155,19 +155,19 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
                 $"Set {CpuModeVariable} to 'background' or 'disabled'.")
         };
 
-        var evidence = await RunHostCycleAsync(variant, waitForDocsBeforeRequest: false);
+        var evidence = await RunHostCycleAsync(variant, measureStartupCpu: true);
         var survivors = CollectSurvivingProviders([evidence.ProviderReference]);
         output.WriteLine(
-            $"CPU sample {selection}; build-and-start CPU {evidence.StartupCpu.TotalMilliseconds:F2} ms; " +
-            $"build-and-start wall {evidence.StartupWall.TotalMilliseconds:F2} ms; " +
-            $"independent Razor response CPU {evidence.RazorRequestCpu.TotalMilliseconds:F2} ms; " +
-            $"independent Razor response wall {evidence.RazorRequestWall.TotalMilliseconds:F2} ms; " +
-            $"first Docs response CPU {evidence.FirstDocsResponseCpu.TotalMilliseconds:F2} ms; " +
-            $"first Docs response wall {evidence.FirstDocsResponseWall.TotalMilliseconds:F2} ms; " +
+            $"CPU sample {selection}; build-and-start CPU {evidence.Startup.Cpu.TotalMilliseconds:F2} ms; " +
+            $"build-and-start wall {evidence.Startup.Wall.TotalMilliseconds:F2} ms; " +
+            $"independent Razor response CPU {evidence.RazorRequest.Cpu.TotalMilliseconds:F2} ms; " +
+            $"independent Razor response wall {evidence.RazorRequest.Wall.TotalMilliseconds:F2} ms; " +
+            $"first Docs response CPU {evidence.FirstDocsResponse.Cpu.TotalMilliseconds:F2} ms; " +
+            $"first Docs response wall {evidence.FirstDocsResponse.Wall.TotalMilliseconds:F2} ms; " +
             $"first Docs status {(int)evidence.FirstDocsStatusCode}; " +
             $"first Docs contained usable content {evidence.FirstDocsContainedSource}; " +
-            $"usable Docs content CPU {evidence.UsableDocsCpu.TotalMilliseconds:F2} ms; " +
-            $"usable Docs content wall {evidence.UsableDocsWall.TotalMilliseconds:F2} ms; " +
+            $"usable Docs content CPU {evidence.UsableDocs.Cpu.TotalMilliseconds:F2} ms; " +
+            $"usable Docs content wall {evidence.UsableDocs.Wall.TotalMilliseconds:F2} ms; " +
             $"provider survivors after bounded GC {survivors.Length}; " +
             $"runtime {RuntimeInformation.FrameworkDescription}; " +
             $"TestHost {typeof(TestServer).Assembly.GetName().Version}.");
@@ -179,14 +179,46 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         Assert.True(evidence.UsableDocsContainedSource);
     }
 
+    [Theory]
+    [InlineData(true, 1, 0)]
+    [InlineData(false, 2, 1)]
+    public async Task Docs_retry_delays_only_between_unsuccessful_retries(
+        bool firstRetrySucceeds,
+        int expectedRequestCount,
+        int expectedDelayCount)
+    {
+        var requestCount = 0;
+        var delayCount = 0;
+
+        var response = await RetryDocsUntilSourceAsync(
+            (Body: "not-ready", StatusCode: HttpStatusCode.OK),
+            _ =>
+            {
+                requestCount++;
+                var body = firstRetrySucceeds || requestCount > 1
+                    ? SourceMarker
+                    : "still-not-ready";
+                return Task.FromResult((Body: body, StatusCode: HttpStatusCode.OK));
+            },
+            _ =>
+            {
+                delayCount++;
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        Assert.Equal(expectedRequestCount, requestCount);
+        Assert.Equal(expectedDelayCount, delayCount);
+        Assert.Equal(SourceMarker, response.Body);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<HostCycleEvidence> RunHostCycleAsync(
         HostVariant variant,
-        bool waitForDocsBeforeRequest = true)
+        bool measureStartupCpu = false)
     {
-        using var process = Process.GetCurrentProcess();
-        var startupCpuStart = process.TotalProcessorTime;
-        var startupWallStart = Stopwatch.GetTimestamp();
+        using var process = measureStartupCpu ? Process.GetCurrentProcess() : null;
+        var startupStart = StartTiming();
         var builder = CreateHostBuilder(variant);
         using var host = builder.Build();
         var providerReference = new WeakReference(host.Services, trackResurrection: false);
@@ -194,25 +226,19 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         TimeSpan? handlerLifetime = null;
         HttpStatusCode razorStatusCode = default;
         HttpStatusCode firstDocsStatusCode = default;
-        HttpStatusCode usableDocsStatusCode = default;
         var razorResponseBody = string.Empty;
         var firstDocsResponseBody = string.Empty;
-        var usableDocsResponseBody = string.Empty;
-        TimeSpan startupCpu;
-        TimeSpan startupWall;
-        TimeSpan razorRequestCpu = default;
-        TimeSpan razorRequestWall = default;
-        TimeSpan firstDocsResponseCpu = default;
-        TimeSpan firstDocsResponseWall = default;
-        TimeSpan usableDocsCpu = default;
-        TimeSpan usableDocsWall = default;
+        string usableDocsResponseBody;
+        HostPhaseTiming startupTiming;
+        HostPhaseTiming razorTiming;
+        HostPhaseTiming firstDocsTiming;
+        HostPhaseTiming usableDocsTiming;
 
         try
         {
             await host.StartAsync();
             started = true;
-            startupCpu = process.TotalProcessorTime - startupCpuStart;
-            startupWall = Stopwatch.GetElapsedTime(startupWallStart);
+            startupTiming = ReadTiming(startupStart);
 
             var services = host.Services;
             AssertDevelopmentEnvironment(services);
@@ -228,8 +254,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             }
 
             using var client = host.GetTestServer().CreateClient();
-            var razorCpuStart = process.TotalProcessorTime;
-            var razorWallStart = Stopwatch.GetTimestamp();
+            var razorStart = StartTiming();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             using (var razorResponse = await client.GetAsync(RazorFixturePath, timeout.Token))
             {
@@ -237,43 +262,42 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
                 razorStatusCode = razorResponse.StatusCode;
             }
 
-            razorRequestCpu = process.TotalProcessorTime - razorCpuStart;
-            razorRequestWall = Stopwatch.GetElapsedTime(razorWallStart);
+            razorTiming = ReadTiming(razorStart);
             Assert.Equal(HttpStatusCode.OK, razorStatusCode);
             Assert.Contains(RazorViewMarker, razorResponseBody, StringComparison.Ordinal);
 
-            if (waitForDocsBeforeRequest)
+            // The CPU comparison measures the first Docs request before waiting for warmup.
+            if (!measureStartupCpu)
             {
-                await AssertWarmedSourceAsync(services);
+                await AssertWarmedSourceAsync(services, timeout.Token);
             }
 
-            var docsCpuStart = process.TotalProcessorTime;
-            var docsWallStart = Stopwatch.GetTimestamp();
+            var docsStart = StartTiming();
             using (var firstDocsResponse = await client.GetAsync(DetailsPath, timeout.Token))
             {
                 firstDocsResponseBody = await firstDocsResponse.Content.ReadAsStringAsync(timeout.Token);
                 firstDocsStatusCode = firstDocsResponse.StatusCode;
             }
 
-            firstDocsResponseCpu = process.TotalProcessorTime - docsCpuStart;
-            firstDocsResponseWall = Stopwatch.GetElapsedTime(docsWallStart);
-            usableDocsResponseBody = firstDocsResponseBody;
-            usableDocsStatusCode = firstDocsStatusCode;
+            firstDocsTiming = ReadTiming(docsStart);
 
-            while (!usableDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal))
-            {
-                timeout.Token.ThrowIfCancellationRequested();
-                using var docsResponse = await client.GetAsync(DetailsPath, timeout.Token);
-                usableDocsResponseBody = await docsResponse.Content.ReadAsStringAsync(timeout.Token);
-                usableDocsStatusCode = docsResponse.StatusCode;
-                await Task.Delay(TimeSpan.FromMilliseconds(25), timeout.Token);
-            }
+            var usableDocsResponse = await RetryDocsUntilSourceAsync(
+                (Body: firstDocsResponseBody, StatusCode: firstDocsStatusCode),
+                async cancellationToken =>
+                {
+                    using var docsResponse = await client.GetAsync(DetailsPath, cancellationToken);
+                    return (
+                        Body: await docsResponse.Content.ReadAsStringAsync(cancellationToken),
+                        StatusCode: docsResponse.StatusCode);
+                },
+                cancellationToken => Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken),
+                timeout.Token);
 
-            usableDocsCpu = process.TotalProcessorTime - docsCpuStart;
-            usableDocsWall = Stopwatch.GetElapsedTime(docsWallStart);
+            usableDocsTiming = ReadTiming(docsStart);
+            usableDocsResponseBody = usableDocsResponse.Body;
 
             Assert.Equal(HttpStatusCode.OK, firstDocsStatusCode);
-            Assert.Equal(HttpStatusCode.OK, usableDocsStatusCode);
+            Assert.Equal(HttpStatusCode.OK, usableDocsResponse.StatusCode);
         }
         finally
         {
@@ -285,20 +309,48 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
 
         return new HostCycleEvidence(
             providerReference,
-            startupCpu,
-            startupWall,
-            razorRequestCpu,
-            razorRequestWall,
+            startupTiming,
+            razorTiming,
             razorStatusCode,
             razorResponseBody.Contains(RazorViewMarker, StringComparison.Ordinal),
-            firstDocsResponseCpu,
-            firstDocsResponseWall,
+            firstDocsTiming,
             firstDocsStatusCode,
             firstDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal),
-            usableDocsCpu,
-            usableDocsWall,
+            usableDocsTiming,
             usableDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal),
             handlerLifetime);
+
+        (TimeSpan Cpu, long Timestamp) StartTiming() => process is null
+            ? default
+            : (process.TotalProcessorTime, Stopwatch.GetTimestamp());
+
+        HostPhaseTiming ReadTiming((TimeSpan Cpu, long Timestamp) start) => process is null
+            ? default
+            : new HostPhaseTiming(process.TotalProcessorTime - start.Cpu, Stopwatch.GetElapsedTime(start.Timestamp));
+    }
+
+    private static async Task<(string Body, HttpStatusCode StatusCode)> RetryDocsUntilSourceAsync(
+        (string Body, HttpStatusCode StatusCode) firstResponse,
+        Func<CancellationToken, Task<(string Body, HttpStatusCode StatusCode)>> request,
+        Func<CancellationToken, Task> delay,
+        CancellationToken cancellationToken)
+    {
+        if (firstResponse.Body.Contains(SourceMarker, StringComparison.Ordinal))
+        {
+            return firstResponse;
+        }
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = await request(cancellationToken);
+            if (response.Body.Contains(SourceMarker, StringComparison.Ordinal))
+            {
+                return response;
+            }
+
+            await delay(cancellationToken);
+        }
     }
 
     private static IHostBuilder CreateHostBuilder(HostVariant variant)
@@ -398,9 +450,11 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         Assert.Equal(expectedMode, options.Harvest.StartupMode);
     }
 
-    private static async Task AssertWarmedSourceAsync(IServiceProvider services)
+    private static async Task AssertWarmedSourceAsync(
+        IServiceProvider services,
+        CancellationToken cancellationToken)
     {
-        var docs = await services.GetRequiredService<DocAggregator>().GetDocsAsync();
+        var docs = await services.GetRequiredService<DocAggregator>().GetDocsAsync(cancellationToken);
         var source = Assert.Single(docs);
 
         Assert.Equal(SourceFileName, source.Path);
@@ -501,20 +555,18 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         }
     }
 
+    private readonly record struct HostPhaseTiming(TimeSpan Cpu, TimeSpan Wall);
+
     private sealed record HostCycleEvidence(
         WeakReference ProviderReference,
-        TimeSpan StartupCpu,
-        TimeSpan StartupWall,
-        TimeSpan RazorRequestCpu,
-        TimeSpan RazorRequestWall,
+        HostPhaseTiming Startup,
+        HostPhaseTiming RazorRequest,
         HttpStatusCode RazorStatusCode,
         bool RazorContainedMarker,
-        TimeSpan FirstDocsResponseCpu,
-        TimeSpan FirstDocsResponseWall,
+        HostPhaseTiming FirstDocsResponse,
         HttpStatusCode FirstDocsStatusCode,
         bool FirstDocsContainedSource,
-        TimeSpan UsableDocsCpu,
-        TimeSpan UsableDocsWall,
+        HostPhaseTiming UsableDocs,
         bool UsableDocsContainedSource,
         TimeSpan? HandlerLifetime);
 }

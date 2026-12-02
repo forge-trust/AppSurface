@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using ForgeTrust.AppSurface.Caching;
 using Microsoft.Extensions.Hosting;
 
@@ -17,23 +18,27 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
 
     private readonly object _gate = new();
     private readonly HashSet<Task> _work = [];
-    private readonly HashSet<Task> _receipts = [];
     private readonly List<IDisposable> _resources = [];
     private readonly CancellationTokenSource _cancellation = new();
-    private readonly Memo? _memo;
     private readonly ILogger _logger;
     private TaskCompletionSource? _shutdown;
     private TaskCompletionSource? _disposal;
     private long _startedStopping;
     private TimeSpan _shutdownTimeout = DefaultTimeout;
-    private int _incompleteDrain;
+    private int _incompleteDrainReported;
 
     internal AppSurfaceDocsHarvestLifetime(IMemo memo, ILogger logger)
     {
-        _memo = memo as Memo;
+        SnapshotMemo = memo;
         _logger = logger;
         Token = _cancellation.Token;
     }
+
+    /// <summary>The cache bound to this runtime at composition time and used by its aggregator.</summary>
+    internal IMemo SnapshotMemo { get; }
+
+    /// <summary>The concrete cache that supports grouped reads and draining, when available.</summary>
+    internal Memo? ScopedMemo => SnapshotMemo as Memo;
 
     internal MemoRefreshScope MemoScope { get; } = new();
 
@@ -66,14 +71,19 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     }
 
     /// <summary>Admits and joins the original operation, even if a caller cancels its own wait.</summary>
-    internal async Task<T> RunAsync<T>(Func<Task<T>> operation)
+    internal Task<T> RunAsync<T>(Func<Task<T>> operation) =>
+        TryRun(operation, out var task) ? task : Task.FromCanceled<T>(new CancellationToken(canceled: true));
+
+    /// <summary>Returns whether the operation was admitted and invokes it only after reserving its tracked completion.</summary>
+    internal bool TryRun<T>(Func<Task<T>> operation, [NotNullWhen(true)] out Task<T>? task)
     {
         var reservation = Reserve();
-        if (reservation is null)
-        {
-            throw new OperationCanceledException(new CancellationToken(canceled: true));
-        }
+        task = reservation is null ? null : RunReservedAsync(operation, reservation);
+        return task is not null;
+    }
 
+    private async Task<T> RunReservedAsync<T>(Func<Task<T>> operation, TaskCompletionSource reservation)
+    {
         try
         {
             return await operation().ConfigureAwait(false);
@@ -85,14 +95,9 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     }
 
     /// <summary>Schedules host-owned background work if shutdown has not closed its admission.</summary>
-    internal bool TryStart(Func<Task> operation) => TryStart(operation, receipt: null);
-
-    /// <summary>Tracks at most one publication observer per shared commit receipt.</summary>
-    internal bool TryObserve(Task receipt, Func<Task> operation) => TryStart(operation, receipt);
-
-    private bool TryStart(Func<Task> operation, Task? receipt)
+    internal bool TryStart(Func<Task> operation)
     {
-        var reservation = Reserve(receipt);
+        var reservation = Reserve();
         if (reservation is null)
         {
             return false;
@@ -114,7 +119,7 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             }
             finally
             {
-                Finish(reservation, receipt);
+                Finish(reservation);
             }
         });
         return true;
@@ -161,7 +166,7 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     /// <summary>Waits for queued Memo refreshes in this runtime's scope without closing admission.</summary>
     /// <remarks>Shutdown closes admission and joins admitted work before calling this method.</remarks>
     internal Task DrainMemoRefreshesAsync() =>
-        _memo?.DrainScopedBackgroundRefreshesAsync(MemoScope) ?? Task.CompletedTask;
+        ScopedMemo?.DrainScopedBackgroundRefreshesAsync(MemoScope) ?? Task.CompletedTask;
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
@@ -187,16 +192,11 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
         return new ValueTask(WaitWithinDeadlineAsync(disposal.Task, CancellationToken.None));
     }
 
-    private TaskCompletionSource? Reserve(Task? receipt = null)
+    private TaskCompletionSource? Reserve()
     {
         lock (_gate)
         {
             if (_shutdown is not null)
-            {
-                return null;
-            }
-
-            if (receipt is not null && !_receipts.Add(receipt))
             {
                 return null;
             }
@@ -207,15 +207,11 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
         }
     }
 
-    private void Finish(TaskCompletionSource reservation, Task? receipt = null)
+    private void Finish(TaskCompletionSource reservation)
     {
         lock (_gate)
         {
             _work.Remove(reservation.Task);
-            if (receipt is not null)
-            {
-                _receipts.Remove(receipt);
-            }
         }
 
         reservation.SetResult();
@@ -274,11 +270,6 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             return;
         }
 
-        if (Volatile.Read(ref _incompleteDrain) != 0)
-        {
-            return;
-        }
-
         try
         {
             var remaining = _shutdownTimeout - Stopwatch.GetElapsedTime(_startedStopping);
@@ -298,7 +289,7 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
 
     private void ReportIncompleteDrain(Exception? error = null)
     {
-        if (Interlocked.Exchange(ref _incompleteDrain, 1) == 0)
+        if (Interlocked.Exchange(ref _incompleteDrainReported, 1) == 0)
         {
             _logger.LogWarning(error, "AppSurface Docs shutdown did not confirm that all runtime work finished.");
         }

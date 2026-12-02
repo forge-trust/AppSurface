@@ -678,18 +678,20 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     }
 
     /// <summary>
-    /// Terminalizes a begun run when aggregation fails after individual harvester execution.
+    /// Terminalizes a begun run when snapshot assembly or the cache commit fails.
     /// </summary>
+    /// <param name="runId">The run that produced the snapshot.</param>
+    /// <param name="cacheCommitFailed">Whether snapshot assembly finished and the subsequent cache write failed.</param>
     /// <remarks>
-    /// The original aggregation exception remains owned by the caller. This rescue publishes only a generic redacted
-    /// failure state so an operator is not left with a permanently active observatory if snapshot post-processing fails.
+    /// This publishes a redacted failure only for the current run while the runtime is open.
+    /// The caller retains ownership of any exception.
     /// </remarks>
-    internal ValueTask FailRunAsync(string runId)
+    internal ValueTask FailRunAsync(string runId, bool cacheCommitFailed = false)
     {
         ProgressPublication publication;
         lock (_gate)
         {
-            if (!string.Equals(_snapshot.RunId, runId, StringComparison.Ordinal)
+            if (IsStopping || !string.Equals(_snapshot.RunId, runId, StringComparison.Ordinal)
                 || _snapshot.State != AppSurfaceDocsHarvestRunState.Running)
             {
                 return ValueTask.CompletedTask;
@@ -721,12 +723,18 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                     {
                         Code = "appsurfacedocs.harvest.aggregate_failed",
                         Severity = "Error",
-                        Problem = "AppSurface Docs could not finish building the harvest snapshot.",
-                        Cause = "Harvest post-processing failed after parser execution.",
+                        Problem = cacheCommitFailed
+                            ? "AppSurface Docs could not commit the harvest snapshot."
+                            : "AppSurface Docs could not finish building the harvest snapshot.",
+                        Cause = cacheCommitFailed
+                            ? "The cache write failed or the cache did not retain the replacement."
+                            : "Harvest post-processing failed after parser execution.",
                         Fix = "Inspect the host logs for exception details, then retry the harvest."
                     }
                 ],
-                Activity = AddActivity(_snapshot.Activity, "Harvest snapshot assembly failed.")
+                Activity = AddActivity(_snapshot.Activity, cacheCommitFailed
+                    ? "Harvest snapshot cache commit failed."
+                    : "Harvest snapshot assembly failed.")
             };
             _snapshot = snapshot;
             _completionVisitSuppressedRunIds.Remove(runId);
@@ -1130,13 +1138,9 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         }
 
         var generation = _generation;
-        var cancellation = CreatePublicationCancellation();
-        _ordinaryPublishCancellation = cancellation;
-        if (!TrySchedulePublication(() => FlushOrdinaryPublishAsync(generation, cancellation)))
-        {
-            _ordinaryPublishCancellation = null;
-            cancellation.Dispose();
-        }
+        ScheduleDelayedPublication_NoLock(
+            ref _ordinaryPublishCancellation,
+            cancellation => FlushOrdinaryPublishAsync(generation, cancellation));
     }
 
     private async Task FlushOrdinaryPublishAsync(long generation, CancellationTokenSource cancellation)
@@ -1214,19 +1218,23 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             return;
         }
 
-        var cancellation = CreatePublicationCancellation();
-        _publicationRetryCancellation = cancellation;
-        if (!TrySchedulePublication(() => RetryPendingPublicationAsync(cancellation)))
+        ScheduleDelayedPublication_NoLock(ref _publicationRetryCancellation, RetryPendingPublicationAsync);
+    }
+
+    private void ScheduleDelayedPublication_NoLock(
+        ref CancellationTokenSource? slot,
+        Func<CancellationTokenSource, Task> publish)
+    {
+        var cancellation = _lifetime is { } lifetime
+            ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)
+            : new CancellationTokenSource();
+        slot = cancellation;
+        if (!TrySchedulePublication(() => publish(cancellation)))
         {
-            _publicationRetryCancellation = null;
+            slot = null;
             cancellation.Dispose();
         }
     }
-
-    private CancellationTokenSource CreatePublicationCancellation() =>
-        _lifetime is { } lifetime
-            ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)
-            : new CancellationTokenSource();
 
     private async Task RetryPendingPublicationAsync(CancellationTokenSource cancellation)
     {

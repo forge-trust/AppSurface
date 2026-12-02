@@ -355,7 +355,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             return;
         }
 
-        if (services.GetService<DocAggregator>() is { } aggregator
+        if (services.GetService<DocAggregator>() is { OwnsHarvestLifetime: false } aggregator
             && services.GetService<AppSurfaceDocsHarvestLifetime>() is { } diLifetime
             && ReferenceEquals(aggregator.HarvestLifetime, diLifetime))
         {

@@ -406,6 +406,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     private IReadOnlyDictionary<string, AppSurfaceDocsRuntime>? _runtimes;
     private bool _finalized;
     private bool _finalizationFailed;
+    private bool _stopping;
     private int _disposed;
     private TaskCompletionSource? _disposal;
 
@@ -472,7 +473,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
 
         void FinalizeMappingsLocked()
         {
-            ThrowIfDisposed();
+            ThrowIfFinalizationClosed();
 
             if (_hasLegacyDefault)
             {
@@ -516,6 +517,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
             try
             {
                 BuildRuntimes(endpoints.ServiceProvider, runtimes, onRuntimeBuilt, harvestTestInputs);
+                ThrowIfFinalizationClosed();
                 ValidateRuntimeOwnership(runtimes.Values);
                 if (runtimes.Values.Any(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
                     && !AppSurfaceDocsApplicationBuilderExtensions.IsInstalled(endpoints))
@@ -571,6 +573,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 }
 
                 endpoints.ServiceProvider.GetRequiredService<AppSurfaceDocsAliasOwnershipState>().Bind(endpoints);
+                ThrowIfFinalizationClosed();
                 Volatile.Write(ref _runtimes, runtimes);
                 _finalized = true;
             }
@@ -632,11 +635,11 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         }
     }
 
-    internal void BeginStop() => BeginStop(SnapshotNamedRuntimes());
+    internal void BeginStop() => BeginStop(CloseFinalizationAndSnapshotNamedRuntimes());
 
     internal Task StopAsync(CancellationToken cancellationToken)
     {
-        var runtimes = SnapshotNamedRuntimes();
+        var runtimes = CloseFinalizationAndSnapshotNamedRuntimes();
         BeginStop(runtimes);
 
         return Task.WhenAll(runtimes.Select(runtime =>
@@ -651,11 +654,21 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         }
     }
 
-    private AppSurfaceDocsRuntime[] SnapshotNamedRuntimes()
+    private AppSurfaceDocsRuntime[] CloseFinalizationAndSnapshotNamedRuntimes()
     {
         lock (_gate)
         {
+            _stopping = true;
             return _hasLegacyDefault ? [] : _runtimes?.Values.ToArray() ?? [];
+        }
+    }
+
+    private void ThrowIfFinalizationClosed()
+    {
+        ThrowIfDisposed();
+        if (_stopping)
+        {
+            throw new InvalidOperationException("AppSurface Docs endpoint mapping cannot be finalized after the host begins stopping.");
         }
     }
 
@@ -820,7 +833,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 harvesters,
                 options,
                 environment,
-                memo,
+                lifetime.SnapshotMemo,
                 sanitizer,
                 docsUrlBuilder,
                 aggregatorLogger,

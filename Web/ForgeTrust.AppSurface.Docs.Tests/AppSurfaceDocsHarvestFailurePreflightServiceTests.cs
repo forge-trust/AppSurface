@@ -2,8 +2,10 @@ using FakeItEasy;
 using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -53,6 +55,66 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
 
         A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
             .MustNotHaveHappened();
+    }
+
+    [Fact]
+    public async Task DirectHostDisposal_ShouldCancelAndJoinAFactoryRegisteredAggregatorBeforeStartup()
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var harvester = A.Fake<IDocHarvester>();
+        A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
+            .ReturnsLazily((string _, CancellationToken token) => HoldHarvestAsync(token));
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = Path.GetTempPath()
+        });
+        builder.Services.AddControllersWithViews();
+        builder.Services.AddSingleton(services => new DocAggregator(
+            [harvester],
+            services.GetRequiredService<AppSurfaceDocsOptions>(),
+            services.GetRequiredService<IWebHostEnvironment>(),
+            services.GetRequiredService<IMemo>(),
+            services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+            services.GetRequiredService<ILogger<DocAggregator>>()));
+        builder.Services.AddAppSurfaceDocs();
+        var app = builder.Build();
+
+        Task? disposal = null;
+        try
+        {
+            var coordinator = app.Services.GetRequiredService<AppSurfaceDocsHarvestCoordinator>();
+            var read = app.Services.GetRequiredService<DocAggregator>().GetDocsAsync();
+            await started.Task.WaitAsync(timeout);
+
+            disposal = app.DisposeAsync().AsTask();
+            await cancellationObserved.Task.WaitAsync(timeout);
+            Assert.False(disposal.IsCompleted);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => coordinator.RequestRebuildAsync(CancellationToken.None).AsTask());
+
+            release.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(timeout));
+            await disposal.WaitAsync(timeout);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await (disposal ?? app.DisposeAsync().AsTask()).WaitAsync(timeout);
+        }
+
+        async Task<IReadOnlyList<DocNode>> HoldHarvestAsync(CancellationToken token)
+        {
+            using var registration = token.Register(() => cancellationObserved.TrySetResult());
+            started.TrySetResult();
+            await release.Task;
+            token.ThrowIfCancellationRequested();
+            return [];
+        }
     }
 
     [Fact]

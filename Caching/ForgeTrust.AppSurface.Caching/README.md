@@ -70,7 +70,7 @@ Clock advancement changes logical freshness, not task completion. Hold/release t
 
 Use the concrete `Memo` API when several related reads need one lifecycle boundary. `MemoRefreshScope` is a reference-identity group that becomes part of each scoped cache key, so equal keys in different scopes do not share entries. A scope can be passed to more than one `Memo` instance. Per-key single-flight remains at each `Memo` instance. `DrainScopedBackgroundRefreshesAsync(scope)` joins the background refreshes registered with that scope across those instances. `DrainBackgroundRefreshesAsync()` joins ungrouped refreshes and scoped refreshes started by that particular `Memo`.
 
-`GetScopedAsync` returns the value available to the read and an optional `CommitReceipt`. Fresh cache hits have no receipt. A foreground producer that returns a value carries a receipt for its own write validation. A stale read returns immediately with the old value and a receipt shared by readers of that same refresh. A successful receipt contains the replacement value and means the backing cache retained the exact entry. Cancellation, supersession, a rejected cache write, or a factory fault settles the receipt without success. The value returned to the initiating read can still be useful when the cache rejects its write.
+`GetScopedAsync` returns the value available to the read and an optional `CommitReceipt`. Fresh cache hits have no receipt. If a cold-miss factory faults or observes cancellation, `GetScopedAsync` throws before returning a `MemoScopedRead`, so the caller handles the exception and has no receipt to await. When a foreground factory returns normally and the read returns, its producer result carries a receipt reporting whether the cache retained its write. A stale read returns immediately with the old value and a receipt shared by readers of that same refresh. Its detached refresh receipt settles with `Committed == false` if the factory faults or is canceled, the scope closes before commit, a replacement supersedes the refresh, or the backing cache rejects the write. A successful receipt contains the replacement value and means the backing cache retained the exact entry. A foreground producer can still return its computed value when the cache rejects its write, with a receipt reporting that the value was not committed.
 
 The scope cutoff is atomic and nonblocking. `Close()` does not cancel admitted factories or wait for cache callbacks. A commit that observes the scope open inside its commit gate wins admission and may finish after `Close()` returns. A later commit observes the closed scope and is rejected. The owner must join accepted read calls because a winning synchronous cache write can still be finishing after the cutoff. Refresh-task tracking uses a separate synchronization gate, so a drain snapshot does not wait for a cache write callback.
 
@@ -92,16 +92,35 @@ if (read.CommitReceipt is { } receipt)
 }
 ```
 
-For shutdown, stop issuing reads, call `scope.Close()`, join and observe every accepted scoped read task, drain the scope's background refreshes, and then dispose the `Memo` and its borrowed cache after their other users have stopped.
+For shutdown, stop issuing reads, call `scope.Close()`, join every accepted scoped read task, record any task faults or cancellations, and continue to drain the scope's background refreshes. The drain token cancels only the wait. If the deadline expires while a refresh is still running, keep the `Memo` and its cache alive until that refresh reaches a terminal state. The following fragment assumes `acceptedScopedReadTasks` is a materialized collection and `logger` is the host's logger.
 
 ```csharp
 scope.Close();
-await Task.WhenAll(acceptedScopedReadTasks);
-await memo.DrainScopedBackgroundRefreshesAsync(scope, shutdownToken);
+var acceptedReads = Task.WhenAll(acceptedScopedReadTasks);
+try
+{
+    await acceptedReads;
+}
+catch (Exception)
+{
+    foreach (var acceptedRead in acceptedScopedReadTasks)
+    {
+        if (acceptedRead.IsFaulted)
+        {
+            logger.LogError(acceptedRead.Exception, "An accepted scoped read failed during shutdown.");
+        }
+        else if (acceptedRead.IsCanceled)
+        {
+            logger.LogWarning("An accepted scoped read was canceled during shutdown.");
+        }
+    }
+}
+
+await memo.DrainScopedBackgroundRefreshesAsync(scope, shutdownToken); // Cancellation ends only the wait, so defer disposal until refreshes terminate.
 memo.Dispose();
 ```
 
-For deterministic observation or graceful shutdown, stop new requests, await already accepted read calls, drain their background snapshot under your existing cancellation/deadline, then dispose Memo and its borrowed cache. Reads accepted later are outside that snapshot, and synchronous `Dispose` does not promise an asynchronous join. The [Memo ownership controls](https://github.com/forge-trust/AppSurface/blob/main/Caching/ForgeTrust.AppSurface.Caching.Tests/MemoTests.cs) hold a real refresh to verify pending drainage, cancellation without factory cancellation, and publication of the refreshed value after its original join.
+For deterministic observation or graceful shutdown, stop new requests, await already accepted read calls, drain their background snapshot under your existing cancellation/deadline, then dispose Memo and its borrowed cache. `Dispose()` closes admission, while admitted key-lock holders and waiters retain their shared permit until they exit. Disposal does not cancel or join factories. Grouped and ungrouped holders and waiters observe `ObjectDisposedException` when they reach the next disposed-state check. Reads accepted later are outside the drain snapshot. The [Memo ownership controls](https://github.com/forge-trust/AppSurface/blob/main/Caching/ForgeTrust.AppSurface.Caching.Tests/MemoTests.cs) hold real refreshes and verify pending drainage, cancellation without factory cancellation, publication after a join, and disposal behavior for grouped and ungrouped readers.
 
 Clock configuration and drainage belong to the concrete `Memo` owner; `IMemo` remains the read API. The default module registration uses the system clock. Registering a `TimeProvider` alone does not configure Memo or the cache. If a host needs a custom clock or explicit shutdown drainage, register an instance before the module configures its defaults, retain that same instance in the host, and expose it to readers as `IMemo`:
 

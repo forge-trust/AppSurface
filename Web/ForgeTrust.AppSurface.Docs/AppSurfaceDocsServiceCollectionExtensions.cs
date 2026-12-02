@@ -180,17 +180,21 @@ public static class AppSurfaceDocsServiceCollectionExtensions
 
             return lifetime;
         });
-        services.TryAddSingleton(sp => new DocAggregator(
-            sp.GetServices<IDocHarvester>(),
-            sp.GetRequiredService<AppSurfaceDocsOptions>(),
-            sp.GetRequiredService<IWebHostEnvironment>(),
-            sp.GetRequiredService<IMemo>(),
-            sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
-            sp.GetRequiredService<DocsUrlBuilder>(),
-            sp.GetRequiredService<ILogger<DocAggregator>>(),
-            resolveGitLastUpdatedUtcAsync: null,
-            harvestProgress: sp.GetService<AppSurfaceDocsHarvestProgressReporter>(),
-            harvestLifetime: sp.GetRequiredService<AppSurfaceDocsHarvestLifetime>()));
+        services.TryAddSingleton(sp =>
+        {
+            var lifetime = sp.GetRequiredService<AppSurfaceDocsHarvestLifetime>();
+            return new DocAggregator(
+                sp.GetServices<IDocHarvester>(),
+                sp.GetRequiredService<AppSurfaceDocsOptions>(),
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                lifetime.SnapshotMemo,
+                sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+                sp.GetRequiredService<DocsUrlBuilder>(),
+                sp.GetRequiredService<ILogger<DocAggregator>>(),
+                resolveGitLastUpdatedUtcAsync: null,
+                harvestProgress: sp.GetService<AppSurfaceDocsHarvestProgressReporter>(),
+                harvestLifetime: lifetime);
+        });
         services.TryAddSingleton<AppSurfaceDocsHarvestCoordinator>();
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IHostedService, AppSurfaceDocsHarvestFailurePreflightService>());

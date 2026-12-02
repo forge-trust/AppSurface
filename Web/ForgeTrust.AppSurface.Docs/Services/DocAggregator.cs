@@ -314,7 +314,12 @@ internal sealed record MarkdownDownloadSource(byte[] Bytes, string CanonicalPath
 /// <summary>
 /// Service responsible for aggregating documentation from multiple harvesters and caching the results.
 /// </summary>
-public class DocAggregator
+/// <remarks>
+/// A directly constructed aggregator owns its harvest lifetime. Dispose it to stop and join its work, including
+/// when a host resolves a custom aggregator before startup. Standard legacy and named registrations supply a
+/// lifetime already owned by the host. The memo remains owned by its caller.
+/// </remarks>
+public class DocAggregator : IDisposable, IAsyncDisposable
 {
     // Bound per-document heading volume so search-index size stays predictable for large docs sets.
     private const int MaxHeadingsPerDocument = 24;
@@ -324,7 +329,6 @@ public class DocAggregator
 
     private readonly IDocHarvester[] _harvesters;
     private readonly string _repositoryRoot;
-    private readonly IMemo _memo;
     private readonly IAppSurfaceDocsHtmlSanitizer _sanitizer;
     private readonly DocsUrlBuilder _docsUrlBuilder;
     private readonly ILogger<DocAggregator> _logger;
@@ -344,9 +348,14 @@ public class DocAggregator
     private readonly Guid _cacheScope = Guid.NewGuid();
     private readonly object _markdownDownloadSourcesGate = new();
     private long _cacheGeneration;
+    private long _nextSnapshotSequence;
+    private long _lastPublishedSnapshotSequence;
     private MarkdownDownloadSourceSnapshot? _activeMarkdownDownloadSources;
 
     internal AppSurfaceDocsHarvestLifetime HarvestLifetime { get; }
+
+    /// <summary>Whether the aggregator owns disposal of a privately created harvest lifetime.</summary>
+    internal bool OwnsHarvestLifetime { get; }
 
     /// <summary>
     /// Gets the configured absolute lifetime for the shared docs snapshot cache.
@@ -420,13 +429,90 @@ public class DocAggregator
         MarkdownDownloadSourceSnapshot MarkdownDownloadSources,
         IReadOnlyDictionary<string, DocWayfindingSnapshot> Wayfinding,
         DocRecommendationPolicyResult Recommendations,
-        string HarvestRunId)
+        string HarvestRunId,
+        long Sequence)
     {
-        private int _published;
+        private readonly TaskCompletionSource<bool> _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public bool HasPublished => Volatile.Read(ref _published) != 0;
+        public Task<bool> Publication => _publication.Task;
 
-        public bool TryBeginPublication() => Interlocked.Exchange(ref _published, 1) == 0;
+        public bool HasPublished => Publication.IsCompletedSuccessfully && Publication.Result;
+
+        public void CompletePublication(bool published) => _publication.TrySetResult(published);
+    }
+
+    /// <summary>Connects the snapshot produced by a scoped read to the commit outcome returned by Memo.</summary>
+    private sealed class ScopedSnapshotPublication(DocAggregator aggregator, long generation)
+    {
+        private TaskCompletionSource<Task<(bool Committed, CachedDocsSnapshot? Value)>?>? _receipt;
+        private CachedDocsSnapshot? _produced;
+        private Task? _publication;
+
+        private TaskCompletionSource<Task<(bool Committed, CachedDocsSnapshot? Value)>?> Receipt =>
+            LazyInitializer.EnsureInitialized(
+                ref _receipt, static () => new(TaskCreationOptions.RunContinuationsAsynchronously));
+
+        public async Task<CachedDocsSnapshot> BuildAsync(Func<Task<CachedDocsSnapshot>> build)
+        {
+            var snapshot = await build();
+            _produced = snapshot;
+            if (aggregator.HarvestLifetime.TryRun(() => ObserveCommitAsync(snapshot), out var publication))
+            {
+                _publication = publication;
+            }
+            else
+            {
+                snapshot.CompletePublication(false);
+            }
+
+            return snapshot;
+        }
+
+        public Task ReadCompletedAsync(MemoScopedRead<CachedDocsSnapshot> read)
+        {
+            if (read.CommitReceipt is { } receipt)
+            {
+                Receipt.TrySetResult(receipt);
+            }
+
+            // A read that triggered a detached refresh returns the earlier snapshot immediately.
+            return ReferenceEquals(read.Value, _produced) ? _publication ?? Task.CompletedTask : Task.CompletedTask;
+        }
+
+        public Task ReadFailedAsync()
+        {
+            // A foreground write can throw after the factory finishes but before Memo returns a receipt.
+            Volatile.Read(ref _receipt)?.TrySetResult(null);
+            return _publication ?? Task.CompletedTask;
+        }
+
+        private async Task<CachedDocsSnapshot> ObserveCommitAsync(CachedDocsSnapshot snapshot)
+        {
+            try
+            {
+                var receipt = await Receipt.Task.ConfigureAwait(false);
+                if (receipt is not null
+                    && await receipt.ConfigureAwait(false) is { Committed: true } commit
+                    && ReferenceEquals(commit.Value, snapshot))
+                {
+                    await aggregator.PublishSnapshotAsync(generation, snapshot).ConfigureAwait(false);
+                }
+                else
+                {
+                    await aggregator.ReportSnapshotCommitFailureAsync(snapshot).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (!IsFatalException(ex))
+            {
+                aggregator._logger.LogWarning(ex, "AppSurface Docs could not report the snapshot commit outcome.");
+            }
+            finally
+            {
+                snapshot.CompletePublication(false);
+            }
+
+            return snapshot;
+        }
     }
 
     private sealed record HarvesterRunResult(
@@ -610,7 +696,10 @@ public class DocAggregator
     /// Optional test seam for the configured per-harvester delay. When <see langword="null"/>, the aggregator uses
     /// <see cref="Task.Delay(TimeSpan, CancellationToken)"/>.
     /// </param>
-    /// <param name="harvestLifetime">The legacy host's dependency-injected owner, when available.</param>
+    /// <param name="harvestLifetime">
+    /// The composed runtime owner, when available. Its bound cache is used for snapshots. Otherwise the aggregator
+    /// creates its own owner bound to <paramref name="memo"/>.
+    /// </param>
     /// <remarks>
     /// Contributor freshness is resolved during snapshot generation, not during Razor view rendering. Callers that inject
     /// <paramref name="resolveGitLastUpdatedUtcAsync"/> should respect the supplied <see cref="CancellationToken"/>, because
@@ -649,7 +738,6 @@ public class DocAggregator
         ArgumentNullException.ThrowIfNull(logger);
 
         _harvesters = harvesters.ToArray();
-        _memo = memo;
         _sanitizer = sanitizer;
         _docsUrlBuilder = docsUrlBuilder;
         _logger = logger;
@@ -660,9 +748,6 @@ public class DocAggregator
         _localizationOptions = options.Localization ?? throw new ArgumentNullException(nameof(options.Localization));
         _pathPolicySnapshotFactory = new AppSurfaceDocsHarvestPathPolicySnapshotFactory(options, logger);
         SnapshotCacheDuration = ResolveSnapshotCacheDuration(options);
-        _docsCachePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
-            SnapshotCacheDuration,
-            SnapshotCacheDuration);
         _harvesterTimeout = ResolveHarvesterTimeout(harvesterTimeout);
         _contributorFreshnessTimeout = contributorFreshnessTimeout ?? ContributorFreshnessTimeout;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
@@ -679,7 +764,11 @@ public class DocAggregator
             _ => throw new NotSupportedException($"Unsupported AppSurface Docs mode '{options.Mode}'.")
         };
         _resolveGitLastUpdatedUtcAsync = resolveGitLastUpdatedUtcAsync ?? DefaultResolveGitLastUpdatedUtcAsync;
+        OwnsHarvestLifetime = harvestLifetime is null;
         HarvestLifetime = harvestLifetime ?? new AppSurfaceDocsHarvestLifetime(memo, logger);
+        _docsCachePolicy = HarvestLifetime.ScopedMemo is not null
+            ? CachePolicy.AbsoluteWithStaleWhileRevalidate(SnapshotCacheDuration, SnapshotCacheDuration)
+            : CachePolicy.Absolute(SnapshotCacheDuration);
         harvestProgress?.UseLifetime(HarvestLifetime);
 
         Task<DateTimeOffset?> DefaultResolveGitLastUpdatedUtcAsync(string sourcePath, CancellationToken cancellationToken)
@@ -687,6 +776,17 @@ public class DocAggregator
             return ResolveGitLastUpdatedUtcAsync(_repositoryRoot, sourcePath, _logger, cancellationToken);
         }
     }
+
+    void IDisposable.Dispose()
+    {
+        if (OwnsHarvestLifetime)
+        {
+            HarvestLifetime.Dispose();
+        }
+    }
+
+    ValueTask IAsyncDisposable.DisposeAsync() =>
+        OwnsHarvestLifetime ? HarvestLifetime.DisposeAsync() : ValueTask.CompletedTask;
 
     private static TimeSpan ResolveSnapshotCacheDuration(AppSurfaceDocsOptions options)
     {
@@ -831,6 +931,7 @@ public class DocAggregator
     /// Raw source stays private to the snapshot and is returned only for built-in Markdown documents that explicitly
     /// opted in during harvest. Aliases, source-shaped paths, generated documents, the root landing page, and missing
     /// source entries return <see langword="null"/> rather than exposing repository identity.
+    /// A fresh cached snapshot can serve raw source once its producer has confirmed publication.
     /// </remarks>
     internal async Task<MarkdownDownloadSource?> GetMarkdownDownloadSourceAsync(
         string path,
@@ -841,7 +942,7 @@ public class DocAggregator
             return null;
         }
 
-        var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        var snapshot = await GetCachedDocsSnapshotAsync(waitForFreshPublication: true).WaitAsync(cancellationToken);
         if (!snapshot.HasPublished)
         {
             return null;
@@ -1068,10 +1169,10 @@ public class DocAggregator
     /// <see cref="AppSurfaceDocsOptions.CacheExpirationMinutes"/>.
     /// </remarks>
     /// <returns>A cached snapshot containing both docs and search-index payload.</returns>
-    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync() =>
-        HarvestLifetime.RunAsync(ReadCachedDocsSnapshotAsync);
+    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshPublication = false) =>
+        HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshPublication));
 
-    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync()
+    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForFreshPublication)
     {
         var generation = Interlocked.Read(ref _cacheGeneration);
         var inputs = new SnapshotHarvestInputs(
@@ -1080,7 +1181,12 @@ public class DocAggregator
             Math.Max(0, _harvestOptions.TestingDelayPerHarvesterMilliseconds),
             Math.Max(0, _harvestOptions.TestingDelayPerDocumentMilliseconds));
 
-        return ReadSnapshotAsync(generation, token => BuildDocsSnapshotAsync(inputs, token), _docsCachePolicy);
+        Task<CachedDocsSnapshot> BuildSnapshotAsync() =>
+            HarvestLifetime.RunAsync(() => BuildDocsSnapshotAsync(inputs, HarvestLifetime.Token));
+
+        return HarvestLifetime.ScopedMemo is { } memo
+            ? ReadScopedSnapshotAsync(memo, generation, BuildSnapshotAsync, waitForFreshPublication)
+            : ReadCustomMemoSnapshotAsync(generation, BuildSnapshotAsync);
     }
 
     private readonly record struct SnapshotHarvestInputs(
@@ -1094,6 +1200,7 @@ public class DocAggregator
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var sequence = Interlocked.Increment(ref _nextSnapshotSequence);
         var harvesterRegistrations = CreateHarvesterRegistrations(inputs.Harvesters);
         var runId = _harvestProgress is null
             ? string.Empty
@@ -1289,7 +1396,8 @@ public class DocAggregator
                 markdownDownloadSourceSnapshot,
                 wayfinding,
                 recommendations,
-                runId);
+                runId,
+                sequence);
         }
         catch (Exception ex) when (_harvestProgress is not null && !HarvestLifetime.IsStopping && !IsFatalException(ex))
         {
@@ -1298,59 +1406,78 @@ public class DocAggregator
         }
     }
 
-    private async Task<CachedDocsSnapshot> ReadSnapshotAsync(
+    private async Task<CachedDocsSnapshot> ReadCustomMemoSnapshotAsync(
         long generation,
-        Func<CancellationToken, Task<CachedDocsSnapshot>> factory,
-        CachePolicy policy)
+        Func<Task<CachedDocsSnapshot>> build)
     {
-        Task<CachedDocsSnapshot> BuildSnapshotAsync() =>
-            HarvestLifetime.RunAsync(() => factory(HarvestLifetime.Token));
-
-        if (_memo is not Memo memo)
+        CachedDocsSnapshot? produced = null;
+        async Task<CachedDocsSnapshot> BuildForegroundSnapshotAsync()
         {
-            // A consumer-provided IMemo controls its own refresh queue. The returned value is the
-            // only commit evidence its interface supplies, while the Docs factory remains tracked.
-            var snapshot = await _memo.GetAsync(
-                _cacheScope, generation, (_, _, _) => BuildSnapshotAsync(), policy, HarvestLifetime.Token);
-            await PublishSnapshotAsync(generation, snapshot);
-            return snapshot;
+            produced = await build();
+            return produced;
         }
 
+        // An IMemo replacement is read in the foreground because the interface returns only a value.
+        CachedDocsSnapshot snapshot;
+        try
+        {
+            snapshot = await HarvestLifetime.SnapshotMemo.GetAsync(
+                _cacheScope, generation, (_, _, _) => BuildForegroundSnapshotAsync(), _docsCachePolicy, HarvestLifetime.Token);
+        }
+        catch (Exception ex) when (produced is not null && !IsFatalException(ex))
+        {
+            await ReportSnapshotCommitFailureAsync(produced);
+            throw;
+        }
+
+        await PublishSnapshotAsync(generation, snapshot);
+        return snapshot;
+    }
+
+    private async Task<CachedDocsSnapshot> ReadScopedSnapshotAsync(
+        Memo memo,
+        long generation,
+        Func<Task<CachedDocsSnapshot>> build,
+        bool waitForFreshPublication)
+    {
+        var publication = new ScopedSnapshotPublication(this, generation);
         MemoScopedRead<CachedDocsSnapshot> read;
         try
         {
             read = await memo.GetScopedAsync(
-                HarvestLifetime.MemoScope, generation, (_, _) => BuildSnapshotAsync(), policy, HarvestLifetime.Token);
+                HarvestLifetime.MemoScope,
+                generation,
+                (_, _) => publication.BuildAsync(build),
+                _docsCachePolicy,
+                HarvestLifetime.Token);
         }
-        catch (ObjectDisposedException ex) when (HarvestLifetime.IsStopping)
+        catch (Exception ex)
         {
-            throw new OperationCanceledException("The Docs runtime is stopping.", ex, HarvestLifetime.Token);
+            var stoppedDuringRead = ex is ObjectDisposedException && HarvestLifetime.IsStopping;
+            await publication.ReadFailedAsync();
+            if (stoppedDuringRead)
+            {
+                throw new OperationCanceledException("The Docs runtime is stopping.", ex, HarvestLifetime.Token);
+            }
+
+            throw;
         }
-        if (read.CommitReceipt is not { } receipt)
+
+        await publication.ReadCompletedAsync(read);
+        if (waitForFreshPublication && read.CommitReceipt is null)
         {
-            await PublishSnapshotAsync(generation, read.Value);
-        }
-        else if (receipt.IsCompletedSuccessfully && ReferenceEquals(receipt.Result.Value, read.Value))
-        {
-            await PublishCommittedSnapshotAsync(generation, receipt);
-        }
-        else
-        {
-            HarvestLifetime.TryObserve(receipt, () => PublishCommittedSnapshotAsync(generation, receipt));
+            // A fresh hit can see the cache entry before its producer has confirmed the write.
+            // Stale reads carry a refresh receipt and keep serving the previous publication immediately.
+            await read.Value.Publication;
         }
 
         return read.Value;
     }
 
-    private async Task PublishCommittedSnapshotAsync(
-        long generation,
-        Task<(bool Committed, CachedDocsSnapshot? Value)> receipt)
+    private ValueTask ReportSnapshotCommitFailureAsync(CachedDocsSnapshot snapshot)
     {
-        var commit = await receipt.ConfigureAwait(false);
-        if (commit is { Committed: true, Value: { } snapshot })
-        {
-            await PublishSnapshotAsync(generation, snapshot).ConfigureAwait(false);
-        }
+        snapshot.CompletePublication(false);
+        return _harvestProgress?.FailRunAsync(snapshot.HarvestRunId, cacheCommitFailed: true) ?? ValueTask.CompletedTask;
     }
 
     private async ValueTask PublishSnapshotAsync(long generation, CachedDocsSnapshot snapshot)
@@ -1361,7 +1488,11 @@ public class DocAggregator
         }
 
         var published = HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot));
-        if (published && _harvestProgress is not null)
+        if (!published)
+        {
+            snapshot.CompletePublication(false);
+        }
+        else if (_harvestProgress is not null)
         {
             await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
         }
@@ -1371,14 +1502,14 @@ public class DocAggregator
     {
         lock (_markdownDownloadSourcesGate)
         {
-            if (Interlocked.Read(ref _cacheGeneration) != generation)
+            if (snapshot.HasPublished)
             {
-                snapshot.MarkdownDownloadSources.Release();
                 return false;
             }
 
-            if (!snapshot.TryBeginPublication())
+            if (Interlocked.Read(ref _cacheGeneration) != generation || snapshot.Sequence < _lastPublishedSnapshotSequence)
             {
+                snapshot.MarkdownDownloadSources.Release();
                 return false;
             }
 
@@ -1386,6 +1517,8 @@ public class DocAggregator
             // remain reachable through its snapshot until the memo cache replaces it; explicit invalidation releases the
             // active map before moving to a new generation.
             _activeMarkdownDownloadSources = snapshot.MarkdownDownloadSources;
+            _lastPublishedSnapshotSequence = snapshot.Sequence;
+            snapshot.CompletePublication(true);
             return true;
         }
     }

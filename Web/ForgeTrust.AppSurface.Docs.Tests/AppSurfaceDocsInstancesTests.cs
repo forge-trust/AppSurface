@@ -433,6 +433,33 @@ public sealed class AppSurfaceDocsInstancesTests
         Assert.Contains("No named AppSurface Docs instances", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NamedInstanceRegistry_ShouldRejectFinalizationOnceStoppingStarts(bool stopDuringFinalization)
+    {
+        using var fixture = BuildApp(("Public", "/docs"));
+        var endpoints = (IEndpointRouteBuilder)fixture.App;
+        fixture.Instances[0].MapEndpoints(endpoints);
+        var registry = fixture.App.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+        var resource = new CountingDisposable();
+
+        if (!stopDuringFinalization)
+        {
+            await registry.StopAsync(CancellationToken.None);
+        }
+
+        var exception = Assert.Throws<InvalidOperationException>(() => registry.FinalizeMappings(endpoints, runtime =>
+        {
+            Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]);
+            registry.BeginStop();
+        }));
+
+        Assert.Contains("host begins stopping", exception.Message, StringComparison.Ordinal);
+        Assert.Throws<InvalidOperationException>(() => registry.GetRequiredRuntime("Public"));
+        Assert.Equal(stopDuringFinalization ? 1 : 0, resource.DisposeCount);
+    }
+
     [Fact]
     public void NamedInstances_ShouldRejectMoreThanEightDeclaredProducts()
     {
