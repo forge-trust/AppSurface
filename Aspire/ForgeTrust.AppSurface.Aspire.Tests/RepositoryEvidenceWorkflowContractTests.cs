@@ -539,6 +539,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         AssertCommandOption(neutralProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
 
         var reuseCommand = reuseProof["run"].AsScalar();
+        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", reuseCommand, StringComparison.Ordinal);
+        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"proof-path=$proof\"", reuseCommand, StringComparison.Ordinal);
         var extendFeedCommand = FindDotnetInvocation(reuseCommand, "--operation", "pack-candidate-feed");
         AssertCommandOption(extendFeedCommand, "--mode", "extend-neutral");
         AssertCommandOption(extendFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
@@ -562,7 +564,34 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("native-coverage-library-proof/proof.json", upload);
         Assert.Contains("native-coverage-library-proof/published-proof/runs/**", upload);
         Assert.Contains("${{ runner.temp }}/native-coverage-library-feed/pack-logs/pack-*.log", upload);
-        Assert.Contains("${{ runner.temp }}/native-evidence-reuse-package-proof/packed-progress.jsonl", upload);
+        var packedUpload = FindStep(steps, "Preserve packed reuse acceptance proof");
+        Assert.Equal("${{ always() && steps.reuse-package-proof.outputs.proof-path != '' }}", packedUpload["if"].AsScalar());
+        var packedPaths = packedUpload["with"].AsMapping()["path"].AsScalar()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        const string packedRoot = "${{ steps.reuse-package-proof.outputs.proof-path }}/";
+        Assert.All(packedPaths, path => Assert.StartsWith(packedRoot, path, StringComparison.Ordinal));
+        Assert.Contains(packedRoot + "packed-progress.jsonl", packedPaths);
+        Assert.Contains(packedRoot + "proof.json", packedPaths);
+        Assert.Contains(packedRoot + "*.log", packedPaths);
+    }
+
+    [Fact]
+    public void NativeLaneSummaryLinksAvailableEvidenceArtifacts()
+    {
+        var steps = NativeJob["steps"].AsSequence();
+        Assert.Equal("upload-packed-reuse", FindStep(steps, "Preserve packed reuse acceptance proof")["id"].AsScalar());
+        var summary = FindStep(steps, "Write lane summary");
+        var environment = summary["env"].AsMapping();
+        Assert.Equal("${{ steps.upload.outputs.artifact-url }}", environment["ARTIFACT_URL"].AsScalar());
+        Assert.Equal("${{ steps.upload-packed-reuse.outputs.artifact-url }}", environment["PACKED_REUSE_ARTIFACT_URL"].AsScalar());
+        var script = summary["run"].AsScalar();
+        foreach (var variable in new[] { "ARTIFACT_URL", "PACKED_REUSE_ARTIFACT_URL" })
+        {
+            var url = Regex.Escape($"$env:{variable}");
+            Assert.Matches(
+                $$"""(?im)^[ \t]*if\s*\(\s*{{url}}\s*\)\s*\{\s*\$lines\.Add\s*\(\s*"[^"]*{{url}}(?!\w)[^"]*"\s*\)\s*\}""",
+                script);
+        }
     }
 
     [Fact]

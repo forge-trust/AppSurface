@@ -165,7 +165,9 @@ jobs:
           NATIVE_PACKAGE_FEED: ${{ steps.prepare-neutral-feed.outputs.feed }}
           NATIVE_PACKAGE_VERSION: ${{ steps.prepare-neutral-feed.outputs.version }}
         run: |
-          $proof = Join-Path $env:RUNNER_TEMP 'native-evidence-reuse-package-proof'
+          $root = & ./.github/scripts/new-packed-reuse-root.ps1
+          $proof = "$root/proof"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "proof-path=$proof"
           $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
           dotnet $validation --operation pack-candidate-feed --mode extend-neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -233,19 +235,28 @@ jobs:
             ${{ runner.temp }}/native-coverage-library-proof/proof.json
             ${{ runner.temp }}/native-coverage-library-proof/*.log
             ${{ runner.temp }}/native-coverage-library-proof/direct/runs/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/proof.json
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/packed-progress.jsonl
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/*.log
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/cli-fresh/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/cli-warm/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/cli-audit/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-built-proof/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-published-proof/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/restored-reader-reports/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-app/obj/project.assets.json
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-app/packages.lock.json
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-published/PackedHost.deps.json
             ${{ runner.temp }}/native-coverage-library-proof/published-proof/runs/**
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Preserve packed reuse acceptance proof
+        id: upload-packed-reuse
+        if: ${{ always() && steps.reuse-package-proof.outputs.proof-path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-packed-reuse-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/proof.json
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/packed-progress.jsonl
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/*.log
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/cli-fresh/**
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/cli-warm/**
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/cli-audit/**
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/host-built-proof/**
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/host-published-proof/**
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/restored-reader-reports/**
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/host-app/obj/project.assets.json
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/host-app/packages.lock.json
+            ${{ steps.reuse-package-proof.outputs.proof-path }}/host-published/PackedHost.deps.json
           if-no-files-found: warn
           retention-days: 7
       - name: Write lane summary
@@ -253,6 +264,7 @@ jobs:
         shell: pwsh
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          PACKED_REUSE_ARTIFACT_URL: ${{ steps.upload-packed-reuse.outputs.artifact-url }}
         run: |
           $summaryPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-summary.md'
           $proofSummaryPath = Join-Path $env:EVIDENCE_ROOT 'proof/evidence-summary.md'
@@ -284,6 +296,7 @@ jobs:
             $lines.Add((Get-Content -Raw $proofSummaryPath).Trim())
           }
           if ($env:ARTIFACT_URL) { $lines.Add("- Retained run artifact: $env:ARTIFACT_URL") }
+          if ($env:PACKED_REUSE_ARTIFACT_URL) { $lines.Add("- Packed reuse proof and logs: $env:PACKED_REUSE_ARTIFACT_URL") }
           $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
   evidence-manifest-gate:
     name: Evidence manifest gate
