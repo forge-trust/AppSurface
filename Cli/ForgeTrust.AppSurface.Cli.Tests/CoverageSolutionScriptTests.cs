@@ -274,7 +274,7 @@ public sealed class CoverageSolutionScriptTests
     }
 
     [Fact]
-    public void BuildWorkflow_ShouldCaptureCoverageSecurityHangDiagnosticsBeforeTheJobTimeout()
+    public void BuildWorkflow_ShouldForwardNativeCoverageCollectorArguments()
     {
         var workflow = ReadWorkflow();
         var yaml = new YamlStream();
@@ -284,10 +284,6 @@ public sealed class CoverageSolutionScriptTests
         var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
         var jobs = (YamlMappingNode)root.Children[new YamlScalarNode("jobs")];
         var coverageJob = (YamlMappingNode)jobs.Children[new YamlScalarNode("coverage-security-platform")];
-        Assert.Equal("Coverage security contracts (${{ matrix.os }})", ((YamlScalarNode)coverageJob.Children[new YamlScalarNode("name")]).Value);
-        Assert.Equal("${{ matrix.os }}", ((YamlScalarNode)coverageJob.Children[new YamlScalarNode("runs-on")]).Value);
-        Assert.Equal("${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 40 || 20 }}",
-            ((YamlScalarNode)coverageJob.Children[new YamlScalarNode("timeout-minutes")]).Value);
 
         var steps = (YamlSequenceNode)coverageJob.Children[new YamlScalarNode("steps")];
         var runCoverage = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
@@ -318,32 +314,6 @@ public sealed class CoverageSolutionScriptTests
         Assert.Contains("arguments.Add(\"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura\")", coverageDriver, StringComparison.Ordinal);
         Assert.Contains("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Exclude={request.ExcludeFilter}", coverageDriver, StringComparison.Ordinal);
 
-        var collectorEnvironment = (YamlMappingNode)runCoverage.Children[new YamlScalarNode("env")];
-        Assert.Equal("${{ runner.temp }}/packed-reuse-diagnostics",
-            ((YamlScalarNode)collectorEnvironment.Children[new YamlScalarNode("APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS")]).Value);
-        Assert.Contains("New-Item -ItemType Directory -Force -Path $env:APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS",
-            runCommand, StringComparison.Ordinal);
-
-        var uploadDiagnostics = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload coverage security diagnostics");
-        Assert.Equal("${{ always() }}", ((YamlScalarNode)uploadDiagnostics.Children[new YamlScalarNode("if")]).Value);
-        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", ((YamlScalarNode)uploadDiagnostics.Children[new YamlScalarNode("uses")]).Value);
-        var uploadWith = (YamlMappingNode)uploadDiagnostics.Children[new YamlScalarNode("with")];
-        Assert.Equal("coverage-security-diagnostics-${{ matrix.os }}", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("name")]).Value);
-        Assert.Equal(new[]
-        {
-            "${{ runner.temp }}/coverage-native-results",
-            "${{ runner.temp }}/packed-reuse-journey-feed/pack-logs/pack-*.log",
-            "${{ runner.temp }}/packed-reuse-diagnostics/**/pack-*.log",
-            "${{ runner.temp }}/packed-reuse-diagnostics/**/source.log",
-            "${{ runner.temp }}/packed-reuse-diagnostics/**/proof/proof.json",
-            "${{ runner.temp }}/packed-reuse-diagnostics/**/proof/*.log",
-            "${{ runner.temp }}/packed-reuse-diagnostics/**/proof/packed-progress.jsonl",
-            "${{ runner.temp }}/packed-reuse-diagnostics/**/fixture-progress.jsonl"
-        }, ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("path")]).Value!
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries));
-        Assert.Equal("warn", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("if-no-files-found")]).Value);
-        Assert.Equal("7", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("retention-days")]).Value);
         Assert.Contains(
             """
                   - name: Prepare generated docs stylesheet for coverage security tests

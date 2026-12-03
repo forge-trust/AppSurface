@@ -232,11 +232,17 @@ jobs:
     if: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
     # Leave time for the native suite, candidate installation, and evidence upload.
     # The test command still uses a separate two-minute hang detector.
-    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 40 || 20 }}
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            timeout: 20
+          - os: windows-latest
+            timeout: 60
+          - os: macos-latest
+            timeout: 40
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release
@@ -258,6 +264,29 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Select native evidence scratch
+        id: native-scratch
+        shell: pwsh
+        run: ./.github/scripts/select-native-evidence-scratch.ps1
+
+      - name: Define native coverage paths
+        id: native-coverage-paths
+        shell: pwsh
+        env:
+          COVERAGE_NATIVE_RUNNER: ${{ matrix.os }}
+        run: |
+          $collectionRoot = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'coverage-native-results'
+          $captureName = "coverage-native-$env:COVERAGE_NATIVE_RUNNER-$env:COVERAGE_RUN_ID-$env:COVERAGE_RUN_ATTEMPT"
+          $capturePath = Join-Path $env:APPSURFACE_NATIVE_SCRATCH $captureName
+          $reuseFeed = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'packed-reuse-journey-feed'
+          $reuseDiagnostics = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'packed-reuse-diagnostics'
+          @(
+            "collection-root=$collectionRoot"
+            "capture-path=$capturePath"
+            "reuse-feed=$reuseFeed"
+            "reuse-diagnostics=$reuseDiagnostics"
+          ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
@@ -347,20 +376,22 @@ jobs:
 
       - name: Prepare packed reuse journey feed
         shell: pwsh
+        env:
+          APPSURFACE_PACKED_JOURNEY_FEED: ${{ steps.native-coverage-paths.outputs.reuse-feed }}
         run: |
-          $feed = Join-Path $env:RUNNER_TEMP 'packed-reuse-journey-feed'
           dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --no-restore -- `
-            --operation pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $feed `
+            --operation pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $env:APPSURFACE_PACKED_JOURNEY_FEED `
             --version $env:COVERAGE_CLI_CANDIDATE_VERSION --source-commit $env:COVERAGE_SOURCE_COMMIT `
             --dotnet (Get-Command dotnet).Source --no-restore true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$feed"
+          Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$env:APPSURFACE_PACKED_JOURNEY_FEED"
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_VERSION=$env:COVERAGE_CLI_CANDIDATE_VERSION"
 
       - name: Run coverage security contracts
         shell: pwsh
         env:
-          APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ runner.temp }}/packed-reuse-diagnostics
+          COVERAGE_NATIVE_COLLECTION_ROOT: ${{ steps.native-coverage-paths.outputs.collection-root }}
+          APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}
         run: |
           New-Item -ItemType Directory -Force -Path $env:APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS | Out-Null
           $dogfood = 'tools/ForgeTrust.AppSurface.Coverage.Dogfood/bin/Release/net10.0/ForgeTrust.AppSurface.Coverage.Dogfood.dll'
@@ -373,7 +404,7 @@ jobs:
             $arguments += @('--test-project', $project)
           }
           $arguments += @('--configuration', 'Release', '--no-restore',
-            '--output', "${{ runner.temp }}/coverage-native-results", '--test-results', 'junit', '--artifact-retention', 'full',
+            '--output', $env:COVERAGE_NATIVE_COLLECTION_ROOT, '--test-results', 'junit', '--artifact-retention', 'full',
             '--logger', 'console;verbosity=detailed', '--test-argument', '/p:TailwindEnabled=false',
             '--test-argument', '--filter', '--test-argument', $filter,
             '--test-argument', '--blame-hang', '--test-argument', '--blame-hang-timeout', '--test-argument', '2m',
@@ -385,7 +416,8 @@ jobs:
         id: capture-native-coverage
         shell: pwsh
         env:
-          COVERAGE_DOGFOOD_OUTPUT: ${{ runner.temp }}/coverage-native-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          COVERAGE_NATIVE_COLLECTION_ROOT: ${{ steps.native-coverage-paths.outputs.collection-root }}
+          COVERAGE_DOGFOOD_OUTPUT: ${{ steps.native-coverage-paths.outputs.capture-path }}
         run: |
           if (Test-Path -LiteralPath $env:COVERAGE_DOGFOOD_OUTPUT) { throw "Native coverage output path is not fresh." }
           $platform = if ($IsWindows) { "Windows" } elseif ($IsMacOS) { "Darwin" } else { "Linux" }
@@ -397,7 +429,7 @@ jobs:
           $adapter = @('--operation', 'native', '--contract-version', $contractVersion,
             '--repository', $PWD.Path, '--cli', $env:COVERAGE_CLI_PATH,
             '--output', $env:COVERAGE_DOGFOOD_OUTPUT, '--configuration', 'Release', '--native-platform', $platform,
-            '--collection-root', "${{ runner.temp }}/coverage-native-results",
+            '--collection-root', $env:COVERAGE_NATIVE_COLLECTION_ROOT,
             '--run-scope', $env:COVERAGE_RUN_SCOPE, '--run-id', $env:COVERAGE_RUN_ID, '--attempt', $env:COVERAGE_RUN_ATTEMPT)
           if ($contractVersion -eq '3') { $adapter += @('--diff-policy-id', 'appsurface-visual-baseline-png-v1') }
           if ($diffBase) { $adapter += @('--diff-base', $diffBase) }
@@ -435,25 +467,25 @@ jobs:
         with:
           name: coverage-capture-failure-${{ matrix.os }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/coverage-native-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}/native-result.json
-            ${{ runner.temp }}/coverage-native-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}.time.log
+            ${{ steps.native-coverage-paths.outputs.capture-path }}/native-result.json
+            ${{ steps.native-coverage-paths.outputs.capture-path }}.time.log
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Upload coverage security diagnostics
-        if: ${{ always() }}
+        if: ${{ always() && steps.native-coverage-paths.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-security-diagnostics-${{ matrix.os }}
           path: |
-            ${{ runner.temp }}/coverage-native-results
-            ${{ runner.temp }}/packed-reuse-journey-feed/pack-logs/pack-*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/pack-*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/source.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/proof.json
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/packed-progress.jsonl
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/fixture-progress.jsonl
+            ${{ steps.native-coverage-paths.outputs.collection-root }}
+            ${{ steps.native-coverage-paths.outputs.reuse-feed }}/pack-logs/pack-*.log
+            ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}/**/pack-*.log
+            ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}/**/source.log
+            ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}/**/proof/proof.json
+            ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}/**/proof/*.log
+            ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}/**/proof/packed-progress.jsonl
+            ${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}/**/fixture-progress.jsonl
           if-no-files-found: warn
           retention-days: 7
 

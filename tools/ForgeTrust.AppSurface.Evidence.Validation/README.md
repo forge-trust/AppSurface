@@ -121,6 +121,15 @@ each Ubuntu, Windows and macOS lane must complete. Its final `Evidence manifest 
 verification in all three lanes. Configure that check as required in repository branch protection when
 adopting this workflow; a workflow file cannot configure branch protection itself.
 
+The native acceptance and [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path) jobs
+select a fresh run-owned scratch root before building or testing. On Windows, they use the runner's
+temporary directory if it is on a fixed NTFS volume and fall back to local application data on NTFS.
+The native storage, reuse, and coverage proofs verify the selected filesystem through their normal
+checks. Windows child processes inherit a temporary directory under that root, and diagnostics are
+uploaded from the same root. The jobs resolve the paths before running the producers so the upload
+can find partial diagnostics after a producer fails. A runner without a suitable directory fails at
+scratch selection.
+
 | Selected profile | Required producers | Selection |
 | --- | --- | --- |
 | `no-evidence` | None | Only explicitly reviewed Markdown paths in the policy. |
@@ -550,7 +559,7 @@ keeps snapshots only for reports it parses. The CLI inventory retains its 128-fi
 
 The native [acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) runs this proof against its same-source candidate packages. The [packed journey test](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs) also supports the test-only `APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS` environment variable. When set, its value must be an existing absolute parent physically outside the checkout. The test creates a random child directly under that parent with Unix mode `0700`, or a protected Windows ACL granting the current user FullControl with file and directory inheritance. It does not move the directory from platform temporary storage, so the parent needs no same-filesystem relationship to the temp directory. When unset, the test keeps its existing BCL temporary-directory behavior. Successful journeys delete their scratch child; failed or interrupted journeys preserve it. The existing two-minute VSTest [per-test hang timeout](https://learn.microsoft.com/dotnet/core/tools/dotnet-test-vstest#options) is unchanged.
 
-The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) sets this parent to `runner.temp/packed-reuse-diagnostics`. The diagnostics upload collects staged feed logs from `runner.temp/packed-reuse-journey-feed/pack-logs/pack-*.log`. It also collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and the two progress journals from the test's diagnostics parent. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
+The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) places this parent at `packed-reuse-diagnostics` under the selected native scratch root. The diagnostics upload collects staged feed logs from `packed-reuse-journey-feed/pack-logs/pack-*.log` under the same root. It also collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and the two progress journals from the test's diagnostics parent. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
 
 The [native EvidenceHost acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) retains the shared feed's `pack-logs/pack-*.log` and `packed-progress.jsonl` from its standalone reuse proof in the native evidence artifact.
 

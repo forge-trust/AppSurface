@@ -21,24 +21,44 @@ jobs:
   native-evidence:
     name: Native evidence (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Windows completed 760 Aspire cases before CLI execution; keep both suites within one bounded lane.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 25 }}
+    # Keep room for both lifecycle suites and artifact retention on the hosted native runners.
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            timeout: 25
+          - os: windows-latest
+            timeout: 45
+          - os: macos-latest
+            timeout: 40
     steps:
-      - name: Define runner-owned evidence output
-        shell: pwsh
-        run: |
-          $evidenceRoot = Join-Path $env:RUNNER_TEMP "native-evidence-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
-          "EVIDENCE_ROOT=$evidenceRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
       - name: Checkout event source commit and full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Select native evidence scratch
+        id: native-scratch
+        shell: pwsh
+        run: ./.github/scripts/select-native-evidence-scratch.ps1
+      - name: Define native evidence paths
+        id: native-evidence-paths
+        shell: pwsh
+        run: |
+          $evidenceRoot = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'evidence'
+          $neutralFeed = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'native-coverage-library-feed'
+          $neutralProof = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'native-coverage-library-proof'
+          $reuseProof = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'native-evidence-reuse-package-proof'
+          "EVIDENCE_ROOT=$evidenceRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+          @(
+            "evidence-root=$evidenceRoot"
+            "neutral-feed=$neutralFeed"
+            "neutral-proof=$neutralProof"
+            "reuse-proof=$reuseProof"
+          ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT
       - name: Install exact .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         env:
@@ -112,7 +132,7 @@ jobs:
           $validation = $env:VALIDATOR_DLL
           $arguments = @($validation, '--operation', 'run', '--scope', 'native', '--policy', '.github/evidence.policy.json', '--changed-paths', $changedPaths, '--plan', $planPath, '--output', $proofPath)
           if ('${{ steps.plan.outputs.requires_package }}' -eq 'true') {
-            $arguments += @('--package', $env:PACKAGE_PATH, '--version', $env:PACKAGE_VERSION, '--source-commit', $env:SOURCE_COMMIT, '--dotnet', (Get-Command dotnet).Source, '--scratch-parent', $env:RUNNER_TEMP)
+            $arguments += @('--package', $env:PACKAGE_PATH, '--version', $env:PACKAGE_VERSION, '--source-commit', $env:SOURCE_COMMIT, '--dotnet', (Get-Command dotnet).Source, '--scratch-parent', $env:APPSURFACE_NATIVE_SCRATCH)
           }
           dotnet @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -135,22 +155,21 @@ jobs:
           SOURCE_COMMIT: ${{ steps.diff.outputs.source_commit }}
           PACKAGE_PATH: ${{ steps.pack.outputs.package }}
           PACKAGE_VERSION: ${{ steps.pack.outputs.version }}
+          NATIVE_PACKAGE_FEED: ${{ steps.native-evidence-paths.outputs.neutral-feed }}
         run: |
-          $feed = Join-Path $env:RUNNER_TEMP 'native-coverage-library-feed'
           $validation = $env:VALIDATOR_DLL
-          dotnet $validation --operation pack-candidate-feed --mode neutral --repository $env:GITHUB_WORKSPACE --output $feed --version $env:PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --package $env:PACKAGE_PATH
+          dotnet $validation --operation pack-candidate-feed --mode neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --package $env:PACKAGE_PATH
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "feed=$feed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
           "version=$env:PACKAGE_VERSION" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
       - name: Prove installed neutral coverage package and published application
         if: ${{ !cancelled() && steps.prepare-neutral-feed.outcome == 'success' }}
         shell: pwsh
         env:
-          NATIVE_PACKAGE_FEED: ${{ steps.prepare-neutral-feed.outputs.feed }}
+          NATIVE_PACKAGE_FEED: ${{ steps.native-evidence-paths.outputs.neutral-feed }}
           NATIVE_PACKAGE_VERSION: ${{ steps.prepare-neutral-feed.outputs.version }}
+          NATIVE_PACKAGE_PROOF: ${{ steps.native-evidence-paths.outputs.neutral-proof }}
         run: |
-          $proof = Join-Path $env:RUNNER_TEMP 'native-coverage-library-proof'
-          dotnet run --project tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj --configuration Release -- --package-proof --feed $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --output $proof --dotnet (Get-Command dotnet).Source
+          dotnet run --project tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj --configuration Release -- --package-proof --feed $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --output $env:NATIVE_PACKAGE_PROOF --dotnet (Get-Command dotnet).Source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prove installed reuse tool and package-only prepared host
         id: reuse-package-proof
@@ -158,14 +177,14 @@ jobs:
         shell: pwsh
         env:
           SOURCE_COMMIT: ${{ steps.diff.outputs.source_commit }}
-          NATIVE_PACKAGE_FEED: ${{ steps.prepare-neutral-feed.outputs.feed }}
+          NATIVE_PACKAGE_FEED: ${{ steps.native-evidence-paths.outputs.neutral-feed }}
           NATIVE_PACKAGE_VERSION: ${{ steps.prepare-neutral-feed.outputs.version }}
+          NATIVE_PACKAGE_PROOF: ${{ steps.native-evidence-paths.outputs.reuse-proof }}
         run: |
-          $proof = Join-Path $env:RUNNER_TEMP 'native-evidence-reuse-package-proof'
           $validation = $env:VALIDATOR_DLL
           dotnet $validation --operation pack-candidate-feed --mode extend-neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet $validation --operation reuse-package-proof --feed $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --output $proof
+          dotnet $validation --operation reuse-package-proof --feed $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --output $env:NATIVE_PACKAGE_PROOF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Reject case-varied engine version skew before proof output
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
@@ -219,29 +238,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve evidence inputs, plan, proof, and artifacts
         id: upload
-        if: ${{ always() }}
+        if: ${{ always() && steps.native-evidence-paths.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: native-evidence-${{ matrix.os }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/native-evidence-${{ github.run_id }}-${{ github.run_attempt }}/
-            ${{ runner.temp }}/native-coverage-library-feed/pack-logs/pack-*.log
-            ${{ runner.temp }}/native-coverage-library-proof/proof.json
-            ${{ runner.temp }}/native-coverage-library-proof/*.log
-            ${{ runner.temp }}/native-coverage-library-proof/direct/runs/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/proof.json
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/packed-progress.jsonl
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/*.log
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/cli-fresh/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/cli-warm/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/cli-audit/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-built-proof/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-published-proof/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/restored-reader-reports/**
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-app/obj/project.assets.json
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-app/packages.lock.json
-            ${{ runner.temp }}/native-evidence-reuse-package-proof/host-published/PackedHost.deps.json
-            ${{ runner.temp }}/native-coverage-library-proof/published-proof/runs/**
+            ${{ steps.native-evidence-paths.outputs.evidence-root }}/
+            ${{ steps.native-evidence-paths.outputs.neutral-feed }}/pack-logs/pack-*.log
+            ${{ steps.native-evidence-paths.outputs.neutral-proof }}/proof.json
+            ${{ steps.native-evidence-paths.outputs.neutral-proof }}/*.log
+            ${{ steps.native-evidence-paths.outputs.neutral-proof }}/direct/runs/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/proof.json
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/packed-progress.jsonl
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/*.log
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/cli-fresh/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/cli-warm/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/cli-audit/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/host-built-proof/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/host-published-proof/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/restored-reader-reports/**
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/host-app/obj/project.assets.json
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/host-app/packages.lock.json
+            ${{ steps.native-evidence-paths.outputs.reuse-proof }}/host-published/PackedHost.deps.json
+            ${{ steps.native-evidence-paths.outputs.neutral-proof }}/published-proof/runs/**
           if-no-files-found: warn
           retention-days: 7
       - name: Write lane summary
@@ -250,34 +269,37 @@ jobs:
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
         run: |
-          $summaryPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-summary.md'
-          $proofSummaryPath = Join-Path $env:EVIDENCE_ROOT 'proof/evidence-summary.md'
-          $changedPathFile = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
           $lines = [System.Collections.Generic.List[string]]::new()
           $lines.Add('## Native EvidenceHost lane')
           $lines.Add('')
           $lines.Add("- OS: $env:RUNNER_OS")
           $lines.Add("- Source commit: ${{ steps.diff.outputs.source_commit || 'unavailable' }}")
+          $lines.Add("- Scratch selection: ${{ steps.native-scratch.outcome || 'not run' }}")
           $lines.Add("- Diff collection: ${{ steps.diff.outcome || 'not run' }}")
           $lines.Add("- Validation build: ${{ steps.build.outcome || 'not run' }}")
           $lines.Add("- Plan: ${{ steps.plan.outcome || 'not run' }}")
           $lines.Add("- Producer run: ${{ steps.run.outcome || 'not run' }}")
           $lines.Add("- Manifest verification: ${{ steps.verify.outcome || 'not run' }}")
           $lines.Add("- Native lifecycle tests: ${{ steps.lifecycle.outcome || 'not required' }}")
-          if (Test-Path $changedPathFile) {
-            $changed = Get-Content -Raw $changedPathFile | ConvertFrom-Json
-            $lines.Add("- Changed-path inventory: $(@($changed).Count) paths (retained in the run artifact)")
-          }
-          if (Test-Path $summaryPath) {
-            $selection = Get-Content -Raw (Join-Path $env:EVIDENCE_ROOT 'plan/selection.json') | ConvertFrom-Json
-            $lines.Add("- Selected profile: ``$($selection.profileId)``")
-            $lines.Add("- Required producers: $(@($selection.producerIds) -join ', ')")
-            $lines.Add('')
-            $lines.Add((Get-Content -Raw $summaryPath).Trim())
-          }
-          if (Test-Path $proofSummaryPath) {
-            $lines.Add('')
-            $lines.Add((Get-Content -Raw $proofSummaryPath).Trim())
+          if ($env:EVIDENCE_ROOT) {
+            $summaryPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-summary.md'
+            $proofSummaryPath = Join-Path $env:EVIDENCE_ROOT 'proof/evidence-summary.md'
+            $changedPathFile = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
+            if (Test-Path $changedPathFile) {
+              $changed = Get-Content -Raw $changedPathFile | ConvertFrom-Json
+              $lines.Add("- Changed-path inventory: $(@($changed).Count) paths (retained in the run artifact)")
+            }
+            if (Test-Path $summaryPath) {
+              $selection = Get-Content -Raw (Join-Path $env:EVIDENCE_ROOT 'plan/selection.json') | ConvertFrom-Json
+              $lines.Add("- Selected profile: ``$($selection.profileId)``")
+              $lines.Add("- Required producers: $(@($selection.producerIds) -join ', ')")
+              $lines.Add('')
+              $lines.Add((Get-Content -Raw $summaryPath).Trim())
+            }
+            if (Test-Path $proofSummaryPath) {
+              $lines.Add('')
+              $lines.Add((Get-Content -Raw $proofSummaryPath).Trim())
+            }
           }
           if ($env:ARTIFACT_URL) { $lines.Add("- Retained run artifact: $env:ARTIFACT_URL") }
           $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
