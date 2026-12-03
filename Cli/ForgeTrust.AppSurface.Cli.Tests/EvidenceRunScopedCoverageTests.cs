@@ -1,10 +1,10 @@
 using System.Text.Json;
+using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Testing;
-using CliFx;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
