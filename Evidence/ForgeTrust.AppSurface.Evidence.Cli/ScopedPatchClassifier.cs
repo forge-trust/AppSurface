@@ -165,6 +165,9 @@ internal static class ScopedPatchClassifier
         var sources = scope.Sources
             .Select(source => new ScopedSourceStatus(source.Pattern, source.Assembly, report.ReportedPackages.Contains(source.Assembly)))
             .ToArray();
+        // The planner's ASEVD153 check guarantees every project path has a '/'. The empty directory is only a
+        // fail-closed guard that matches nothing; never widen it to mean the repository root, which would put every
+        // changed file in scope.
         var testDirectories = scope.Projects
             .Select(static project => project.LastIndexOf('/') is var slash and > 0 ? project[..(slash + 1)] : string.Empty)
             .ToArray();

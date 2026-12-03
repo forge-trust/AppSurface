@@ -650,13 +650,15 @@ public sealed class EvidencePlanner
         var projects = scope.Projects;
         if (projects is null
             || projects.Count is 0 or > EvidenceScopedCoverageContract.MaximumProjects
-            || projects.Any(static project => project is null || !IsTestProjectPath(project))
+            || projects.Any(static project => project is null || !IsTestProjectPath(project) || !project.Contains('/'))
             || projects.Distinct(StringComparer.OrdinalIgnoreCase).Count() != projects.Count)
         {
+            // A project at the repository root has no directory of its own: treating the root as its directory would put
+            // every changed file in scope, so a scoped producer requires each project to live in a subdirectory.
             throw new EvidencePlanningException(
                 "ASEVD153",
                 $"Scoped coverage producer '{producer.Id}' has invalid coverageScope.projects.",
-                $"Declare 1 to {EvidenceScopedCoverageContract.MaximumProjects} unique repository-relative forward-slash test project paths of at most {EvidenceScopedCoverageContract.MaximumPathLength} characters ending in .csproj, .fsproj or .vbproj.");
+                $"Declare 1 to {EvidenceScopedCoverageContract.MaximumProjects} unique repository-relative forward-slash test project paths of at most {EvidenceScopedCoverageContract.MaximumPathLength} characters ending in .csproj, .fsproj or .vbproj, each in a subdirectory rather than at the repository root.");
         }
 
         var sources = scope.Sources;

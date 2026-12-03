@@ -101,7 +101,7 @@ Add an optional, init-only `CoverageScope` property to [`EvidenceProducerDeclara
 }
 ```
 
-- `projects`: 1 to 32 unique repository-relative test project paths, validated with the path grammar the `test` producer already uses.
+- `projects`: 1 to 32 unique repository-relative test project paths, validated with the path grammar the `test` producer already uses. A project at the repository root is rejected, because its directory, the whole repository, would put every changed file in scope.
 - `sources`: 1 to 32 entries. `pattern` uses the policy rule pattern grammar. `assembly` is the assembly name as it appears in the Cobertura `package` element. The assembly is declared, not inferred from a project file, so no MSBuild evaluation is needed and the value is bound into `PlanDigest`.
 - At least one of `minPatchLinePercent` and `minPatchBranchPercent` is required. `patchLineMode` and `tolerancePercent` mean what they mean in `EvidenceCoverageGateRequirements`.
 - `coverageExecution` stays available. `coverageGate` must be absent.

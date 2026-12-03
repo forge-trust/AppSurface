@@ -361,7 +361,7 @@ A `coverage` producer that declares a `coverageScope` block runs only the test p
 
 | Field | Meaning |
 | --- | --- |
-| `projects` | 1 to 32 unique repository-relative test project paths. Only these run. They are resolved against the repository root, not the current directory. |
+| `projects` | 1 to 32 unique repository-relative test project paths, each in a subdirectory. Only these run. They are resolved against the repository root, not the current directory. A project at the repository root fails planning with `ASEVD153`, because its directory would be the whole repository. |
 | `sources` | 1 to 32 entries. `pattern` uses the producer `inputs` grammar: `*` inside a segment, `**` as a whole segment. `assembly` is the Cobertura `package` name, which is the compiled assembly name. |
 | `minPatchLinePercent`, `minPatchBranchPercent` | At least one is required, each 0 to 100. |
 | `patchLineMode`, `tolerancePercent` | As in `coverageGate`: `measurable` or `codecov`, and a grace margin subtracted from each threshold. |

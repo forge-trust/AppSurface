@@ -129,6 +129,7 @@ public sealed class EvidenceScopedCoveragePlannerTests
         new[] { "../A/A.csproj" },
         new[] { "/abs/A.csproj" },
         new[] { "tests\\A\\A.csproj" },
+        new[] { "A.Tests.csproj" },
         new[] { ProjectPath, ProjectPath.ToUpperInvariant() },
         new[] { (string)null! },
         new[] { new string('a', EvidenceScopedCoverageContract.MaximumPathLength) + ".csproj" },
