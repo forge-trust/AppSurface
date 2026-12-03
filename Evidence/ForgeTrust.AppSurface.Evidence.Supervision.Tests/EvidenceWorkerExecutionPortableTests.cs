@@ -9,6 +9,62 @@ public sealed class EvidenceWorkerExecutionPortableTests
     private static readonly TimeSpan StoppingAllowance = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan TestGuard = TimeSpan.FromSeconds(5);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_InterruptedStageWaitsForItsOwnedChild(bool cancelCaller)
+    {
+        var expectedOutcome = cancelCaller ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut;
+        var expectedTerminalCode = cancelCaller ? EvidenceWorkerTerminalCode.CallerCancelled : EvidenceWorkerTerminalCode.DeadlineExceeded;
+        using var caller = new CancellationTokenSource();
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        var childStarted = Signal();
+        var childCancelled = Signal();
+        var releaseChild = Signal();
+        var deadline = TimeSpan.FromSeconds(2);
+
+        var stage = execution.ExecuteAsync(EvidenceRunStage.Admission, deadline, token =>
+        {
+            Assert.NotNull(execution.TrackOwnedWork(async childToken =>
+            {
+                using var registration = childToken.Register(() => childCancelled.TrySetResult());
+                childStarted.TrySetResult();
+                await releaseChild.Task;
+            }, token));
+            return ValueTask.FromResult("callback completed");
+        }, caller.Token).AsTask();
+
+        try
+        {
+            await childStarted.Task.WaitAsync(TestGuard);
+            await clock.WaitForNewTimerAsync(0).WaitAsync(TestGuard);
+            if (cancelCaller)
+                caller.Cancel();
+            else
+                clock.Advance(deadline);
+
+            await childCancelled.Task.WaitAsync(TestGuard);
+            await supervisor.WaitStarted.Task.WaitAsync(TestGuard);
+            Assert.True(execution.IsAdmissionClosed);
+            Assert.Equal(expectedTerminalCode, execution.TerminalCode);
+            Assert.False(execution.OwnWorkStopped);
+            Assert.False(stage.IsCompleted);
+        }
+        finally
+        {
+            releaseChild.TrySetResult();
+        }
+
+        var result = await stage.WaitAsync(TestGuard);
+        Assert.Equal(expectedOutcome, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.Equal(1, supervisor.RequestStopCalls);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
     [Fact]
     public async Task StopAndDisposeAsync_SharesReverseOrderCleanupAfterOwnedExit()
     {
@@ -226,6 +282,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         public string RunId => "portable-worker-run";
         internal int RequestStopCalls { get; private set; }
         internal int WaitForOwnedExitCalls { get; private set; }
+        internal TaskCompletionSource WaitStarted { get; } = Signal();
 
         public void CloseAdmission() { }
 
@@ -238,6 +295,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         public ValueTask WaitForOwnedExitAsync(CancellationToken stoppingToken)
         {
             WaitForOwnedExitCalls++;
+            WaitStarted.TrySetResult();
             return ValueTask.CompletedTask;
         }
     }

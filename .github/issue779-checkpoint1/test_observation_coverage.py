@@ -18,10 +18,30 @@ spec = importlib.util.spec_from_file_location(
     "observation_coverage", Path(__file__).with_name("observation-coverage.py"))
 coverage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coverage)
-NATIVE_REPORT = b"""<coverage><packages><package><classes>
+NONE_COMPOSED_REPORT = b"""<coverage><packages><package><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxEmptyObservationExecution/&lt;RunCoreAsync&gt;d__0"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceWorkerExecution"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxWorkerSupervisor"><lines><line hits="1"/></lines></class>
 </classes></package></packages></coverage>"""
+NEGATIVE_SUPERVISOR_REPORT = b"""<coverage><packages><package><classes>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
+</classes></package></packages></coverage>"""
+
+SUPERVISOR_REPLAY_TYPES = (
+    "EvidenceProtectedLaunchInput", "LinuxAccountUtility", "LinuxCgroupProbe",
+    "LinuxControlListener", "LinuxEmptyObservationControlServer", "LinuxOutputPipes",
+    "LinuxOwnerActivation", "LinuxOwnerGuard", "LinuxProcessIdentity", "LinuxRunAccounts",
+    "LinuxRunWorkspace", "LinuxSystemdBackend", "LinuxWorkerProcess",
+)
+NEGATIVE_SUPERVISOR_REPLAY_TYPES = SUPERVISOR_REPLAY_TYPES + (
+    "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner", "LinuxN10PendingStartCheckpoint",
+    "LinuxN12LeaderExitObservation",
+)
+WORKER_REPLAY_TYPES = (
+    "EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution",
+    "EvidenceLinuxWorkerSupervisor",
+)
 
 
 class ObservationCoverageTests(unittest.TestCase):
@@ -63,14 +83,27 @@ class ObservationCoverageTests(unittest.TestCase):
         selector = os.environ["C1_SELECTOR"]
         worker = artifact.parent.name == "worker"
         self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
-        types = coverage.WORKER_TYPES if worker else (
-            coverage.ROOT_TYPES if selector == "None" else coverage.SELECTOR_ROOT_TYPES)
-        self.assertEqual(len(types), args.count("--include"))
+        includes = [args[index + 1] for index, arg in enumerate(args) if arg == "--include"]
+        excludes = [args[index + 1] for index, arg in enumerate(args) if arg == "--exclude-by-file"]
+        prefix = "[ForgeTrust.AppSurface.Evidence.Supervision]ForgeTrust.AppSurface.Evidence."
+        if worker:
+            namespace = "Contracts"
+            types = WORKER_REPLAY_TYPES
+        else:
+            namespace = "Supervision"
+            types = (SUPERVISOR_REPLAY_TYPES + ("LinuxEmptyObservationExecution",)
+                     if selector == "None" else NEGATIVE_SUPERVISOR_REPLAY_TYPES)
+        self.assertEqual([f"{prefix}{namespace}.{name}*" for name in types], includes,
+                         "Replay instrumentation filters")
         self.assertEqual(worker, "--single-hit" in args)
-        self.assertEqual("**/obj/**/LibraryImports.g.cs", args[args.index("--exclude-by-file") + 1])
+        self.assertEqual(["**/obj/**/LibraryImports.g.cs", "**/LinuxEmptyObservationExecution.Entry.cs",
+                          "**/Worker/EvidenceLinuxWorkerSupervisor.cs"], excludes)
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
-        artifact.write_bytes(NATIVE_REPORT if worker or selector != "None" else b"{}")
+            report = NONE_COMPOSED_REPORT
+        else:
+            report = b"{}" if selector == "None" else NEGATIVE_SUPERVISOR_REPORT
+        artifact.write_bytes(report)
         work = artifact.parent
         (work / "plan").mkdir()
         (work / "build.json").write_bytes(b"instrumented build")
@@ -87,7 +120,7 @@ class ObservationCoverageTests(unittest.TestCase):
             coverage.capture()
         byte_content = (self.artifact / "coverage.cobertura.xml").read_bytes()
         replay = (self.artifact / "result.json").read_bytes()
-        self.assertEqual(byte_content, NATIVE_REPORT)
+        self.assertEqual(NONE_COMPOSED_REPORT, byte_content)
         self.assertEqual((self.replay / "worker" / "result.json").read_bytes(), replay)
         self.assertEqual(verify.call_count, 3)
         self.assertEqual(binding.decode((self.artifact / "receipt.json").read_bytes()), {
@@ -121,7 +154,9 @@ class ObservationCoverageTests(unittest.TestCase):
         self.capture_negative_selector("N04", b"1")
         receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
         self.assertEqual("N04", receipt["selector"])
-        self.assertEqual(binding.digest(NATIVE_REPORT), receipt["reportSha256"])
+        report = (self.artifact / "coverage.cobertura.xml").read_bytes()
+        self.assertEqual(NEGATIVE_SUPERVISOR_REPORT, report)
+        self.assertEqual(binding.digest(report), receipt["reportSha256"])
         self.assertEqual(binding.digest((self.replay / "result.json").read_bytes()), receipt["replayResultSha256"])
 
     def test_owner_death_without_a_flush_records_no_coverage_report(self):
@@ -206,7 +241,7 @@ class ObservationCoverageTests(unittest.TestCase):
             self.fake_coverlet(args, **kwargs)
             report = self.replay / "worker" / "coverage.cobertura.xml"
             if report.exists():
-                report.write_bytes(NATIVE_REPORT.replace(b"EvidenceWorkerExecution", b"OtherClass"))
+                report.write_bytes(NONE_COMPOSED_REPORT.replace(b"EvidenceWorkerExecution", b"OtherClass"))
 
         with (patch.object(binding, "verify_build"),
               patch.object(binding, "validate_result"),
@@ -214,6 +249,11 @@ class ObservationCoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "positive hits"):
                 coverage.capture()
         self.assertFalse(self.artifact.exists())
+
+    def test_original_roles_cannot_substitute_for_the_newly_measured_types(self):
+        for name in ("LinuxEmptyObservationExecution", "EvidenceLinuxWorkerSupervisor"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"positive hits for .*{name}"):
+                coverage.verify_report(NONE_COMPOSED_REPORT.replace(name.encode(), (name + "Lookalike").encode()), "None")
 
 
 class WorkerHitCustodyTests(unittest.TestCase):

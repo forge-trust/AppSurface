@@ -20,8 +20,10 @@ Portable tests exercise the parser, data checks, ownership decisions, and output
 After the pristine `None` selector passes and its receipts are retained, the
 [coverage replay](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/observation-coverage.py) uses
 the matching Coverlet version to measure fixed supervisor and worker types in
-two separate runs of the same procedure. Each run has its own bound instrumented
-image and generation. The worker writes its counters inside its existing
+two separate runs of the same procedure. The supervisor probes begin after the
+root platform guard. Worker control probes begin after the original peer and
+descriptor checks. Each run has its own bound instrumented image and generation.
+The worker writes its counters inside its existing
 systemd-private temporary directory. A read-only kernel close notification gives
 the CI observer a descriptor that survives temporary-directory cleanup. After the
 fixture joins, the observer checks the writer PID and file ownership against the

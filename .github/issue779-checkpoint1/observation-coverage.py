@@ -25,8 +25,16 @@ DRIVER = ".github/issue779-checkpoint1/run-native.py"
 WORKER_OBSERVER = ".github/issue779-checkpoint1/observation_worker_hits.py"
 MODULE = worker_hits.MODULE
 ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
-# Keep the entrypoint and early Linux platform guard outside this replay's probes.
-# The unprivileged N02 process must never initialize the root-only hit writer.
+# N02 rejects at the root entry guard. N03 rejects during the worker handshake.
+# Neither can reach an instrumented method. The root also uses the shared
+# descriptor parser, so that parser must stay out of the worker tracker.
+REPLAY_EXCLUDED_FILES = (
+    "**/obj/**/LibraryImports.g.cs",
+    "**/LinuxEmptyObservationExecution.Entry.cs",
+    "**/Worker/EvidenceLinuxWorkerSupervisor.cs",
+)
+ROOT_EXECUTION = "LinuxEmptyObservationExecution"
+WORKER_CONTROL = "EvidenceLinuxWorkerSupervisor"
 ROOT_TYPES = (
     "EvidenceProtectedLaunchInput",
     "LinuxAccountUtility",
@@ -49,8 +57,7 @@ SELECTOR_ROOT_TYPES = ROOT_TYPES + (
     "LinuxN10PendingStartCheckpoint", "LinuxN12LeaderExitObservation",
 )
 OWNER_DEATH_SELECTORS = ("N13", "N14", "N15")
-# These types are reached by worker execution after ConnectAsync, so neither
-# the unauthenticated N03 probe nor the root host initializes this tracker.
+# These probes are reached only after successful worker authentication.
 WORKER_NAMESPACE = "ForgeTrust.AppSurface.Evidence.Contracts"
 WORKER_TYPES = ("EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution")
 MAX_REPORT = 16 * 1024 * 1024
@@ -91,13 +98,13 @@ def capture():
     hits.mkdir(mode=0o700)
     if selector == "None":
         supervisor = work / "supervisor.json"
-        measure(inputs, "supervisor", "json", supervisor, hits, MODULE, ROOT_TYPES)
+        measure(inputs, "supervisor", "json", supervisor, hits, MODULE, (*ROOT_TYPES, ROOT_EXECUTION))
         verify_replay(work, pristine, selector)
         binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
         worker = work / "worker"
         worker.mkdir(mode=0o700)
         report = worker / "coverage.cobertura.xml"
-        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE, WORKER_TYPES,
+        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE, (*WORKER_TYPES, WORKER_CONTROL),
                 "--single-hit", "--merge-with", str(supervisor))
         replay_raw = verify_replay(worker, pristine, selector)
         flushed = True
@@ -156,8 +163,9 @@ def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
 def measure(inputs, role, format_name, report, temp, namespace, types, *options):
     command = [str(inputs / "coverage-tool" / "coverlet"), str(inputs / "tool" / ENTRY),
                "--target", "/usr/bin/python3", "--targetargs", f"-B {SCRIPT} replay {role}",
-               "--format", format_name, "--output", str(report),
-               "--exclude-by-file", "**/obj/**/LibraryImports.g.cs", *options]
+               "--format", format_name, "--output", str(report), *options]
+    for pattern in REPLAY_EXCLUDED_FILES:
+        command.extend(("--exclude-by-file", pattern))
     for name in types:
         command.extend(("--include", f"[{MODULE}]{namespace}.{name}*"))
     subprocess.run(command, check=True, timeout=1200, env={**os.environ, "TMPDIR": str(temp)},
@@ -178,15 +186,19 @@ def verify_replay(work, pristine, selector):
 
 def verify_report(raw, selector):
     classes = ET.fromstring(raw).findall("./packages/package/classes/class")
+    hit_types = {node.get("name", "").partition("/")[0] for node in classes
+                 if any(int(line.get("hits", "0")) > 0 for line in node.findall("./lines/line"))}
     roles = ((MODULE, SELECTOR_ROOT_TYPES),)
     if selector == "None":
         roles = ((MODULE, ROOT_TYPES), (WORKER_NAMESPACE, WORKER_TYPES))
     for namespace, types in roles:
         names = tuple(namespace + "." + name for name in types)
-        if not any(node.get("name", "").startswith(names)
-                   and any(int(line.get("hits", "0")) > 0 for line in node.findall("./lines/line"))
-                   for node in classes):
+        if not any(name.startswith(names) for name in hit_types):
             raise ValueError("The native report must contain positive hits for each measured replay role.")
+    if selector == "None":
+        for name in (f"{MODULE}.{ROOT_EXECUTION}", f"{WORKER_NAMESPACE}.{WORKER_CONTROL}"):
+            if name not in hit_types:
+                raise ValueError(f"The native report must contain positive hits for {name}.")
 
 
 def replay(role):
