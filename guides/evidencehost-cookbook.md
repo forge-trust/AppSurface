@@ -43,7 +43,7 @@ The manifest can claim `NoEvidenceRequired`. Do not use this as a broad `**/*.cs
 
 Use a named profile for scheduled or manually dispatched runs whose workload comes from policy, even when there are no changed paths. Configure the exact profile ID in the workflow checked in to protected `main`. Give the full profile the complete test workload and overall coverage thresholds.
 
-The [three-profile fixture policy](../tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/evidence.policy.json) has a docs route, a scoped pull-request route, and an overall-only `full` profile. Build the [candidate package feed](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof), set `CANDIDATE_FEED` to its absolute directory, then run from the AppSurface checkout.
+The [three-profile fixture policy](../tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/evidence.policy.json) has a docs route, a scoped pull-request route, and an overall-only `full` profile. Build the [candidate package feed](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof). Set `CANDIDATE_FEED` to its absolute directory and `DOTNET_ROOT` to the directory containing the pinned SDK's real `dotnet` executable, then run from the AppSurface checkout.
 
 ```bash
 repo="$PWD"
@@ -59,9 +59,12 @@ git init --quiet
 git add .
 git -c user.name=EvidenceFixture -c user.email=evidence@example.invalid commit --quiet -m 'Seed evidence fixture'
 
-dotnet tool install ForgeTrust.AppSurface.Cli --version "$version" \
+"$DOTNET_ROOT/dotnet" tool install ForgeTrust.AppSurface.Cli --version "$version" \
   --source "$CANDIDATE_FEED" --tool-path "$proof/tool"
-dotnet restore NamedProfile.slnx
+export DOTNET_ROOT
+export DOTNET_HOST_PATH="$DOTNET_ROOT/dotnet"
+export PATH="$DOTNET_ROOT:$PATH"
+"$DOTNET_HOST_PATH" restore NamedProfile.slnx
 
 "$proof/tool/appsurface" evidence explain --policy evidence.policy.json --profile full --output "$proof/expected"
 "$proof/tool/appsurface" evidence run --policy evidence.policy.json --profile full \
