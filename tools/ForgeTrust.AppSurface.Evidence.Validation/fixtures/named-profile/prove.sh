@@ -217,8 +217,14 @@ test "$receipt" = test/test-receipt.json
 mv "$output/missing-artifact/artifacts/tests-full/$receipt" "$output/removed-test-receipt.json"
 refuse missing-artifact ASEVD213 "$cli" evidence verify "$output/missing-artifact/evidence-manifest.json" --plan "$expected" --for-gate
 
-run preview-install "$dotnet" tool install ForgeTrust.AppSurface.Cli --version 0.2.0-preview.15 \
-  --source "$(dirname -- "$preview_package")" --tool-path "$output/preview-tool"
+preview_source="$output/preview-source"
+preview_archive="$preview_source/ForgeTrust.AppSurface.Cli.0.2.0-preview.15.nupkg"
+mkdir "$preview_source"
+cp -- "$preview_package" "$preview_archive"
+cmp -s "$preview_package" "$preview_archive"
+preview_sha256="$(shasum -a 256 < "$preview_archive" | awk '{ print $1 }')"
+run preview-install env NUGET_PACKAGES="$output/preview-packages" "$dotnet" tool install \
+  ForgeTrust.AppSurface.Cli --version 0.2.0-preview.15 --source "$preview_source" --tool-path "$output/preview-tool"
 run preview-version "$output/preview-tool/appsurface" --version
 test "$(cat "$output/logs/preview-version.log")" = 0.2.0-preview.15
 prior_commit=48395083899034cfbec5ff82145c93c44d66b2c5
@@ -240,7 +246,7 @@ for reader in preview prior; do
 done
 
 jq -n --arg version "$version" --arg commit "$source_commit" --arg archive "$archive" \
-  --arg priorCommit "$prior_commit" --arg priorSha256 "$prior_sha256" \
+  --arg previewSha256 "$preview_sha256" --arg priorCommit "$prior_commit" --arg priorSha256 "$prior_sha256" \
   --arg docsSha "$docs" --argjson quickstartSeconds "$quickstart_seconds" --slurpfile journeys "$output/journeys.jsonl" \
   --argjson staleAdmissionExit "$(cat "$output/logs/stale-attempt-admission.exit")" \
   --argjson freshAdmissionExit "$(cat "$output/logs/fresh-attempt-admission.exit")" \
@@ -249,6 +255,7 @@ jq -n --arg version "$version" --arg commit "$source_commit" --arg archive "$arc
     quickstartSeconds:$quickstartSeconds, journeys:$journeys,
     retry:{checkoutSha:$docsSha, attempt:2, gatePassed:($freshAdmissionExit == 0 and $freshGateExit == 0),
            staleAdmissionExit:$staleAdmissionExit, freshAdmissionExit:$freshAdmissionExit, freshGateExit:$freshGateExit},
+    previewReader:{version:"0.2.0-preview.15", archiveSha256:$previewSha256},
     priorReader:{version:"0.1.0", sourceCommit:$priorCommit, sha256:$priorSha256},
     olderReaderDiagnostics:{"0.2.0-preview.15":"ASEVD203", "prior-1.1":"ASEVD209"}}' > "$output/proof.json"
 printf 'Named-profile package proof passed. Receipt: %s\n' "$output/proof.json"
