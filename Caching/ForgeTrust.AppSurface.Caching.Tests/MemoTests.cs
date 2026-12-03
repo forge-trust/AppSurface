@@ -470,6 +470,7 @@ public class MemoTests : IDisposable
         Task<MemoScopedRead<int>>? waiter = null;
         try
         {
+            using var ownedMemo = memo;
             holder = Read();
             await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             waiter = Read();
@@ -486,7 +487,6 @@ public class MemoTests : IDisposable
         }
         finally
         {
-            memo.Dispose();
             releaseFactory.TrySetResult(7);
             await ObserveTeardownTasksAsync(holder, waiter);
         }
@@ -1078,12 +1078,13 @@ public class MemoTests : IDisposable
     }
 
     [Fact]
-    public async Task MemoGlobalDrainJoinsItsGroupedRefreshesAndScopeDrainJoinsAcrossMemos()
+    public async Task MemoGlobalDrainJoinsItsGroupedRefreshesAndDisposedMemoCanDrainAcrossMemos()
     {
         var clock = new MemoClock();
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
         using var memoA = new Memo(cache, TimeSpan.FromSeconds(1), clock);
         using var memoB = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        using var drainReceiver = new Memo(cache);
         var scope = new MemoRefreshScope();
         var releaseA = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseB = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1148,7 +1149,8 @@ public class MemoTests : IDisposable
             await Task.WhenAll(startedA.Task, startedB.Task).WaitAsync(TimeSpan.FromSeconds(5));
 
             memoDrain = memoA.DrainBackgroundRefreshesAsync();
-            scopeDrain = memoB.DrainScopedBackgroundRefreshesAsync(scope);
+            drainReceiver.Dispose();
+            scopeDrain = drainReceiver.DrainScopedBackgroundRefreshesAsync(scope);
             Assert.False(memoDrain.IsCompleted);
             Assert.False(scopeDrain.IsCompleted);
 
@@ -2235,6 +2237,7 @@ public class MemoTests : IDisposable
         Task<int>? waiter = null;
         try
         {
+            using var ownedMemo = memo;
             Assert.Equal(1, await Read());
             clock.Advance(TimeSpan.FromMilliseconds(1100));
             var staleValue = await Read();
@@ -2255,7 +2258,6 @@ public class MemoTests : IDisposable
         }
         finally
         {
-            memo.Dispose();
             releaseRefresh.TrySetResult(2);
             await ObserveTeardownTasksAsync(refresh, waiter);
         }
@@ -3030,6 +3032,7 @@ public class MemoTests : IDisposable
         Task<int>? waiter = null;
         try
         {
+            using var ownedMemo = memo;
             holder = Read();
             await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             waiter = Read();
@@ -3046,7 +3049,6 @@ public class MemoTests : IDisposable
         }
         finally
         {
-            memo.Dispose();
             releaseFactory.TrySetResult(7);
             await ObserveTeardownTasksAsync(holder, waiter);
         }

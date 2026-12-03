@@ -518,8 +518,9 @@ fences.
 
 Standard legacy and named Docs hosts own their harvest work through shutdown. Stop closes each runtime to new work,
 cancels active producers, drops queued rebuilds, and joins harvest, snapshot refresh and progress publishing work within
-the host's shutdown budget. Dispose releases resources owned by that runtime, including named caches and providers
-mounted for published trees or branding. Direct host disposal after aborted startup uses the same cleanup path.
+the host's shutdown budget. Dispose uses the same deadline when waiting for release of the runtime's owned resources,
+including named caches and providers mounted for published trees or branding. Release continues after the deadline
+if a resource is still disposing. Direct host disposal after aborted startup uses the same cleanup path.
 Legacy hosts that register a custom `DocAggregator` by type or factory dispose its private harvest lifetime through
 dependency injection, including before startup. When supplying an already constructed aggregator as a singleton
 instance, its creator owns disposal. In custom legacy hosts, mounted file providers follow the host's
@@ -533,10 +534,10 @@ contract returns a value, so Docs waits for the first read after expiry to build
 Docs tracks those factories and closes publication admission during shutdown.
 
 The built-in [Memo cache](../../Caching/ForgeTrust.AppSurface.Caching/README.md) groups refreshes per Docs runtime.
-Each standard runtime binds its snapshot reads and scoped drain to the same cache instance. It joins only its own
-group even when it borrows the application cache. Successful completion and
-download-source metadata follow a confirmed cache write and the runtime's publication check. Requesting a rebuild
-while the host runs still coalesces requests into at most one pending rebuild.
+Each standard runtime binds its snapshot reads and scoped drain to the same cache instance. The runtime joins only
+its own group, including when the application disposes a borrowed Memo before Docs drains the group. Successful
+completion and download-source metadata follow a confirmed cache write and the runtime's publication check. Requesting
+a rebuild while the host runs still coalesces requests into at most one pending rebuild.
 
 `DocAggregator.GetHarvestHealthAsync(CancellationToken)` returns structured health for the same cached harvest snapshot used by docs pages, public sections, and the search index. Hosts should use this API when they need to report whether source-backed docs are healthy, empty by configuration, partially degraded, or unavailable because every harvester failed.
 

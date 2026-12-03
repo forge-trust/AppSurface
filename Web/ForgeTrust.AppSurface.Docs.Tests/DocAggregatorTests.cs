@@ -6075,18 +6075,65 @@ public class DocAggregatorTests : IDisposable
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             provider,
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
-        var aggregator = CreateHarvestHealthAggregator(
-            [
-                new StaticHarvester([new DocNode("First", "first", "<p>First</p>")]),
-                new StaticHarvester([new DocNode("Second", "second", "<p>Second</p>")])
-            ],
-            harvestProgress: reporter);
 
-        var docs = await aggregator.GetDocsAsync();
+        var firstHarvester = A.Fake<IDocHarvester>();
+        A.CallTo(() => firstHarvester.HarvestAsync(A<string>._, A<CancellationToken>._))
+            .Returns(Task.FromResult<IReadOnlyList<DocNode>>([new DocNode("First", "first", "<p>First</p>")]));
 
-        Assert.Equal(2, docs.Count);
-        Assert.Equal(2, reporter.CurrentSnapshot.Harvesters.Count);
-        Assert.All(reporter.CurrentSnapshot.Harvesters, harvester => Assert.Equal(1, harvester.DocCount));
+        var secondHarvester = A.Fake<IDocHarvester>();
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource<IReadOnlyList<DocNode>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        IReadOnlyList<DocNode> secondDocs =
+        [
+            new("Second", "second", "<p>Second</p>"),
+            new("Third", "third", "<p>Third</p>")
+        ];
+        A.CallTo(() => secondHarvester.HarvestAsync(A<string>._, A<CancellationToken>._))
+            .ReturnsLazily(() =>
+            {
+                secondStarted.TrySetResult();
+                return releaseSecond.Task;
+            });
+
+        await using var aggregator = CreateHarvestHealthAggregator([firstHarvester, secondHarvester], harvestProgress: reporter);
+        var harvest = aggregator.GetDocsAsync();
+        var timeout = TimeSpan.FromSeconds(5);
+        using var deadline = new CancellationTokenSource(timeout);
+        try
+        {
+            await secondStarted.Task.WaitAsync(deadline.Token);
+            var liveProgress = reporter.CurrentSnapshot;
+            while (liveProgress.CompletedHarvesters == 0)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token);
+                liveProgress = reporter.CurrentSnapshot;
+            }
+
+            Assert.Equal(AppSurfaceDocsHarvestRunState.Running, liveProgress.State);
+            Assert.Equal(1, liveProgress.CompletedHarvesters);
+            Assert.Collection(
+                liveProgress.Harvesters,
+                first =>
+                {
+                    Assert.Equal("harvester-0", first.ProgressId);
+                    Assert.Equal(DocHarvesterHealthStatus.Succeeded.ToString(), first.Status);
+                    Assert.Equal(1, first.DocCount);
+                },
+                second =>
+                {
+                    Assert.Equal("harvester-1", second.ProgressId);
+                    Assert.Equal("Running", second.Status);
+                    Assert.Equal(0, second.DocCount);
+                });
+        }
+        finally
+        {
+            releaseSecond.TrySetResult(secondDocs);
+        }
+
+        var docs = await harvest.WaitAsync(timeout);
+        Assert.Equal(3, docs.Count);
+        Assert.Equal(new[] { 1, 2 }, reporter.CurrentSnapshot.Harvesters.Select(harvester => harvester.DocCount));
         Assert.Equal(2, reporter.CurrentSnapshot.CompletedHarvesters);
     }
 

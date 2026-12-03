@@ -227,7 +227,6 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         var progress = new AppSurfaceDocsHarvestProgressReporter(
             reporterServices,
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
-        progress.UseLifetime(fixture.Aggregator.HarvestLifetime);
         var coordinator = new AppSurfaceDocsHarvestCoordinator(fixture.Aggregator, progress);
         var preflight = new AppSurfaceDocsHarvestFailurePreflightService(
             fixture.Options,
@@ -341,36 +340,8 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     public async Task LegacyDiOwner_StopDrainsAStaleRefreshHeldAcrossCancellation(ServiceLifetime memoLifetime)
     {
         var clock = new CacheClock();
-        var refreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var refreshExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var oldDoc = new DocNode("Old", "old.md", "<p>Old</p>");
-        var harvester = new DelegateHarvester(async (call, cancellationToken) =>
-        {
-            if (call == 1)
-            {
-                return [oldDoc];
-            }
-
-            if (call != 2)
-            {
-                throw new InvalidOperationException("The stale refresh unexpectedly started another harvest.");
-            }
-
-            using var registration = cancellationToken.Register(() => cancellationObserved.TrySetResult());
-            refreshEntered.TrySetResult();
-            try
-            {
-                await releaseRefresh.Task;
-                cancellationToken.ThrowIfCancellationRequested();
-                return [new DocNode("New", "new.md", "<p>New</p>")];
-            }
-            finally
-            {
-                refreshExited.TrySetResult();
-            }
-        });
+        var staleRefresh = new ControlledStaleRefreshHarvester();
+        var harvester = staleRefresh.Harvester;
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
         var memoResolutions = 0;
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -413,27 +384,27 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             clock.Advance(TimeSpan.FromMilliseconds(1_100));
             var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
             Assert.Equal("Old", Assert.Single(staleRead).Title);
-            await refreshEntered.Task.WaitAsync(SignalTimeout);
+            await staleRefresh.RefreshEntered.WaitAsync(SignalTimeout);
             var concurrentStaleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
             Assert.Equal("Old", Assert.Single(concurrentStaleRead).Title);
             Assert.Equal(2, harvester.CallCount);
 
             await preflight.StoppingAsync(CancellationToken.None);
             stop = preflight.StopAsync(CancellationToken.None);
-            await cancellationObserved.Task.WaitAsync(SignalTimeout);
+            await staleRefresh.CancellationObserved.WaitAsync(SignalTimeout);
             disposal = app.DisposeAsync().AsTask();
-            Assert.False(refreshExited.Task.IsCompleted);
+            Assert.False(staleRefresh.RefreshExited.IsCompleted);
             Assert.False(stop.IsCompleted);
             Assert.False(disposal.IsCompleted);
             Assert.Equal(0, resource.DisposeCount);
 
-            releaseRefresh.TrySetResult();
-            await refreshExited.Task.WaitAsync(SignalTimeout);
+            staleRefresh.ReleaseRefresh();
+            await staleRefresh.RefreshExited.WaitAsync(SignalTimeout);
             await stop.WaitAsync(SignalTimeout);
         }
         finally
         {
-            releaseRefresh.TrySetResult();
+            staleRefresh.ReleaseRefresh();
             if (stop is not null)
             {
                 await stop.WaitAsync(SignalTimeout);
@@ -457,36 +428,8 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         bool completeRefreshBeforeStop)
     {
         var clock = new CacheClock();
-        var refreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var refreshExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var oldDoc = new DocNode("Old", "old.md", "<p>Old</p>");
-        var harvester = new DelegateHarvester(async (call, cancellationToken) =>
-        {
-            if (call == 1)
-            {
-                return [oldDoc];
-            }
-
-            if (call != 2)
-            {
-                throw new InvalidOperationException("The stale refresh unexpectedly started another harvest.");
-            }
-
-            using var registration = cancellationToken.Register(() => cancellationObserved.TrySetResult());
-            refreshEntered.TrySetResult();
-            try
-            {
-                await releaseRefresh.Task;
-                cancellationToken.ThrowIfCancellationRequested();
-                return [new DocNode("New", "new.md", "<p>New</p>")];
-            }
-            finally
-            {
-                refreshExited.TrySetResult();
-            }
-        });
+        var staleRefresh = new ControlledStaleRefreshHarvester();
+        var harvester = staleRefresh.Harvester;
         await using var fixture = await NamedRuntimeFixture.StartAsync(harvester, clock);
         var aggregator = fixture.Runtime.Aggregator;
         Task? stop = null;
@@ -499,11 +442,11 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             clock.Advance(TimeSpan.FromMilliseconds(1_100));
             var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
             Assert.Equal("Old", Assert.Single(staleRead).Title);
-            await refreshEntered.Task.WaitAsync(SignalTimeout);
+            await staleRefresh.RefreshEntered.WaitAsync(SignalTimeout);
 
             if (completeRefreshBeforeStop)
             {
-                releaseRefresh.TrySetResult();
+                staleRefresh.ReleaseRefresh();
                 await aggregator.HarvestLifetime.DrainMemoRefreshesAsync().WaitAsync(SignalTimeout);
 
                 var refreshedRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
@@ -513,16 +456,16 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             else
             {
                 stop = fixture.StopAsync();
-                await cancellationObserved.Task.WaitAsync(SignalTimeout);
-                Assert.False(refreshExited.Task.IsCompleted);
+                await staleRefresh.CancellationObserved.WaitAsync(SignalTimeout);
+                Assert.False(staleRefresh.RefreshExited.IsCompleted);
                 Assert.False(stop.IsCompleted);
                 Assert.Equal(0, fixture.Resource.DisposeCount);
 
-                releaseRefresh.TrySetResult();
+                staleRefresh.ReleaseRefresh();
             }
 
             await stop.WaitAsync(SignalTimeout);
-            Assert.True(refreshExited.Task.IsCompleted);
+            Assert.True(staleRefresh.RefreshExited.IsCompleted);
             Assert.Equal(0, fixture.Resource.DisposeCount);
             await fixture.DisposeAsync();
 
@@ -532,7 +475,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
         finally
         {
-            releaseRefresh.TrySetResult();
+            staleRefresh.ReleaseRefresh();
             if (stop is not null)
             {
                 await stop.WaitAsync(SignalTimeout);
@@ -541,35 +484,60 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     }
 
     [Fact]
-    public async Task Stop_ReportsWhenTheMemoWasDisposedBeforeItsRefreshDrain()
+    public async Task StopAndDispose_DrainAnActiveScopedRefreshAfterMemoDisposal()
     {
-        using var cache = new MemoryCache(new MemoryCacheOptions());
-        var memo = new Memo(cache);
+        var clock = new CacheClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
         var logger = new RecordingLogger();
         await using var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
-        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var acceptedWork = lifetime.RunAsync(() => release.Task);
+        var resource = new CountingDisposable();
+        lifetime.Own([resource]);
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        var calls = 0;
 
-        memo.Dispose();
+        Task<int> ProduceAsync(int _, CancellationToken __)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                return Task.FromResult(1);
+            }
 
-        var stop = lifetime.StopAsync(CancellationToken.None);
+            refreshStarted.TrySetResult();
+            return releaseRefresh.Task;
+        }
+
+        Task<MemoScopedRead<int>> ReadAsync() => memo.GetScopedAsync(lifetime.MemoScope, 0, ProduceAsync, policy);
+
         try
         {
+            Assert.Equal(1, (await ReadAsync().WaitAsync(SignalTimeout)).Value);
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+            var stale = await ReadAsync().WaitAsync(SignalTimeout);
+            Assert.Equal(1, stale.Value);
+            Assert.NotNull(stale.CommitReceipt);
+            await refreshStarted.Task.WaitAsync(SignalTimeout);
+
+            memo.Dispose();
+            var stop = lifetime.StopAsync(CancellationToken.None);
+            var disposal = lifetime.DisposeAsync().AsTask();
             Assert.False(stop.IsCompleted);
-            release.TrySetResult(true);
-            Assert.True(await acceptedWork.WaitAsync(SignalTimeout));
+            Assert.False(disposal.IsCompleted);
+            Assert.Equal(0, resource.DisposeCount);
+
+            releaseRefresh.SetResult(2);
+            Assert.False((await stale.CommitReceipt.WaitAsync(SignalTimeout)).Committed);
             await stop.WaitAsync(SignalTimeout);
+            await disposal.WaitAsync(SignalTimeout);
+            Assert.Equal(1, resource.DisposeCount);
+            Assert.Empty(logger.Entries);
         }
         finally
         {
-            release.TrySetResult(true);
-            await stop.WaitAsync(SignalTimeout);
+            releaseRefresh.TrySetResult(2);
         }
-
-        var warning = Assert.Single(logger.Entries);
-        Assert.Equal(LogLevel.Warning, warning.Level);
-        Assert.IsType<ObjectDisposedException>(warning.Exception);
-        Assert.Contains("did not confirm that all runtime work finished", warning.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -622,6 +590,51 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             await resource.Disposed.Task.WaitAsync(SignalTimeout);
             await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
         }
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenDrainHasCompleted_BoundsWaitForSynchronousResourceDisposal()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        var logger = new RecordingLogger();
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
+        var resourceDisposalStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseResource = new ManualResetEventSlim();
+        var resource = new CountingDisposable(() =>
+        {
+            resourceDisposalStarted.SetResult();
+            if (!releaseResource.Wait(SignalTimeout + SignalTimeout))
+            {
+                throw new TimeoutException("Resource disposal was never released by the test.");
+            }
+        });
+        lifetime.Own([resource]);
+        lifetime.SetShutdownTimeout(TimeSpan.FromMilliseconds(100));
+        await lifetime.StopAsync(CancellationToken.None).WaitAsync(SignalTimeout);
+        Assert.Empty(logger.Entries);
+
+        // A separate caller task lets the test unblock inline disposal if the deadline regresses.
+        var disposal = Task.Run(async () => await lifetime.DisposeAsync());
+        try
+        {
+            await resourceDisposalStarted.Task.WaitAsync(SignalTimeout);
+            await disposal.WaitAsync(SignalTimeout);
+            Assert.False(resource.Disposed.Task.IsCompleted);
+            Assert.Equal(LogLevel.Warning, Assert.Single(logger.Entries).Level);
+
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            Assert.Equal(1, resource.DisposeCount);
+        }
+        finally
+        {
+            releaseResource.Set();
+            await disposal.WaitAsync(SignalTimeout);
+            await resource.Disposed.Task.WaitAsync(SignalTimeout);
+        }
+
+        await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+        Assert.Equal(1, resource.DisposeCount);
     }
 
     [Fact]
@@ -726,19 +739,33 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     }
 
     [Fact]
-    public async Task Stop_JoinsAProgressPublishHeldByTheStreamHubAndSuppressesRetry()
+    public async Task CoordinatorReporter_CanBindAgainOnlyToTheSameRuntime()
     {
-        using var cache = new MemoryCache(new MemoryCacheOptions());
-        using var memo = new Memo(cache);
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        await using var original = new DocsFixture();
+        await using var other = new DocsFixture();
+        var reporter = new AppSurfaceDocsHarvestProgressReporter(
+            provider,
+            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+
+        _ = new AppSurfaceDocsHarvestCoordinator(original.Aggregator, reporter);
+        Assert.Throws<InvalidOperationException>(() => new AppSurfaceDocsHarvestCoordinator(other.Aggregator, reporter));
+        _ = new AppSurfaceDocsHarvestCoordinator(original.Aggregator, reporter);
+    }
+
+    [Fact]
+    public async Task Stop_JoinsAProgressPublishFromTheCoordinatorReporterAndSuppressesRetry()
+    {
         var hub = new HeldFailingStreamHub();
         var services = new ServiceCollection();
         services.AddSingleton<IRazorWireStreamHub>(hub);
         using var provider = services.BuildServiceProvider();
-        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, NullLogger.Instance);
+        await using var fixture = new DocsFixture();
+        var lifetime = fixture.Aggregator.HarvestLifetime;
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             provider,
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
-        reporter.UseLifetime(lifetime);
+        _ = new AppSurfaceDocsHarvestCoordinator(fixture.Aggregator, reporter);
 
         Task? stop = null;
         try
@@ -762,8 +789,6 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             {
                 await stop.WaitAsync(SignalTimeout);
             }
-
-            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
         }
     }
 
@@ -772,13 +797,13 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         private readonly MemoryCache _cache;
         private readonly Memo _memo;
 
-        public DocsFixture(IDocHarvester harvester)
+        public DocsFixture(IDocHarvester? harvester = null)
         {
             Options = new AppSurfaceDocsOptions();
             _cache = new MemoryCache(new MemoryCacheOptions());
             _memo = new Memo(_cache);
             Aggregator = new DocAggregator(
-                [harvester],
+                harvester is null ? [] : [harvester],
                 Options,
                 new TestWebHostEnvironment(),
                 _memo,
@@ -864,7 +889,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 {
                     await DisposeHostAsync(app, repositoryRoot);
                 }
-                catch
+                catch (Exception)
                 {
                     // Preserve the setup failure while DisposeHostAsync completes deferred directory cleanup.
                 }
@@ -928,7 +953,63 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
     }
 
-    private sealed class CountingDisposable : IDisposable
+    private sealed class ControlledStaleRefreshHarvester
+    {
+        private readonly DocNode _oldDocument = new("Old", "old.md", "<p>Old</p>");
+
+        private readonly TaskCompletionSource _refreshEntered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly TaskCompletionSource _cancellationObserved =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly TaskCompletionSource _releaseRefresh =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly TaskCompletionSource _refreshExited =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task RefreshEntered => _refreshEntered.Task;
+
+        public Task CancellationObserved => _cancellationObserved.Task;
+
+        public Task RefreshExited => _refreshExited.Task;
+
+        public DelegateHarvester Harvester { get; }
+
+        public void ReleaseRefresh() => _releaseRefresh.TrySetResult();
+
+        public ControlledStaleRefreshHarvester()
+        {
+            Harvester = new DelegateHarvester(async (call, cancellationToken) =>
+            {
+                if (call == 1)
+                {
+                    return [_oldDocument];
+                }
+
+                if (call != 2)
+                {
+                    throw new InvalidOperationException("The stale refresh unexpectedly started another harvest.");
+                }
+
+                using var registration = cancellationToken.Register(() => _cancellationObserved.TrySetResult());
+                _refreshEntered.TrySetResult();
+                try
+                {
+                    await _releaseRefresh.Task;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return [new DocNode("New", "new.md", "<p>New</p>")];
+                }
+                finally
+                {
+                    _refreshExited.TrySetResult();
+                }
+            });
+        }
+    }
+
+    private sealed class CountingDisposable(Action? beforeDisposeCompletes = null) : IDisposable
     {
         private int _disposeCount;
 
@@ -940,6 +1021,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         public void Dispose()
         {
             Interlocked.Increment(ref _disposeCount);
+            beforeDisposeCompletes?.Invoke();
             Disposed.TrySetResult();
         }
     }

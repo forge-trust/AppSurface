@@ -245,7 +245,8 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
 
     private async Task ReleaseAsync(IDisposable[] resources, TaskCompletionSource disposal)
     {
-        await _shutdown!.Task.ConfigureAwait(false);
+        // Keep synchronous resource disposal off the caller's stack when the drain has already completed.
+        await _shutdown!.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         foreach (var resource in resources)
         {
             try

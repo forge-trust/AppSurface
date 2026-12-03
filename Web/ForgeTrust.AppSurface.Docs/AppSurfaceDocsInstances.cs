@@ -519,60 +519,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 BuildRuntimes(endpoints.ServiceProvider, runtimes, onRuntimeBuilt, harvestTestInputs);
                 ThrowIfFinalizationClosed();
                 ValidateRuntimeOwnership(runtimes.Values);
-                if (runtimes.Values.Any(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
-                    && !AppSurfaceDocsApplicationBuilderExtensions.IsInstalled(endpoints))
-                {
-                    var logger = endpoints.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger<AppSurfaceDocsInstanceRegistry>();
-                    foreach (var runtime in runtimes.Values.Where(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive))
-                    {
-                        logger?.LogError(
-                            "{AliasDiagnosticCode}: {AliasReason}. {AliasAction} InstanceName={InstanceName}. See {DocumentationReference}.",
-                            "ASDOCSALIAS011", "missing-pipeline-hook", "Install UseAppSurfaceDocsAliases on the mapping builder before routing/auth, then restart.",
-                            runtime.Name,
-                            "https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/README.md#asdocsalias011");
-                    }
-                    throw new InvalidOperationException("ASDOCSALIAS011: Active named Docs aliases require UseAppSurfaceDocsAliases() "
-                        + "on this builder after PathBase and before UseRouting/authentication/authorization. "
-                        + "See https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/README.md#asdocsalias011. Restart after correcting the pipeline.");
-                }
-                foreach (var declaration in _declarations)
-                {
-                    declaration.MarkFinalized(endpoints);
-                }
-
-                AppSurfaceDocsWebModule.MapNamedSharedPackagedSearchAssetFallbacks(endpoints);
-
-                // Route groups collect metadata and conventions before the concrete endpoint builders materialize. The mapper
-                // then publishes each product's complete, fixed route family in the same order as the legacy mapper.
-                foreach (var declaration in _declarations)
-                {
-                    var runtime = runtimes[declaration.Name];
-                    var priorSources = endpoints.DataSources.ToHashSet();
-                    var group = endpoints.MapGroup(string.Empty);
-                    var endpointMetadata = new AppSurfaceDocsEndpointMetadata(runtime.Name);
-                    group.WithMetadata(endpointMetadata);
-                    declaration.ApplyConventions(group);
-                    runtime.HarvestProgressAuthorizationData = ResolveAuthorizationData(declaration);
-                    AppSurfaceDocsWebModule.MapNamedInstanceEndpoints(
-                        group,
-                        runtime,
-                        builder =>
-                        {
-                            builder.WithMetadata(endpointMetadata);
-                        });
-
-                    if (runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
-                    {
-                        // Named mappings are complete at finalization. Freeze the real group-built endpoints once;
-                        // selecting raw ownership must not rebuild the group or replay host conventions.
-                        var source = endpoints.DataSources.Single(source => !priorSources.Contains(source));
-                        var snapshot = new DefaultEndpointDataSource(source.Endpoints.ToArray());
-                        endpoints.DataSources.Remove(source);
-                        endpoints.DataSources.Add(snapshot);
-                    }
-                }
-
-                endpoints.ServiceProvider.GetRequiredService<AppSurfaceDocsAliasOwnershipState>().Bind(endpoints);
+                PublishNamedEndpoints(endpoints, runtimes);
                 ThrowIfFinalizationClosed();
                 Volatile.Write(ref _runtimes, runtimes);
                 _finalized = true;
@@ -583,6 +530,66 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 throw;
             }
         }
+    }
+
+    private void PublishNamedEndpoints(
+        IEndpointRouteBuilder endpoints,
+        IReadOnlyDictionary<string, AppSurfaceDocsRuntime> runtimes)
+    {
+        if (runtimes.Values.Any(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
+            && !AppSurfaceDocsApplicationBuilderExtensions.IsInstalled(endpoints))
+        {
+            var logger = endpoints.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger<AppSurfaceDocsInstanceRegistry>();
+            foreach (var runtime in runtimes.Values.Where(runtime => runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive))
+            {
+                logger?.LogError(
+                    "{AliasDiagnosticCode}: {AliasReason}. {AliasAction} InstanceName={InstanceName}. See {DocumentationReference}.",
+                    "ASDOCSALIAS011", "missing-pipeline-hook", "Install UseAppSurfaceDocsAliases on the mapping builder before routing/auth, then restart.",
+                    runtime.Name,
+                    "https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/README.md#asdocsalias011");
+            }
+            throw new InvalidOperationException("ASDOCSALIAS011: Active named Docs aliases require UseAppSurfaceDocsAliases() "
+                + "on this builder after PathBase and before UseRouting/authentication/authorization. "
+                + "See https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/README.md#asdocsalias011. Restart after correcting the pipeline.");
+        }
+        foreach (var declaration in _declarations)
+        {
+            declaration.MarkFinalized(endpoints);
+        }
+
+        AppSurfaceDocsWebModule.MapNamedSharedPackagedSearchAssetFallbacks(endpoints);
+
+        // Route groups collect metadata and conventions before the concrete endpoint builders materialize. The mapper
+        // then publishes each product's complete, fixed route family in the same order as the legacy mapper.
+        foreach (var declaration in _declarations)
+        {
+            var runtime = runtimes[declaration.Name];
+            var priorSources = endpoints.DataSources.ToHashSet();
+            var group = endpoints.MapGroup(string.Empty);
+            var endpointMetadata = new AppSurfaceDocsEndpointMetadata(runtime.Name);
+            group.WithMetadata(endpointMetadata);
+            declaration.ApplyConventions(group);
+            runtime.HarvestProgressAuthorizationData = ResolveAuthorizationData(declaration);
+            AppSurfaceDocsWebModule.MapNamedInstanceEndpoints(
+                group,
+                runtime,
+                builder =>
+                {
+                    builder.WithMetadata(endpointMetadata);
+                });
+
+            if (runtime.VersionCatalogService.GetCatalog().IsAliasNamespaceActive)
+            {
+                // Named mappings are complete at finalization. Freeze the real group-built endpoints once;
+                // selecting raw ownership must not rebuild the group or replay host conventions.
+                var source = endpoints.DataSources.Single(source => !priorSources.Contains(source));
+                var snapshot = new DefaultEndpointDataSource(source.Endpoints.ToArray());
+                endpoints.DataSources.Remove(source);
+                endpoints.DataSources.Add(snapshot);
+            }
+        }
+
+        endpoints.ServiceProvider.GetRequiredService<AppSurfaceDocsAliasOwnershipState>().Bind(endpoints);
     }
 
     public AppSurfaceDocsRuntime GetRequiredRuntime(string? name)
@@ -830,16 +837,14 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                     pathPolicy)
             };
             var aggregator = new DocAggregator(
+                lifetime,
                 harvesters,
                 options,
                 environment,
-                lifetime.SnapshotMemo,
                 sanitizer,
                 docsUrlBuilder,
                 aggregatorLogger,
-                resolveGitLastUpdatedUtcAsync: null,
-                harvestProgress: progress,
-                harvestLifetime: lifetime);
+                progress);
 
             var publishedTree = CreateNamedPublishedTree(
                 versionCatalog,

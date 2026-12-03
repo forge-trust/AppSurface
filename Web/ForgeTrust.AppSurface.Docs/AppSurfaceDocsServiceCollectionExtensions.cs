@@ -184,16 +184,14 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         {
             var lifetime = sp.GetRequiredService<AppSurfaceDocsHarvestLifetime>();
             return new DocAggregator(
+                lifetime,
                 sp.GetServices<IDocHarvester>(),
                 sp.GetRequiredService<AppSurfaceDocsOptions>(),
                 sp.GetRequiredService<IWebHostEnvironment>(),
-                lifetime.SnapshotMemo,
                 sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
                 sp.GetRequiredService<DocsUrlBuilder>(),
                 sp.GetRequiredService<ILogger<DocAggregator>>(),
-                resolveGitLastUpdatedUtcAsync: null,
-                harvestProgress: sp.GetService<AppSurfaceDocsHarvestProgressReporter>(),
-                harvestLifetime: lifetime);
+                sp.GetService<AppSurfaceDocsHarvestProgressReporter>());
         });
         services.TryAddSingleton<AppSurfaceDocsHarvestCoordinator>();
         services.TryAddEnumerable(

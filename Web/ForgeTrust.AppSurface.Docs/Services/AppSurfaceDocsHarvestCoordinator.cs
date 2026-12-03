@@ -20,6 +20,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// </summary>
     /// <param name="aggregator">The docs aggregator that owns the shared memoized harvest.</param>
     /// <param name="progress">The progress reporter that exposes the current redacted snapshot to the observatory page.</param>
+    /// <exception cref="InvalidOperationException">The progress reporter already belongs to a different Docs runtime.</exception>
     public AppSurfaceDocsHarvestCoordinator(
         DocAggregator aggregator,
         AppSurfaceDocsHarvestProgressReporter progress)
@@ -27,6 +28,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         _aggregator = aggregator ?? throw new ArgumentNullException(nameof(aggregator));
         _progress = progress ?? throw new ArgumentNullException(nameof(progress));
         _lifetime = aggregator.HarvestLifetime;
+        _progress.BindLifetime(_lifetime);
     }
 
     /// <summary>

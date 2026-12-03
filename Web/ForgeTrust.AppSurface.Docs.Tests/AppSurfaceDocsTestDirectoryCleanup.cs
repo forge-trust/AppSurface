@@ -14,7 +14,7 @@ internal static class AppSurfaceDocsTestDirectoryCleanup
         {
             await hostDisposal.ConfigureAwait(false);
         }
-        catch
+        catch (Exception)
         {
             // The caller observes the host-disposal failure independently.
         }
@@ -34,7 +34,7 @@ internal static class AppSurfaceDocsTestDirectoryCleanup
         {
             await hostDisposal.WaitAsync(watchdog).ConfigureAwait(false);
         }
-        catch
+        catch (Exception)
         {
             if (hostDisposal.IsCompleted)
             {
@@ -60,7 +60,7 @@ internal static class AppSurfaceDocsTestDirectoryCleanup
         {
             await directoryCleanup.ConfigureAwait(false);
         }
-        catch
+        catch (Exception)
         {
             // The caller is already reporting a disposal or test failure.
         }

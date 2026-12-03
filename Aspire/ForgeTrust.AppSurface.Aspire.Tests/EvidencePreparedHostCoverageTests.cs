@@ -57,11 +57,13 @@ public sealed class EvidencePreparedHostCoverageTests
     {
         using var fixture = new Fixture();
         var producer = new Producer("check");
-        await using var prepared = await fixture.PrepareAsync(producer);
+        EvidenceManifest result;
 
-        var result = await prepared.RunAsync((_, _) => ValueTask.FromException<EvidenceHostResourceScope>(
-            new IOException("controlled resource startup failure")));
-        await prepared.DisposeAsync();
+        await using (var prepared = await fixture.PrepareAsync(producer))
+        {
+            result = await prepared.RunAsync((_, _) => ValueTask.FromException<EvidenceHostResourceScope>(
+                new IOException("controlled resource startup failure")));
+        }
 
         Assert.Equal(EvidenceExecutionVerdict.Incomplete, result.ExecutionVerdict);
         Assert.Equal(EvidenceClaimKind.None, result.ClaimKind);

@@ -138,12 +138,23 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    internal void UseLifetime(AppSurfaceDocsHarvestLifetime lifetime)
+    /// <summary>Binds publication work to its Docs runtime before that runtime is used.</summary>
+    /// <param name="lifetime">The shutdown owner shared by the runtime's aggregator and coordinator.</param>
+    /// <exception cref="InvalidOperationException">The reporter already belongs to another runtime.</exception>
+    /// <remarks>The aggregator and coordinator may both bind the reporter to the same owner.</remarks>
+    internal void BindLifetime(AppSurfaceDocsHarvestLifetime lifetime)
     {
-        _lifetime = lifetime;
+        ArgumentNullException.ThrowIfNull(lifetime);
+        var existing = Interlocked.CompareExchange(ref _lifetime, lifetime, null);
+        if (existing is not null && !ReferenceEquals(existing, lifetime))
+        {
+            throw new InvalidOperationException("The Docs harvest progress reporter already belongs to another runtime.");
+        }
     }
 
-    private bool IsStopping => _lifetime?.IsStopping == true;
+    private AppSurfaceDocsHarvestLifetime? Lifetime => Volatile.Read(ref _lifetime);
+
+    private bool IsStopping => Lifetime?.IsStopping == true;
 
     /// <summary>
     /// Gets the latest redacted harvest progress snapshot.
@@ -907,12 +918,12 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         }
 
         // A rejected admission means the runtime is stopping and will no longer consume this queue.
-        _ = TrySchedulePublication(() => PublishBackgroundQueueAsync(publication, publishCompletionVisit));
+        _ = TrySchedulePublication(Lifetime, () => PublishBackgroundQueueAsync(publication, publishCompletionVisit));
     }
 
-    private bool TrySchedulePublication(Func<Task> publish)
+    private static bool TrySchedulePublication(AppSurfaceDocsHarvestLifetime? lifetime, Func<Task> publish)
     {
-        if (_lifetime is { } lifetime)
+        if (lifetime is not null)
         {
             return lifetime.TryStart(publish);
         }
@@ -1225,11 +1236,12 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         ref CancellationTokenSource? slot,
         Func<CancellationTokenSource, Task> publish)
     {
-        var cancellation = _lifetime is { } lifetime
+        var lifetime = Lifetime;
+        var cancellation = lifetime is not null
             ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)
             : new CancellationTokenSource();
         slot = cancellation;
-        if (!TrySchedulePublication(() => publish(cancellation)))
+        if (!TrySchedulePublication(lifetime, () => publish(cancellation)))
         {
             slot = null;
             cancellation.Dispose();
