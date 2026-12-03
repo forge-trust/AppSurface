@@ -548,7 +548,7 @@ bash tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/prov
   /absolute/prior-1.1-build/ForgeTrust.AppSurface.Cli.dll
 ```
 
-Run from the committed candidate checkout on a Bash host with Git, jq, and unzip. The last two arguments identify the released `0.2.0-preview.15` archive and the 1.1-capable CLI built from base `48395083`. The scratch directory must be fresh. Keep `proof.json` and the stage logs, which record the comparison revisions, claims, reader diagnostics, and exact candidate version. The [packed producer reuse proof](#packed-producer-reuse-package-proof) exercises named selection and cross-selection receipts in the package-only prepared Aspire host.
+Run from the committed candidate checkout on a Bash host with Git, jq, unzip, strings, and shasum. The last two arguments identify the released `0.2.0-preview.15` archive and the 1.1-capable CLI built from base `48395083`. The scratch directory must be fresh. Keep `proof.json` and the stage logs, which record the comparison revisions, claims, attempt-admission results, prior reader identity and diagnostics, and exact candidate version. The [packed producer reuse proof](#packed-producer-reuse-package-proof) exercises named selection and cross-selection receipts in the package-only prepared Aspire host.
 
 ## External consumer profile
 

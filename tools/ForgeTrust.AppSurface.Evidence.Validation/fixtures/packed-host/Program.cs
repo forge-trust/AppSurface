@@ -41,13 +41,17 @@ EvidenceHostOptions Options(string run) => new() { Reuse = true, RepositoryRoot 
 var firstProducer = new Producer(state);
 var firstFactoryCount = 0;
 EvidenceManifest first;
+string firstArtifactDirectory;
+var firstOptions = Options("first");
 Console.WriteLine("packed-host: preparing fresh run");
 await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(namedPlan, registration =>
 {
     registration.AddProducer(firstProducer, "packed-http-v1");
     registration.AddResource("web", "kestrel-body-and-health-v1");
-}, Options("first")))
+}, firstOptions))
 {
+    firstArtifactDirectory = Path.GetRelativePath(firstOptions.ArtifactDirectory!, prepared.ArtifactDirectories[firstProducer.Id])
+        .Replace('\\', '/');
     Check(prepared.RequiredResourceIds.SequenceEqual(new[] { "web" }), "first exact resource closure");
     first = await prepared.RunAsync(async (requested, token) =>
     {
@@ -121,6 +125,7 @@ await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"), JsonSerializer.
     firstOutcome = first.ProducerResults.Single().Outcome.ToString(), secondOutcome = second.ProducerResults.Single().Outcome.ToString(),
     claim = second.ClaimKind.ToString(), eligibility = second.Eligibility.ToString(), restoredArtifact = restored, assemblies,
     firstPlan = firstPlanDocument.RootElement, firstManifest = firstManifestDocument.RootElement,
+    firstArtifactDirectory,
     secondVersion = second.ContractVersion, secondOriginManifestDigest = second.ProducerResults.Single().OriginManifestDigest
 }, new JsonSerializerOptions { WriteIndented = true }));
 static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }

@@ -410,7 +410,8 @@ internal static class EvidenceReusePackageProof
         Require(data.GetProperty("secondVersion").GetString() == EvidenceContractVersions.V11
             && data.GetProperty("secondOriginManifestDigest").GetString() == fresh.ManifestDigest, "prepared-cross-selection-reuse");
         var producer = fresh.ProducerResults.Single();
-        Require(await EvidenceArtifactFileValidation.CheckAsync(PathUtils.PathUnder(proofRoot, "first"), producer.ProducerId,
+        var custodyPath = (data.GetProperty("firstArtifactDirectory").GetString() ?? string.Empty).Split('/');
+        Require(await EvidenceArtifactFileValidation.CheckUnderRootAsync(PathUtils.PathUnder(proofRoot, "first"), custodyPath,
             producer.Artifacts!.Single(), token).ConfigureAwait(false) == EvidenceArtifactFileStatus.Valid, "prepared-named-retained-artifact");
     }
 

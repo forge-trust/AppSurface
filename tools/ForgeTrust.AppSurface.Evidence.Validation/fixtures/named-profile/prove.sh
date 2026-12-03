@@ -47,9 +47,11 @@ run() {
   shift
   printf '%s\n' "$label"
   if "$@" > "$output/logs/$label.log" 2>&1; then
+    printf '0\n' > "$output/logs/$label.exit"
     return 0
   else
     local status=$?
+    printf '%s\n' "$status" > "$output/logs/$label.exit"
     tail -40 "$output/logs/$label.log" >&2
     return "$status"
   fi
@@ -60,10 +62,12 @@ refuse() {
   shift 2
   printf '%s\n' "$label"
   if "$@" > "$output/logs/$label.log" 2>&1; then
+    printf '0\n' > "$output/logs/$label.exit"
     echo "Expected failure in $label." >&2
     return 1
   else
-    printf 'exit=%s\n' "$?" >> "$output/logs/$label.log"
+    local status=$?
+    printf '%s\n' "$status" > "$output/logs/$label.exit"
   fi
   grep -Fq "$diagnostic" "$output/logs/$label.log"
 }
@@ -141,9 +145,23 @@ done
 cd "$output/producer-schedule-docs-only"
 expected="$output/expected/schedule-docs-only/evidence-plan.json"
 full="$output/runs/schedule-docs-only"
+attempt_check="$output/attempt-check.sh"
+printf 'set -euo pipefail\n' > "$attempt_check"
+git -C "$repository" show "$source_commit:guides/evidencehost-cookbook.md" | awk '
+  /^[[:space:]]*# BEGIN EVIDENCE_ATTEMPT_CHECK$/ { inside = 1; next }
+  /^[[:space:]]*# END EVIDENCE_ATTEMPT_CHECK$/ { inside = 0; closed++; next }
+  inside { print }
+  END { if (closed != 1) exit 1 }
+' >> "$attempt_check"
+bash -n "$attempt_check"
 mkdir "$output/interrupted-attempt"
 refuse interrupted-gate ASEVD208 "$cli" evidence verify "$output/interrupted-attempt/evidence-manifest.json" --plan "$expected" --for-gate
+run previous-attempt-integrity "$cli" evidence verify "$full/evidence-manifest.json" --plan "$expected" --for-gate
+attempt_env=(GITHUB_SHA="$docs" GITHUB_RUN_ID=100 GITHUB_RUN_ATTEMPT=2 PRODUCER_SOURCE_SHA="$docs" PRODUCER_RUN_ID=100)
+refuse stale-attempt-admission 'Rerun all jobs.' env "${attempt_env[@]}" \
+  PRODUCER_ARTIFACT_ID=101 PRODUCER_ATTEMPT=1 bash "$attempt_check"
 run fresh-attempt "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$output/fresh-attempt"
+run fresh-attempt-admission env "${attempt_env[@]}" PRODUCER_ARTIFACT_ID=102 PRODUCER_ATTEMPT=2 bash "$attempt_check"
 run fresh-attempt-gate "$cli" evidence verify "$output/fresh-attempt/evidence-manifest.json" --plan "$expected" --for-gate
 
 refuse missing-selection ASEVD207 "$cli" evidence explain --policy evidence.policy.json --output "$output/invalid-plan"
@@ -201,6 +219,14 @@ refuse missing-artifact ASEVD213 "$cli" evidence verify "$output/missing-artifac
 
 run preview-install "$dotnet" tool install ForgeTrust.AppSurface.Cli --version 0.2.0-preview.15 \
   --source "$(dirname -- "$preview_package")" --tool-path "$output/preview-tool"
+run preview-version "$output/preview-tool/appsurface" --version
+test "$(cat "$output/logs/preview-version.log")" = 0.2.0-preview.15
+prior_commit=48395083899034cfbec5ff82145c93c44d66b2c5
+run prior-version "$dotnet" "$prior_cli" --version
+test "$(cat "$output/logs/prior-version.log")" = 0.1.0
+# The prior CLI built with Source Link embeds the commit in its informational version.
+strings "$prior_cli" | grep -F "0.1.0+$prior_commit" > "$output/logs/prior-version-stamp.log"
+prior_sha256="$(shasum -a 256 "$prior_cli" | awk '{ print $1 }')"
 for reader in preview prior; do
   if [[ "$reader" = preview ]]; then
     command=("$output/preview-tool/appsurface")
@@ -214,9 +240,15 @@ for reader in preview prior; do
 done
 
 jq -n --arg version "$version" --arg commit "$source_commit" --arg archive "$archive" \
+  --arg priorCommit "$prior_commit" --arg priorSha256 "$prior_sha256" \
   --arg docsSha "$docs" --argjson quickstartSeconds "$quickstart_seconds" --slurpfile journeys "$output/journeys.jsonl" \
+  --argjson staleAdmissionExit "$(cat "$output/logs/stale-attempt-admission.exit")" \
+  --argjson freshAdmissionExit "$(cat "$output/logs/fresh-attempt-admission.exit")" \
+  --argjson freshGateExit "$(cat "$output/logs/fresh-attempt-gate.exit")" \
   '{passed:true, scope:"local simulated triggers", version:$version, sourceCommit:$commit, archive:$archive,
     quickstartSeconds:$quickstartSeconds, journeys:$journeys,
-    retry:{checkoutSha:$docsSha, attempt:2, gatePassed:true, previousAttemptGatePassed:false},
+    retry:{checkoutSha:$docsSha, attempt:2, gatePassed:($freshAdmissionExit == 0 and $freshGateExit == 0),
+           staleAdmissionExit:$staleAdmissionExit, freshAdmissionExit:$freshAdmissionExit, freshGateExit:$freshGateExit},
+    priorReader:{version:"0.1.0", sourceCommit:$priorCommit, sha256:$priorSha256},
     olderReaderDiagnostics:{"0.2.0-preview.15":"ASEVD203", "prior-1.1":"ASEVD209"}}' > "$output/proof.json"
 printf 'Named-profile package proof passed. Receipt: %s\n' "$output/proof.json"

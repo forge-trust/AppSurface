@@ -160,10 +160,12 @@ public sealed class EvidenceReusePackageProofTests
     [InlineData("wrong-version", "prepared-cross-selection-reuse")]
     [InlineData("wrong-origin", "prepared-cross-selection-reuse")]
     [InlineData("wrong-bytes", "prepared-named-retained-artifact")]
+    [InlineData("wrong-layout", "prepared-named-retained-artifact")]
     public async Task PackedNamedHostProofRequiresItsClaimArtifactAndCrossSelectionReceipt(string? variation, string? error)
     {
         using var scratch = new ProofScratch();
-        var report = TestPathUtils.PathUnder(scratch.Root, "first", "http", "reports");
+        var custodyPath = EvidenceReuseOutput.GetCustodyComponents("http");
+        var report = TestPathUtils.PathUnder(scratch.Root, ["first", .. custodyPath, "reports"]);
         Directory.CreateDirectory(report);
         var bytes = "good"u8.ToArray();
         File.WriteAllBytes(TestPathUtils.PathUnder(report, "result.txt"), variation == "wrong-bytes" ? "fail"u8.ToArray() : bytes);
@@ -183,6 +185,7 @@ public sealed class EvidenceReusePackageProofTests
         {
             firstPlan = plan,
             firstManifest = manifest,
+            firstArtifactDirectory = variation == "wrong-layout" ? "../outside" : string.Join('/', custodyPath),
             secondVersion = variation == "wrong-version" ? "1.2" : "1.1",
             secondOriginManifestDigest = variation == "wrong-origin" ? new string('a', 64) : manifest.ManifestDigest,
         }));

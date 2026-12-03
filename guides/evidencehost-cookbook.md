@@ -165,6 +165,7 @@ jobs:
             echo 'Full evidence requires protected refs/heads/main.' >&2
             exit 1
           fi
+          # BEGIN EVIDENCE_ATTEMPT_CHECK
           if [[ ! "$PRODUCER_ARTIFACT_ID" =~ ^[0-9]+$ ||
                 "$PRODUCER_SOURCE_SHA" != "$GITHUB_SHA" ||
                 "$PRODUCER_RUN_ID" != "$GITHUB_RUN_ID" ||
@@ -172,6 +173,7 @@ jobs:
             echo 'Producer evidence belongs to a different revision, run, or attempt. Rerun all jobs.' >&2
             exit 1
           fi
+          # END EVIDENCE_ATTEMPT_CHECK
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
