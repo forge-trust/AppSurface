@@ -67,6 +67,12 @@ The built-in `test` producer runs the test projects a policy declares and closes
 
 **When to use it.** Use it for paths that have no production code to cover, such as workflows, scripts and release tooling, where the truthful evidence is that the tests exercising them ran. Use the `coverage` kind when a coverage threshold is the evidence. For resource-backed or browser tests, register your own producer in an [EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md); the `test` kind is not available through a resource-backed profile.
 
+### Build configuration and locked restore
+
+The test producer defaults to `Release`. Use `appsurface evidence run --configuration Debug` for a project that needs Debug. The producer uses the same configuration for project evaluation, restore, build, discovery, and execution.
+
+For CI with committed NuGet lockfiles, add `--locked-mode` to `evidence run`. The test producer uses `dotnet restore --locked-mode`, then builds with `--no-restore` and discovers and executes tests with `--no-build`. If the project dependencies and lockfile disagree, restore fails before the project builds or tests, and the producer cannot close its assertion. Prepare and commit the applicable lockfiles before opting in. These options require a selected built-in `test` producer and apply to that producer's projects. See [NuGet lockfile behavior](https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#restore-behavior-with-lock-file).
+
 ### First run
 
 Add this profile to `profiles` and this rule to `rules` in your [evidence policy](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#test-producer-declaration-preview). The only value to change is the project path.
@@ -150,6 +156,7 @@ Execution: Passed
 Closed obligations: tooling-tests-complete
 Unmediated obligations: none
 Next: Targeted evidence is complete.
+Check manifest provenance and gate requirements separately.
 Test producer 'tooling-tests':
 | Project | Discovered | Executed | Passed | Failed | Skipped | Reason |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -157,7 +164,13 @@ Test producer 'tooling-tests':
 No coverage claim was made.
 ```
 
-`verify` prints `Evidence manifest verified: TargetedComplete (PullRequestGate)`.
+`verify` prints the manifest's claim and eligibility on its first line, followed by a reminder about
+provenance and gate requirements.
+
+```text
+Evidence manifest verified: TargetedComplete (PullRequestGate)
+Check manifest provenance and gate requirements separately.
+```
 
 An incomplete run exits non-zero with `ASEVD211`. Its first line names the operation and the project, and each incomplete project gets its reason, the next action, a documentation anchor and the command to rerun:
 
@@ -171,7 +184,7 @@ evidence run: test producer 'tooling-tests' is incomplete for tests/Tooling.Test
       test
       Tooling.Tests.csproj
       ...
-  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Debug --no-build --nologo --disable-build-servers -nodeReuse:false -tl:off
+  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Release --no-build --nologo --disable-build-servers -nodeReuse:false -tl:off
 ```
 
 Compiler and test output are not shown and not kept, because they can contain test names. The one-line shell form is printed only when every argument can be quoted safely.
@@ -207,7 +220,7 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-multitargetunsupported"></a>`MultiTargetUnsupported` | `Unavailable` | The project evaluates to more than one target framework. | This preview runs single-target projects only; declare a single-target test project. Rerunning unchanged cannot help. |
 | <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates `RunSettingsFilePath` or `VSTestSetting`. | Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
-| <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed or package error. Rerunning unchanged can help after an outage. |
+| <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
 | <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. | Run the printed command and fix the build errors. Rerunning unchanged cannot help. |
 | <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing exited non-zero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or exceeded 8 MiB (`OutputTooLarge`). | Run the printed listing command and compare its output with the documented shape. Rerunning unchanged can help only for a transient exit code. |
 | <a id="reason-runaborted"></a>`RunAborted` | `Failed` | The test host stopped, or the run exited non-zero without reporting a failed test. | The test host stopped without reporting a failed test; run the printed command to see why. Rerunning unchanged can help. |
@@ -277,8 +290,8 @@ jq -e '.ClaimKind == "TargetedComplete" and .Eligibility == "PullRequestGate"' T
 `AmbiguousIdentity`, `MissingResult` and `UnexpectedResult` name no test, by design. To find it, run the two printed commands from the project directory and compare:
 
 ```bash
-dotnet test My.Tests.csproj -c Debug --no-build --list-tests --filter "<your filter>" | sort > listed.txt
-dotnet test My.Tests.csproj -c Debug --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx"
+dotnet test My.Tests.csproj -c Release --no-build --list-tests --filter "<your filter>" | sort > listed.txt
+dotnet test My.Tests.csproj -c Release --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx"
 ```
 
 A name that appears twice in `listed.txt` is ambiguous. A `testName` in the TRX file that is not in `listed.txt`, or the reverse, is the unexpected or missing one. The usual causes are theory rows with non-serializable data and long string arguments that xunit shortens to the same text.
@@ -423,7 +436,12 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json [--plan <
 | `ASEVD209` | The plan or manifest could not be read as supported JSON within the input limit. | Regenerate the input using the current supported schema. |
 | `ASEVD213` | A listed artifact is missing, linked, outside the artifact root, or has a different length or SHA-256. The message names the artifact, the producer and the status. | Rerun `appsurface evidence run` and verify the plan, manifest and artifacts from that one run. |
 
-**`verify` proves integrity, not that the gate passed.** It exits 0 for an intact manifest whose claim is `None`. A gate must also read the manifest's `ClaimKind` and `Eligibility`.
+By default, `verify` checks integrity and exits 0 for an intact manifest whose claim is `None`.
+Use `--for-gate` to also require a gate-eligible claim.
+
+Before using the manifest as gate evidence, establish its provenance through the consumer's workflow and
+apply that workflow's claim and eligibility requirements. Read `ClaimKind` and `Eligibility` from the
+[manifest JSON](../ForgeTrust.AppSurface.Evidence.Contracts/README.md) in automation.
 
 ## Pitfalls
 
