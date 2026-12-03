@@ -32,8 +32,8 @@ public sealed class ScopedPatchClassifierTests
         var result = ScopedPatchClassifier.Classify(Scope, Files(AlphaFile), Lines((AlphaFile, [1, 2, 3, 4, 5, 6])), report);
 
         Assert.Equal(ScopedCoverageReason.Complete, result.Reason);
-        Assert.Equal(new ScopedPatchMetric("measured", "reported-points", 6, 5, 4, 80m), result.Line);
-        Assert.Equal(new ScopedPatchMetric("notApplicable", "no-reported-patch-points", 6, 0, 0, null), result.Branch);
+        Assert.Equal(new ScopedPatchMetric(ScopedPatchOutcome.Measured, 6, 5, 4, 80m), result.Line);
+        Assert.Equal(new ScopedPatchMetric(ScopedPatchOutcome.NotApplicable, 6, 0, 0, null), result.Branch);
         Assert.Equal(1, result.InScopeFiles);
         Assert.Equal(0, result.OutOfScopeFiles);
         Assert.All(result.Sources, static source => Assert.True(source.AssemblyReported));
@@ -49,7 +49,7 @@ public sealed class ScopedPatchClassifierTests
 
         Assert.Equal(ScopedCoverageReason.BelowThreshold, result.Reason);
         Assert.Equal(50m, result.Line.Percent);
-        Assert.Equal(new ScopedPatchMetric("measured", "reported-points", 2, 4, 1, 25m), result.Branch);
+        Assert.Equal(new ScopedPatchMetric(ScopedPatchOutcome.Measured, 2, 4, 1, 25m), result.Branch);
     }
 
     [Fact]
@@ -112,7 +112,7 @@ public sealed class ScopedPatchClassifierTests
         var result = ScopedPatchClassifier.Classify(Scope, Files("src/Alpha/IFeature.cs"), Lines(("src/Alpha/IFeature.cs", [1, 2])), report);
 
         Assert.Equal(ScopedCoverageReason.Complete, result.Reason);
-        Assert.Equal(new ScopedPatchMetric("notApplicable", "no-reported-patch-points", 2, 0, 0, null), result.Line);
+        Assert.Equal(new ScopedPatchMetric(ScopedPatchOutcome.NotApplicable, 2, 0, 0, null), result.Line);
     }
 
     [Fact]
@@ -137,7 +137,7 @@ public sealed class ScopedPatchClassifierTests
 
         Assert.Equal(ScopedCoverageReason.AssemblyMismatch, result.Reason);
         Assert.Equal(new[] { AlphaFile }, result.UnknownFiles);
-        Assert.Equal("notApplicable", result.Line.Outcome);
+        Assert.Equal(ScopedPatchOutcome.NotApplicable, result.Line.Outcome);
         Assert.Contains("correct the source entry's assembly name", ScopedCoverageReceipt.FormatDiagnostic(Scope, result), StringComparison.Ordinal);
     }
 
@@ -168,8 +168,8 @@ public sealed class ScopedPatchClassifierTests
             .ToArray();
         var classification = new ScopedPatchClassification(
             ScopedCoverageReason.ScopeAssemblyNotInstrumented,
-            new ScopedPatchMetric("measured", "reported-points", int.MaxValue, int.MaxValue, int.MaxValue, 99.9999m),
-            new ScopedPatchMetric("measured", "reported-points", int.MaxValue, int.MaxValue, int.MaxValue, 99.9999m),
+            new ScopedPatchMetric(ScopedPatchOutcome.Measured, int.MaxValue, int.MaxValue, int.MaxValue, 99.9999m),
+            new ScopedPatchMetric(ScopedPatchOutcome.Measured, int.MaxValue, int.MaxValue, int.MaxValue, 99.9999m),
             [.. scope.Sources.Select(static source => new ScopedSourceStatus(source.Pattern, source.Assembly, false))],
             int.MaxValue,
             int.MaxValue,
@@ -203,7 +203,7 @@ public sealed class ScopedPatchClassifierTests
         var result = ScopedPatchClassifier.Classify(Scope, Files("tests/Alpha.Tests/FeatureTests.cs"), Lines(("tests/Alpha.Tests/FeatureTests.cs", [1, 2])), report);
 
         Assert.Equal(ScopedCoverageReason.Complete, result.Reason);
-        Assert.Equal("notApplicable", result.Line.Outcome);
+        Assert.Equal(ScopedPatchOutcome.NotApplicable, result.Line.Outcome);
         Assert.Equal(1, result.InScopeFiles);
     }
 
@@ -370,6 +370,41 @@ public sealed class ScopedPatchClassifierTests
         Assert.Throws<ArgumentNullException>(() => ScopedCoverageReceipt.FormatDiagnostic(null!, nothing));
         Assert.Throws<ArgumentNullException>(() => ScopedCoverageReceipt.FormatDiagnostic(Scope, null!));
     }
+
+    [Theory]
+    [InlineData(nameof(ScopedPatchOutcome.Measured), "measured", "reported-points")]
+    [InlineData(nameof(ScopedPatchOutcome.NotApplicable), "notApplicable", "no-reported-patch-points")]
+    [InlineData(nameof(ScopedPatchOutcome.Unverified), "unverified", "no-report-classified")]
+    public void Serialize_ShouldWriteEachOutcomeWithItsFixedWireOutcomeAndReason(string outcomeName, string wireOutcome, string wireReason)
+    {
+        var outcome = Enum.Parse<ScopedPatchOutcome>(outcomeName);
+        var metric = new ScopedPatchMetric(outcome, 1, 1, 1, outcome == ScopedPatchOutcome.Measured ? 100m : null);
+        var classification = ScopedPatchClassification.Unclassified(Scope, ScopedCoverageReason.RunFailed) with { Line = metric, Branch = metric };
+
+        using var document = JsonDocument.Parse(ScopedCoverageReceipt.Serialize(Scope, classification));
+        var line = document.RootElement.GetProperty("line");
+
+        Assert.Equal(wireOutcome, line.GetProperty("outcome").GetString());
+        Assert.Equal(wireReason, line.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public void Receipt_ShouldRejectAnOutcomeOutsideTheEnumInsteadOfReportingItAsUnverified()
+    {
+        var unknown = new ScopedPatchMetric((ScopedPatchOutcome)99, null, null, null, null);
+        var classification = ScopedPatchClassification.Unclassified(Scope, ScopedCoverageReason.RunFailed) with { Line = unknown };
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScopedCoverageReceipt.Serialize(Scope, classification));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScopedCoverageReceipt.FormatDiagnostic(Scope, classification));
+    }
+
+    [Theory]
+    [InlineData("codecov", nameof(PatchLineMode.Codecov))]
+    [InlineData("CodeCov", nameof(PatchLineMode.Codecov))]
+    [InlineData("measurable", nameof(PatchLineMode.Measurable))]
+    [InlineData(null, nameof(PatchLineMode.Measurable))]
+    public void EvidencePatchLineMode_ShouldParseCodecovIgnoringCaseAndTreatAnythingElseAsMeasurable(string? value, string expected) =>
+        Assert.Equal(Enum.Parse<PatchLineMode>(expected), EvidencePatchLineMode.Parse(value));
 
     [Fact]
     public async Task ReadPackageCoverageAsync_ShouldKeepPackagesApartAndListEmptyPackages()

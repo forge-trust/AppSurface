@@ -110,7 +110,7 @@ internal static class TestEvidenceRunSupport
         {
             RejectLinkedDirectory(artifactRoot);
             retired = plan.Profile.Producers
-                .Where(static producer => IsTestProducer(producer) || ScopedCoverageReceipt.IsScopedCoverageProducer(producer))
+                .Where(static producer => IsTestProducer(producer) || CoverageEvidenceProducer.IsScopedProducer(producer))
                 .Select(producer => Path.Join(artifactRoot, producer.Id))
                 .Where(Directory.Exists)
                 .ToArray();

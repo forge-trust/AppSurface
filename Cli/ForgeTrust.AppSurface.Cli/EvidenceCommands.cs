@@ -372,7 +372,7 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
         CancellationToken cancellationToken)
     {
         var writers = CoverageTextWriters.Create(console.Output, console.Error);
-        if (!ScopedCoverageReceipt.IsScopedCoverageProducer(producer))
+        if (!CoverageEvidenceProducer.IsScopedProducer(producer))
         {
             return await _coverageProducer.RunAsync(producer, SolutionPath, outputDirectory, diffSnapshot, writers, cancellationToken);
         }
@@ -482,7 +482,7 @@ internal static class EvidenceReuseCommandOptions
             throw new CommandException("ASEVD215: local producer reuse is unavailable for release profiles and protected CI. Fix: run without --reuse in the trusted release workflow. Code: reuse.gate_context_forbidden. No producer or resource was started.");
         if (reuse && plan.Profile.Producers.Any(TestEvidenceRunSupport.IsTestProducer))
             throw new CommandException("ASEVD219: The preview test producer requires a fresh CLI run. Run the selected profile without --reuse. Code: reuse.test_preview_requires_fresh. No producer or resource was started.");
-        if (reuse && plan.Profile.Producers.Any(ScopedCoverageReceipt.IsScopedCoverageProducer))
+        if (reuse && plan.Profile.Producers.Any(CoverageEvidenceProducer.IsScopedProducer))
             throw new CommandException("ASEVD220: A scoped coverage producer requires a fresh CLI run. Run the selected profile without --reuse. Code: reuse.scoped_coverage_requires_fresh. No producer or resource was started.");
     }
 }

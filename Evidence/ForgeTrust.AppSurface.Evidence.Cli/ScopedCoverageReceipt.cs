@@ -25,13 +25,6 @@ internal static class ScopedCoverageReceipt
     /// <summary>The receipt path inside the producer's artifact directory.</summary>
     public const string ReceiptRelativePath = EvidenceScopedCoverageContract.ReceiptRelativeRoot + "/" + EvidenceScopedCoverageContract.ReceiptFileName;
 
-    /// <summary>Returns whether a declaration is a scoped coverage producer.</summary>
-    /// <param name="producer">The declaration.</param>
-    /// <returns>True when it is a <c>coverage</c> producer with a <c>coverageScope</c> block.</returns>
-    public static bool IsScopedCoverageProducer(EvidenceProducerDeclaration producer) =>
-        producer.CoverageScope is not null
-        && string.Equals(producer.Kind, EvidenceScopedCoverageContract.Kind, StringComparison.OrdinalIgnoreCase);
-
     /// <summary>Maps a reason to the producer outcome the manifest records.</summary>
     /// <param name="reason">The scoped verdict or run reason.</param>
     /// <returns>Passed only for <see cref="ScopedCoverageReason.Complete"/>.</returns>
@@ -148,7 +141,7 @@ internal static class ScopedCoverageReceipt
     {
         ArgumentNullException.ThrowIfNull(plan);
         var lines = new List<string>();
-        foreach (var producer in plan.Profile.Producers.Where(IsScopedCoverageProducer))
+        foreach (var producer in plan.Profile.Producers.Where(CoverageEvidenceProducer.IsScopedProducer))
         {
             var scope = producer.CoverageScope!;
             lines.Add(string.Create(
@@ -167,7 +160,7 @@ internal static class ScopedCoverageReceipt
     /// <returns>One object per scoped producer with its projects, sources and thresholds.</returns>
     public static object[] DescribePlan(EvidencePlan plan) =>
     [
-        .. plan.Profile.Producers.Where(IsScopedCoverageProducer).Select(static producer => new
+        .. plan.Profile.Producers.Where(CoverageEvidenceProducer.IsScopedProducer).Select(static producer => new
         {
             id = producer.Id,
             projects = producer.CoverageScope!.Projects,
@@ -182,9 +175,16 @@ internal static class ScopedCoverageReceipt
 
     private static void WriteMetric(Utf8JsonWriter writer, string name, ScopedPatchMetric metric)
     {
+        var (outcome, reason) = metric.Outcome switch
+        {
+            ScopedPatchOutcome.Measured => ("measured", "reported-points"),
+            ScopedPatchOutcome.NotApplicable => ("notApplicable", "no-reported-patch-points"),
+            ScopedPatchOutcome.Unverified => ("unverified", "no-report-classified"),
+            _ => throw new ArgumentOutOfRangeException(nameof(metric), metric.Outcome, "Unknown scoped patch outcome."),
+        };
         writer.WriteStartObject(name);
-        writer.WriteString("outcome", metric.Outcome);
-        writer.WriteString("reason", metric.Reason);
+        writer.WriteString("outcome", outcome);
+        writer.WriteString("reason", reason);
         WriteNullable(writer, "changedLines", metric.ChangedLines);
         WriteNullable(writer, "measurable", metric.Measurable);
         WriteNullable(writer, "covered", metric.Covered);
@@ -230,9 +230,10 @@ internal static class ScopedCoverageReceipt
 
     private static string FormatMetric(ScopedPatchMetric metric) => metric.Outcome switch
     {
-        "measured" => string.Create(CultureInfo.InvariantCulture, $"{metric.Percent:0.##}% ({metric.Covered}/{metric.Measurable})"),
-        "notApplicable" => "not applicable",
-        _ => "unverified",
+        ScopedPatchOutcome.Measured => string.Create(CultureInfo.InvariantCulture, $"{metric.Percent:0.##}% ({metric.Covered}/{metric.Measurable})"),
+        ScopedPatchOutcome.NotApplicable => "not applicable",
+        ScopedPatchOutcome.Unverified => "unverified",
+        _ => throw new ArgumentOutOfRangeException(nameof(metric), metric.Outcome, "Unknown scoped patch outcome."),
     };
 
     private static string FormatThreshold(decimal? threshold) =>

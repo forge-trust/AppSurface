@@ -40,24 +40,38 @@ internal enum ScopedCoverageReason
     DeadlineExceeded,
 }
 
-/// <summary>The receipt form of one patch metric, in the shape of the coverage contract's patch metric result.</summary>
-/// <param name="Outcome"><c>measured</c>, <c>notApplicable</c> or <c>unverified</c>.</param>
-/// <param name="Reason"><c>reported-points</c>, <c>no-reported-patch-points</c> or <c>no-report-classified</c>.</param>
+/// <summary>Whether one scoped patch metric was measured, had nothing to measure, or was not evaluated.</summary>
+/// <remarks>
+/// The receipt writes each value with a fixed wire outcome and reason, in the shape of the coverage contract's patch
+/// metric result; see <see cref="ScopedCoverageReceipt"/>. Each outcome has exactly one reason, so the reason is not
+/// stored separately.
+/// </remarks>
+internal enum ScopedPatchOutcome
+{
+    /// <summary>At least one changed point was reported; wire outcome <c>measured</c>, reason <c>reported-points</c>.</summary>
+    Measured,
+
+    /// <summary>No changed point was reported; wire outcome <c>notApplicable</c>, reason <c>no-reported-patch-points</c>.</summary>
+    NotApplicable,
+
+    /// <summary>No report was classified; wire outcome <c>unverified</c>, reason <c>no-report-classified</c>.</summary>
+    Unverified,
+}
+
+/// <summary>The receipt form of one patch metric.</summary>
+/// <param name="Outcome">Whether the metric was measured, had nothing to measure, or was not evaluated.</param>
 /// <param name="ChangedLines">In-scope added lines; <see langword="null"/> when unverified.</param>
 /// <param name="Measurable">Measurable lines or branch conditions; <see langword="null"/> when unverified.</param>
 /// <param name="Covered">Covered lines or branch conditions; <see langword="null"/> when unverified.</param>
 /// <param name="Percent">Percentage rounded to four places; <see langword="null"/> unless measured, never 100 for nothing measured.</param>
-internal sealed record ScopedPatchMetric(string Outcome, string Reason, int? ChangedLines, int? Measurable, int? Covered, decimal? Percent)
+internal sealed record ScopedPatchMetric(ScopedPatchOutcome Outcome, int? ChangedLines, int? Measurable, int? Covered, decimal? Percent)
 {
     /// <summary>The metric when no report was classified.</summary>
-    public static ScopedPatchMetric Unverified { get; } = new("unverified", "no-report-classified", null, null, null, null);
-
-    /// <summary>Gets whether this metric has at least one measured point.</summary>
-    public bool IsMeasured => string.Equals(Outcome, "measured", StringComparison.Ordinal);
+    public static ScopedPatchMetric Unverified { get; } = new(ScopedPatchOutcome.Unverified, null, null, null, null);
 
     internal static ScopedPatchMetric From(int changedLines, int measurable, int covered) => measurable == 0
-        ? new("notApplicable", "no-reported-patch-points", changedLines, 0, 0, null)
-        : new("measured", "reported-points", changedLines, measurable, covered,
+        ? new(ScopedPatchOutcome.NotApplicable, changedLines, 0, 0, null)
+        : new(ScopedPatchOutcome.Measured, changedLines, measurable, covered,
             Math.Round(covered * 100m / measurable, 4, MidpointRounding.AwayFromZero));
 }
 
@@ -190,9 +204,7 @@ internal static class ScopedPatchClassifier
             }
         }
 
-        var lineMode = string.Equals(scope.PatchLineMode, "codecov", StringComparison.OrdinalIgnoreCase)
-            ? PatchLineMode.Codecov
-            : PatchLineMode.Measurable;
+        var lineMode = EvidencePatchLineMode.Parse(scope.PatchLineMode);
         int changed = 0, measurableLines = 0, coveredLines = 0, measurableBranches = 0, coveredBranches = 0;
         var mismatched = false;
         foreach (var (path, lines) in changedLines.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
@@ -267,7 +279,7 @@ internal static class ScopedPatchClassifier
         : row.Covered;
 
     private static bool IsBelow(ScopedPatchMetric metric, decimal? threshold, decimal tolerance) =>
-        threshold is { } value && metric.IsMeasured
+        threshold is { } value && metric.Outcome == ScopedPatchOutcome.Measured
         && metric.Percent < CoverageGateEvaluator.GetEffectiveThreshold(value, tolerance);
 
     /// <summary>Cuts a path to the receipt limit without splitting a surrogate pair.</summary>
