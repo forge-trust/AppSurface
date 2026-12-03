@@ -66,6 +66,7 @@ public sealed class EvidencePreparedHostCoverageTests
         Assert.Equal(EvidenceClaimKind.None, result.ClaimKind);
         Assert.Equal(EvidenceProducerOutcome.Unavailable, Assert.Single(result.ProducerResults).Outcome);
         Assert.Equal(0, producer.Runs);
+        await prepared.DisposeAsync();
         Assert.Equal(1, producer.Disposals);
     }
 
