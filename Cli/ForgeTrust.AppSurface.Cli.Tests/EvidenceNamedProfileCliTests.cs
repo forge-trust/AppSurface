@@ -184,6 +184,71 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.Contains("ASEVD207", omitted.AllText, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public async Task HelpAfterProfileOption_ShouldBypassNamedProfileAdmission(string helpOption)
+    {
+        var result = await InvokeCliAsync(["evidence", "explain", "--profile", helpOption]);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("--profile", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("ASEVD121", result.AllText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProfileOptionWithoutValue_ShouldBeRejectedBeforeCliFx(bool followedByAnotherOption)
+    {
+        string[] arguments = followedByAnotherOption
+            ? ["evidence", "explain", "--profile", "--output", "unused-output"]
+            : ["evidence", "explain", "--profile"];
+
+        var result = await InvokeCliAsync(arguments);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("ASEVD121", result.AllText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExplicitlyEmptyProfileWithoutCustomConsole_ShouldReturnUsageExitCode()
+    {
+        var originalExitCode = Environment.ExitCode;
+
+        try
+        {
+            Environment.ExitCode = 0;
+            await AppSurfaceCliApp.RunAsync(["evidence", "explain", "--profile="]);
+
+            Assert.Equal(2, Environment.ExitCode);
+        }
+        finally
+        {
+            Environment.ExitCode = originalExitCode;
+        }
+    }
+
+    [Fact]
+    public async Task AdmissionRegistrationFailure_ShouldRemainNonfatalAndReturnUsageExitCode()
+    {
+        var originalExitCode = Environment.ExitCode;
+
+        try
+        {
+            Environment.ExitCode = 23;
+            await AppSurfaceCliApp.RunAsync(
+                ["evidence", "explain", "--profile="],
+                options => options.CustomRegistrations.Add(_ => throw new InvalidOperationException("registration failure")));
+
+            Assert.Equal(2, Environment.ExitCode);
+        }
+        finally
+        {
+            Environment.ExitCode = originalExitCode;
+        }
+    }
+
     [Fact]
     public async Task VerifyForGate_ShouldReportExpectedNamedPlanWhenManifestUsesAnotherSelection()
     {
@@ -342,4 +407,5 @@ public sealed class EvidenceNamedProfileCliTests
             return File.OpenRead(path);
         }
     }
+
 }
