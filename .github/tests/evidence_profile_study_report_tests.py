@@ -211,6 +211,64 @@ class StudyReportTests(unittest.TestCase):
                 with self.assertRaisesRegex(REPORTER["InvalidEvidence"], reason):
                     REPORTER["validate_resource_proof_bytes"](json.dumps(proof).encode())
 
+    def test_resource_proof_requires_cleanup_at_or_after_readiness(self):
+        proof = make_resource_proof()
+        cleanup = proof["owned_cleanup"]
+        ready = proof["resource_startup"]["ready_timestamp_ticks"]
+        cleanup["started_timestamp_ticks"] = ready
+        cleanup["settled_timestamp_ticks"] = ready + cleanup["elapsed_ticks"]
+        REPORTER["validate_resource_proof_bytes"](json.dumps(proof).encode())
+
+        cleanup["started_timestamp_ticks"] -= 1
+        cleanup["settled_timestamp_ticks"] -= 1
+        with self.assertRaisesRegex(REPORTER["InvalidEvidence"], "resource-proof-monotonic-ticks"):
+            REPORTER["validate_resource_proof_bytes"](json.dumps(proof).encode())
+
+    def test_resource_proof_rejects_zero_host_readiness_or_cleanup(self):
+        for section, metric in (
+            ("resource_startup", "evidence_host_readiness_milliseconds"),
+            ("owned_cleanup", "evidence_host_cleanup_milliseconds"),
+        ):
+            with self.subTest(metric=metric):
+                proof = make_resource_proof()
+                proof[section][metric] = 0
+                with self.assertRaisesRegex(REPORTER["InvalidEvidence"], "resource-proof-metric"):
+                    REPORTER["validate_resource_proof_bytes"](json.dumps(proof).encode())
+
+    def test_cli_preserves_retention_error_when_removing_the_report_fails(self):
+        unlink = Path.unlink
+        main = REPORTER["main"]
+        for rollback_fails in (False, True):
+            with self.subTest(rollback_fails=rollback_fails), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / "report.json"
+                retained = root / "observations"
+                retained.mkdir()
+                existing = retained / "warm-01-baseline.json"
+                existing.write_text("existing receipt", encoding="utf-8")
+                evidence = REPORTER["AttemptEvidence"]()
+                evidence.admitted["warm"].append({"pair": 1, "baseline": {"receipt": {}}, "candidate": {"receipt": {}}})
+
+                def remove(path, *, missing_ok=False):
+                    if rollback_fails and path == output:
+                        raise PermissionError("simulated rollback failure")
+                    return unlink(path, missing_ok=missing_ok)
+
+                with patch.dict(main.__globals__, {
+                    "load_study_attempt": Mock(return_value=STUDY),
+                    "collect_attempt": Mock(return_value=evidence),
+                    "build_report": Mock(return_value={}),
+                }), patch.object(Path, "unlink", remove), patch("sys.stderr", new_callable=StringIO) as stderr, \
+                     self.assertRaises(SystemExit) as failure:
+                    main(["--run", str(STUDY.run_id), "--attempt", "1", "--workflow-sha", STUDY.workflow_sha,
+                          "--output", str(output), "--retained-dir", str(retained)])
+
+                self.assertEqual(2, failure.exception.code)
+                self.assertTrue(stderr.getvalue().rstrip().endswith(": retained-observations-exist"), stderr.getvalue())
+                self.assertEqual(rollback_fails, "output file may remain" in stderr.getvalue())
+                self.assertEqual(rollback_fails, output.exists())
+                self.assertEqual("existing receipt", existing.read_text(encoding="utf-8"))
+
     def test_job_validation_accepts_github_bookends_and_exact_arm_steps(self):
         for state in ("warm", "cold"):
             for arm in ("baseline", "candidate"):
@@ -307,7 +365,10 @@ class StudyReportTests(unittest.TestCase):
 
     def test_resource_proof_rejects_durations_that_overflow_tick_conversion(self):
         proof = make_resource_proof()
-        proof["resource_startup"].update(ready_timestamp_ticks=10 ** 400 + 100, elapsed_ticks=10 ** 400)
+        ready = 10 ** 400 + 100
+        proof["resource_startup"].update(ready_timestamp_ticks=ready, elapsed_ticks=10 ** 400)
+        cleanup = proof["owned_cleanup"]
+        cleanup.update(started_timestamp_ticks=ready, settled_timestamp_ticks=ready + cleanup["elapsed_ticks"])
         with self.assertRaisesRegex(REPORTER["InvalidEvidence"], "resource-proof-metric-ticks-mismatch"):
             REPORTER["validate_resource_proof_bytes"](json.dumps(proof).encode())
 

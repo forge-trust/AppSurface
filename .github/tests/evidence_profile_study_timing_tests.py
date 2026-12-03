@@ -14,9 +14,10 @@ sys.path.insert(0, str(STUDY_DIRECTORY))
 from timing import EXPECTED_MARKER_IDS, read_phase_totals
 
 
-def write_markers(path, marker_ids):
+def write_markers(path, marker_ids, durations=None):
+    durations = durations or {}
     path.write_text(
-        "\n".join(f"ASEVD_STUDY {marker_id} 1.25" for marker_id in marker_ids) + "\n",
+        "\n".join(f"ASEVD_STUDY {marker_id} {durations.get(marker_id, 1.25)}" for marker_id in marker_ids) + "\n",
         encoding="utf-8",
     )
 
@@ -28,6 +29,19 @@ class EvidenceProfileStudyTimingTests(unittest.TestCase):
             write_markers(phases, sorted(EXPECTED_MARKER_IDS))
 
             self.assertEqual({"planner": 8.75, "manifest": 2.5}, read_phase_totals(phases))
+
+    def test_finite_markers_with_overflowing_totals_are_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="issue-780-timing-") as temporary_directory:
+            phases = Path(temporary_directory) / "phases"
+            for large_markers in (
+                ("planner.plan.resolve", "planner.plan.write"),
+                ("manifest.run.build", "manifest.run.write"),
+                ("planner.plan.resolve", "manifest.run.build"),
+            ):
+                with self.subTest(large_markers=large_markers):
+                    write_markers(phases, sorted(EXPECTED_MARKER_IDS), dict.fromkeys(large_markers, 1.7e308))
+                    with self.assertRaisesRegex(ValueError, "non-finite study timing total"):
+                        read_phase_totals(phases)
 
     def test_balanced_missing_and_duplicate_marker_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="issue-780-timing-") as temporary_directory:

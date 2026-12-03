@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 from zipfile import BadZipFile, ZipFile
 
 from evidence_ci_artifacts import InvalidEvidence, fetch_bytes, parse_json, require, require_sha256
@@ -456,7 +457,7 @@ def validate_resource_proof_bytes(data):
     require(
         all(is_integer(item) for item in (start, ready, startup, cleanup_start, cleanup_end, cleanup_ticks))
         and start >= 0 and ready - start == startup > 0
-        and cleanup_start >= 0 and cleanup_end - cleanup_start == cleanup_ticks > 0,
+        and ready <= cleanup_start and cleanup_end - cleanup_start == cleanup_ticks > 0,
         "resource-proof-monotonic-ticks",
     )
     require(
@@ -467,34 +468,38 @@ def validate_resource_proof_bytes(data):
         and is_integer(cleanup["resource_disposals"]) and cleanup["resource_disposals"] == 1,
         "resource-proof-outcome",
     )
-    metrics = {
-        "resourceKind": value["resource_kind"],
-        "stopwatchFrequency": frequency,
-        "startupElapsedTicks": startup,
-        "startupElapsedMilliseconds": resource["elapsed_milliseconds"],
-        "evidenceHostReadinessMilliseconds": resource["evidence_host_readiness_milliseconds"],
-        "cleanupElapsedTicks": cleanup_ticks,
-        "cleanupElapsedMilliseconds": cleanup["elapsed_milliseconds"],
-        "evidenceHostCleanupMilliseconds": cleanup["evidence_host_cleanup_milliseconds"],
-        "producerRuns": evidence["producer_runs"],
-        "httpRequestsServed": evidence["http_requests_served"],
-        "resourceDisposals": cleanup["resource_disposals"],
-    }
-    for key in (
-        "startupElapsedMilliseconds", "evidenceHostReadinessMilliseconds", "cleanupElapsedMilliseconds",
-        "evidenceHostCleanupMilliseconds",
-    ):
-        require(finite_number(metrics[key]) and metrics[key] >= 0, "resource-proof-metric")
+    reported_startup_ms = resource["elapsed_milliseconds"]
+    reported_cleanup_ms = cleanup["elapsed_milliseconds"]
+    host_readiness_ms = resource["evidence_host_readiness_milliseconds"]
+    host_cleanup_ms = cleanup["evidence_host_cleanup_milliseconds"]
+    require(
+        all(finite_number(item) and item >= 0 for item in (reported_startup_ms, reported_cleanup_ms))
+        and all(finite_number(item) and item > 0 for item in (host_readiness_ms, host_cleanup_ms)),
+        "resource-proof-metric",
+    )
     try:
         startup_ms = (startup / frequency) * 1000.0
         cleanup_ms = (cleanup_ticks / frequency) * 1000.0
     except OverflowError as error:
         raise InvalidEvidence("resource-proof-metric-ticks-mismatch") from error
     require(
-        math.isclose(metrics["startupElapsedMilliseconds"], startup_ms, rel_tol=1e-9, abs_tol=0.01)
-        and math.isclose(metrics["cleanupElapsedMilliseconds"], cleanup_ms, rel_tol=1e-9, abs_tol=0.01),
+        math.isclose(reported_startup_ms, startup_ms, rel_tol=1e-9, abs_tol=0.01)
+        and math.isclose(reported_cleanup_ms, cleanup_ms, rel_tol=1e-9, abs_tol=0.01),
         "resource-proof-metric-ticks-mismatch",
     )
+    metrics = {
+        "resourceKind": value["resource_kind"],
+        "stopwatchFrequency": frequency,
+        "startupElapsedTicks": startup,
+        "startupElapsedMilliseconds": reported_startup_ms,
+        "evidenceHostReadinessMilliseconds": host_readiness_ms,
+        "cleanupElapsedTicks": cleanup_ticks,
+        "cleanupElapsedMilliseconds": reported_cleanup_ms,
+        "evidenceHostCleanupMilliseconds": host_cleanup_ms,
+        "producerRuns": evidence["producer_runs"],
+        "httpRequestsServed": evidence["http_requests_served"],
+        "resourceDisposals": cleanup["resource_disposals"],
+    }
     return {"digest": digest, "metrics": metrics}
 
 
@@ -818,7 +823,10 @@ def save_outputs(output, retained_dir, report, evidence):
             for arm in ARMS
         ))
     except (InvalidEvidence, OSError):
-        output.unlink()
+        try:
+            output.unlink(missing_ok=True)
+        except OSError:
+            print("evidence profile study report rollback failed: the output file may remain", file=sys.stderr)
         raise
 
 

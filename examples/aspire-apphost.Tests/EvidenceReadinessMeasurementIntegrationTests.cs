@@ -13,6 +13,8 @@ namespace AspireAppHostExample.Tests;
 public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelper output)
 {
     private const string ResourceProofPathEnvironmentVariable = "APPSURFACE_780_RESOURCE_PROOF_PATH";
+    // Keep both host measurements above whole-millisecond resolution; assertions require only positivity.
+    private static readonly TimeSpan MeasurementResolutionInterval = TimeSpan.FromMilliseconds(10);
 
     [Fact]
     public async Task ResourceBackedHost_ReportsMonotonicStartupAndOwnedCleanupMeasurements()
@@ -33,9 +35,13 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
         var producerResult = Assert.Single(manifest.ProducerResults);
 
         Assert.True(resourceResult.Outcome == EvidenceResourceOutcome.Ready, resourceResult.Diagnostic);
+        // gstack-timing-ok: Controlled readiness delay keeps the host's whole-millisecond measurement positive.
+        Assert.True(resourceResult.ElapsedMilliseconds > 0);
         Assert.Equal(EvidenceProducerOutcome.Passed, producerResult.Outcome);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, manifest.ClaimKind);
         Assert.True(manifest.Metrics.CleanupCompleted);
+        // gstack-timing-ok: Controlled cleanup delay keeps the host's whole-millisecond measurement positive.
+        Assert.True(manifest.Metrics.CleanupMilliseconds > 0);
         Assert.True(resource.StartupElapsedTicks > 0);
         Assert.True(resource.ReadyTimestamp > resource.FactoryInvocationTimestamp);
         Assert.True(resource.CleanupElapsedTicks > 0);
@@ -137,7 +143,7 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
         private readonly TcpListener _listener;
         private readonly CancellationTokenSource _serverCancellation = new();
         private readonly Task _serverTask;
-        private readonly HttpClient _client = new();
+        private readonly HttpClient _client = new(new SocketsHttpHandler { UseProxy = false });
         private readonly Uri _endpoint;
         private readonly object _disposeGate = new();
         private Task? _disposeTask;
@@ -181,6 +187,7 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
 
         public async Task WaitUntilReadyAsync(CancellationToken cancellationToken)
         {
+            await Task.Delay(MeasurementResolutionInterval, cancellationToken).ConfigureAwait(false);
             await HttpReadinessProbe.WaitAsync(
                 _client,
                 _endpoint,
@@ -203,6 +210,7 @@ public sealed class EvidenceReadinessMeasurementIntegrationTests(ITestOutputHelp
         {
             Disposals++;
             CleanupStartedTimestamp = Stopwatch.GetTimestamp();
+            await Task.Delay(MeasurementResolutionInterval).ConfigureAwait(false);
             _client.Dispose();
             _serverCancellation.Cancel();
             _listener.Stop();

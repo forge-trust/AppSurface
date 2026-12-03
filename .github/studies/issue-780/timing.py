@@ -51,7 +51,11 @@ def read_phase_totals(path):
     if missing:
         raise ValueError("missing study timing markers: " + ", ".join(sorted(missing)))
 
-    return {
+    totals = {
         "planner": sum(duration for marker_id, duration in durations.items() if marker_id.startswith("planner.")),
         "manifest": sum(duration for marker_id, duration in durations.items() if marker_id.startswith("manifest.")),
     }
+    # With nonnegative durations, a finite combined total also bounds both phases.
+    if not math.isfinite(totals["planner"] + totals["manifest"]):
+        raise ValueError("non-finite study timing total")
+    return totals
