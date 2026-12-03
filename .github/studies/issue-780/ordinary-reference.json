@@ -1,0 +1,1277 @@
+{
+  "schemaVersion": 1,
+  "issue": 780,
+  "pullRequest": 960,
+  "repository": "forge-trust/AppSurface",
+  "targetBase": "c3c9b6bd83d8852c37df596fae3339fbc3ae2274",
+  "selectionMergeBase": "c3c9b6bd83d8852c37df596fae3339fbc3ae2274",
+  "head": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+  "testMerge": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a",
+  "checkoutTree": "1ea6e9c9ddee30c3e892e69575f06c243b35b340",
+  "sharedPolicyBlob": "d5657f5f4acff71c6f240a1ced0bb51431d65ea9",
+  "normalizedChangeDigest": "1847f627d23ee6f1aeec80f4b3d2012aa874b592d97ff6ea7cad03c1c3afd639",
+  "fixturePaths": [
+    "packages/ci-evidence.md",
+    "releases/unreleased.entries/2026-11-28-package-only-ci-evidence.md"
+  ],
+  "ordinaryWorkflows": [
+    {
+      "scope": "coverage",
+      "path": ".github/workflows/build.yml",
+      "run": 46167211798,
+      "attempt": 1,
+      "jobs": [
+        {
+          "id": 141047375856,
+          "name": "Plan solution coverage evidence",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout exact event head with full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select exact coverage SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Build validation tool",
+              "conclusion": "success"
+            },
+            {
+              "name": "Collect and plan solution coverage",
+              "conclusion": "success"
+            },
+            {
+              "name": "Preserve coverage selection plan",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout exact event head with full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+          "eventTargetBase": "c3c9b6bd83d8852c37df596fae3339fbc3ae2274"
+        },
+        {
+          "id": 141047376078,
+          "name": "export-appsurface-docs",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore AppSurface CLI packages (locked, cache-aware)",
+              "conclusion": "success"
+            },
+            {
+              "name": "Build AppSurface CLI (Release)",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify AppSurface Docs harvest health",
+              "conclusion": "success"
+            },
+            {
+              "name": "Export AppSurface Docs static site with CDN validation",
+              "conclusion": "success"
+            },
+            {
+              "name": "Hydrate release-pinned docs archives",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Upload Pages artifact",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a"
+        },
+        {
+          "id": 141047376088,
+          "name": "Durable PostgreSQL release compatibility",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore PostgreSQL compatibility tests",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify the current provider and exact immediately previous PostgreSQL package",
+              "conclusion": "success"
+            },
+            {
+              "name": "Run the one-command operational assessment proof",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a"
+        },
+        {
+          "id": 141047376098,
+          "name": "Packed Durable consumers",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select exact coverage SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore .NET packages (locked)",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify packed Durable consumers",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a"
+        },
+        {
+          "id": 141047376117,
+          "name": "Config package contract (ubuntu-latest)",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Run source provider proof",
+              "conclusion": "success"
+            },
+            {
+              "name": "Run framework-neutral conformance package tests",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test packed consumer work-directory guards",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify packed Domain, Web, and staged worker contract",
+              "conclusion": "success"
+            },
+            {
+              "name": "Upload contract evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a"
+        },
+        {
+          "id": 141047376121,
+          "name": "Keycloak theme evidence",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore focused Keycloak proof (locked)",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify theme lifecycle contracts",
+              "conclusion": "success"
+            },
+            {
+              "name": "Prove the pinned sample theme image and disposable realm",
+              "conclusion": "success"
+            },
+            {
+              "name": "Upload secret-safe Keycloak theme evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a"
+        },
+        {
+          "id": 141047376166,
+          "name": "Config package contract (windows-latest)",
+          "labels": [
+            "windows-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Run source provider proof",
+              "conclusion": "success"
+            },
+            {
+              "name": "Run framework-neutral conformance package tests",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test packed consumer work-directory guards",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify packed Domain, Web, and staged worker contract",
+              "conclusion": "success"
+            },
+            {
+              "name": "Upload contract evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "windows-2025-vs2026",
+            "version": "20261123.321.1"
+          },
+          "checkout": "ccd62878fdce4cb2064bc19c8c1898f9b3dc601a"
+        },
+        {
+          "id": 141047588945,
+          "name": "coverage-collection",
+          "labels": [
+            "ubuntu-24.04"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select exact coverage SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore .NET packages (locked, cache-aware)",
+              "conclusion": "success"
+            },
+            {
+              "name": "Download same-source CLI candidate package",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Verify and install candidate CLI",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Setup pnpm",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup Node.js",
+              "conclusion": "success"
+            },
+            {
+              "name": "Prepare pinned Aspire CLI bundle",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify Tailwind release artifact transport",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify Durable template release artifact transport",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify generated Markdown snippets",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify web assets",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify the Durable doctor report consumer",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify Cloud Run execution fixture comparisons",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test C# coverage scheduling history contracts",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore advisory coverage scheduling history",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Collect solution coverage",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Preserve same-attempt coverage collection",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Publish advisory coverage scheduling timings",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Upload docs outline layout evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Upload test-result diagnostics",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Publish bounded test-result and slow-test diagnostics summary",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Upload test results to Codecov",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Post Setup Node.js",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup pnpm",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-24.04",
+            "version": "20261122.23.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5"
+        },
+        {
+          "id": 141047590253,
+          "name": "Pack coverage CLI candidate",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "skipped",
+          "steps": []
+        },
+        {
+          "id": 141047590283,
+          "name": "Coverage security contracts (${{ matrix.os }})",
+          "labels": [],
+          "conclusion": "skipped",
+          "steps": []
+        },
+        {
+          "id": 141048380764,
+          "name": "build",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select exact coverage SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore .NET packages (locked, cache-aware)",
+              "conclusion": "success"
+            },
+            {
+              "name": "Build coverage gate CLI",
+              "conclusion": "success"
+            },
+            {
+              "name": "Download same-attempt coverage collection",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Download same-source CLI candidate package",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Verify and install candidate CLI",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Verify generated package chooser",
+              "conclusion": "success"
+            },
+            {
+              "name": "Download same-run native coverage evidence",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Run solution coverage and gate",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify retained v3 fan-in qualification",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Upload test-result diagnostics",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Upload coverage gate reports",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Upload unselected coverage manifest",
+              "conclusion": "success"
+            },
+            {
+              "name": "Upload coverage reports to Codecov",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+          "verifiedEvidence": [
+            {
+              "claim": "NoEvidenceRequired",
+              "planDigest": "7d52599df14f9fb226b4714a811a816d385a911e5943e58b5aac1d1b3e869612"
+            }
+          ]
+        },
+        {
+          "id": 141048905734,
+          "name": "Coverage evidence gate",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fail unless planning, selected native evidence, and the build passed",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Confirm the selected coverage evidence gate passed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          }
+        },
+        {
+          "id": 141048930962,
+          "name": "deploy-appsurface-docs",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "skipped",
+          "steps": []
+        }
+      ],
+      "archives": [
+        {
+          "id": 15271999132,
+          "name": "coverage-evidence-plan-1",
+          "digest": "sha256:5f4f2a0c835f71d583a02fdd86d43857a1f75a7f103a074f03a8c507adac58f1"
+        },
+        {
+          "id": 15271723986,
+          "name": "coverage-selection-manifest",
+          "digest": "sha256:500e42ada0464a8537fb12138ace80200011fa306fc4e4097eac802854c9b685"
+        }
+      ],
+      "proofs": [
+        {
+          "claim": "NoEvidenceRequired",
+          "planDigest": "7d52599df14f9fb226b4714a811a816d385a911e5943e58b5aac1d1b3e869612",
+          "manifestDigest": "3029d5f7732a92bb5e6ab5cbdca596247aa1a67fcc0b6a988dada18b275c0c7e",
+          "closedObligations": [],
+          "proofFiles": []
+        }
+      ],
+      "workflowBlob": "03cc9ca1f6425ca153c15575dc1e34cc89188b09"
+    },
+    {
+      "scope": "packages",
+      "path": ".github/workflows/package-gate.yml",
+      "run": 46167211762,
+      "attempt": 1,
+      "jobs": [
+        {
+          "id": 141047371012,
+          "name": "package-gate",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Build repository validation tool",
+              "conclusion": "success"
+            },
+            {
+              "name": "Collect and plan package checks",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup pnpm",
+              "conclusion": "success"
+            },
+            {
+              "name": "Setup Node.js",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify web assets",
+              "conclusion": "success"
+            },
+            {
+              "name": "Prepare pinned Aspire CLI bundle",
+              "conclusion": "success"
+            },
+            {
+              "name": "Run and verify scoped package evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Upload package validation diagnostics",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup Node.js",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup pnpm",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Setup .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout code",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+          "verifiedEvidence": [
+            {
+              "claim": "TargetedComplete",
+              "planDigest": "0a6b1da3c3ae4f1effa3198683a4233e32781ad99c6304e35e394509fc4dbff5"
+            }
+          ],
+          "toolchain": {
+            "dotnet": "10.0.402",
+            "architecture": "x64",
+            "node": "24.22.3",
+            "pnpm": "11.1.3",
+            "aspire": "13.6.5"
+          }
+        }
+      ],
+      "archives": [
+        {
+          "id": 15272069036,
+          "name": "appsurface-package-gate-validation-diagnostics-2879",
+          "digest": "sha256:e3a75e0bcae79bdd9b843d852bde6cde02587b14160ef115c5b5c8dbdb6302ae"
+        }
+      ],
+      "proofs": [
+        {
+          "claim": "TargetedComplete",
+          "planDigest": "0a6b1da3c3ae4f1effa3198683a4233e32781ad99c6304e35e394509fc4dbff5",
+          "manifestDigest": "fc7ec134255f41e291842dcab9c8c4105f0372a68dd94acfa10c392fa668ca82",
+          "closedObligations": [
+            "package-checks-0",
+            "package-checks-1",
+            "package-checks-2"
+          ],
+          "proofFiles": [
+            {
+              "LogicalName": "package-manifest",
+              "RelativePath": "proof/package-artifact-manifest.json",
+              "LengthBytes": 28232,
+              "Sha256": "54e94188b423533e9064baf7d6e5c3034a5cff966be1588342828bd2d770f4e3"
+            },
+            {
+              "LogicalName": "package-report",
+              "RelativePath": "proof/package-validation-report.md",
+              "LengthBytes": 117719,
+              "Sha256": "b394cb33dbcc64bf40bc61f858eb49f2cc4476e61d3a840b52b73cf822c0dd7c"
+            },
+            {
+              "LogicalName": "result",
+              "RelativePath": "proof/result.json",
+              "LengthBytes": 1132,
+              "Sha256": "663c72f4c088aa93965403da3d9053eb2fadc533481d85efbb3a6735d7149429"
+            },
+            {
+              "LogicalName": "transcript",
+              "RelativePath": "proof/transcript.json",
+              "LengthBytes": 753,
+              "Sha256": "06c4b725b08ed7f184fe4af0195d920007a9f5ab13d8a64af00f9ee1b3aa8ad4"
+            }
+          ]
+        }
+      ],
+      "workflowBlob": "6176ee3c3e7eb3bcc13948c1732ba8607b3b3997"
+    },
+    {
+      "scope": "native",
+      "path": ".github/workflows/native-evidence-validation.yml",
+      "run": 46167211823,
+      "attempt": 1,
+      "jobs": [
+        {
+          "id": 141047303624,
+          "name": "Native evidence (windows-latest)",
+          "labels": [
+            "windows-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Define runner-owned evidence output",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout event source commit and full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Install exact .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select matching SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore and build native validation",
+              "conclusion": "success"
+            },
+            {
+              "name": "Collect event-bound changed paths",
+              "conclusion": "success"
+            },
+            {
+              "name": "Plan changed-path evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Pack selected native producer input",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Run selected evidence producers",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify retained evidence manifest",
+              "conclusion": "success"
+            },
+            {
+              "name": "Prepare shared neutral package feed",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Prove installed neutral coverage package and published application",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Prove installed reuse tool and package-only prepared host",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Reject case-varied engine version skew before proof output",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Test native lifecycle contracts for selected producers",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Preserve evidence inputs, plan, proof, and artifacts",
+              "conclusion": "success"
+            },
+            {
+              "name": "Write lane summary",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Install exact .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout event source commit and full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "windows-2025-vs2026",
+            "version": "20261123.321.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+          "verifiedEvidence": [
+            {
+              "claim": "NoEvidenceRequired",
+              "planDigest": "9e7b8ed10631035f711d63100f2acf235bdf8b02044abfc90d1360d8c78f1328"
+            }
+          ]
+        },
+        {
+          "id": 141047303927,
+          "name": "Native evidence (ubuntu-latest)",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Define runner-owned evidence output",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout event source commit and full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Install exact .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select matching SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore and build native validation",
+              "conclusion": "success"
+            },
+            {
+              "name": "Collect event-bound changed paths",
+              "conclusion": "success"
+            },
+            {
+              "name": "Plan changed-path evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Pack selected native producer input",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Run selected evidence producers",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify retained evidence manifest",
+              "conclusion": "success"
+            },
+            {
+              "name": "Prepare shared neutral package feed",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Prove installed neutral coverage package and published application",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Prove installed reuse tool and package-only prepared host",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Reject case-varied engine version skew before proof output",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Test native lifecycle contracts for selected producers",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Preserve evidence inputs, plan, proof, and artifacts",
+              "conclusion": "success"
+            },
+            {
+              "name": "Write lane summary",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Install exact .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout event source commit and full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+          "verifiedEvidence": [
+            {
+              "claim": "NoEvidenceRequired",
+              "planDigest": "9e7b8ed10631035f711d63100f2acf235bdf8b02044abfc90d1360d8c78f1328"
+            }
+          ]
+        },
+        {
+          "id": 141047303955,
+          "name": "Native evidence (macos-latest)",
+          "labels": [
+            "macos-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Define runner-owned evidence output",
+              "conclusion": "success"
+            },
+            {
+              "name": "Checkout event source commit and full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Install exact .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Select matching SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Restore and build native validation",
+              "conclusion": "success"
+            },
+            {
+              "name": "Collect event-bound changed paths",
+              "conclusion": "success"
+            },
+            {
+              "name": "Plan changed-path evidence",
+              "conclusion": "success"
+            },
+            {
+              "name": "Pack selected native producer input",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Run selected evidence producers",
+              "conclusion": "success"
+            },
+            {
+              "name": "Verify retained evidence manifest",
+              "conclusion": "success"
+            },
+            {
+              "name": "Prepare shared neutral package feed",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Prove installed neutral coverage package and published application",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Prove installed reuse tool and package-only prepared host",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Reject case-varied engine version skew before proof output",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Test native lifecycle contracts for selected producers",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Preserve evidence inputs, plan, proof, and artifacts",
+              "conclusion": "success"
+            },
+            {
+              "name": "Write lane summary",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Install exact .NET SDK",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post Checkout event source commit and full history",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "macos-26-arm64",
+            "version": "20261123.0526.1"
+          },
+          "checkout": "8c7f906bc31a56e2f6d0c9eb6bfe531eb91f1ce5",
+          "verifiedEvidence": [
+            {
+              "claim": "NoEvidenceRequired",
+              "planDigest": "9e7b8ed10631035f711d63100f2acf235bdf8b02044abfc90d1360d8c78f1328"
+            }
+          ]
+        },
+        {
+          "id": 141047679456,
+          "name": "Evidence manifest gate",
+          "labels": [
+            "ubuntu-latest"
+          ],
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fail unless all three native lanes passed verification",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Confirm all native lanes passed verification",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ],
+          "image": {
+            "name": "ubuntu-26.04",
+            "version": "20261122.9.1"
+          }
+        }
+      ],
+      "archives": [
+        {
+          "id": 15272087538,
+          "name": "native-evidence-ubuntu-latest-1",
+          "digest": "sha256:4d06171599226345b035767cbe7f25a4d953fc3f5530167738195843951385f0"
+        },
+        {
+          "id": 15271793205,
+          "name": "native-evidence-windows-latest-1",
+          "digest": "sha256:7840c6ad914c77d0e9321f94d11e33a26e8858925ac6192dc5d4ee8670c906b4"
+        },
+        {
+          "id": 15271734900,
+          "name": "native-evidence-macos-latest-1",
+          "digest": "sha256:c687dc7bea5faa6c3d87f1003c7d762d17778859f48927826358efa76d2b8a09"
+        }
+      ],
+      "proofs": [
+        {
+          "claim": "NoEvidenceRequired",
+          "planDigest": "9e7b8ed10631035f711d63100f2acf235bdf8b02044abfc90d1360d8c78f1328",
+          "manifestDigest": "c6e9171e36a64cc92fff6fcf1ce8894d29d4724f96ca8fa2729d1c0ffeec083d",
+          "closedObligations": [],
+          "proofFiles": []
+        },
+        {
+          "claim": "NoEvidenceRequired",
+          "planDigest": "9e7b8ed10631035f711d63100f2acf235bdf8b02044abfc90d1360d8c78f1328",
+          "manifestDigest": "e7ee8d7c1699b684337827de256350226b3b143d2594a088e6da615989c9f15e",
+          "closedObligations": [],
+          "proofFiles": []
+        },
+        {
+          "claim": "NoEvidenceRequired",
+          "planDigest": "9e7b8ed10631035f711d63100f2acf235bdf8b02044abfc90d1360d8c78f1328",
+          "manifestDigest": "d9cd3b83d327c196619a365bb2fd42c96facda9610470c4b012e21182dd268f9",
+          "closedObligations": [],
+          "proofFiles": []
+        }
+      ],
+      "workflowBlob": "787a3255efd9a557ea59a814a5fdbd7c05770367"
+    }
+  ],
+  "ordinaryReferenceQualified": true,
+  "untimedReplayVerified": false,
+  "timingSamplesAdmitted": 0
+}

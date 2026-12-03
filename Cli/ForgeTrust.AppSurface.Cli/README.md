@@ -344,6 +344,8 @@ appsurface pwa verify --url https://app.example.com
 appsurface pwa verify --base-url http://localhost:5055 --entry-path /account/resume --json
 ```
 
+If Ctrl+C cancels verification before the report is written, the command exits 130 without writing a JSON report. Treat an interrupted invocation as missing evidence.
+
 The verifier accepts HTTPS origins plus localhost, `127.0.0.1`, and `::1` development origins. Use `--entry-path` for the real HTML page a user lands on after auth, resume, or setup redirects; the path is app-root-relative and is resolved under any path base in `--url` or `--base-url`. The verifier follows same-origin, same-base-path redirects for entry, manifest, diagnostics, icon, service-worker, and offline fallback requests, and fails when a redirect leaves that boundary.
 
 `--surface install|push|all` selects the evidence surface. `install` is the default and preserves schema v2. `push` emits schema v3 server-known push-readiness evidence. `all` emits schema v3 with both install and push evidence. Entry-page discovery follows the selected surface: install looks for the manifest link, push looks for the AppSurface registration-helper metadata, and all checks both on the same entry page. `--expect-push enabled|disabled` applies only to `push` or `all` and defaults to `enabled`; passing it with `--surface install` is invalid. Install-only expectation flags are valid with `install` or `all`, not `push`. Use `--diagnostics-path /your/pwa-diagnostics` when the host changes `PwaOptions.DiagnosticsPath`; it defaults to `/_appsurface/pwa` and always probes that path's `status.json` child.
