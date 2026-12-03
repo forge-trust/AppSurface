@@ -470,7 +470,9 @@ The installed-consumer producer has a 1,800-second declared deadline. It install
 
 Use `reuse-package-proof` to validate a packed candidate CLI and an independent package-only prepared host. It checks candidate archive identity and dependency closure, installs the packed tool, and runs the host and CLI reuse assertions. The [local producer reuse guide](../../guides/evidence-reuse.md) explains the reuse contract, adoption choices, and pitfalls.
 
-The validator copies the [packed host fixture](https://github.com/forge-trust/AppSurface/blob/dea581f6e39ca8b3c7ea1d89cc4d61b37a86ba49/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-host/Program.cs) into proof scratch and fills in the exact candidate version in its [project template](https://github.com/forge-trust/AppSurface/blob/dea581f6e39ca8b3c7ea1d89cc4d61b37a86ba49/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-host/PackedHost.csproj.template). It passes the expected assembly IDs to both the built and published host, then verifies their reported paths and hashes against the candidate archives.
+The validator copies the [packed host fixture](./fixtures/packed-host/Program.cs) into proof scratch and fills in the exact candidate version in its [project template](./fixtures/packed-host/PackedHost.csproj.template). It passes the expected assembly IDs to both the built and published host, then verifies their reported paths and hashes against the candidate archives.
+
+For #966, the prepared-host journey executes a real fresh HTTP run from a named plan after canonical JSON round-trip. Its warm prepared run uses the legacy path-selected 1.1 plan and must restore the first run's receipt. The proof checks the first manifest against the named plan, checks the retained HTTP artifact, and checks that the warm manifest is 1.1 and names the first manifest digest as its receipt origin. This establishes that named selection changes plan identity while leaving producer reuse keys unchanged. The fixture remains package-only and uses explicit resource and producer registrations.
 
 Build the validator from the repository root. To build an eight-package candidate feed from the checkout, run:
 
@@ -533,6 +535,20 @@ The native [acceptance workflow](https://github.com/forge-trust/AppSurface/blob/
 The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) sets this parent to `runner.temp/packed-reuse-diagnostics`. The diagnostics upload collects staged feed logs from `runner.temp/packed-reuse-journey-feed/pack-logs/pack-*.log`. It also collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and the two progress journals from the test's diagnostics parent. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
 
 The [native EvidenceHost acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) retains the shared feed's `pack-logs/pack-*.log` and `packed-progress.jsonl` from its standalone reuse proof in the native evidence artifact.
+
+### Packed named-profile package proof
+
+Use the [candidate feed preparation command](#packed-producer-reuse-package-proof) with version `0.2.0-issue966.1` and the exact candidate source commit. The [named-profile fixture](./fixtures/named-profile/evidence.policy.json) uses a real test project and an overall coverage gate. The proof installs the exact CLI in a private package cache and exercises scheduled and manual entry points against empty and docs-only comparisons. Its prospective plan is generated separately from the run output. The [protected workflow recipe](../../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main) applies the same verification to admitted workflow artifacts.
+
+```bash
+bash tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/prove.sh \
+  /absolute/candidate-feed 0.2.0-issue966.1 "$(git rev-parse HEAD)" /absolute/dotnet \
+  /absolute/fresh-named-proof \
+  /absolute/ForgeTrust.AppSurface.Cli.0.2.0-preview.15.nupkg \
+  /absolute/prior-1.1-build/ForgeTrust.AppSurface.Cli.dll
+```
+
+Run from the committed candidate checkout on a Bash host with Git, jq, and unzip. The last two arguments identify the released `0.2.0-preview.15` archive and the 1.1-capable CLI built from base `48395083`. The scratch directory must be fresh. Keep `proof.json` and the stage logs, which record the comparison revisions, claims, reader diagnostics, and exact candidate version. The [packed producer reuse proof](#packed-producer-reuse-package-proof) exercises named selection and cross-selection receipts in the package-only prepared Aspire host.
 
 ## External consumer profile
 

@@ -55,6 +55,7 @@ A filtered suite can close exactly one kind of assertion: the selection-complete
 
 | Situation | Use | Why |
 | --- | --- | --- |
+| A protected schedule or manual run must execute an overall profile with no path diff. | [Named profile workflow recipe](../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main) | The checked-in workflow selects one exact policy profile, produces a 1.2 plan, and gates the exact run artifact against an independently generated expected plan. |
 | Existing coverage command needs clearer scope and artifacts. | [`appsurface evidence`](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-evidence) | Policy planning, diagnostics, canonical plan/manifest, and GitHub summary. |
 | An Aspire resource needs its native healthy condition only. | [Aspire resource notifications](https://learn.microsoft.com/dotnet/aspire/testing/accessing-resources) | Use Aspire's health wait when resource health is the complete precondition. |
 | A test needs one profile-based AppHost started and an HTTP status condition checked. | [Typed AppSurface Aspire fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#http-readiness-fixture) and the neutral [HTTP readiness package](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Readiness/README.md) | One startup budget covers typed profile creation, build, start, native health, endpoint allocation, and the HTTP check. Ordinary tests do not need an EvidenceHost plan or producer and make no EvidenceHost claim; see the [claim-free AppHost example](../examples/aspire-apphost/README.md#deterministic-profile-test). |
@@ -62,6 +63,8 @@ A filtered suite can close exactly one kind of assertion: the selection-complete
 | You are writing a producer, external gate, or policy editor. | [`ForgeTrust.AppSurface.Evidence.Contracts`](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md) and [`Planner`](../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) | Stable contracts and deterministic diff-to-plan resolution. |
 | A changed path has no production code to cover: a workflow, a script, release tooling. | Preview [`test` producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview) | Runs the test projects the policy declares and closes one assertion only when every selected test ran and passed. It makes no coverage claim, and its filter is declared in the policy and bound into the plan. |
 | You only need numeric Cobertura thresholds. | [`appsurface coverage gate`](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate) | Keep the current private, local coverage gate; EvidenceHost does not hide its configured threshold. |
+
+Use `--profile <id>` only when the trusted workflow already chooses a declared profile and no changed-path routing is intended. The workflow must supply its policy and exact case-sensitive profile ID from the protected checkout. A named selector cannot satisfy patch-bound coverage without a captured patch. Upgrade CLI, contracts, planner, prepared-host, and verifier readers before writing 1.2 plans.
 
 ## Aspire HTTP readiness
 

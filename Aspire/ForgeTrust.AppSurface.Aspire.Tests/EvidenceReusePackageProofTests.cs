@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 
@@ -149,6 +150,51 @@ public sealed class EvidenceReusePackageProofTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => EvidenceReusePackageProof.RunAsync(fixture.Root,
             Version, output, Path.Join(fixture.Root, "not-used-dotnet"), Commit, cancellation.Token));
         Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("path", "prepared-named-plan-gate")]
+    [InlineData("wrong-profile", "prepared-named-plan-gate")]
+    [InlineData("observation", "prepared-named-plan-gate")]
+    [InlineData("wrong-version", "prepared-cross-selection-reuse")]
+    [InlineData("wrong-origin", "prepared-cross-selection-reuse")]
+    [InlineData("wrong-bytes", "prepared-named-retained-artifact")]
+    public async Task PackedNamedHostProofRequiresItsClaimArtifactAndCrossSelectionReceipt(string? variation, string? error)
+    {
+        using var scratch = new ProofScratch();
+        var report = TestPathUtils.PathUnder(scratch.Root, "first", "http", "reports");
+        Directory.CreateDirectory(report);
+        var bytes = "good"u8.ToArray();
+        File.WriteAllBytes(TestPathUtils.PathUnder(report, "result.txt"), variation == "wrong-bytes" ? "fail"u8.ToArray() : bytes);
+
+        var profile = new EvidenceProfile(variation == "wrong-profile" ? "other" : "local", EvidenceProfileScope.Targeted, [],
+            [new EvidenceProducerDeclaration("http", "custom", "1", [], ["ok"],
+                [new EvidenceArtifactSlot("report", "reports", "text/plain", true, 32)], 30)],
+            [new EvidenceObligation("web", "http", "exercise readiness", ["http"], "ok")]);
+        var policy = new EvidencePolicy("packed", "1", profile.Id, [profile], []);
+        var planner = new EvidencePlanner();
+        var plan = variation == "path" ? planner.Resolve(policy, [new NormalizedDiffPath("input.txt")])
+            : planner.ResolveProfile(policy, profile.Id);
+        var artifact = new EvidenceArtifactResult("report", "reports/result.txt", "text/plain", bytes.Length, EvidenceDigest.Sha256(bytes));
+        var manifest = EvidenceManifestBuilder.Build(plan, [new EvidenceProducerResult("http", EvidenceProducerOutcome.Passed, ["ok"], Artifacts: [artifact])],
+            observationOnly: variation == "observation");
+        using var proof = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(new
+        {
+            firstPlan = plan,
+            firstManifest = manifest,
+            secondVersion = variation == "wrong-version" ? "1.2" : "1.1",
+            secondOriginManifestDigest = variation == "wrong-origin" ? new string('a', 64) : manifest.ManifestDigest,
+        }));
+        if (error is null)
+        {
+            await EvidenceReusePackageProof.VerifyNamedHostRunAsync(proof.RootElement, scratch.Root, CancellationToken.None);
+            return;
+        }
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            EvidenceReusePackageProof.VerifyNamedHostRunAsync(proof.RootElement, scratch.Root, CancellationToken.None));
+        Assert.Equal("Native validation contract failed: packed-reuse/" + error, exception.Message);
     }
 
     [Fact]

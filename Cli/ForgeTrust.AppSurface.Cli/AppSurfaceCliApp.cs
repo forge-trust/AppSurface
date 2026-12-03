@@ -80,6 +80,12 @@ internal static class AppSurfaceCliApp
             return;
         }
 
+        if (EvidenceProfileArgumentAdmission.Inspect(args) is { } evidenceProfileFailure)
+        {
+            await WriteEvidenceProfileAdmissionFailureAsync(options, evidenceProfileFailure).ConfigureAwait(false);
+            return;
+        }
+
         var normalizedArguments = CoverageRunArgumentBinding.Normalize(args);
         var cliArguments = doctorAdmission.IsDoctor
             ? DurableDoctorArgumentAdmission.NormalizeJoinedValueOptions(normalizedArguments.Arguments)
@@ -181,6 +187,37 @@ internal static class AppSurfaceCliApp
             }
             Task<int> DeliverAsync(IConsole console) => new CloudRunExecutionOutput(console.Output, console.Error, json)
                 .DeliverAsync(CloudRunExecutionWorkflowResult.Invalid(), console.RegisterCancellationHandler());
+        }
+        catch (Exception exception) when (IsNonfatal(exception))
+        {
+            Environment.ExitCode = 2;
+        }
+    }
+
+    private static async Task WriteEvidenceProfileAdmissionFailureAsync(ConsoleOptions options, string diagnostic)
+    {
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            foreach (var customRegistration in options.CustomRegistrations)
+            {
+                customRegistration(services);
+            }
+
+            await using var provider = services.BuildServiceProvider();
+            var configuredConsole = provider.GetService<IConsole>();
+            if (configuredConsole is not null)
+            {
+                await configuredConsole.Error.WriteLineAsync(diagnostic).ConfigureAwait(false);
+            }
+            else
+            {
+                using var systemConsole = new SystemConsole();
+                await systemConsole.Error.WriteLineAsync(diagnostic).ConfigureAwait(false);
+            }
+
+            Environment.ExitCode = 2;
         }
         catch (Exception exception) when (IsNonfatal(exception))
         {

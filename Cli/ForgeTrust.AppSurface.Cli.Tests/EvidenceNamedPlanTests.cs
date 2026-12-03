@@ -1,0 +1,346 @@
+using System.Text;
+using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Planner;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Cli.Tests;
+
+public sealed class EvidenceNamedPlanTests
+{
+    private readonly EvidencePlanner _planner = new();
+
+    [Fact]
+    public void ResolvesAnExactDeclarationWithNoPathSelection()
+    {
+        var full = FullProfile();
+        var docs = new EvidenceProfile("docs", EvidenceProfileScope.Targeted, [], [], []);
+        var scoped = FullProfile() with { Id = "scoped" };
+        var policy = CreatePolicy(full) with
+        {
+            Profiles = [docs, scoped, full],
+            CombineProfiles = true,
+            Rules =
+            [
+                new EvidencePolicyRule("source", "src/**", "scoped"),
+                new EvidencePolicyRule("documentation", "docs/**", "docs"),
+            ],
+        };
+
+        var named = _planner.ResolveProfile(policy, "full");
+        Assert.Same(full, named.Profile);
+        Assert.Equal("1.2", named.ContractVersion);
+        Assert.Equal("full", named.RequestedProfileId);
+        Assert.Empty(named.ChangedPaths);
+        Assert.Empty(named.MatchedRuleIds);
+        Assert.Null(named.PatchSha256);
+        Assert.Equal(EvidenceDigest.Sha256("[]"u8), named.DiffDigest);
+        Assert.Equal(EvidenceDigest.CanonicalSha256(policy), named.PolicyDigest);
+        Assert.Equal(EvidenceDigest.CanonicalSha256(named with { PlanDigest = string.Empty }), named.PlanDigest);
+        Assert.Equal(named.PlanDigest, _planner.ResolveProfile(policy, "full").PlanDigest);
+
+        var path = _planner.Resolve(policy, [new NormalizedDiffPath("src/Program.cs")]);
+        Assert.Same(scoped, path.Profile);
+        Assert.Null(path.RequestedProfileId);
+        Assert.Equal("source", Assert.Single(path.MatchedRuleIds));
+        var docsPlan = _planner.ResolveProfile(policy, "docs");
+        Assert.Same(docs, docsPlan.Profile);
+        Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, EvidenceManifestBuilder.Build(docsPlan, []).ClaimKind);
+        Assert.NotEqual(path.PlanDigest, _planner.ResolveProfile(policy, "scoped").PlanDigest);
+
+        var fullManifest = EvidenceManifestBuilder.Build(named, [PassingResult()]);
+        Assert.True(EvidenceManifestBuilder.VerifyForGate(named, fullManifest));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(named, EvidenceManifestBuilder.Build(docsPlan, [])));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(
+            _planner.ResolveProfile(policy with { Version = "2" }, "full"), fullManifest));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(named,
+            EvidenceManifestBuilder.Build(_planner.Resolve(policy, [new NormalizedDiffPath("unmatched.txt")]), [PassingResult()])));
+    }
+
+    [Theory]
+    [InlineData(null, "ASEVD121")]
+    [InlineData("", "ASEVD121")]
+    [InlineData(" \t", "ASEVD121")]
+    [InlineData("FULL", "ASEVD150")]
+    [InlineData(" full ", "ASEVD150")]
+    [InlineData("secret-not-a-profile", "ASEVD150")]
+    public void RejectsMalformedAndUnknownRequestsWithSafeDiagnostics(string? profileId, string code)
+    {
+        var exception = Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(CreatePolicy(FullProfile()), profileId!));
+        Assert.Equal(code, exception.Code);
+        Assert.DoesNotContain("secret-not-a-profile", exception.Message, StringComparison.Ordinal);
+        Assert.NotEmpty(exception.Fix);
+    }
+
+    [Fact]
+    public void RejectsAnOversizedIdAndAcceptsTheExistingIdentifierLimit()
+    {
+        var id = new string('x', 128);
+        var policy = CreatePolicy(FullProfile() with { Id = id });
+        Assert.Equal(id, _planner.ResolveProfile(policy, id).RequestedProfileId);
+        Assert.Equal("ASEVD121", Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(policy, id + "x")).Code);
+    }
+
+    [Fact]
+    public void ValidatesUnselectedProfilesAndRules()
+    {
+        var full = FullProfile();
+        var broken = FullProfile() with { Id = "broken", Producers = [full.Producers[0] with { TimeoutSeconds = 0 }] };
+        var policy = CreatePolicy(full);
+        Assert.Equal("ASEVD110", Assert.Throws<EvidencePlanningException>(() =>
+            _planner.ResolveProfile(policy with { Profiles = [full, broken] }, "full")).Code);
+        Assert.Equal("ASEVD106", Assert.Throws<EvidencePlanningException>(() =>
+            _planner.ResolveProfile(policy with { Rules = [new EvidencePolicyRule("docs", "docs/**", "absent")] }, "full")).Code);
+        Assert.Throws<ArgumentNullException>(() => _planner.ResolveProfile(null!, "full"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RefusesEitherBuiltInPatchThresholdButAllowsOverallCoverage(bool line)
+    {
+        var full = FullProfile();
+        var coverageGate = new EvidenceCoverageGateRequirements(80, 70);
+        var producer = full.Producers[0] with { Kind = "coverage", CoverageGate = coverageGate };
+        Assert.Equal("full", _planner.ResolveProfile(CreatePolicy(full with { Producers = [producer] }), "full").RequestedProfileId);
+
+        var patchGate = line ? coverageGate with { MinPatchLinePercent = 0 } : coverageGate with { MinPatchBranchPercent = 0 };
+        var patchProfile = full with { Producers = [producer with { CoverageGate = patchGate }] };
+        var policy = CreatePolicy(patchProfile);
+        Assert.Equal("ASEVD151", Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(policy, "full")).Code);
+        Assert.NotNull(_planner.ResolvePatch(policy, "diff --git a/src/a.cs b/src/a.cs\n--- a/src/a.cs\n+++ b/src/a.cs\n"u8.ToArray()).PatchSha256);
+
+        var customProfile = patchProfile with { Producers = [patchProfile.Producers[0] with { Kind = "custom" }] };
+        Assert.Equal("full", _planner.ResolveProfile(CreatePolicy(customProfile), "full").RequestedProfileId);
+    }
+
+    [Theory]
+    [InlineData("version")]
+    [InlineData("legacy1.0")]
+    [InlineData("legacy1.1")]
+    [InlineData("missing")]
+    [InlineData("blank")]
+    [InlineData("oversized")]
+    [InlineData("wrong-case")]
+    [InlineData("changed-path")]
+    [InlineData("rule")]
+    [InlineData("patch")]
+    [InlineData("diff-digest")]
+    [InlineData("policy")]
+    [InlineData("policy-id")]
+    [InlineData("undeclared")]
+    [InlineData("duplicate")]
+    public void RejectsInvalidSelectionInTypedReadAndProgrammaticManifest(string change)
+    {
+        var named = _planner.ResolveProfile(CreatePolicy(FullProfile()), "full");
+        var changedPaths = new[] { new NormalizedDiffPath("src/a.cs") };
+        var changed = change switch
+        {
+            "version" => named with { ContractVersion = "1.3" },
+            "legacy1.0" => named with { ContractVersion = "1.0" },
+            "legacy1.1" => named with { ContractVersion = "1.1" },
+            "missing" => named with { RequestedProfileId = null },
+            "blank" => named with { RequestedProfileId = " " },
+            "oversized" => named with { RequestedProfileId = new string('a', 129) },
+            "wrong-case" => named with { RequestedProfileId = "Full" },
+            "changed-path" => named with { ChangedPaths = changedPaths, DiffDigest = EvidenceDigest.CanonicalSha256(changedPaths) },
+            "rule" => named with { MatchedRuleIds = ["source"] },
+            "patch" => named with { PatchSha256 = new string('a', 64) },
+            "diff-digest" => named with { DiffDigest = new string('b', 64) },
+            "policy" => named with { PolicySnapshot = null },
+            "policy-id" => named with { PolicyId = "other" },
+            "undeclared" => named with { PolicySnapshot = named.PolicySnapshot! with { Profiles = [] } },
+            "duplicate" => named with { PolicySnapshot = named.PolicySnapshot! with { Profiles = [named.Profile, named.Profile] } },
+            _ => throw new ArgumentOutOfRangeException(nameof(change)),
+        };
+        if (changed.PolicySnapshot is { } snapshot)
+        {
+            changed = changed with { PolicyDigest = EvidenceDigest.CanonicalSha256(snapshot) };
+        }
+        changed = changed with { PlanDigest = string.Empty };
+        changed = changed with { PlanDigest = EvidenceDigest.CanonicalSha256(changed) };
+        var invalid = EvidenceManifestBuilder.Build(changed, [PassingResult()]);
+
+        Assert.Equal(EvidenceExecutionVerdict.Invalid, invalid.ExecutionVerdict);
+        Assert.False(EvidenceManifestBuilder.Verify(changed, invalid));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(changed, invalid));
+        Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan[]>(EvidenceCanonicalJson.Serialize(new[] { changed })));
+    }
+
+    [Fact]
+    public void NamedPlanCannotReplaceItsDeclarationWithAnEmptyProfileOfTheSameId()
+    {
+        var named = _planner.ResolveProfile(CreatePolicy(FullProfile()), "full");
+        var edited = named with
+        {
+            Profile = named.Profile with { Producers = [], Obligations = [] },
+            PlanDigest = string.Empty,
+        };
+        edited = edited with { PlanDigest = EvidenceDigest.CanonicalSha256(edited) };
+        var manifest = EvidenceManifestBuilder.Build(edited, []);
+
+        Assert.Equal(EvidenceExecutionVerdict.Invalid, manifest.ExecutionVerdict);
+        Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
+        Assert.False(EvidenceManifestBuilder.Verify(edited, manifest));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(edited, manifest));
+        Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<PlanWrapper>(
+            EvidenceCanonicalJson.Serialize(new PlanWrapper(edited))));
+    }
+
+    [Fact]
+    public void RoundTripsNamedPlanAndManifestWithSelectionOnThePlanOnly()
+    {
+        var plan = _planner.ResolveProfile(CreatePolicy(FullProfile()), "full");
+        var manifest = EvidenceManifestBuilder.Build(plan, [PassingResult()]);
+        Assert.Equal("1.2", manifest.ContractVersion);
+        var planBytes = EvidenceCanonicalJson.Serialize(new PlanWrapper(plan));
+        var manifestBytes = EvidenceCanonicalJson.Serialize(manifest);
+        var read = EvidenceCanonicalJson.Deserialize<PlanWrapper>(planBytes);
+        var readManifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(manifestBytes);
+        Assert.Equal(planBytes, EvidenceCanonicalJson.Serialize(read));
+        Assert.Equal(manifestBytes, EvidenceCanonicalJson.Serialize(readManifest));
+        using var planJson = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(read.Plan));
+        using var manifestJson = JsonDocument.Parse(manifestBytes);
+        Assert.Equal("full", planJson.RootElement.GetProperty("RequestedProfileId").GetString());
+        Assert.False(planJson.RootElement.TryGetProperty("PatchSha256", out _));
+        Assert.False(manifestJson.RootElement.TryGetProperty("RequestedProfileId", out _));
+        Assert.Equal(read.Plan.PlanDigest, readManifest.PlanDigest);
+        Assert.True(EvidenceManifestBuilder.VerifyForGate(read.Plan, readManifest));
+        Assert.False(EvidenceManifestBuilder.Verify(read.Plan, readManifest with { ContractVersion = "1.1" }));
+        Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidenceManifest[]>(EvidenceCanonicalJson.Serialize(
+            new[] { readManifest with { ContractVersion = "1.3" } })));
+    }
+
+    [Theory]
+    [InlineData("\"ContractVersion\":\"1.2\"", "\"ContractVersion\":1.2")]
+    [InlineData("\"RequestedProfileId\":\"full\"", "\"RequestedProfileId\":null")]
+    [InlineData("\"RequestedProfileId\":\"full\"", "\"RequestedProfileId\":\"full\",\"requestedProfileId\":\"full\"")]
+    public void TypedReaderRejectsMalformedNamedJson(string property, string replacement)
+    {
+        var plan = _planner.ResolveProfile(CreatePolicy(FullProfile()), "full");
+        var json = Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(plan));
+        Assert.Contains(property, json, StringComparison.Ordinal);
+        var malformed = Encoding.UTF8.GetBytes(json.Replace(property, replacement, StringComparison.Ordinal));
+        Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan>(malformed));
+    }
+
+    [Fact]
+    public void Version12SchemaDescribesTheEmittedClosedShapes()
+    {
+        var root = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
+        var schemaPath = TestPathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts", "schemas",
+            "evidence-contracts-1.2.schema.json");
+        using var schema = JsonDocument.Parse(File.ReadAllText(schemaPath));
+        var definitions = schema.RootElement.GetProperty("$defs");
+        var planShape = definitions.GetProperty("Plan");
+        var manifestShape = definitions.GetProperty("Manifest");
+        var plan = _planner.ResolveProfile(CreatePolicy(FullProfile()), "full");
+        AssertEmittedShape(plan, planShape);
+        AssertEmittedShape(EvidenceManifestBuilder.Build(plan, [PassingResult()]), manifestShape);
+
+        var planProperties = planShape.GetProperty("properties");
+        Assert.Contains(planShape.GetProperty("required").EnumerateArray(),
+            property => property.GetString() == "RequestedProfileId");
+        Assert.False(planProperties.TryGetProperty("PatchSha256", out _));
+        Assert.Equal(0, planProperties.GetProperty("ChangedPaths").GetProperty("maxItems").GetInt32());
+        Assert.Equal(0, planProperties.GetProperty("MatchedRuleIds").GetProperty("maxItems").GetInt32());
+        Assert.Equal(plan.DiffDigest, planProperties.GetProperty("DiffDigest").GetProperty("const").GetString());
+        Assert.False(manifestShape.GetProperty("properties").TryGetProperty("RequestedProfileId", out _));
+    }
+
+    [Fact]
+    public void NamedManifestStillRequiresAssertionsAndAReleaseEnvelope()
+    {
+        var plan = _planner.ResolveProfile(CreatePolicy(FullProfile() with { Scope = EvidenceProfileScope.Release }), "full");
+        var ordinary = EvidenceManifestBuilder.Build(plan, [PassingResult()]);
+        Assert.Equal(EvidenceClaimKind.None, ordinary.ClaimKind);
+        Assert.True(EvidenceManifestBuilder.Verify(plan, ordinary));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, ordinary));
+
+        var complete = EvidenceManifestBuilder.Build(plan, [PassingResult()], envelopeStatus: EvidenceEnvelopeStatus.ValidatedNotAttested);
+        Assert.Equal(EvidenceClaimKind.ReleaseComplete, complete.ClaimKind);
+        Assert.True(EvidenceManifestBuilder.VerifyForGate(plan, complete));
+
+        var observation = EvidenceManifestBuilder.Build(plan, [PassingResult()], observationOnly: true,
+            envelopeStatus: EvidenceEnvelopeStatus.ValidatedNotAttested);
+        Assert.Equal(EvidenceClaimKind.ObservationOnly, observation.ClaimKind);
+        Assert.True(EvidenceManifestBuilder.Verify(plan, observation));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, observation));
+
+        var noAssertion = EvidenceManifestBuilder.Build(plan, [PassingResult() with { SatisfiedAssertionIds = [] }],
+            envelopeStatus: EvidenceEnvelopeStatus.ValidatedNotAttested);
+        Assert.Equal("all-tests", Assert.Single(noAssertion.UnmediatedObligationIds));
+        Assert.True(EvidenceManifestBuilder.Verify(plan, noAssertion));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, noAssertion));
+    }
+
+    [Theory]
+    [InlineData(false, false, "1.0",
+        "9f916ff2e53d8e556b017fcf8bf2a5394b65e8b74eff2ecfa8f801cc1ac45942",
+        "2afe81f98d2a33334d3e02a2c0a53a6007902ad67c8cc91f61b220eabd002237")]
+    [InlineData(false, true, "1.0",
+        "76fe33d9808ce88ff79c55c22b0c327f8aa0b6a3f6ede585cc066133cea2a3dd",
+        "a2aa1c9a307f7a1d74502b01a13bf8e3f8ed00ef41a215aed82634e72916be1e")]
+    [InlineData(true, false, "1.1",
+        "37bfd1fa8f7237b8aaf322ea400841b1acdd4d29639e6e5010abb3a2bd158735",
+        "554b23ec698bfc0c9b241130dad70e6debbd1889203481ba6433e66a2b4945df")]
+    [InlineData(true, true, "1.1",
+        "8d19fd4e9e9ad17d8ef65c5ae92c362b6d54f10d28b57c15b74eb0a07f6cc464",
+        "8e02ecd3c580d32fccd1a7b89c6d1d1a092db54debd6f9e4869e1edb9f32e164")]
+    public void LegacyPathPlanAndManifestMatchPreviousCanonicalBytes(bool usesInputs, bool usesPatch,
+        string version, string planSha256, string manifestSha256)
+    {
+        // Whole-document SHA-256 snapshots captured from a consumer built at 48395083.
+        var profile = FullProfile();
+        if (usesInputs)
+        {
+            profile = profile with { Producers = [profile.Producers[0] with { Inputs = new EvidenceProducerInputs(["src/**"], []) }] };
+        }
+        var input = CreatePolicy(profile);
+        var resolved = usesPatch
+            ? _planner.ResolvePatch(input, "diff --git a/src/Program.cs b/src/Program.cs\n--- a/src/Program.cs\n+++ b/src/Program.cs\n"u8.ToArray())
+            : _planner.Resolve(input, [new NormalizedDiffPath("src/Program.cs")]);
+        var (contractVersion, policyId, policyDigest, diffDigest, selection, paths, rules, digest, policy) = resolved;
+        var plan = new EvidencePlan(contractVersion, policyId, policyDigest, diffDigest, selection, paths, rules, digest, policy)
+        { PatchSha256 = resolved.PatchSha256 };
+        var metrics = usesPatch && usesInputs ? new EvidenceExecutionMetrics { PreparationMilliseconds = 3 } : null;
+        var manifest = EvidenceManifestBuilder.Build(plan, [PassingResult()], metrics: metrics);
+        var planBytes = EvidenceCanonicalJson.Serialize(plan);
+        var manifestBytes = EvidenceCanonicalJson.Serialize(manifest);
+
+        Assert.Equal(version, plan.ContractVersion);
+        Assert.Equal(version, manifest.ContractVersion);
+        Assert.Equal(planSha256, EvidenceDigest.Sha256(planBytes));
+        Assert.Equal(manifestSha256, EvidenceDigest.Sha256(manifestBytes));
+        Assert.True(EvidenceManifestBuilder.VerifyForGate(EvidenceCanonicalJson.Deserialize<EvidencePlan>(planBytes),
+            EvidenceCanonicalJson.Deserialize<EvidenceManifest>(manifestBytes)));
+
+        using var document = JsonDocument.Parse(planBytes);
+        Assert.False(document.RootElement.TryGetProperty("RequestedProfileId", out _));
+    }
+
+    private static void AssertEmittedShape<T>(T value, JsonElement schema)
+    {
+        using var document = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(value));
+        var emitted = document.RootElement;
+        var properties = schema.GetProperty("properties");
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(emitted.GetProperty("ContractVersion").GetString(),
+            properties.GetProperty("ContractVersion").GetProperty("const").GetString());
+        Assert.All(emitted.EnumerateObject(), property => Assert.True(properties.TryGetProperty(property.Name, out _), property.Name));
+        Assert.All(schema.GetProperty("required").EnumerateArray(),
+            property => Assert.True(emitted.TryGetProperty(property.GetString()!, out _), property.GetString()));
+    }
+
+    private static EvidenceProfile FullProfile() => new("full", EvidenceProfileScope.Targeted, [],
+        [new EvidenceProducerDeclaration("runner", "custom", "1", [], ["complete"], [], 30)],
+        [new EvidenceObligation("all-tests", "suite", "Run the entire suite.", ["runner"], "complete")]);
+
+    private static EvidencePolicy CreatePolicy(EvidenceProfile profile) =>
+        new("nightly", "1", profile.Id, [profile], [new EvidencePolicyRule("source", "src/**", profile.Id)]);
+
+    private static EvidenceProducerResult PassingResult() => new("runner", EvidenceProducerOutcome.Passed, ["complete"]);
+
+    private sealed record PlanWrapper(EvidencePlan Plan);
+}

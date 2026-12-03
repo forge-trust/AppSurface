@@ -39,6 +39,174 @@ appsurface evidence run --path docs/README.md
 
 The manifest can claim `NoEvidenceRequired`. Do not use this as a broad `**/*.cs` escape hatch, and do not point `conservativeProfileId` at it: unknown changes must select real evidence.
 
+## Named full runs on protected main
+
+Use a named profile for scheduled or manually dispatched runs whose workload comes from policy, even when there are no changed paths. Configure the exact profile ID in the workflow checked in to protected `main`. Give the full profile the complete test workload and overall coverage thresholds.
+
+The [three-profile fixture policy](../tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/evidence.policy.json) has a docs route, a scoped pull-request route, and an overall-only `full` profile. Build the [candidate package feed](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof), set `CANDIDATE_FEED` to its absolute directory, then run from the AppSurface checkout.
+
+```bash
+repo="$PWD"
+fixture="$repo/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile"
+proof="$(mktemp -d)"
+version=0.2.0-issue966.1
+
+mkdir "$proof/repo"
+cp -R "$fixture/." "$proof/repo/"
+cp "$repo/global.json" "$proof/repo/global.json"
+cd "$proof/repo"
+git init --quiet
+git add .
+git -c user.name=EvidenceFixture -c user.email=evidence@example.invalid commit --quiet -m 'Seed evidence fixture'
+
+dotnet tool install ForgeTrust.AppSurface.Cli --version "$version" \
+  --source "$CANDIDATE_FEED" --tool-path "$proof/tool"
+dotnet restore NamedProfile.slnx
+
+"$proof/tool/appsurface" evidence explain --policy evidence.policy.json --profile full --output "$proof/expected"
+"$proof/tool/appsurface" evidence run --policy evidence.policy.json --profile full \
+  --solution NamedProfile.slnx --output "$proof/run"
+"$proof/tool/appsurface" evidence verify "$proof/run/evidence-manifest.json" \
+  --plan "$proof/expected/evidence-plan.json" --for-gate
+```
+
+Look for `Selection: named profile "full" from policy "named-profile-fixture"` and the overall thresholds in the explanation. A passing manifest reports `TargetedComplete`. An intact incomplete run can pass ordinary integrity verification and fails gate admission. If a different profile or policy produced the artifact, verification reports `ASEVD203`. Regenerate the expected plan from the trusted checkout and rerun the intended attempt. See [verification and artifact layout](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence).
+
+Use `--profile` on `explain` and `run` by itself as the selection input. Combining it with `--path` or `--diff-file` produces `ASEVD220`. Blank or oversized IDs produce `ASEVD121`, unknown IDs produce `ASEVD150`, and profiles that require patch coverage produce `ASEVD151`.
+
+### Schedule and manual workflow
+
+Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier needs a version that supports evidence contract 1.2. Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
+
+```yaml
+name: Full evidence
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  POLICY: .github/evidence.policy.json
+  SOLUTION: App.slnx
+  PROFILE_ID: full
+  TOOL_SOURCE: ${{ vars.EVIDENCE_NUGET_SOURCE }}
+  TOOL_VERSION: ${{ vars.EVIDENCE_CLI_VERSION }}
+
+jobs:
+  evidence-run:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      source_sha: ${{ github.sha }}
+      producer_run_id: ${{ github.run_id }}
+      producer_attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Require the protected main ref
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Full evidence requires protected refs/heads/main.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+      - name: Run the configured profile
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          run_root="$RUNNER_TEMP/evidence-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test ! -e "$run_root"
+          tool_dir="$(mktemp -d)"
+          dotnet tool install ForgeTrust.AppSurface.Cli --version "$TOOL_VERSION" \
+            --source "$TOOL_SOURCE" --tool-path "$tool_dir"
+          dotnet restore "$SOLUTION"
+          "$tool_dir/appsurface" evidence run --policy "$POLICY" --profile "$PROFILE_ID" \
+            --solution "$SOLUTION" --output "$run_root"
+      - name: Upload this attempt's producer output
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence-run-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+
+  evidence-verify:
+    needs: evidence-run
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PRODUCER_ARTIFACT_ID: ${{ needs.evidence-run.outputs.artifact_id }}
+      PRODUCER_SOURCE_SHA: ${{ needs.evidence-run.outputs.source_sha }}
+      PRODUCER_RUN_ID: ${{ needs.evidence-run.outputs.producer_run_id }}
+      PRODUCER_ATTEMPT: ${{ needs.evidence-run.outputs.producer_attempt }}
+    steps:
+      - name: Require the protected ref and exact producer attempt
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Full evidence requires protected refs/heads/main.' >&2
+            exit 1
+          fi
+          if [[ ! "$PRODUCER_ARTIFACT_ID" =~ ^[0-9]+$ ||
+                "$PRODUCER_SOURCE_SHA" != "$GITHUB_SHA" ||
+                "$PRODUCER_RUN_ID" != "$GITHUB_RUN_ID" ||
+                "$PRODUCER_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo 'Producer evidence belongs to a different revision, run, or attempt. Rerun all jobs.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+      - name: Generate the independently expected plan
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          expected_root="$RUNNER_TEMP/evidence-expected-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test ! -e "$expected_root"
+          tool_dir="$(mktemp -d)"
+          dotnet tool install ForgeTrust.AppSurface.Cli --version "$TOOL_VERSION" \
+            --source "$TOOL_SOURCE" --tool-path "$tool_dir"
+          "$tool_dir/appsurface" evidence explain --policy "$POLICY" --profile "$PROFILE_ID" --output "$expected_root"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+      - name: Download the exact producer artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ env.PRODUCER_ARTIFACT_ID }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence-producer-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify gate admission against the expected plan
+        run: |
+          set -euo pipefail
+          producer="$RUNNER_TEMP/evidence-producer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          expected="$RUNNER_TEMP/evidence-expected-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          appsurface evidence verify "$producer/evidence-manifest.json" \
+            --plan "$expected/evidence-plan.json" --for-gate
+```
+
+The two jobs use independent checkouts of the same event SHA. The verifier generates its expected plan before downloading producer output and uses the artifact ID supplied by the producer job. The gate verifies policy and selection identity. GitHub Actions supplies source, run, and attempt provenance. Rerun all jobs after an interruption so the producer uploads a fresh artifact for the new attempt.
+
+Record the checkout SHA, run ID, attempt, artifact ID, package version, profile ID, claim, and gate result. The [packed proof](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof) simulates both triggers against empty and docs-only comparisons. [Skoolit #1538](https://github.com/forge-trust/skoolit/issues/1538) owns hosted validation and keeps mandatory Full Core until its owners confirm policy parity and a verified run for each trigger.
+
 ## Existing coverage run with an explainable envelope
 
 For an existing AppSurface coverage setup, use the same diff source for planning and numeric coverage gating:

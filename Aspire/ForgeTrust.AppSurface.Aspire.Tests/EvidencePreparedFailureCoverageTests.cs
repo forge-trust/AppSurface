@@ -47,11 +47,16 @@ public sealed class EvidencePreparedFailureCoverageTests
     }
 
     [Theory]
-    [InlineData("digest")]
-    [InlineData("policy-resolution")]
-    public async Task ForgedPlanCannotRegisterOrStartProducerWork(string defect)
+    [InlineData("digest", false)]
+    [InlineData("policy-resolution", false)]
+    [InlineData("policy-resolution", true)]
+    public async Task ForgedPlanCannotRegisterOrStartProducerWork(string defect, bool named)
     {
         var plan = Plan();
+        if (named)
+        {
+            plan = new EvidencePlanner().ResolveProfile(plan.PolicySnapshot!, plan.Profile.Id);
+        }
         if (defect == "digest") plan = plan with { PlanDigest = new string('0', 64) };
         else
         {
@@ -68,6 +73,35 @@ public sealed class EvidencePreparedFailureCoverageTests
             _ => calls++, new EvidenceHostOptions { EnvironmentReader = _ => null }));
 
         Assert.Equal("reuse.plan_invalid", failure.Code);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task NamedPreparationReplaysWholePolicyBeforeRegistration()
+    {
+        var pathPlan = Plan();
+        var planner = new EvidencePlanner();
+        var named = planner.ResolveProfile(pathPlan.PolicySnapshot!, pathPlan.Profile.Id);
+        var unselected = named.Profile with
+        {
+            Id = "invalid-unselected",
+            Producers = [named.Profile.Producers[0] with { TimeoutSeconds = 0 }],
+        };
+        var policy = named.PolicySnapshot! with { Profiles = [named.Profile, unselected] };
+        var edited = named with
+        {
+            PolicySnapshot = policy,
+            PolicyDigest = EvidenceDigest.CanonicalSha256(policy),
+            PlanDigest = string.Empty,
+        };
+        edited = edited with { PlanDigest = EvidenceDigest.CanonicalSha256(edited) };
+        Assert.Equal(edited.PlanDigest, EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(edited)).PlanDigest);
+
+        var calls = 0;
+        var failure = await Assert.ThrowsAsync<EvidencePlanningException>(() => EvidenceHostBootstrap.PrepareAsync(
+            edited, _ => calls++, new EvidenceHostOptions { EnvironmentReader = _ => null }));
+
+        Assert.Equal("ASEVD110", failure.Code);
         Assert.Equal(0, calls);
     }
 

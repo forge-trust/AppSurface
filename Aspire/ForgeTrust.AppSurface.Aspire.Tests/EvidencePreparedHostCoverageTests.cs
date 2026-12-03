@@ -69,8 +69,10 @@ public sealed class EvidencePreparedHostCoverageTests
         Assert.Equal(1, producer.Disposals);
     }
 
-    [Fact]
-    public async Task FailedDependency_ShouldSkipDependentReadinessAndReportBothOutcomes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedDependency_ShouldSkipDependentReadinessAndReportBothOutcomes(bool named)
     {
         using var fixture = new Fixture();
         var producer = new Producer("check");
@@ -81,7 +83,8 @@ public sealed class EvidencePreparedHostCoverageTests
             [new("database", "completion", 30, []), new("api", "completion", 30, ["database"])],
             [new("check", "custom", "1", ["api"], ["valid"], [], 30)],
             [new("check-obligation", "test", "Fixture", ["check"], "valid")]);
-        await using var prepared = await fixture.PrepareAsync(producer, profile);
+        var plan = named ? fixture.NamedPlan(profile) : fixture.Plan(profile);
+        await using var prepared = await fixture.PrepareAsync(producer, plan);
 
         var result = await prepared.RunAsync((ids, _) =>
         {
@@ -90,6 +93,8 @@ public sealed class EvidencePreparedHostCoverageTests
         });
 
         Assert.Equal(EvidenceExecutionVerdict.Incomplete, result.ExecutionVerdict);
+        Assert.True(EvidenceManifestBuilder.Verify(prepared.Plan, result));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(prepared.Plan, result));
         Assert.Equal(EvidenceResourceOutcome.Unavailable,
             result.ResourceResults.Single(resource => resource.ResourceId == "database").Outcome);
         var skipped = result.ResourceResults.Single(resource => resource.ResourceId == "api");
@@ -180,6 +185,108 @@ public sealed class EvidencePreparedHostCoverageTests
         Assert.Equal(1, producer.Runs);
         Assert.Equal(1, producer.Disposals);
     }
+
+    [Fact]
+    public async Task PreparedNamedPlan_ReplaysItsSerializedProfileAndPassesNoPatchToCustomProducer()
+    {
+        using var fixture = new Fixture();
+        var profile = NamedProfileWithUnusedResource();
+        var plan = fixture.NamedPlan(profile);
+        var serializedPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
+        var producer = new Producer("check");
+        var database = new Readiness("database");
+        var owner = new Owner();
+
+        await using var prepared = await fixture.PrepareAsync(producer, serializedPlan);
+        Assert.Equal("1.2", prepared.Plan.ContractVersion);
+        Assert.Equal(profile.Id, prepared.Plan.RequestedProfileId);
+        Assert.Equal(plan.PlanDigest, prepared.Plan.PlanDigest);
+
+        var manifest = await prepared.RunAsync((resourceIds, _) =>
+        {
+            Assert.Equal(["database"], resourceIds);
+            return ValueTask.FromResult(new EvidenceHostResourceScope([database], owner));
+        });
+
+        Assert.Equal(EvidenceExecutionVerdict.Passed, manifest.ExecutionVerdict);
+        Assert.True(EvidenceManifestBuilder.Verify(prepared.Plan, manifest));
+        Assert.Equal(1, producer.Runs);
+        var producerContext = Assert.IsType<EvidenceProducerContext>(producer.LastContext);
+        Assert.Null(producerContext.Plan.PatchSha256);
+        Assert.Equal(profile.Id, producerContext.Plan.RequestedProfileId);
+        Assert.Equal(1, database.ReadinessCalls);
+        Assert.Equal(1, owner.Disposals);
+    }
+
+    [Fact]
+    public async Task PreparedNamedPlan_RejectsCapturedPatchBeforeConfiguration()
+    {
+        using var fixture = new Fixture();
+        var plan = fixture.NamedPlan(NamedProfileWithUnusedResource());
+        var options = new EvidenceHostOptions
+        {
+            CapturedPatch = ReadOnlyMemory<byte>.Empty,
+            RepositoryRoot = TestPathUtils.PathUnder(fixture.Root, "repo"),
+            ArtifactDirectory = TestPathUtils.PathUnder(fixture.Root, "named-profile-artifacts"),
+            EnvironmentReader = _ => null,
+        };
+        var configureCalls = 0;
+
+        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => EvidenceHostBootstrap.PrepareAsync(
+            plan, _ => configureCalls++, options));
+
+        Assert.Equal("reuse.patch_named_profile", failure.Code);
+        Assert.Equal(0, configureCalls);
+        Assert.False(Directory.Exists(options.ArtifactDirectory));
+    }
+
+    [Fact]
+    public async Task PreparedNamedReleasePlan_RequiresAnExplicitEnvelopeVerifier()
+    {
+        using var fixture = new Fixture();
+        var plan = fixture.NamedPlan(NamedProfileWithUnusedResource() with { Scope = EvidenceProfileScope.Release });
+        var producer = new Producer("check");
+
+        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => fixture.PrepareAsync(producer, plan));
+
+        Assert.Equal("ASEVD302", failure.Code);
+        Assert.Contains("no execution-envelope verifier", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(0, producer.Runs);
+        Assert.Equal(1, producer.Disposals);
+    }
+
+    [Fact]
+    public async Task EagerNamedPlan_ExecutesWithExplicitResourceAndProducerRegistrations()
+    {
+        using var fixture = new Fixture();
+        var profile = NamedProfileWithUnusedResource();
+        var plan = fixture.NamedPlan(profile);
+        var producer = new Producer("check");
+        var database = new Readiness("database");
+        var unused = new Readiness("unused");
+        await using var host = EvidenceHostBootstrap.Create(plan, registration =>
+        {
+            registration.AddResource(database);
+            registration.AddResource(unused);
+            registration.AddProducer(producer);
+        });
+
+        var manifest = await host.RunAsync();
+
+        Assert.Same(plan, host.Plan);
+        Assert.Equal(EvidenceExecutionVerdict.Passed, manifest.ExecutionVerdict);
+        Assert.True(EvidenceManifestBuilder.Verify(host.Plan, manifest));
+        Assert.Equal(profile.Id, producer.LastContext?.Plan.RequestedProfileId);
+        Assert.Null(producer.LastContext?.Plan.PatchSha256);
+        Assert.Equal(1, producer.Runs);
+        Assert.Equal(1, database.ReadinessCalls);
+        Assert.Equal(1, unused.ReadinessCalls);
+    }
+
+    private static EvidenceProfile NamedProfileWithUnusedResource() => new("full", EvidenceProfileScope.Targeted,
+        [new("database", "completion", 30, []), new("unused", "completion", 30, [])],
+        [new("check", "custom", "1", ["database"], ["valid"], [], 30)],
+        [new("check-obligation", "test", "Fixture", ["check"], "valid")]);
 
     [Fact]
     public async Task ResourceScopeAttemptsEveryOwnerAndCachesTheFailedCleanupTask()
@@ -634,11 +741,15 @@ public sealed class EvidencePreparedHostCoverageTests
 
         internal Task<EvidencePreparedRun> PrepareAsync(IEvidenceProducer producer, EvidenceProfile profile)
         {
-            var plan = Plan(profile);
+            return PrepareAsync(producer, Plan(profile));
+        }
+
+        internal Task<EvidencePreparedRun> PrepareAsync(IEvidenceProducer producer, EvidencePlan plan)
+        {
             return EvidenceHostBootstrap.PrepareAsync(plan, registration =>
             {
                 registration.AddProducer(producer, "fixture-v1");
-                foreach (var resource in profile.Resources) registration.AddResource(resource.Id, $"{resource.Id}@sha256:fixture");
+                foreach (var resource in plan.Profile.Resources) registration.AddResource(resource.Id, $"{resource.Id}@sha256:fixture");
             }, new EvidenceHostOptions
             {
                 Reuse = false,
@@ -649,12 +760,18 @@ public sealed class EvidencePreparedHostCoverageTests
         }
 
         internal EvidencePlan Plan(EvidenceProfile profile) => new EvidencePlanner().Resolve(
-            new("fixture", "1", "local", [profile], [new("all", "**", "local")]),
+            Policy(profile),
             [new NormalizedDiffPath("input.txt")]);
+
+        internal EvidencePlan NamedPlan(EvidenceProfile profile) =>
+            new EvidencePlanner().ResolveProfile(Policy(profile), profile.Id);
 
         internal EvidencePlan Plan(EvidenceProfile profile, ReadOnlyMemory<byte> patch) =>
             new EvidencePlanner().ResolvePatch(
-                new("fixture", "1", "local", [profile], [new("all", "**", "local")]), patch);
+                Policy(profile), patch);
+
+        private static EvidencePolicy Policy(EvidenceProfile profile) =>
+            new("fixture", "1", profile.Id, [profile], [new("all", "**", profile.Id)]);
 
         public void Dispose() => Directory.Delete(_root, recursive: true);
     }
@@ -664,9 +781,11 @@ public sealed class EvidencePreparedHostCoverageTests
         public string Id => id;
         internal int Runs { get; private set; }
         internal int Disposals { get; private set; }
+        internal EvidenceProducerContext? LastContext { get; private set; }
         public ValueTask<EvidenceProducerResult> ProduceAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
         {
             Runs++;
+            LastContext = context;
             return ValueTask.FromResult(new EvidenceProducerResult(id, EvidenceProducerOutcome.Passed, ["valid"]));
         }
         public ValueTask DisposeAsync() { Disposals++; return ValueTask.CompletedTask; }
