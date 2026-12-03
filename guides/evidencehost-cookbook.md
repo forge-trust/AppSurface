@@ -43,7 +43,7 @@ The manifest can claim `NoEvidenceRequired`. Do not use this as a broad `**/*.cs
 
 Use a named profile for scheduled or manually dispatched runs whose workload comes from policy, even when there are no changed paths. Configure the exact profile ID in the workflow checked in to protected `main`. Give the full profile the complete test workload and overall coverage thresholds.
 
-The [three-profile fixture policy](../tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/evidence.policy.json) has a docs route, a scoped pull-request route, and an overall-only `full` profile. Build the [candidate package feed](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof). Set `CANDIDATE_FEED` to its absolute directory and `DOTNET_ROOT` to the directory containing the pinned SDK's real `dotnet` executable, then run from the AppSurface checkout.
+The [three-profile fixture policy](https://github.com/forge-trust/AppSurface/blob/5f9d16b08550919bf03ec2460d7c51f3dbd84ae0/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/evidence.policy.json) has a docs route, a scoped pull-request route, and an overall-only `full` profile. Build the [candidate package feed](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof). Set `CANDIDATE_FEED` to its absolute directory and `DOTNET_ROOT` to the directory containing the pinned SDK's real `dotnet` executable, then run from the AppSurface checkout.
 
 ```bash
 repo="$PWD"
