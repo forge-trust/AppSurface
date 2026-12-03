@@ -521,8 +521,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("\"$NATIVE_EVIDENCE_RESULT\"", failGate["run"].AsScalar());
         Assert.EndsWith("exit 1", failGate["run"].AsScalar().TrimEnd());
 
-        Assert.DoesNotContain("continue-on-error", File.ReadAllText(Path.Join(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows", "native-evidence-validation.yml")), StringComparison.Ordinal);
-        Assert.DoesNotContain("paths-ignore", File.ReadAllText(Path.Join(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows", "native-evidence-validation.yml")), StringComparison.Ordinal);
+        var workflowPath = TestPathUtils.PathUnder(
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows", "native-evidence-validation.yml");
+        var workflow = File.ReadAllText(workflowPath);
+        Assert.DoesNotContain("continue-on-error", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("paths-ignore", workflow, StringComparison.Ordinal);
     }
 
     [Fact]
