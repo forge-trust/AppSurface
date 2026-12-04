@@ -240,7 +240,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 WorkflowRun(), Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
                 Environment.GetEnvironmentVariable("RUNNER_OS"), Environment.GetEnvironmentVariable("GITHUB_ACTIONS"),
                 _settings.CoverageCliPath,
-                (arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof, token, _settings.CoverageCliPath),
+                (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof, token, executable),
                 cancellationToken).ConfigureAwait(false);
         }
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);

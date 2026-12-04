@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.ObjectModel;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -276,9 +275,8 @@ internal sealed class LinuxProtectedNode
 }
 
 /// <summary>A retained, fully inventoried protected runtime/tool tree. It is not admission.</summary>
-internal sealed class LinuxProtectedDeployment : IDisposable
+internal sealed partial class LinuxProtectedDeployment : IDisposable
 {
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     internal const int MaximumNodes = 8192;
     internal const long MaximumFileBytes = 256L * 1024 * 1024;
     private const long MaximumTotalBytes = 1024L * 1024 * 1024;
@@ -371,13 +369,6 @@ internal sealed class LinuxProtectedDeployment : IDisposable
     private void ThrowIfClosed() { if (Volatile.Read(ref _closed) != 0) throw InvalidDeployment(); }
     internal static void Close(List<LinuxProtectedNode> nodes) { for (var i = nodes.Count - 1; i >= 0; i--) nodes[i].Close(); }
 
-    /// <summary>Requires actual root Linux x64 before invoking the native handle operations.</summary>
-    internal static void RequirePlatform()
-    {
-        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64 || GetEffectiveUid() != 0)
-            throw InvalidDeployment();
-    }
-
     /// <summary>Validates canonical absolute Linux syntax only; does not inspect or authorize the path.</summary>
     internal static void ValidateAbsolute(string path)
     {
@@ -391,9 +382,4 @@ internal sealed class LinuxProtectedDeployment : IDisposable
         catch (EncoderFallbackException) { throw InvalidDeployment(); }
     }
 
-    /// <summary>Creates a fixed protected-input error without private filenames or native details.</summary>
-    internal static EvidenceAdmissionException InvalidDeployment() =>
-        new("ASEVD402", "The protected deployment or launch input is unavailable or changed.");
-
-    [DllImport("libc", EntryPoint = "geteuid")] private static extern uint GetEffectiveUid();
 }

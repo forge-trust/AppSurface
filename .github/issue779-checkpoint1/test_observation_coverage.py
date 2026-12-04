@@ -21,6 +21,10 @@ spec.loader.exec_module(coverage)
 NONE_COMPOSED_REPORT = b"""<coverage><packages><package><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxEmptyObservationExecution/&lt;RunCoreAsync&gt;d__0"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxControlConnection"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxProtectedDeployment"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxProtectedNode"><lines><line hits="1"/></lines></class>
+  <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxRunAccountNss"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceWorkerExecution"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxWorkerSupervisor"><lines><line hits="1"/></lines></class>
 </classes></package></packages></coverage>"""
@@ -41,6 +45,10 @@ NEGATIVE_SUPERVISOR_REPLAY_TYPES = SUPERVISOR_REPLAY_TYPES + (
 WORKER_REPLAY_TYPES = (
     "EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution",
     "EvidenceLinuxWorkerSupervisor",
+)
+ROOT_TYPES_REQUIRED_IN_NONE_REPORT = (
+    "LinuxEmptyObservationExecution", "LinuxControlConnection", "LinuxProtectedDeployment",
+    "LinuxProtectedNode", "LinuxRunAccountNss",
 )
 
 
@@ -91,12 +99,13 @@ class ObservationCoverageTests(unittest.TestCase):
             types = WORKER_REPLAY_TYPES
         else:
             namespace = "Supervision"
-            types = (SUPERVISOR_REPLAY_TYPES + ("LinuxEmptyObservationExecution",)
-                     if selector == "None" else NEGATIVE_SUPERVISOR_REPLAY_TYPES)
+            selected = SUPERVISOR_REPLAY_TYPES if selector == "None" else NEGATIVE_SUPERVISOR_REPLAY_TYPES
+            types = selected + ROOT_TYPES_REQUIRED_IN_NONE_REPORT
         self.assertEqual([f"{prefix}{namespace}.{name}*" for name in types], includes,
                          "Replay instrumentation filters")
         self.assertEqual(worker, "--single-hit" in args)
         self.assertEqual(["**/obj/**/LibraryImports.g.cs", "**/LinuxEmptyObservationExecution.Entry.cs",
+                          "**/LinuxProtectedDeployment.Platform.cs",
                           "**/Worker/EvidenceLinuxWorkerSupervisor.cs"], excludes)
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
@@ -250,8 +259,8 @@ class ObservationCoverageTests(unittest.TestCase):
                 coverage.capture()
         self.assertFalse(self.artifact.exists())
 
-    def test_original_roles_cannot_substitute_for_the_newly_measured_types(self):
-        for name in ("LinuxEmptyObservationExecution", "EvidenceLinuxWorkerSupervisor"):
+    def test_role_hits_cannot_substitute_for_required_none_type_hits(self):
+        for name in (*ROOT_TYPES_REQUIRED_IN_NONE_REPORT, "EvidenceLinuxWorkerSupervisor"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"positive hits for .*{name}"):
                 coverage.verify_report(NONE_COMPOSED_REPORT.replace(name.encode(), (name + "Lookalike").encode()), "None")
 

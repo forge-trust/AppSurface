@@ -31,9 +31,9 @@ ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
 REPLAY_EXCLUDED_FILES = (
     "**/obj/**/LibraryImports.g.cs",
     "**/LinuxEmptyObservationExecution.Entry.cs",
+    "**/LinuxProtectedDeployment.Platform.cs",
     "**/Worker/EvidenceLinuxWorkerSupervisor.cs",
 )
-ROOT_EXECUTION = "LinuxEmptyObservationExecution"
 WORKER_CONTROL = "EvidenceLinuxWorkerSupervisor"
 ROOT_TYPES = (
     "EvidenceProtectedLaunchInput",
@@ -55,6 +55,12 @@ ROOT_TYPES = (
 SELECTOR_ROOT_TYPES = ROOT_TYPES + (
     "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner",
     "LinuxN10PendingStartCheckpoint", "LinuxN12LeaderExitObservation",
+)
+# All supervisor replays measure these guarded types. The completed None
+# report must show a positive hit for each one.
+ROOT_TYPES_REQUIRED_IN_NONE_REPORT = (
+    "LinuxEmptyObservationExecution", "LinuxControlConnection", "LinuxProtectedDeployment",
+    "LinuxProtectedNode", "LinuxRunAccountNss",
 )
 OWNER_DEATH_SELECTORS = ("N13", "N14", "N15")
 # These probes are reached only after successful worker authentication.
@@ -98,7 +104,7 @@ def capture():
     hits.mkdir(mode=0o700)
     if selector == "None":
         supervisor = work / "supervisor.json"
-        measure(inputs, "supervisor", "json", supervisor, hits, MODULE, (*ROOT_TYPES, ROOT_EXECUTION))
+        measure(inputs, "supervisor", "json", supervisor, hits, MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
         verify_replay(work, pristine, selector)
         binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
         worker = work / "worker"
@@ -110,7 +116,8 @@ def capture():
         flushed = True
     else:
         report = work / "coverage.cobertura.xml"
-        measure(inputs, "supervisor", "cobertura", report, hits, MODULE, SELECTOR_ROOT_TYPES)
+        measure(inputs, "supervisor", "cobertura", report, hits, MODULE,
+                SELECTOR_ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
         replay_raw = verify_replay(work, pristine, selector)
         # The root-owned dispatch completed even for intentional owner death.
         # A missing flush is accounted for explicitly, without any inferred hits.
@@ -196,7 +203,8 @@ def verify_report(raw, selector):
         if not any(name.startswith(names) for name in hit_types):
             raise ValueError("The native report must contain positive hits for each measured replay role.")
     if selector == "None":
-        for name in (f"{MODULE}.{ROOT_EXECUTION}", f"{WORKER_NAMESPACE}.{WORKER_CONTROL}"):
+        root_names = tuple(f"{MODULE}.{name}" for name in ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
+        for name in (*root_names, f"{WORKER_NAMESPACE}.{WORKER_CONTROL}"):
             if name not in hit_types:
                 raise ValueError(f"The native report must contain positive hits for {name}.")
 

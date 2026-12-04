@@ -66,6 +66,36 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_RejectsStageWhenRemainingJobCannotProtectTeardown()
+    {
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        clock.Advance(JobAllowance - TimeSpan.FromSeconds(20));
+        var callbackCalled = false;
+
+        var result = await execution.ExecuteAsync(
+            EvidenceRunStage.Resource,
+            TimeSpan.FromSeconds(1),
+            _ =>
+            {
+                callbackCalled = true;
+                return ValueTask.FromResult("unreachable");
+            })
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Rejected, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.False(callbackCalled);
+        Assert.Equal(EvidenceWorkerTerminalCode.AdmissionClosed, execution.TerminalCode);
+        Assert.True(execution.IsAdmissionClosed);
+        Assert.Null(execution.TrackOwnedWork(static _ => ValueTask.CompletedTask));
+        Assert.Equal(1, supervisor.RequestStopCalls);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Fact]
     public async Task StopAndDisposeAsync_SharesReverseOrderCleanupAfterOwnedExit()
     {
         var supervisor = new FakeSupervisor();
@@ -264,6 +294,40 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CollectionCompleted);
     }
 
+    [Fact]
+    public async Task CollectAsync_RejectsResultWhenSupervisorLeaseChangesDuringCollection()
+    {
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor);
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        var collectorStarted = Signal();
+        var releaseCollector = Signal();
+
+        var collection = execution.CollectAsync(TimeSpan.FromSeconds(2), async token =>
+        {
+            collectorStarted.TrySetResult();
+            await releaseCollector.Task.WaitAsync(token);
+            return "collected output";
+        }).AsTask();
+
+        try
+        {
+            await collectorStarted.Task.WaitAsync(TestGuard);
+            supervisor.IsLeaseArmed = false;
+        }
+        finally
+        {
+            releaseCollector.TrySetResult();
+        }
+
+        var result = await collection.WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Failed, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(EvidenceWorkerTerminalCode.AdmissionClosed, execution.TerminalCode);
+        Assert.False(execution.CollectionCompleted);
+    }
+
     private static EvidenceWorkerExecution CreateExecution(
         FakeSupervisor? supervisor = null,
         TimeProvider? timeProvider = null) => new(
@@ -278,7 +342,8 @@ public sealed class EvidenceWorkerExecutionPortableTests
 
     private sealed class FakeSupervisor : IEvidenceExecutionSupervisor
     {
-        public bool IsArmed => true;
+        internal bool IsLeaseArmed { get; set; } = true;
+        public bool IsArmed => IsLeaseArmed;
         public string RunId => "portable-worker-run";
         internal int RequestStopCalls { get; private set; }
         internal int WaitForOwnedExitCalls { get; private set; }

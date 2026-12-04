@@ -14,6 +14,69 @@ public sealed class EvidenceWorkerDescriptorDataTests
     private static readonly string EntryHash = new('a', 64);
     private static readonly string PolicyHash = new('b', 64);
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3600000)]
+    public void WorkerPreparationParsesTheOriginalBoundedAllowance(int milliseconds)
+    {
+        using var preparation = JsonDocument.Parse(JsonSerializer.Serialize(
+            new { ok = true, phase = "pre-admission", remaining_job_ms = milliseconds }));
+        using var admission = JsonDocument.Parse("""{"ok":true,"phase":"admission-start"}""");
+
+        Assert.Equal(TimeSpan.FromMilliseconds(milliseconds),
+            EvidenceLinuxWorkerSupervisor.ParseWorkerPreparationAllowance(preparation.RootElement));
+        EvidenceLinuxWorkerSupervisor.ValidateWorkerAdmissionStart(admission.RootElement);
+    }
+
+    [Theory]
+    [InlineData("""{"ok":true,"phase":"pre-admission"}""")]
+    [InlineData("""{"ok":true,"phase":"pre-admission","remaining_job_ms":0}""")]
+    [InlineData("""{"ok":true,"phase":"pre-admission","remaining_job_ms":3600001}""")]
+    [InlineData("""{"ok":true,"phase":"pre-admission","remaining_job_ms":1.5}""")]
+    [InlineData("""{"ok":true,"phase":"pre-admission","remaining_job_ms":"30"}""")]
+    [InlineData("""{"ok":true,"phase":1,"remaining_job_ms":30}""")]
+    [InlineData("""{"ok":false,"phase":"pre-admission","remaining_job_ms":30}""")]
+    [InlineData("""{"ok":true,"phase":"admission-start","remaining_job_ms":30}""")]
+    public void WorkerPreparationRejectsInvalidAllowanceAnnouncements(string frame)
+    {
+        using var document = JsonDocument.Parse(frame);
+        var rejection = Assert.Throws<EvidenceAdmissionException>(
+            () => EvidenceLinuxWorkerSupervisor.ParseWorkerPreparationAllowance(document.RootElement));
+        Assert.Equal("ASEVD402", rejection.Code);
+    }
+
+    [Theory]
+    [InlineData("""{"ok":false,"phase":"admission-start"}""")]
+    [InlineData("""{"ok":true,"phase":3}""")]
+    [InlineData("""{"ok":true,"phase":"pre-admission"}""")]
+    [InlineData("""{"ok":true,"phase":"admission-start","remaining_job_ms":30}""")]
+    public void WorkerAdmissionStartRejectsUnexpectedOrExtendedFrames(string frame)
+    {
+        using var document = JsonDocument.Parse(frame);
+        var rejection = Assert.Throws<EvidenceAdmissionException>(
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerAdmissionStart(document.RootElement));
+        Assert.Equal("ASEVD402", rejection.Code);
+    }
+
+    [Fact]
+    public void WorkerPreparationCompletionSpendsTheOriginalAllowanceAndPreservesCancellation()
+    {
+        var original = TimeSpan.FromSeconds(10);
+        var elapsed = TimeSpan.FromSeconds(6);
+        Assert.Equal(TimeSpan.FromSeconds(4),
+            EvidenceLinuxWorkerSupervisor.WorkerPreparationRemaining(original, elapsed));
+        EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(CancellationToken.None, original, elapsed);
+        EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(CancellationToken.None, null, elapsed);
+        Assert.Throws<EvidenceAdmissionException>(
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(CancellationToken.None, original, original));
+
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+        var cancellation = Assert.Throws<OperationCanceledException>(
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(caller.Token, original, original));
+        Assert.Equal(caller.Token, cancellation.CancellationToken);
+    }
+
     [Fact]
     public void CompleteV1ShapeAndReadyWrapperPreserveTheSameDescriptorWithoutAuthorityFields()
     {

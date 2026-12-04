@@ -1,0 +1,101 @@
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
+
+/// <summary>Exercises worker handshake rejection through actual unprivileged Linux Unix sockets.</summary>
+public sealed class EvidenceWorkerNativeHandshakeTests
+{
+    [LinuxUnprivilegedSocketFact]
+    public async Task ConnectAsync_RejectsAnUnprivilegedPeerBeforeSendingReady()
+    {
+        using var socket = new LocalListener();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var rejection = await Assert.ThrowsAsync<EvidenceAdmissionException>(
+            () => EvidenceLinuxWorkerSupervisor.ConnectAsync(socket.Path, deadline.Token));
+
+        using var accepted = await socket.Listener.AcceptAsync(deadline.Token);
+        var count = await accepted.ReceiveAsync(new byte[1].AsMemory(), SocketFlags.None, deadline.Token);
+        Assert.Equal("ASEVD402", rejection.Code);
+        Assert.DoesNotContain(socket.Path, rejection.Message, StringComparison.Ordinal);
+        Assert.Equal(0, count);
+    }
+
+    [LinuxUnprivilegedSocketFact]
+    public async Task ConnectAsync_PreservesCallerCancellationBeforeConnecting()
+    {
+        using var socket = new LocalListener();
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+
+        var cancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => EvidenceLinuxWorkerSupervisor.ConnectAsync(socket.Path, caller.Token));
+
+        Assert.True(cancellation.CancellationToken.IsCancellationRequested);
+        Assert.False(socket.Listener.Poll(0, SelectMode.SelectRead));
+    }
+
+    [LinuxUnprivilegedSocketFact]
+    public async Task Accept_ClosesTransferredSocketWhenPlatformOrPrivilegeCheckRejects()
+    {
+        using var socket = new LocalListener();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        await client.ConnectAsync(new UnixDomainSocketEndPoint(socket.Path), deadline.Token);
+        using var accepted = await socket.Listener.AcceptAsync(deadline.Token);
+
+        var rejection = Assert.Throws<EvidenceAdmissionException>(
+            () => LinuxControlConnection.Accept(accepted, owner: null!, worker: null!));
+
+        Assert.Equal("ASEVD402", rejection.Code);
+        Assert.Null(rejection.InnerException);
+        Assert.Equal(0, await client.ReceiveAsync(new byte[1].AsMemory(), SocketFlags.None, deadline.Token));
+    }
+
+    private sealed class LocalListener : IDisposable
+    {
+        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("as-worker-peer-");
+
+        internal LocalListener()
+        {
+            Path = TestPathUtils.PathUnder(_directory.FullName, "control.sock");
+            Listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
+            {
+                Listener.Bind(new UnixDomainSocketEndPoint(Path));
+                Listener.Listen(1);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        internal string Path { get; }
+
+        internal Socket Listener { get; }
+
+        public void Dispose()
+        {
+            Listener.Dispose();
+            File.Delete(Path);
+            _directory.Delete();
+        }
+    }
+
+    private sealed class LinuxUnprivilegedSocketFactAttribute : FactAttribute
+    {
+        public LinuxUnprivilegedSocketFactAttribute()
+        {
+            if (!OperatingSystem.IsLinux() || !Socket.OSSupportsUnixDomainSockets || GetEffectiveUid() == 0)
+                Skip = "Requires an unprivileged Linux user with Unix socket support.";
+        }
+
+        [DllImport("libc", EntryPoint = "geteuid")]
+        private static extern uint GetEffectiveUid();
+    }
+}

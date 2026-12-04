@@ -39,11 +39,15 @@ internal static class ObservationCoverageSupplement
     /// project shards with the supplement through the installed candidate CLI, and promotes only a non-regressing
     /// report to the collection's canonical path.
     /// </summary>
+    /// <remarks>
+    /// The merge callback receives the validated candidate CLI path and its arguments.
+    /// A rejected composition retains a single bounded diagnostic in the coverage directory.
+    /// </remarks>
     internal static async Task ComposeAsync(string inputDirectory, string repositoryRoot, string coverageDirectory,
         IReadOnlyList<string> canonicalCoverageReports,
         SolutionCoverageIdentity identity, IReadOnlyDictionary<string, string?> run, string? githubWorkspace,
         string? runnerOs, string? githubActions, string coverageCliPath,
-        Func<IReadOnlyList<string>, CancellationToken, Task> merge, CancellationToken cancellationToken)
+        Func<string, IReadOnlyList<string>, CancellationToken, Task> merge, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(identity);
         ArgumentNullException.ThrowIfNull(run);
@@ -70,7 +74,8 @@ internal static class ObservationCoverageSupplement
         RejectLinkChain(input);
         if (!Directory.Exists(input)) throw new InvalidDataException("Observation coverage input directory is missing.");
 
-        var observationInputs = await ReadAndValidateInputsAsync(input, root, identity, run, cancellationToken).ConfigureAwait(false);
+        var (observationInputs, expectedPoints) = await ReadAndValidateInputsAsync(input, root, identity, run, cancellationToken)
+            .ConfigureAwait(false);
 
         var primaryReport = PathUtils.PathUnder(coverage, ReportFileName);
         RejectLinkChain(coverage);
@@ -83,10 +88,10 @@ internal static class ObservationCoverageSupplement
             .Any(path => File.Exists(path) || Directory.Exists(path)))
             throw new InvalidDataException("Observation coverage requires fresh supplement staging paths.");
 
-        var originalHash = await HashRegularFileAsync(primaryReport, cancellationToken).ConfigureAwait(false);
         var primaryBytes = await ReadBoundedRegularFileAsync(primaryReport, MaximumReportBytes, cancellationToken).ConfigureAwait(false);
-        var baselineSummary = ReadSummary(ValidateReport(primaryBytes, root, requireSupervisionSource: false,
-            allowReportGeneratorDoctype: true));
+        var originalHash = Hash(primaryBytes);
+        var baseline = ValidateReport(primaryBytes, root, ReportOrigin.ReportGenerator);
+        IncludePoints(expectedPoints, baseline.Points);
         File.Copy(primaryReport, originalReport, overwrite: false);
         await VerifyHashAsync(originalReport, originalHash, cancellationToken).ConfigureAwait(false);
 
@@ -169,7 +174,7 @@ internal static class ObservationCoverageSupplement
             {
                 "coverage", "merge", "--source", mergeSource, "--output", mergeOutput, "--artifact-retention", "full",
             };
-            await merge(arguments, cancellationToken).ConfigureAwait(false);
+            await merge(coverageCliPath, arguments, cancellationToken).ConfigureAwait(false);
 
             await VerifyHashAsync(originalReport, originalHash, cancellationToken).ConfigureAwait(false);
             ValidateSelectorInventory(input, run);
@@ -192,13 +197,33 @@ internal static class ObservationCoverageSupplement
 
             var mergedReport = PathUtils.PathUnder(mergeOutput, ReportFileName);
             var mergedBytes = await ReadBoundedRegularFileAsync(mergedReport, MaximumReportBytes, cancellationToken).ConfigureAwait(false);
-            var composedBytes = ValidateReport(mergedBytes, root, requireSupervisionSource: false, allowReportGeneratorDoctype: true);
-            var composedSummary = ReadSummary(composedBytes);
-            EnsureNoCoverageRegression(baselineSummary, composedSummary);
+            var composed = ValidateReport(mergedBytes, root, ReportOrigin.ReportGenerator);
+            if (FindCompositionRejection(baseline, expectedPoints, composed) is { } rejection)
+            {
+                var message = $"Observation coverage composition rejected ({rejection.Check}).";
+                try
+                {
+                    var diagnosticPath = PathUtils.PathUnder(coverage, "observation-composition-diagnostic.json");
+                    await using var diagnostic = new FileStream(diagnosticPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    await JsonSerializer.SerializeAsync(diagnostic, new
+                    {
+                        check = rejection.Check,
+                        expected = rejection.Expected,
+                        actual = rejection.Actual,
+                        line = rejection.Line,
+                        maximum = rejection.Maximum,
+                    }, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    throw new InvalidDataException(message, error);
+                }
+                throw new InvalidDataException(message);
+            }
 
-            await File.WriteAllBytesAsync(composedTemporary, composedBytes, cancellationToken).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(composedTemporary, composed.Bytes, cancellationToken).ConfigureAwait(false);
             File.Move(composedTemporary, primaryReport, overwrite: true);
-            await VerifyHashAsync(primaryReport, Hash(composedBytes), cancellationToken).ConfigureAwait(false);
+            await VerifyHashAsync(primaryReport, Hash(composed.Bytes), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -223,13 +248,15 @@ internal static class ObservationCoverageSupplement
     private static bool IsPositiveDecimal(string value) => value.Length > 0
         && value[0] is >= '1' and <= '9' && value.All(char.IsAsciiDigit);
 
-    private static async Task<IReadOnlyList<ObservationInput>> ReadAndValidateInputsAsync(string input,
+    private static async Task<(IReadOnlyList<ObservationInput> Inputs, Dictionary<SourceLine, ExpectedLineCoverage> Points)>
+        ReadAndValidateInputsAsync(string input,
         string repositoryRoot, SolutionCoverageIdentity identity, IReadOnlyDictionary<string, string?> run,
         CancellationToken cancellationToken)
     {
         ValidateSelectorInventory(input, run);
         string? sourceCaptureSha256 = null;
         var inputs = new List<ObservationInput>(Selectors.Length);
+        var points = new Dictionary<SourceLine, ExpectedLineCoverage>();
         foreach (var selector in Selectors)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -249,7 +276,8 @@ internal static class ObservationCoverageSupplement
                 var reportBytes = await ReadBoundedRegularFileAsync(files.ReportPath, MaximumReportBytes, cancellationToken)
                     .ConfigureAwait(false);
                 reportFile = new ValidatedFile(ReportFileName, files.ReportPath, Hash(reportBytes), MaximumReportBytes);
-                _ = ValidateReport(reportBytes, repositoryRoot, requireSupervisionSource: true);
+                var report = ValidateReport(reportBytes, repositoryRoot, ReportOrigin.NativeReplay);
+                IncludePoints(points, report.Points);
             }
             else if (!NoFlushSelectors.Contains(selector))
             {
@@ -267,7 +295,7 @@ internal static class ObservationCoverageSupplement
                 new ValidatedFile(ReceiptFileName, files.ReceiptPath, Hash(receiptBytes), MaximumReceiptBytes),
                 new ValidatedFile(ResultFileName, files.ResultPath, Hash(resultBytes), MaximumResultBytes), reportFile));
         }
-        return inputs;
+        return (inputs, points);
     }
 
     private static void ValidateSelectorInventory(string input, IReadOnlyDictionary<string, string?> run)
@@ -368,11 +396,8 @@ internal static class ObservationCoverageSupplement
         && value is not "." and not ".."
         && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-');
 
-    private static CoberturaSummary ReadSummary(byte[] bytes)
+    private static CoberturaSummary ReadSummary(XElement root)
     {
-        var root = XDocument.Load(new MemoryStream(bytes, writable: false)).Root;
-        if (root?.Name.LocalName != "coverage")
-            throw new InvalidDataException("Cobertura report summary is missing.");
         static long ReadCount(XElement root, string name)
         {
             if (!long.TryParse(root.Attribute(name)?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value < 0)
@@ -388,11 +413,60 @@ internal static class ObservationCoverageSupplement
         return summary;
     }
 
-    private static void EnsureNoCoverageRegression(CoberturaSummary baseline, CoberturaSummary composed)
+    private static void IncludePoints(Dictionary<SourceLine, ExpectedLineCoverage> expected,
+        IReadOnlyDictionary<SourceLine, LineCoverage> points)
     {
-        if (composed.LinesValid != baseline.LinesValid || composed.BranchesValid != baseline.BranchesValid
-            || composed.LinesCovered < baseline.LinesCovered || composed.BranchesCovered < baseline.BranchesCovered)
-            throw new InvalidDataException("Observation coverage composition changed baseline denominators or reduced covered counts.");
+        foreach (var (line, point) in points)
+        {
+            var current = expected.GetValueOrDefault(line);
+            // Builds for different selectors can expose different branches at the same source line.
+            // Repeating a line across reports does not increase the number of measured points.
+            expected[line] = new ExpectedLineCoverage(current.Hit || point.Hit,
+                Math.Max(current.MinimumCoveredBranches, point.BranchesCovered),
+                current.TotalReportedBranchHits + point.BranchesCovered,
+                Math.Max(current.BranchesValid, point.BranchesValid));
+        }
+    }
+
+    private static CompositionRejection? FindCompositionRejection(ValidatedCoverage baseline,
+        IReadOnlyDictionary<SourceLine, ExpectedLineCoverage> expected, ValidatedCoverage composed)
+    {
+        if (expected.Count != composed.Points.Count)
+            return new("source-point-count", expected.Count, composed.Points.Count);
+
+        var addedLineHits = 0L;
+        var addedBranches = 0L;
+        var addedBranchHits = 0L;
+        foreach (var (line, point) in expected)
+        {
+            if (!composed.Points.TryGetValue(line, out var actual))
+                return new("missing-source-point", 1, 0, line.Number);
+            if (actual.Hit != point.Hit)
+                return new("source-line-hit", point.Hit ? 1 : 0, actual.Hit ? 1 : 0, line.Number);
+            if (actual.BranchesValid != point.BranchesValid)
+                return new("branch-denominator", point.BranchesValid, actual.BranchesValid, line.Number);
+            if (actual.BranchesCovered < point.MinimumCoveredBranches || actual.BranchesCovered > point.TotalReportedBranchHits)
+                return new("branch-hits-out-of-range", point.MinimumCoveredBranches, actual.BranchesCovered,
+                    line.Number, Math.Min(point.TotalReportedBranchHits, point.BranchesValid));
+            var original = baseline.Points.GetValueOrDefault(line);
+            if (actual.Hit && !original.Hit) addedLineHits++;
+            addedBranches += actual.BranchesValid - original.BranchesValid;
+            addedBranchHits += actual.BranchesCovered - original.BranchesCovered;
+        }
+
+        var expectedSummary = new CoberturaSummary(baseline.Summary.LinesCovered + addedLineHits,
+            baseline.Summary.LinesValid + (expected.Count - baseline.Points.Count),
+            baseline.Summary.BranchesCovered + addedBranchHits, baseline.Summary.BranchesValid + addedBranches);
+        var actualSummary = composed.Summary;
+        if (actualSummary.LinesValid != expectedSummary.LinesValid)
+            return new("summary-lines-valid", expectedSummary.LinesValid, actualSummary.LinesValid);
+        if (actualSummary.BranchesValid != expectedSummary.BranchesValid)
+            return new("summary-branches-valid", expectedSummary.BranchesValid, actualSummary.BranchesValid);
+        if (actualSummary.LinesCovered != expectedSummary.LinesCovered)
+            return new("summary-lines-covered", expectedSummary.LinesCovered, actualSummary.LinesCovered);
+        if (actualSummary.BranchesCovered != expectedSummary.BranchesCovered)
+            return new("summary-branches-covered", expectedSummary.BranchesCovered, actualSummary.BranchesCovered);
+        return null;
     }
 
     private static async Task<byte[]> ReadBoundedRegularFileAsync(string path, int maximumBytes, CancellationToken cancellationToken)
@@ -521,10 +595,9 @@ internal static class ObservationCoverageSupplement
     private static bool IsLowercaseSha256(string value) => value.Length == 64
         && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private static byte[] ValidateReport(byte[] bytes, string repositoryRoot, bool requireSupervisionSource,
-        bool allowReportGeneratorDoctype = false)
+    private static ValidatedCoverage ValidateReport(byte[] bytes, string repositoryRoot, ReportOrigin origin)
     {
-        var validatedBytes = allowReportGeneratorDoctype ? RemoveKnownReportGeneratorDoctype(bytes) : bytes;
+        var validatedBytes = origin == ReportOrigin.ReportGenerator ? RemoveKnownReportGeneratorDoctype(bytes) : bytes;
         XDocument document;
         try
         {
@@ -570,30 +643,63 @@ internal static class ObservationCoverageSupplement
         }
 
         var packages = root.Elements("packages").Elements("package").ToArray();
-        if (requireSupervisionSource && (packages.Length != 1 || packages[0].Attribute("name")?.Value != SupervisionModule))
+        if (origin == ReportOrigin.NativeReplay && (packages.Length != 1 || packages[0].Attribute("name")?.Value != SupervisionModule))
             throw new InvalidDataException("Observation coverage must contain the single Supervision module.");
         var classes = packages.Elements("classes").Elements("class").ToArray();
         if (classes.Length == 0) throw new InvalidDataException("Observation coverage report contains no class observations.");
-        var observedLines = 0;
+        var points = new Dictionary<SourceLine, LineCoverage>();
         foreach (var coverageClass in classes)
         {
             var filename = coverageClass.Attribute("filename")?.Value;
             if (string.IsNullOrWhiteSpace(filename)) throw new InvalidDataException("Observation coverage class is missing its source filename.");
-            if (requireSupervisionSource) ValidateSupervisionFilename(filename, sources, repositoryRoot);
-            var classLines = coverageClass.Elements("lines").Elements("line");
-            var methodLines = coverageClass.Elements("methods").Elements("method").Elements("lines").Elements("line");
-            foreach (var line in classLines.Concat(methodLines))
+            var sourcePath = origin == ReportOrigin.NativeReplay
+                ? ResolveSupervisionFilename(filename, sources, repositoryRoot)
+                : Path.GetFullPath(filename, repositoryRoot);
+            foreach (var line in coverageClass.Elements("lines").Elements("line"))
             {
-                if (!int.TryParse(line.Attribute("number")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
-                    || number <= 0
-                    || !int.TryParse(line.Attribute("hits")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var hits)
-                    || hits < 0)
-                    throw new InvalidDataException("Observation coverage report contains an invalid line observation.");
-                if (hits > 0 && line.Parent?.Parent == coverageClass) observedLines++;
+                var (number, hits) = ReadLineObservation(line);
+                var (branchesCovered, branchesValid) = ReadBranches(line);
+                var key = new SourceLine(sourcePath, number);
+                var previous = points.GetValueOrDefault(key);
+                points[key] = new LineCoverage(previous.Hit || hits > 0,
+                    checked(previous.BranchesCovered + branchesCovered), checked(previous.BranchesValid + branchesValid));
             }
+
+            // Method rows repeat source observations already represented at class level.
+            foreach (var line in coverageClass.Elements("methods").Elements("method").Elements("lines").Elements("line"))
+                _ = ReadLineObservation(line);
         }
-        if (observedLines == 0) throw new InvalidDataException("Observation coverage report contains no observed source lines.");
-        return validatedBytes;
+        if (!points.Values.Any(point => point.Hit))
+            throw new InvalidDataException("Observation coverage report contains no observed source lines.");
+        return new ValidatedCoverage(validatedBytes, ReadSummary(root), points);
+    }
+
+    private static (int Number, int Hits) ReadLineObservation(XElement line)
+    {
+        if (!int.TryParse(line.Attribute("number")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+            || number <= 0
+            || !int.TryParse(line.Attribute("hits")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var hits)
+            || hits < 0)
+            throw new InvalidDataException("Observation coverage report contains an invalid line observation.");
+
+        return (number, hits);
+    }
+
+    private static (int Covered, int Valid) ReadBranches(XElement line)
+    {
+        var condition = line.Attribute("condition-coverage");
+        if (condition is null && line.Attribute("branch")?.Value != "true")
+            return (0, 0);
+
+        var value = (condition?.Value).AsSpan();
+        var start = value.IndexOf(" (", StringComparison.Ordinal) + 2;
+        var separator = value.IndexOf('/');
+        if (start > 1 && separator > start && separator < value.Length - 2 && value[^1] == ')'
+            && int.TryParse(value[start..separator], NumberStyles.None, CultureInfo.InvariantCulture, out var covered)
+            && int.TryParse(value[(separator + 1)..^1], NumberStyles.None, CultureInfo.InvariantCulture, out var valid)
+            && valid > 0 && covered <= valid)
+            return (covered, valid);
+        throw new InvalidDataException("Observation coverage report contains an invalid branch observation.");
     }
 
     private static byte[] RemoveKnownReportGeneratorDoctype(byte[] bytes)
@@ -613,7 +719,7 @@ internal static class ObservationCoverageSupplement
         return sanitized;
     }
 
-    private static void ValidateSupervisionFilename(string filename, IReadOnlyList<string> sources, string repositoryRoot)
+    private static string ResolveSupervisionFilename(string filename, IReadOnlyList<string> sources, string repositoryRoot)
     {
         var candidates = new List<string>();
         if (Path.IsPathFullyQualified(filename))
@@ -630,9 +736,10 @@ internal static class ObservationCoverageSupplement
         }
 
         var existing = candidates.Where(File.Exists).Distinct(StringComparer.Ordinal).ToArray();
-        if (existing.Length == 0 || existing.Any(path => !IsWithin(repositoryRoot, path)
-                || !Path.GetRelativePath(repositoryRoot, path).Replace('\\', '/').StartsWith(SupervisionSourcePrefix, StringComparison.Ordinal)))
-            throw new InvalidDataException("Observation coverage may contain hit data only for existing Supervision candidate source files.");
+        if (existing.Length != 1 || !IsWithin(repositoryRoot, existing[0])
+            || !Path.GetRelativePath(repositoryRoot, existing[0]).Replace('\\', '/').StartsWith(SupervisionSourcePrefix, StringComparison.Ordinal))
+            throw new InvalidDataException("Observation coverage must identify one existing Supervision candidate source file per class.");
+        return existing[0];
     }
 
     private static bool ContainsExternalUri(string value)
@@ -649,14 +756,6 @@ internal static class ObservationCoverageSupplement
         var relative = Path.GetRelativePath(root, candidate);
         return !Path.IsPathRooted(relative) && relative != ".."
             && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
-    }
-
-    private static async Task<string> HashRegularFileAsync(string path, CancellationToken cancellationToken)
-    {
-        RejectRegularFile(path);
-        await using var input = File.OpenRead(path);
-        if (input.Length <= 0) throw new InvalidDataException("The original solution coverage report is empty.");
-        return Convert.ToHexStringLower(await SHA256.HashDataAsync(input, cancellationToken).ConfigureAwait(false));
     }
 
     private static async Task<string> HashBoundedRegularFileAsync(string path, int maximumBytes, CancellationToken cancellationToken)
@@ -683,7 +782,26 @@ internal static class ObservationCoverageSupplement
 
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
+    private enum ReportOrigin
+    {
+        NativeReplay,
+        ReportGenerator,
+    }
+
     private sealed record CoberturaSummary(long LinesCovered, long LinesValid, long BranchesCovered, long BranchesValid);
+
+    private sealed record CompositionRejection(string Check, long Expected, long Actual, int? Line = null, long? Maximum = null);
+
+    private readonly record struct SourceLine(string Path, int Number);
+
+    private readonly record struct LineCoverage(bool Hit, int BranchesCovered, int BranchesValid);
+
+    // ReportGenerator retains branch counts but not branch identities. A composed count can include
+    // complementary hits, bounded by the valid branches and the total number of hits reported by the inputs.
+    private readonly record struct ExpectedLineCoverage(bool Hit, int MinimumCoveredBranches, long TotalReportedBranchHits,
+        int BranchesValid);
+
+    private sealed record ValidatedCoverage(byte[] Bytes, CoberturaSummary Summary, Dictionary<SourceLine, LineCoverage> Points);
 
     private sealed record SelectorFiles(string ReceiptPath, string ResultPath, string ReportPath, bool HasReport);
 

@@ -277,13 +277,15 @@ pristine fixtures, including quarantined state.
 
 The [coverage driver](observation-coverage.py) retains the existing separate
 supervisor and worker replays for `None`. Its report must contain positive hits
-from the guarded root execution and the authenticated worker control client.
+from guarded root execution, authenticated root control connections, protected
+deployment and input handles, root-side NSS account reads, and the authenticated
+worker control client.
 The native replay leaves the root platform guard and the worker handshake and
 shared descriptor parser uninstrumented. N02 and N03 reject before reaching
 the measured code, and the root can still parse the worker descriptor without
 initializing the worker's tracker. The ordinary solution collector keeps its
-existing instrumentation. N04–N16 instrument only the listed supervisor types
-and dispatch the same selector with its original environment and limits.
+existing instrumentation. N04–N16 also measure these root paths and the fixed
+selector-specific supervisor types, using the original environment and limits.
 The completed native result must bind the exact
 instrumented build and plan. The root-owned supervisor tracker must match the
 path embedded by Coverlet. N13–N15 can complete without flushing a tracker

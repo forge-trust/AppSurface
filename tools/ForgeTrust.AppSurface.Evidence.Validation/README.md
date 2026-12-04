@@ -222,11 +222,18 @@ rejects DTDs, processing instructions, external references, source paths outside
 The ordinary collector first validates every test project in the current solution inventory against the
 successful timings and canonical raw report paths. Only then does it copy those raw project shards plus the
 measured Observation reports into a fresh temporary source tree and merges that set through `coverage merge`. The
-already-aggregated ReportGenerator report is never an input. Promotion requires exact preservation of the
-original line and branch denominators and no regression in covered counts. The original aggregate remains
+already-aggregated ReportGenerator report is never an input. Before promotion, the validator checks the
+union of the original and replay source lines, including zero-hit lines. The branch denominator at each
+source line must match the largest count reported by one input. Report totals may grow by those verified
+line and branch points, and baseline covered counts must be preserved. The composed covered branch count
+at each line is bounded by the hits reported by the inputs. The original aggregate remains
 at `coverage/coverage-original.cobertura.xml`, and the exact selector results, reports and receipts remain under
-`coverage/observation-coverage-supplement/`. Temporary merge staging is removed after the candidate output
-passes validation. The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
+`coverage/observation-coverage-supplement/`. A source point or summary mismatch leaves the original report
+in place. The `coverage-collection-diagnostics` artifact includes
+`coverage/observation-composition-diagnostic.json` with the first failed check, expected and actual counts,
+and, where applicable, the source line number and the upper bound on branch hits. For a branch hit range,
+`expected` is the lower bound. Temporary merge staging is removed when the merge finishes or fails.
+The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
 gates consume the same primary report. The unchanged timings file remains intact, and the ordinary
 collection receipt is written afterward with the composed report hash. This intake adds observations only
 to the existing full-solution collection and does not independently close a coverage obligation.
