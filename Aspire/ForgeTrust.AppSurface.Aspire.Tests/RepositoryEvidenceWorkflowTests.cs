@@ -351,15 +351,15 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             RepositoryEvidenceWorkflow.RunLocalAsync(options, CancellationToken.None, execution));
 
         Assert.False(Directory.Exists(output));
+    }
 
-        var runOutput = NewPath("local-run-without-settlement");
-        var runOptions = WorkflowOptions("run", paths, CheckedInPolicyPath, ("--output", runOutput));
-        var missingSettlement = new RepositoryEvidenceWorkflow.LocalExecutionContext(_ => Task.CompletedTask, null);
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            RepositoryEvidenceWorkflow.RunLocalAsync(runOptions, CancellationToken.None, missingSettlement));
-
-        Assert.Contains("managed cleanup tracking", failure.Message, StringComparison.Ordinal);
-        Assert.False(Directory.Exists(runOutput));
+    [Fact]
+    public void LocalExecutionContext_RequiresSourceVerificationAndManagedRun()
+    {
+        Assert.Throws<ArgumentNullException>("verifySourceAsync", () =>
+            new RepositoryEvidenceWorkflow.LocalExecutionContext(null!, new LocalEvidenceOutput.ManagedRun(null)));
+        Assert.Throws<ArgumentNullException>("managedRun", () =>
+            new RepositoryEvidenceWorkflow.LocalExecutionContext(_ => Task.CompletedTask, null!));
     }
 
     [Fact]
@@ -425,17 +425,67 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     }
 
     [Fact]
-    public async Task FinalizeLocalManifestAsync_RequiresManagedRunBeforeCreatingOutput()
+    public async Task FinalizeLocalManifestAsync_DoesNotReportDowngradeWhenInitialStageFails()
     {
         var evidence = await CreateSyntheticEvidenceAsync();
-        var output = NewPath("finalization-without-settlement");
-        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(_ => Task.CompletedTask, null);
+        Assert.Equal(EvidenceClaimEligibility.PullRequestGate, evidence.Manifest.Eligibility);
+        var output = Directory.CreateDirectory(NewPath("initial-stage-fails")).FullName;
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        Directory.CreateDirectory(manifestPath);
+        var summaryPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
+        await File.WriteAllTextAsync(summaryPath, "Evidence run summary.\n");
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(
+            _ => Task.CompletedTask, new LocalEvidenceOutput.ManagedRun(null));
 
-        var failure = await Assert.ThrowsAsync<ArgumentException>(() =>
+        var failure = await Record.ExceptionAsync(() => RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+            evidence.Plan, evidence.Manifest, output, execution, CancellationToken.None));
+
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected the first manifest stage to fail, got: {failure}");
+        var summary = await File.ReadAllTextAsync(summaryPath);
+        Assert.Contains("Local evidence verification failed; rerun evidence.", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("Claim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_DoesNotReportDowngradeForObservationOnlyCandidate()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var candidate = EvidenceManifestBuilder.Build(evidence.Plan, evidence.Manifest.ProducerResults, observationOnly: true);
+        var output = Directory.CreateDirectory(NewPath("observation-only-candidate")).FullName;
+        var summaryPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
+        await File.WriteAllTextAsync(summaryPath, "Evidence run summary.\n");
+        var sourceChecked = false;
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(_ =>
+        {
+            sourceChecked = true;
+            return Task.CompletedTask;
+        }, new LocalEvidenceOutput.ManagedRun(null));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
-                evidence.Plan, evidence.Manifest, output, execution, CancellationToken.None));
+                evidence.Plan, candidate, output, execution, CancellationToken.None));
 
-        Assert.Contains("managed cleanup tracking", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("gate-eligible complete evidence", failure.Message, StringComparison.Ordinal);
+        Assert.False(sourceChecked);
+        var persisted = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(
+            TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName)));
+        Assert.Equal(candidate.ManifestDigest, persisted.ManifestDigest);
+        Assert.Equal(EvidenceClaimKind.ObservationOnly, persisted.ClaimKind);
+        var summary = await File.ReadAllTextAsync(summaryPath);
+        Assert.Contains("Local evidence verification failed; rerun evidence.", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("Claim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_RequiresExecutionContextBeforeCreatingOutput()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var output = NewPath("finalization-without-execution-context");
+
+        await Assert.ThrowsAsync<ArgumentNullException>("execution", () =>
+            RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+                evidence.Plan, evidence.Manifest, output, null!, CancellationToken.None));
+
         Assert.False(Directory.Exists(output));
     }
 

@@ -1,2 +1,3 @@
 <!-- appsurface:unreleased-entry section="included" -->
 - **Verify retained local proofs and block unsafe retries.** The [repository validator](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) verifies compact proof before replacing the last successful archive, retains cancellation diagnostics separately, and blocks execution when prior cleanup is unconfirmed. Planning stays available after the previous validator exits.
+- **Schedule exclusive coverage projects from a policy file.** The [coverage CLI](../../Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file) validates each project basename against the selected solution before any test suite starts. Both repository coverage launchers use the same file.

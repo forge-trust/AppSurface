@@ -6,6 +6,15 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <remarks>Managed archives preserve this relative layout so extracted proof can be verified.</remarks>
 internal static class RepositoryEvidenceOutputLayout
 {
+    /// <summary>The canonical changed-path inventory filename.</summary>
+    internal const string ChangedPathsFileName = "changed-paths.json";
+
+    /// <summary>The source identity record with HEAD, base, and the local source digest.</summary>
+    internal const string SourceStateFileName = "source-state.json";
+
+    /// <summary>The resolved local policy snapshot filename.</summary>
+    internal const string LocalPolicyFileName = "local-policy.json";
+
     /// <summary>The local run directory for planning output.</summary>
     internal const string PlanDirectoryName = "plan";
 
@@ -69,6 +78,21 @@ internal static class RepositoryEvidenceOutputLayout
     {
         ValidatePackageCheckStage(stageName);
         return ProofDirectoryName + "/" + PackageChecksDirectoryName + "/" + stageName + ".log";
+    }
+
+    /// <summary>Rejects symbolic links and reparse points at a local evidence path that may not exist yet.</summary>
+    /// <param name="path">The file or directory path to check.</param>
+    internal static void RequirePlainPath(string path)
+    {
+        try
+        {
+            if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Local evidence storage cannot use symbolic links or reparse points: " + path);
+        }
+        catch (FileNotFoundException)
+        {
+            // A destination is allowed to be absent before it is created.
+        }
     }
 
     private static void ValidatePackageCheckStage(string stageName)

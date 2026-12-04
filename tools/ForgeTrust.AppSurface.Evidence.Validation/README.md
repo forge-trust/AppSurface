@@ -27,18 +27,20 @@ leaves the previous archives intact. Managed planning and both execution modes s
 lock in the worktree's Git metadata directory, including when `--output` is supplied.
 The archives keep the source identity, plan, manifest and its files, validation logs and coverage
 diagnostics. Before replacing a successful archive, the validator verifies the original resolved
-policy, changed-path inventory, plan, and any verified manifest and declared artifacts inside the
-staged ZIP. The success message follows verified replacement. A cancellation observed before replacement
-preserves the previous successful archive and retains the current run's cancellation diagnostics when
-output exists. If publication fails or is cancelled after manifest finalization, the diagnostic archive
+policy, source identity record, changed-path inventory, plan, and any verified manifest and declared
+artifacts inside the staged ZIP. Replacing the archive commits the result. The validator then attempts
+to print its path and the gate result. A cancellation observed before replacement preserves the previous
+successful archive and retains the current run's cancellation diagnostics when output exists. If
+publication fails or is cancelled after manifest finalization, the diagnostic archive
 retains the plan and artifacts. Its evidence summary records the publication outcome and points to
 `run-status.txt` for details. The finalized manifest is omitted so the diagnostic archive cannot be
 replayed as a passing claim.
 Archive traversal skips scratch trees outside retained paths. Extract `local-policy.json`,
 `changed-paths.json`, `plan/evidence-plan.json`, `proof/evidence-manifest.json`, and `proof/artifacts/`
-to replay `verify` with the producing scope. Scratch is removed
-after successful retention and known cleanup. If execution or archiving stops without confirmed
-cleanup, the scratch path is retained for diagnosis. When a failed run has a proof directory, an
+to replay `verify` with the producing scope. Scratch is removed after successful retention and known
+cleanup. If scratch removal fails after publication, the validator reports the scratch path and preserves
+the published result. If execution or archiving stops without confirmed cleanup, the scratch path is
+retained for diagnosis. When a failed run has a proof directory, an
 unreadable or oversized manifest also keeps scratch. The validator tracks the host cleanup result
 and confirms subprocess exit and closure of both output pipes before declaring cleanup complete.
 Both `local` and `local-plan` record their output path in `appsurface-local-evidence/run.pending-cleanup`
@@ -244,7 +246,16 @@ entrypoints always use `SolutionCoverageProducer.CollectAsync`. Replacing that c
 not produce a collection receipt or acceptance evidence.
 
 Collection uses the CLI's [longest-first schedule](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run)
-for non-exclusive projects. Exclusive suites still run first in stable input order. Optional
+for non-exclusive projects. The validator and the [shell coverage wrapper](../../scripts/coverage-solution.sh)
+forward [the repository exclusive project policy](../../scripts/coverage-exclusive-projects.txt) to
+`coverage run --exclusive-test-project-file`. The coverage run workflow parses the file as strict UTF-8
+without a byte-order mark and LF or CRLF line endings. Each nonblank line contains one unique project
+basename that must match exactly one discovered solution test project. Invalid files and project selections
+fail with `ASCOV101` before test suites launch. Repeated `--exclusive-test-project` options remain supported
+for external callers.
+Exclusive suites run first in stable solution input order. The CLI test project runs exclusively so
+its [isolated Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+has the runner to itself while it prepares and installs a candidate. Optional
 `--coverage-schedule-timings <timings.json>` forwards duration hints to `coverage run --schedule-timings`;
 both `run` and `collect-coverage` resolve relative hint paths against the caller's current directory before
 starting collection in the selected repository. Use an absolute path when invoking from automation.

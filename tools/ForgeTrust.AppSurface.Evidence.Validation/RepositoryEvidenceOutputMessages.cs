@@ -3,7 +3,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
-/// <summary>Formats evidence summaries and reports best-effort output file errors.</summary>
+/// <summary>Formats evidence summaries and writes best-effort console messages.</summary>
 internal static class RepositoryEvidenceOutputMessages
 {
     /// <summary>Formats the manifest claim and cleanup result for a completed evidence summary.</summary>
@@ -28,12 +28,18 @@ internal static class RepositoryEvidenceOutputMessages
 
     /// <summary>Reports an output file error while preserving the caller's result or original error.</summary>
     /// <param name="diagnostic">The message to write to standard error.</param>
-    internal static void ReportFileFailure(string diagnostic)
+    internal static void ReportFileFailure(string diagnostic) => WriteLineBestEffort(Console.Error, diagnostic);
+
+    /// <summary>Announces completed output without changing the result if standard output fails.</summary>
+    /// <param name="message">The message to write to standard output.</param>
+    internal static void AnnounceBestEffort(string message) => WriteLineBestEffort(Console.Out, message);
+
+    private static void WriteLineBestEffort(TextWriter writer, string message)
     {
-        try { Console.Error.WriteLine(diagnostic); }
+        try { writer.WriteLine(message); }
         catch (Exception diagnosticFailure) when (EvidenceHostBootstrap.IsNonFatalException(diagnosticFailure))
         {
-            // Reporting an output file error must not replace the caller's result.
+            // Console output cannot change the caller's result.
         }
     }
 }

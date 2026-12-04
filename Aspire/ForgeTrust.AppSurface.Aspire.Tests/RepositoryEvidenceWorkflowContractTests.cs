@@ -499,6 +499,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("ignore", failureArtifact["if-no-files-found"].AsScalar());
         Assert.Contains("capture-path=$env:COVERAGE_DOGFOOD_OUTPUT", capture);
         Assert.DoesNotContain("python", capture, StringComparison.OrdinalIgnoreCase);
+        var packedDiagnosticsUpload = FindStep(securitySteps, "Upload packed reuse journey diagnostics");
+        Assert.Equal(
+            "packed-reuse-journey-diagnostics-${{ matrix.os }}-${{ github.run_attempt }}",
+            packedDiagnosticsUpload["with"].AsMapping()["name"].AsScalar());
 
         var build = jobs["build"].AsMapping();
         Assert.Contains("coverage-security-platform", build["needs"].AsSequence().Select(node => node.AsScalar()));

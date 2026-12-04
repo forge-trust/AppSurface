@@ -442,7 +442,7 @@ jobs:
         if: ${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: packed-reuse-journey-diagnostics-${{ matrix.os }}
+          name: packed-reuse-journey-diagnostics-${{ matrix.os }}-${{ github.run_attempt }}
           path: |
             ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/pack-*.log
             ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/source.log

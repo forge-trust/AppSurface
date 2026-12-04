@@ -22,9 +22,19 @@ internal static class RepositoryEvidenceWorkflow
     private const int MaximumJsonBytes = 16 * 1024 * 1024;
 
     /// <summary>Carries source verification and managed cleanup state for a local repository evidence execution.</summary>
-    /// <param name="VerifySourceAsync">Rechecks the pinned source and policy before coverage can use a local patch.</param>
-    /// <param name="ManagedRun">Optional cache and cleanup tracking. Local execution requires cleanup tracking.</param>
-    internal sealed record LocalExecutionContext(Func<CancellationToken, Task> VerifySourceAsync, LocalEvidenceOutput.ManagedRun? ManagedRun);
+    /// <param name="verifySourceAsync">Rechecks the pinned source and policy before coverage can use a local patch.</param>
+    /// <param name="managedRun">The required cleanup tracker and its optional package restore cache.</param>
+    /// <exception cref="ArgumentNullException">Either required dependency is null.</exception>
+    internal sealed class LocalExecutionContext(Func<CancellationToken, Task> verifySourceAsync, LocalEvidenceOutput.ManagedRun managedRun)
+    {
+        /// <summary>Gets the verifier for the pinned local source and policy.</summary>
+        internal Func<CancellationToken, Task> VerifySourceAsync { get; } = verifySourceAsync
+            ?? throw new ArgumentNullException(nameof(verifySourceAsync));
+
+        /// <summary>Gets the cleanup state that execution and publication share.</summary>
+        internal LocalEvidenceOutput.ManagedRun ManagedRun { get; } = managedRun
+            ?? throw new ArgumentNullException(nameof(managedRun));
+    }
 
     /// <summary>Runs one explicit repository planning, execution, or gate operation; incomplete evidence returns nonzero.</summary>
     /// <param name="options">Validated command options and trusted plan inputs.</param>
@@ -55,9 +65,7 @@ internal static class RepositoryEvidenceWorkflow
     {
         var operation = Required(options, "--operation");
         if (operation is not ("plan" or "run" or "verify")) throw new ArgumentException("Operation must be plan, run or verify.");
-        var managedRun = localExecution is null
-            ? null
-            : localExecution.ManagedRun ?? throw new InvalidOperationException("Local repository execution requires managed cleanup tracking.");
+        var managedRun = localExecution?.ManagedRun;
         ValidateOptions(options, operation);
         var policy = Read<EvidencePolicy>(Required(options, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(Required(options, "--changed-paths"), cancellationToken);
@@ -201,8 +209,6 @@ internal static class RepositoryEvidenceWorkflow
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(result);
         ArgumentNullException.ThrowIfNull(execution);
-        var managedRun = execution.ManagedRun
-            ?? throw new ArgumentException("Local repository finalization requires managed cleanup tracking.", nameof(execution));
 
         var proofDirectory = Path.GetFullPath(output);
         var summaryPath = PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.SummaryFileName);
@@ -210,11 +216,13 @@ internal static class RepositoryEvidenceWorkflow
             ? EvidenceManifestBuilder.Build(plan, result.ProducerResults, observationOnly: true,
                 envelopeStatus: result.EnvelopeStatus, resourceResults: result.ResourceResults, metrics: result.Metrics)
             : result;
+        var provisionalManifestPersisted = false;
 
         try
         {
             await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(provisional), CancellationToken.None);
-            ValidationProof.Require(!managedRun.CleanupUnconfirmed,
+            provisionalManifestPersisted = true;
+            ValidationProof.Require(!execution.ManagedRun.CleanupUnconfirmed,
                 "local repository and command cleanup is confirmed");
             await VerifyAsync(plan, result,
                 PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName), cancellationToken);
@@ -224,7 +232,10 @@ internal static class RepositoryEvidenceWorkflow
         }
         catch (Exception failure) when (EvidenceHostBootstrap.IsNonFatalException(failure))
         {
-            var note = provisional.ClaimKind == EvidenceClaimKind.ObservationOnly
+            var claimWasDowngraded = provisionalManifestPersisted
+                && result.ClaimKind != provisional.ClaimKind
+                && provisional.ClaimKind == EvidenceClaimKind.ObservationOnly;
+            var note = claimWasDowngraded
                 ? "\nClaim downgraded to ObservationOnly; rerun evidence.\n"
                 : "\nLocal evidence verification failed; rerun evidence.\n";
             await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note);

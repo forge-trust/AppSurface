@@ -54,7 +54,7 @@ internal sealed class LocalEvidenceWorkflow
             explicitOutput, cancellationToken);
     }
 
-    private async Task<int> RunFreshAsync(IReadOnlyDictionary<string, string> options, string repository, string operation,
+    private async Task<LocalEvidenceOutput.RunOutcome> RunFreshAsync(IReadOnlyDictionary<string, string> options, string repository, string operation,
         string output, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
     {
         var policy = Path.GetFullPath(options.GetValueOrDefault("--policy", PathUtils.PathUnder(repository, ".github", "evidence.policy.json")));
@@ -67,31 +67,31 @@ internal sealed class LocalEvidenceWorkflow
         Directory.CreateDirectory(output);
         if (options.ContainsKey("--output"))
             Console.WriteLine("Local evidence output: " + output);
-        var paths = PathUtils.PathUnder(output, "changed-paths.json");
+        var paths = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ChangedPathsFileName);
         var pathsBytes = EvidenceCanonicalJson.Serialize(changes.Paths);
         await File.WriteAllBytesAsync(paths, pathsBytes, cancellationToken);
-        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "source-state.json"), JsonSerializer.Serialize(changes, Program.JsonOptions), cancellationToken);
+        var sourceStateBytes = JsonSerializer.SerializeToUtf8Bytes(changes, Program.JsonOptions);
+        await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SourceStateFileName),
+            sourceStateBytes, cancellationToken);
         if (changes.Paths.Count == 0)
         {
             Console.WriteLine("No local changes relative to the selected base; no evidence collected.");
             await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName),
                 "No changed paths. No evidence claim was produced.\n", cancellationToken);
-            managedRun.SkipArchive = true;
-            return 0;
+            return LocalEvidenceOutput.RunOutcome.NoChanges;
         }
 
         // Preserve checked-in rules/contracts while binding dirty local content into the canonical
         // plan and manifest. HEAD remains package metadata, not the complete local identity.
         var localPolicy = EvidenceCanonicalJson.Deserialize<EvidencePolicy>(policySnapshot.Span);
         localPolicy = localPolicy with { Id = localPolicy.Id + "-local-" + changes.SourceDigest };
-        var resolvedPolicy = PathUtils.PathUnder(output, "local-policy.json");
+        var resolvedPolicy = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.LocalPolicyFileName);
         var policyBytes = EvidenceCanonicalJson.Serialize(localPolicy);
         await File.WriteAllBytesAsync(resolvedPolicy, policyBytes, cancellationToken);
-        var replayInputs = new Dictionary<string, LocalEvidenceOutput.ArchiveEntry>(StringComparer.Ordinal)
-        {
-            ["changed-paths.json"] = LocalEvidenceOutput.ArchiveEntry.Snapshot(pathsBytes),
-            ["local-policy.json"] = LocalEvidenceOutput.ArchiveEntry.Snapshot(policyBytes),
-        };
+        var replayInputs = new LocalEvidenceArchive.ReplayInputs(
+            LocalEvidenceArchive.ArchiveEntry.Snapshot(pathsBytes),
+            LocalEvidenceArchive.ArchiveEntry.Snapshot(sourceStateBytes),
+            LocalEvidenceArchive.ArchiveEntry.Snapshot(policyBytes));
 
         var planDirectory = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanDirectoryName);
         var common = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -106,10 +106,7 @@ internal sealed class LocalEvidenceWorkflow
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(planPath, cancellationToken));
         if (operation == "local-plan")
-        {
-            managedRun.RecordPublicationInputs(plan, replayInputs, null);
-            return 0;
-        }
+            return LocalEvidenceOutput.RunOutcome.Planned(plan, replayInputs);
 
         // Pin the resolved base, not a moving branch name, when checking for edits during collection.
         var verifySource = managedRun.Settlement.TrackSourceCheck(
@@ -160,8 +157,7 @@ internal sealed class LocalEvidenceWorkflow
         }
         var manifest = await _workflow(common, cancellationToken, execution);
         await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution, cancellationToken);
-        managedRun.RecordPublicationInputs(plan, replayInputs, manifest);
-        return 0;
+        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest);
     }
 
     private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, RepositoryChangeSet original,

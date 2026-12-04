@@ -83,7 +83,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         {
             runCalls++;
             Assert.Equal("run", options["--operation"]);
-            Assert.Null(execution.ManagedRun?.PackageRestoreCache);
+            Assert.Null(execution.ManagedRun.PackageRestoreCache);
             await execution.VerifySourceAsync(cancellationToken);
             return await BuildCompleteProofAsync(options, cancellationToken);
         });
@@ -511,9 +511,11 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ManagedOutput_RejectsChangedReplayInputBeforeReplacingProof(bool removeInput)
+    [InlineData("local-policy.json", false)]
+    [InlineData("local-policy.json", true)]
+    [InlineData("source-state.json", false)]
+    [InlineData("source-state.json", true)]
+    public async Task ManagedOutput_RejectsChangedReplayInputBeforeReplacingProof(string inputName, bool removeInput)
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
@@ -525,7 +527,8 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
             var result = await BuildCompleteProofAsync(runOptions, token);
             if (replaceInput)
             {
-                var input = runOptions["--policy"];
+                var output = Path.GetDirectoryName(runOptions["--policy"])!;
+                var input = TestPathUtils.PathUnder(output, inputName);
                 if (removeInput)
                     File.Delete(input);
                 else
@@ -547,7 +550,9 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
             CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
                 Assert.False(line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)));
 
-        Assert.Contains("local-policy.json", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(removeInput
+            ? $"Local evidence archive is missing the verified bytes for {inputName}"
+            : $"Local evidence archive digest mismatch for {inputName}", failure.Message);
         Assert.Equal(prior, await File.ReadAllBytesAsync(proof));
         Assert.Contains(failure.Message, ReadArchive(retained, "latest-failure.zip", "run-status.txt"));
         Assert.Null(ReadArchive(retained, "latest-failure.zip", "proof/evidence-manifest.json"));
@@ -630,7 +635,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, execution) =>
         {
-            var managed = Assert.IsType<LocalEvidenceOutput.ManagedRun>(execution.ManagedRun);
+            var managed = execution.ManagedRun;
             Assert.Equal(TestPathUtils.PathUnder(retained, ".scratch", "package-restore"), managed.PackageRestoreCache);
             await execution.VerifySourceAsync(token);
 
