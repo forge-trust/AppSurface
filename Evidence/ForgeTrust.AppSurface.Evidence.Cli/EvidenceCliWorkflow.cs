@@ -278,23 +278,49 @@ internal sealed class EvidenceCliWorkflow
     /// </param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="requireGateAdmission">Whether to also require a gate-eligible manifest.</param>
-    /// <param name="explicitExpectedPlan">Whether the caller explicitly supplied the expected plan path.</param>
     /// <returns>The verified plan and manifest.</returns>
     /// <remarks>
     /// Adds <c>ASEVD213</c> to the codes of the three-argument overload: a listed artifact is missing, linked, outside
     /// the artifact root, or has a different length or SHA-256. A manifest that lists no artifacts never touches the
-    /// artifact root, so manifests written before artifacts existed verify as before. Success proves integrity, not
-    /// that a gate passed: an intact manifest whose claim is <c>None</c> verifies.
+    /// artifact root, so manifests written before artifacts existed verify as before. An intact manifest whose claim is
+    /// <c>None</c> verifies only when gate admission is not required.
     /// </remarks>
-    public async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyAsync(
+    public Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyAsync(
         string planPath,
         string manifestPath,
         string? artifactRoot,
         CancellationToken cancellationToken,
-        bool requireGateAdmission = false,
-        bool explicitExpectedPlan = false)
+        bool requireGateAdmission = false) =>
+        VerifyWithArtifactsAsync(planPath, manifestPath, artifactRoot, cancellationToken, requireGateAdmission,
+            reportExpectedPlanMismatch: false);
+
+    /// <summary>Verifies a bundle against the expected plan explicitly supplied through <c>--plan</c>.</summary>
+    /// <param name="expectedPlanPath">The caller-supplied expected plan path.</param>
+    /// <param name="manifestPath">The manifest path.</param>
+    /// <param name="artifactRoot">Optional override for the artifact directory beside the manifest.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="requireGateAdmission">Whether to require a gate-eligible manifest and report expected-plan mismatches.</param>
+    /// <returns>The verified plan and manifest.</returns>
+    /// <remarks>Use the adjacent-plan verification overload when <c>--plan</c> was omitted.</remarks>
+    internal Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyExpectedPlanAsync(
+        string expectedPlanPath,
+        string manifestPath,
+        string? artifactRoot,
+        CancellationToken cancellationToken,
+        bool requireGateAdmission) =>
+        VerifyWithArtifactsAsync(expectedPlanPath, manifestPath, artifactRoot, cancellationToken, requireGateAdmission,
+            reportExpectedPlanMismatch: requireGateAdmission);
+
+    private async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyWithArtifactsAsync(
+        string planPath,
+        string manifestPath,
+        string? artifactRoot,
+        CancellationToken cancellationToken,
+        bool requireGateAdmission,
+        bool reportExpectedPlanMismatch)
     {
-        var verified = await VerifyBindingAsync(planPath, manifestPath, cancellationToken, requireGateAdmission, explicitExpectedPlan).ConfigureAwait(false);
+        var verified = await VerifyBindingAsync(planPath, manifestPath, cancellationToken, requireGateAdmission,
+            reportExpectedPlanMismatch).ConfigureAwait(false);
         var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(manifestPath))!;
         var useDefaultRoot = string.IsNullOrWhiteSpace(artifactRoot);
         var root = useDefaultRoot ? Path.Join(outputDirectory, "artifacts") : artifactRoot!;
@@ -337,7 +363,7 @@ internal sealed class EvidenceCliWorkflow
         string manifestPath,
         CancellationToken cancellationToken,
         bool requireGateAdmission,
-        bool explicitExpectedPlan)
+        bool reportExpectedPlanMismatch)
     {
         var plan = await ReadJsonInputAsync<EvidencePlan>(planPath, JsonInputKind.Plan, cancellationToken)
             .ConfigureAwait(false);
@@ -362,8 +388,7 @@ internal sealed class EvidenceCliWorkflow
                 "Regenerate evidence from a valid checked-in policy using its intended profile or changed-path selection.");
         }
 
-        if (explicitExpectedPlan
-            && requireGateAdmission
+        if (reportExpectedPlanMismatch
             && string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
             && !string.Equals(manifest.PlanDigest, plan.PlanDigest, StringComparison.Ordinal))
         {

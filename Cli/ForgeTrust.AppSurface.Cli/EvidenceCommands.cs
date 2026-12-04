@@ -546,15 +546,12 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
                 throw new CommandException("ASEVD212: evidence verify requires an evidence-manifest.json path.");
             }
 
-            var expectedPlanPath = string.IsNullOrWhiteSpace(PlanPath) ? null : PlanPath;
-            var planPath = expectedPlanPath ?? PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, "evidence-plan.json");
-            var (_, manifest) = await _workflow.VerifyAsync(
-                planPath,
-                ManifestPath,
-                ArtifactRoot,
-                console.RegisterCancellationHandler(),
-                ForGate,
-                explicitExpectedPlan: expectedPlanPath is not null);
+            var (_, manifest) = string.IsNullOrWhiteSpace(PlanPath)
+                ? await _workflow.VerifyAsync(
+                    PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, "evidence-plan.json"),
+                    ManifestPath, ArtifactRoot, console.RegisterCancellationHandler(), ForGate)
+                : await _workflow.VerifyExpectedPlanAsync(
+                    PlanPath, ManifestPath, ArtifactRoot, console.RegisterCancellationHandler(), ForGate);
             await console.Output.WriteLineAsync($"Evidence manifest verified: {manifest.ClaimKind} ({manifest.Eligibility})");
             await console.Output.WriteLineAsync(EvidenceCliWorkflow.ManifestProvenanceNotice);
         }

@@ -270,8 +270,10 @@ public sealed class EvidenceNamedProfileCliTests
         }
     }
 
-    [Fact]
-    public async Task VerifyForGate_ShouldReportExpectedNamedPlanWhenManifestUsesAnotherSelection()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Verify_ShouldReportExpectedNamedPlanMismatchOnlyForGateAdmission(bool forGate)
     {
         using var directory = TestDirectory.Create();
         var policyPath = await WritePolicyAsync(directory.Path);
@@ -290,15 +292,22 @@ public sealed class EvidenceNamedProfileCliTests
         var expectedPlanPath = TestPathUtils.PathUnder(expectedOutput, "evidence-plan.json");
         var manifestPath = TestPathUtils.PathUnder(runOutput, "evidence-manifest.json");
 
-        var result = await InvokeCliAsync(
-            ["evidence", "verify", manifestPath, "--plan", expectedPlanPath, "--for-gate"],
-            workflow);
+        string[] arguments = ["evidence", "verify", manifestPath, "--plan", expectedPlanPath];
+        var result = await InvokeCliAsync(forGate ? [.. arguments, "--for-gate"] : arguments, workflow);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("ASEVD203", result.AllText, StringComparison.Ordinal);
-        Assert.Contains("named profile \"full\"", result.AllText, StringComparison.Ordinal);
-        Assert.Contains(expectedPlan.PlanDigest, result.AllText, StringComparison.Ordinal);
-        Assert.Contains(changedPathManifest.PlanDigest, result.AllText, StringComparison.Ordinal);
+        if (forGate)
+        {
+            Assert.Contains("named profile \"full\"", result.AllText, StringComparison.Ordinal);
+            Assert.Contains(expectedPlan.PlanDigest, result.AllText, StringComparison.Ordinal);
+            Assert.Contains(changedPathManifest.PlanDigest, result.AllText, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains("does not bind to the supplied plan or canonical manifest content", result.AllText, StringComparison.Ordinal);
+            Assert.DoesNotContain("Expected plan digest", result.AllText, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

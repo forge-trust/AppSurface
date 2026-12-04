@@ -16,6 +16,10 @@ dotnet="$4"
 output="$(cd -- "$(dirname -- "$5")" && pwd -P)/$(basename -- "$5")"
 preview_package="$6"
 prior_cli="$7"
+readonly preview_version="0.2.0-preview.15"
+readonly preview_diagnostic="ASEVD203"
+readonly prior_version="0.1.0"
+readonly prior_diagnostic="ASEVD209"
 
 if [[ "$source_commit" != "$(git -C "$repository" rev-parse HEAD)" ||
       -n "$(git -C "$repository" status --porcelain --untracked-files=normal)" || "$dotnet" != /* || ! -x "$dotnet" ||
@@ -218,28 +222,28 @@ mv "$output/missing-artifact/artifacts/tests-full/$receipt" "$output/removed-tes
 refuse missing-artifact ASEVD213 "$cli" evidence verify "$output/missing-artifact/evidence-manifest.json" --plan "$expected" --for-gate
 
 preview_source="$output/preview-source"
-preview_archive="$preview_source/ForgeTrust.AppSurface.Cli.0.2.0-preview.15.nupkg"
+preview_archive="$preview_source/ForgeTrust.AppSurface.Cli.$preview_version.nupkg"
 mkdir "$preview_source"
 cp -- "$preview_package" "$preview_archive"
 cmp -s "$preview_package" "$preview_archive"
 preview_sha256="$(shasum -a 256 < "$preview_archive" | awk '{ print $1 }')"
 run preview-install env NUGET_PACKAGES="$output/preview-packages" "$dotnet" tool install \
-  ForgeTrust.AppSurface.Cli --version 0.2.0-preview.15 --source "$preview_source" --tool-path "$output/preview-tool"
+  ForgeTrust.AppSurface.Cli --version "$preview_version" --source "$preview_source" --tool-path "$output/preview-tool"
 run preview-version "$output/preview-tool/appsurface" --version
-test "$(cat "$output/logs/preview-version.log")" = 0.2.0-preview.15
+test "$(cat "$output/logs/preview-version.log")" = "$preview_version"
 prior_commit=48395083899034cfbec5ff82145c93c44d66b2c5
 run prior-version "$dotnet" "$prior_cli" --version
-test "$(cat "$output/logs/prior-version.log")" = 0.1.0
+test "$(cat "$output/logs/prior-version.log")" = "$prior_version"
 # The prior CLI built with Source Link embeds the commit in its informational version.
-strings "$prior_cli" | grep -F "0.1.0+$prior_commit" > "$output/logs/prior-version-stamp.log"
+strings "$prior_cli" | grep -F "$prior_version+$prior_commit" > "$output/logs/prior-version-stamp.log"
 prior_sha256="$(shasum -a 256 "$prior_cli" | awk '{ print $1 }')"
 for reader in preview prior; do
   if [[ "$reader" = preview ]]; then
     command=("$output/preview-tool/appsurface")
-    diagnostic=ASEVD203
+    diagnostic="$preview_diagnostic"
   else
     command=("$dotnet" "$prior_cli")
-    diagnostic=ASEVD209
+    diagnostic="$prior_diagnostic"
   fi
   refuse "$reader-adjacent-plan" "$diagnostic" "${command[@]}" evidence verify "$full/evidence-manifest.json"
   refuse "$reader-explicit-plan" "$diagnostic" "${command[@]}" evidence verify "$full/evidence-manifest.json" --plan "$expected"
@@ -247,6 +251,8 @@ done
 
 jq -n --arg version "$version" --arg commit "$source_commit" --arg archive "$archive" \
   --arg previewSha256 "$preview_sha256" --arg priorCommit "$prior_commit" --arg priorSha256 "$prior_sha256" \
+  --arg previewVersion "$preview_version" --arg priorVersion "$prior_version" \
+  --arg previewDiagnostic "$preview_diagnostic" --arg priorDiagnostic "$prior_diagnostic" \
   --arg docsSha "$docs" --argjson quickstartSeconds "$quickstart_seconds" --slurpfile journeys "$output/journeys.jsonl" \
   --argjson staleAdmissionExit "$(cat "$output/logs/stale-attempt-admission.exit")" \
   --argjson freshAdmissionExit "$(cat "$output/logs/fresh-attempt-admission.exit")" \
@@ -255,7 +261,7 @@ jq -n --arg version "$version" --arg commit "$source_commit" --arg archive "$arc
     quickstartSeconds:$quickstartSeconds, journeys:$journeys,
     retry:{checkoutSha:$docsSha, attempt:2, gatePassed:($freshAdmissionExit == 0 and $freshGateExit == 0),
            staleAdmissionExit:$staleAdmissionExit, freshAdmissionExit:$freshAdmissionExit, freshGateExit:$freshGateExit},
-    previewReader:{version:"0.2.0-preview.15", archiveSha256:$previewSha256},
-    priorReader:{version:"0.1.0", sourceCommit:$priorCommit, sha256:$priorSha256},
-    olderReaderDiagnostics:{"0.2.0-preview.15":"ASEVD203", "prior-1.1":"ASEVD209"}}' > "$output/proof.json"
+    previewReader:{version:$previewVersion, archiveSha256:$previewSha256},
+    priorReader:{version:$priorVersion, sourceCommit:$priorCommit, sha256:$priorSha256},
+    olderReaderDiagnostics:{($previewVersion):$previewDiagnostic, "prior-1.1":$priorDiagnostic}}' > "$output/proof.json"
 printf 'Named-profile package proof passed. Receipt: %s\n' "$output/proof.json"

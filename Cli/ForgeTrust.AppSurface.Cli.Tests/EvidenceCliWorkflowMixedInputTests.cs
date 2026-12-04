@@ -95,13 +95,12 @@ public sealed class EvidenceCliWorkflowMixedInputTests
         var expectedPlanPath = TestPathUtils.PathUnder(expectedDirectory, "evidence-plan.json");
         var manifestPath = TestPathUtils.PathUnder(receivedDirectory, "evidence-manifest.json");
 
-        var exception = await Assert.ThrowsAsync<EvidenceCliException>(() => workflow.VerifyAsync(
+        var exception = await Assert.ThrowsAsync<EvidenceCliException>(() => workflow.VerifyExpectedPlanAsync(
             expectedPlanPath,
             manifestPath,
             artifactRoot: null,
             cancellationToken: CancellationToken.None,
-            requireGateAdmission: true,
-            explicitExpectedPlan: true));
+            requireGateAdmission: true));
 
         return (expectedPlan, receivedManifest, exception);
     }
