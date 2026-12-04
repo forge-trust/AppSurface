@@ -141,13 +141,7 @@ public sealed class NativeEvidenceValidationTests
         var parent = Directory.CreateTempSubdirectory("appsurface-native-command-failure-").FullName;
         try
         {
-            var packagePath = Path.Join(parent, "candidate.nupkg");
-            using (var package = ZipFile.Open(packagePath, ZipArchiveMode.Create))
-            {
-                using (var writer = new StreamWriter(package.CreateEntry("candidate.nuspec").Open()))
-                    writer.Write("<package><metadata><id>ForgeTrust.AppSurface.Cli</id><version>1.0.0</version><repository commit='source' /></metadata></package>");
-                package.CreateEntry("tools/net10.0/any/ForgeTrust.AppSurface.Cli.dll");
-            }
+            var packagePath = CreateStorageCandidate(parent);
             var sentinel = Path.Join(parent, "caller-owned.txt");
             await File.WriteAllTextAsync(sentinel, "preserve");
             var settings = new ValidationSettings(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), packagePath,
@@ -170,6 +164,143 @@ public sealed class NativeEvidenceValidationTests
             Assert.True(File.Exists(packagePath));
         }
         finally { Directory.Delete(parent, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    public async Task PackedStorage_RetainsProbeOutputAndReportsMissingInventory(int statusExit, bool outputTruncated)
+    {
+        var (diagnostic, probes) = await RunMissingInventoryProbeAsync(() =>
+            new EvidenceCommandResult(statusExit, """{"status":"reported"}""", "", 1) { OutputTruncated = outputTruncated });
+
+        Assert.Contains("the first merge did not publish a current storage inventory", diagnostic, StringComparison.Ordinal);
+        var probe = Assert.Single(probes);
+        Assert.Equal(statusExit, probe.GetProperty("ExitCode").GetInt32());
+        Assert.Equal(outputTruncated, probe.GetProperty("OutputTruncated").GetBoolean());
+        Assert.Equal("""{"status":"reported"}""", probe.GetProperty("stdout").GetString());
+    }
+
+    [Theory]
+    [InlineData("start_failed")]
+    [InlineData("timeout")]
+    public async Task PackedStorage_RetainsSettledProbeFailureAndReportsMissingInventory(string code)
+    {
+        var (diagnostic, probes) = await RunMissingInventoryProbeAsync(() =>
+            throw new EvidenceCommandException(code, "Synthetic storage status failure."));
+
+        Assert.Contains("the first merge did not publish a current storage inventory", diagnostic, StringComparison.Ordinal);
+        Assert.Equal(code, Assert.Single(probes).GetProperty("failureCode").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PackedStorage_ReportsUnconfirmedProbeCleanupAndRetainsScratch(bool useEvidenceHost)
+    {
+        var (diagnostic, probes) = await RunMissingInventoryProbeAsync(() =>
+            throw new EvidenceCommandException("cleanup_failed", "Synthetic unconfirmed probe cleanup."),
+            retainScratch: true, useEvidenceHost: useEvidenceHost);
+
+        Assert.Contains("cleanup_failed", diagnostic, StringComparison.Ordinal);
+        Assert.Empty(probes);
+    }
+
+    private static async Task<(string? Diagnostic, JsonElement[] Probes)> RunMissingInventoryProbeAsync(
+        Func<EvidenceCommandResult> runProbe, bool retainScratch = false, bool useEvidenceHost = false)
+    {
+        var parent = Directory.CreateTempSubdirectory("appsurface-native-storage-status-").FullName;
+        try
+        {
+            var settings = new ValidationSettings(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), CreateStorageCandidate(parent),
+                "1.0.0", "source", TestDotnetHost.Resolve(), parent, parent, MinimumFreeBytes: 0);
+            string[] status = ["coverage", "storage", "status", "--json"];
+            string[] merge = ["coverage", "merge", "--source", "shards", "--output", "merged"];
+            var commands = new List<(string[] Arguments, string Domain, string Workspace)>();
+            var mergeSeen = false;
+            var producer = new PackedStorageProducer(settings, (request, _) =>
+            {
+                var arguments = request.Arguments.Skip(1).ToArray();
+                commands.Add((arguments, request.Environment["APPSURFACE_ARTIFACT_HOME"], request.WorkingDirectory));
+                if (arguments.SequenceEqual(merge))
+                    mergeSeen = true;
+                return Task.FromResult(mergeSeen && arguments.SequenceEqual(status)
+                    ? runProbe()
+                    : new EvidenceCommandResult(0, "", "", 1));
+            });
+            var declaration = RepositoryEvidenceWorkflow.Declaration(producer.Id);
+            var obligations = declaration.AssertionIds.Select((assertion, index) =>
+                new EvidenceObligation($"storage-{index}", "native-acceptance", "Verify packed storage.", [declaration.Id], assertion)).ToArray();
+            var profile = new EvidenceProfile("packed-storage-test", EvidenceProfileScope.Targeted, [], [declaration], obligations);
+            var policy = new EvidencePolicy("packed-storage-test", "1.0.0", profile.Id, [profile], []);
+            var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("fixture.txt")]);
+            var output = TestPathUtils.PathUnder(parent, "retained");
+            string? diagnostic;
+
+            if (useEvidenceHost)
+            {
+                await using var host = EvidenceHostBootstrap.Create(plan, registration => registration.AddProducer(producer),
+                    new EvidenceHostOptions(ArtifactDirectory: output));
+                var manifest = await host.RunAsync();
+                Assert.Equal(!retainScratch, manifest.Metrics.CleanupCompleted);
+                Assert.Equal(retainScratch, manifest.Metrics.CleanupDiagnostic is not null);
+                var result = Assert.Single(manifest.ProducerResults);
+                Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
+                Assert.Empty(result.SatisfiedAssertionIds);
+                diagnostic = result.Diagnostic;
+            }
+            else
+            {
+                var receipt = await NativeValidationExecution.ExecuteAsync(plan, [producer], output,
+                    EvidenceDigest.Sha256("packed-storage-probe"u8), CancellationToken.None);
+                Assert.Equal("failed", receipt.RunOutcome);
+                Assert.Equal(!retainScratch, receipt.CleanupCompleted);
+                Assert.Equal(retainScratch, receipt.CleanupDiagnostic is not null);
+                var journey = Assert.Single(receipt.Journeys);
+                Assert.Equal("failed", journey.Outcome);
+                Assert.Empty(journey.SatisfiedAssertionIds);
+                diagnostic = journey.Diagnostic;
+            }
+
+            Assert.Collection(commands,
+                first => Assert.Equal(status, first.Arguments),
+                merged => Assert.Equal(merge, merged.Arguments),
+                probe => Assert.Equal(status, probe.Arguments));
+            Assert.Single(commands.Select(command => command.Domain).Distinct());
+            var workspace = Assert.Single(commands.Select(command => command.Workspace).Distinct());
+            Assert.Equal(retainScratch, Directory.Exists(workspace));
+            if (retainScratch)
+            {
+                var failure = await Assert.ThrowsAsync<EvidenceCommandException>(() => producer.DisposeAsync().AsTask());
+                Assert.Equal("cleanup_failed", failure.Code);
+                Assert.True(File.Exists(TestPathUtils.PathUnder(workspace, "shards", "coverage.cobertura.xml")));
+            }
+
+            using var transcript = JsonDocument.Parse(await File.ReadAllBytesAsync(
+                TestPathUtils.PathUnder(output, producer.Id, "proof", "transcript.json")));
+            var probes = transcript.RootElement.EnumerateArray()
+                .SkipWhile(entry => !HasCommand(entry, merge))
+                .Skip(1)
+                .Where(entry => HasCommand(entry, status))
+                .Select(entry => entry.Clone())
+                .ToArray();
+            return (diagnostic, probes);
+        }
+        finally { Directory.Delete(parent, recursive: true); }
+    }
+
+    private static bool HasCommand(JsonElement entry, string[] arguments) =>
+        entry.GetProperty("command").EnumerateArray().Select(argument => argument.GetString()).SequenceEqual(arguments);
+
+    private static string CreateStorageCandidate(string parent)
+    {
+        var path = TestPathUtils.PathUnder(parent, "candidate.nupkg");
+        using var package = ZipFile.Open(path, ZipArchiveMode.Create);
+        using (var writer = new StreamWriter(package.CreateEntry("candidate.nuspec").Open()))
+            writer.Write("<package><metadata><id>ForgeTrust.AppSurface.Cli</id><version>1.0.0</version><repository commit='source' /></metadata></package>");
+        package.CreateEntry("tools/net10.0/any/ForgeTrust.AppSurface.Cli.dll");
+        return path;
     }
 
     private static EvidenceProducerDeclaration Declaration(string id, string[] assertions, bool transcript) =>

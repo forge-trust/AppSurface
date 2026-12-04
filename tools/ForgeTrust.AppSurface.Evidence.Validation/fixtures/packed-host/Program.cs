@@ -72,13 +72,16 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
         catch { await app.DisposeAsync(); throw; }
     });
     Console.WriteLine("packed-host: fresh RunAsync completed");
-    var firstResult = first.ProducerResults.Single();
-    if (first.ExecutionVerdict != EvidenceExecutionVerdict.Passed || firstResult.Outcome != EvidenceProducerOutcome.Passed)
+    var producerResult = first.ProducerResults.Single();
+    if (first.ExecutionVerdict != EvidenceExecutionVerdict.Passed || producerResult.Outcome != EvidenceProducerOutcome.Passed)
     {
         var decision = prepared.Decisions.Single();
-        throw new InvalidOperationException(
-            $"Fresh packed host verdict {first.ExecutionVerdict}, producer outcome {firstResult.Outcome}. {firstResult.Diagnostic} " +
-            $"Reuse decision {decision.Reason}. {decision.Diagnostic}");
+        var verdictDiagnostic = $"packed-host: fresh verdict={first.ExecutionVerdict}, outcome={producerResult.Outcome}, " +
+            $"reuse={decision.Status}, reason={decision.Reason}. {decision.Diagnostic}";
+        Console.Error.WriteLine(verdictDiagnostic);
+        if (producerResult.Diagnostic is { Length: > 0 } diagnostic)
+            Console.Error.WriteLine($"packed-host: fresh execution diagnostic: {diagnostic}");
+        throw new InvalidOperationException($"{verdictDiagnostic} {producerResult.Diagnostic}");
     }
 }
 Check(state.Cleaned == 1 && firstProducer.Runs == 1 && first.Metrics.CleanupCompleted, "fresh actual application cleanup");

@@ -1,0 +1,140 @@
+name: Evidence profile paired CI study
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    if: >-
+      github.repository == 'forge-trust/AppSurface' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/issue-780-paired-study')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.seed.outputs.digest }}
+      fixture: ${{ steps.config.outputs.fixture }}
+      sdk: ${{ steps.config.outputs.sdk }}
+      node: ${{ steps.config.outputs.node }}
+      pnpm: ${{ steps.config.outputs.pnpm }}
+      aspire: ${{ steps.config.outputs.aspire }}
+      states: ${{ steps.config.outputs.states }}
+    steps:
+      - name: Checkout definition
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: control
+          persist-credentials: false
+      - name: Prepare study configuration
+        id: config
+        run: control/.github/studies/issue-780/arm.sh configure
+      - name: Checkout pinned fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.config.outputs.fixture }}
+          path: subject
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: ${{ steps.config.outputs.sdk }}
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          version: ${{ steps.config.outputs.pnpm }}
+          package_json_file: subject/package.json
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ steps.config.outputs.node }}
+          package-manager-cache: false
+      - name: Freeze prewarmed restore cache
+        id: seed
+        run: control/.github/studies/issue-780/arm.sh seed
+      - name: Verify timing instrumentation contract
+        run: bash control/.github/studies/issue-780/verify-timing.sh subject
+      - name: Upload warm input
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: study-warm-seed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/seed/caches.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  untimed:
+    needs: seed
+    strategy:
+      fail-fast: false
+      matrix:
+        state: ${{ fromJSON(needs.seed.outputs.states) }}
+        arm: [baseline, candidate]
+    uses: ./.github/workflows/evidence-profile-study-arm.yml
+    with:
+      state: ${{ matrix.state }}
+      pair: 0
+      arm: ${{ matrix.arm }}
+      seed: ${{ needs.seed.outputs.digest }}
+      fixture-ref: ${{ needs.seed.outputs.fixture }}
+      sdk-version: ${{ needs.seed.outputs.sdk }}
+      node-version: ${{ needs.seed.outputs.node }}
+      pnpm-version: ${{ needs.seed.outputs.pnpm }}
+      aspire-version: ${{ needs.seed.outputs.aspire }}
+
+  qualification:
+    needs: [seed, untimed]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      policy: ${{ steps.qualify.outputs.policy }}
+      plan: ${{ steps.qualify.outputs.plan }}
+      matrix: ${{ steps.qualify.outputs.matrix }}
+    steps:
+      - name: Checkout definition
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download untimed receipts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: probe-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/probes
+      - name: Verify parity and selection
+        id: qualify
+        env:
+          SEED_SHA: ${{ needs.seed.outputs.digest }}
+        run: python3 .github/studies/issue-780/qualify.py "$RUNNER_TEMP/probes" "$RUNNER_TEMP/qualification.json"
+      - name: Upload qualification
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: study-qualification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification.json
+          if-no-files-found: error
+          retention-days: 7
+
+  pairs:
+    needs: [seed, qualification]
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.qualification.outputs.matrix) }}
+    uses: ./.github/workflows/evidence-profile-study-pair.yml
+    with:
+      state: ${{ matrix.state }}
+      pair: ${{ matrix.pair }}
+      seed: ${{ needs.seed.outputs.digest }}
+      candidate-policy: ${{ needs.qualification.outputs.policy }}
+      candidate-plan: ${{ needs.qualification.outputs.plan }}
+      first: ${{ matrix.first }}
+      second: ${{ matrix.second }}
+      fixture-ref: ${{ needs.seed.outputs.fixture }}
+      sdk-version: ${{ needs.seed.outputs.sdk }}
+      node-version: ${{ needs.seed.outputs.node }}
+      pnpm-version: ${{ needs.seed.outputs.pnpm }}
+      aspire-version: ${{ needs.seed.outputs.aspire }}

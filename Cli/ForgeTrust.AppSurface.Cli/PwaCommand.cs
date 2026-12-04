@@ -102,7 +102,21 @@ internal sealed partial class PwaVerifyCommand : ICommand
     [CommandOption("json", Description = "Write machine-readable verification JSON.")]
     public bool Json { get; set; }
 
+    /// <summary>Runs the selected PWA verification and returns exit status 130 on console cancellation.</summary>
     public async ValueTask ExecuteAsync(IConsole console)
+    {
+        var cancellationToken = console.RegisterCancellationHandler();
+        try
+        {
+            await VerifyAsync(console, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new CommandException("PWA verification cancelled.", 130);
+        }
+    }
+
+    private async ValueTask VerifyAsync(IConsole console, CancellationToken cancellationToken)
     {
         var urlText = ResolveUrlText();
         if (!Uri.TryCreate(urlText, UriKind.Absolute, out var uri)
@@ -135,7 +149,8 @@ internal sealed partial class PwaVerifyCommand : ICommand
 
         if (options.Surface == PwaVerificationSurface.Install)
         {
-            var report = await _verifier.VerifyAsync(options, console.RegisterCancellationHandler());
+            var report = await _verifier.VerifyAsync(options, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (Json)
             {
                 await console.Output.WriteLineAsync(JsonSerializer.Serialize(report, PwaVerifier.JsonOptions));
@@ -153,7 +168,8 @@ internal sealed partial class PwaVerifyCommand : ICommand
             return;
         }
 
-        var v3Report = await _verifier.VerifySurfaceAsync(options, console.RegisterCancellationHandler());
+        var v3Report = await _verifier.VerifySurfaceAsync(options, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         if (Json)
         {
             await console.Output.WriteLineAsync(JsonSerializer.Serialize(v3Report, PwaVerifier.V3JsonOptions));
