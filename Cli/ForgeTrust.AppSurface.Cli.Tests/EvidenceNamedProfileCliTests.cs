@@ -53,6 +53,26 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.Null(plan.PatchSha256);
     }
 
+    [Theory]
+    [InlineData(true, false, "Obligations: none")]
+    [InlineData(false, true, "Obligations: none")]
+    [InlineData(false, false, "Obligations: none (explicit no-evidence profile)")]
+    public void FormatSummary_ShouldDistinguishNoObligationsFromNoEvidence(bool hasProducer, bool hasResource, string expectedLine)
+    {
+        var policy = CreatePolicy();
+        var profile = new EvidenceProfile(
+            "without-obligations",
+            EvidenceProfileScope.Targeted,
+            hasResource ? [new EvidenceResourceDeclaration("database", "completion", 30, [])] : [],
+            hasProducer ? [new EvidenceProducerDeclaration("inspect", "custom", "1", [], ["ok"], [], 30)] : [],
+            []);
+        var plan = new EvidencePlanner().ResolveProfile(policy with { Profiles = [.. policy.Profiles, profile] }, profile.Id);
+
+        var summary = EvidenceCliWorkflow.FormatSummary(plan);
+
+        Assert.Contains(expectedLine, summary.Split(Environment.NewLine));
+    }
+
     [Fact]
     public async Task Run_ShouldWriteTheNamedPlanWithoutRequiringChangedPaths()
     {
@@ -279,7 +299,7 @@ public sealed class EvidenceNamedProfileCliTests
         var policyPath = await WritePolicyAsync(directory.Path);
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
         var expectedPlan = await workflow.ExplainAsync(
-            EvidencePlanningRequest.FromOptions(policyPath, [], null, "full"),
+            EvidencePlanningRequest.FromOptions(policyPath, null, null, "full"),
             CancellationToken.None);
         var changedPathPlan = await workflow.ExplainAsync(
             new EvidencePlanningRequest(policyPath, ["docs/readme.md"], null),
@@ -320,7 +340,7 @@ public sealed class EvidenceNamedProfileCliTests
             new EvidencePlanningRequest(policyPath, ["docs/readme.md"], null),
             CancellationToken.None);
         var expectedPlan = await workflow.ExplainAsync(
-            EvidencePlanningRequest.FromOptions(policyPath, [], null, "full"),
+            EvidencePlanningRequest.FromOptions(policyPath, null, null, "full"),
             CancellationToken.None);
         var runOutput = TestPathUtils.PathUnder(directory.Path, "run-output");
         await workflow.WritePlanAsync(expectedPlan, runOutput, CancellationToken.None);

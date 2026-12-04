@@ -416,11 +416,12 @@ internal sealed class EvidenceCliWorkflow
     /// <summary>
     /// Formats a deterministic, human-readable summary of a resolved plan.
     /// </summary>
+    /// <remarks>The summary labels a profile as no evidence only when it declares no resources, producers, or obligations.</remarks>
     public static string FormatSummary(EvidencePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
         var obligations = plan.Profile.Obligations.Count == 0
-            ? "none (explicit no-evidence profile)"
+            ? (plan.Profile.IsEmpty() ? "none (explicit no-evidence profile)" : "none")
             : string.Join(", ", plan.Profile.Obligations.Select(static obligation => obligation.Id));
         var displayedProfileId = plan.RequestedProfileId is null
             ? plan.Profile.Id
@@ -865,23 +866,20 @@ internal sealed record EvidencePlanningRequest(string PolicyPath, EvidencePlanni
 
     /// <summary>Converts bound selector options to a planning request before any file is opened.</summary>
     /// <param name="policyPath">Checked-in policy file.</param>
-    /// <param name="paths">Explicit changed repository-relative paths.</param>
-    /// <param name="diffFile">Optional unified diff file.</param>
+    /// <param name="paths">Explicit changed repository-relative paths, or null when the option was absent.</param>
+    /// <param name="diffFile">Unified diff file path, or null when the option was absent.</param>
     /// <param name="profileId">Exact profile ID, or null when the option was absent.</param>
-    /// <param name="pathOptionSpecified">Whether a path option was supplied even if it has no values.</param>
-    /// <param name="diffFileOptionSpecified">Whether a diff option was supplied even if its value is null.</param>
-    /// <remarks>Keep presence information here so empty options still conflict and the workflow receives only the selected inputs.</remarks>
+    /// <remarks>Empty values still represent supplied options. When a caller assigns null to a supplied option, the binding boundary converts it to an empty value.</remarks>
     /// <exception cref="EvidenceCliException">The named selector is combined with changed-path inputs.</exception>
-    internal static EvidencePlanningRequest FromOptions(string policyPath, IReadOnlyList<string> paths, string? diffFile,
-        string? profileId, bool pathOptionSpecified = false, bool diffFileOptionSpecified = false)
+    internal static EvidencePlanningRequest FromOptions(string policyPath, IReadOnlyList<string>? paths, string? diffFile,
+        string? profileId)
     {
-        if (CheckMixedSelectors(profileId is not null, pathOptionSpecified || paths.Count > 0,
-            diffFileOptionSpecified || diffFile is not null) is { } conflict)
+        if (CheckMixedSelectors(profileId is not null, paths is not null, diffFile is not null) is { } conflict)
         {
             throw conflict;
         }
 
-        return profileId is null ? new(policyPath, paths, diffFile) : new(policyPath, new Selection.Named(profileId));
+        return profileId is null ? new(policyPath, paths ?? [], diffFile) : new(policyPath, new Selection.Named(profileId));
     }
 
     /// <summary>Returns the mixed-selection diagnostic for both raw and bound options, or null if they can coexist.</summary>

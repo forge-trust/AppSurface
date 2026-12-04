@@ -97,14 +97,17 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void RefusesEitherBuiltInPatchThresholdButAllowsOverallCoverage(bool line)
+    [InlineData("coverage", true)]
+    [InlineData("coverage", false)]
+    [InlineData("CoVeRaGe", true)]
+    [InlineData("CoVeRaGe", false)]
+    public void RefusesEitherBuiltInPatchThresholdButAllowsOverallCoverage(string kind, bool line)
     {
         var full = FullProfile();
         var coverageGate = new EvidenceCoverageGateRequirements(80, 70);
-        var producer = full.Producers[0] with { Kind = "coverage", CoverageGate = coverageGate };
-        Assert.Equal("full", _planner.ResolveProfile(CreatePolicy(full with { Producers = [producer] }), "full").RequestedProfileId);
+        var producer = full.Producers[0] with { Kind = kind, CoverageGate = coverageGate };
+        var overallPolicy = CreatePolicy(full with { Producers = [producer] });
+        Assert.Equal("full", _planner.ResolveProfile(overallPolicy, "full").RequestedProfileId);
 
         var patchGate = line ? coverageGate with { MinPatchLinePercent = 0 } : coverageGate with { MinPatchBranchPercent = 0 };
         var patchProfile = full with { Producers = [producer with { CoverageGate = patchGate }] };

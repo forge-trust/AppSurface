@@ -24,7 +24,7 @@ public sealed class EvidencePlanner
     /// <returns>A version 1.2 plan bound to the requested ID and the policy.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
     /// <exception cref="EvidencePlanningException">
-    /// The policy or ID is invalid, the profile is unknown, or it requires a patch for built-in coverage.
+    /// The policy or ID is invalid, the profile is unknown, or it requires a patch for a built-in coverage producer.
     /// </exception>
     /// <remarks>
     /// Use named selection for a predetermined run such as a scheduled full suite. Use <see cref="ResolvePatch"/>
@@ -39,7 +39,7 @@ public sealed class EvidencePlanner
             ?? throw new EvidencePlanningException("ASEVD150", "The requested evidence profile is not declared in the policy.",
                 "Use the exact, case-sensitive ID of a profile in the supplied policy.");
 
-        if (profile.Producers.Any(static producer => string.Equals(producer.Kind, "coverage", StringComparison.Ordinal)
+        if (profile.Producers.Any(static producer => producer.IsCoverageProducer()
             && producer.CoverageGate?.RequiresPatch == true))
         {
             throw new EvidencePlanningException("ASEVD151", "The requested evidence profile requires a patch for coverage.",
@@ -231,7 +231,7 @@ public sealed class EvidencePlanner
             throw new EvidencePlanningException("ASEVD104", $"Conservative profile '{policy.ConservativeProfileId}' is not declared.", "Declare the conservative profile in the policy.");
         }
 
-        if (IsEmptyProfile(conservativeProfile))
+        if (conservativeProfile.IsEmpty())
         {
             throw new EvidencePlanningException("ASEVD105", "The conservative profile cannot be empty.", "Use a profile with explicit evidence requirements for unmatched paths.");
         }
@@ -411,7 +411,7 @@ public sealed class EvidencePlanner
             }
         }
 
-        if (IsEmptyProfile(profile) && profile.Scope != EvidenceProfileScope.Targeted)
+        if (profile.IsEmpty() && profile.Scope != EvidenceProfileScope.Targeted)
         {
             throw new EvidencePlanningException("ASEVD116", $"Release profile '{profile.Id}' cannot be empty.", "Use a targeted no-evidence profile only for explicit low-risk rules.");
         }
@@ -456,9 +456,6 @@ public sealed class EvidencePlanner
 
         return (profiles[best.Rule.ProfileId], best.Rule.Id);
     }
-
-    private static bool IsEmptyProfile(EvidenceProfile profile) =>
-        profile.Resources.Count == 0 && profile.Producers.Count == 0 && profile.Obligations.Count == 0;
 
     private static NormalizedDiffPath NormalizePath(NormalizedDiffPath path) => path with
     {

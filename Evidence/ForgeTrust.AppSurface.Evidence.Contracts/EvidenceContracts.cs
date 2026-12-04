@@ -301,8 +301,8 @@ public sealed record EvidenceProducerDeclaration(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public EvidenceTestDeclaration? Test { get; init; }
 
-    /// <summary>Gets whether runtime dispatch treats this declaration as the built-in coverage producer.</summary>
-    /// <remarks>Preserves the original kind for serialization. Planner validation uses its own exact kind comparison.</remarks>
+    /// <summary>Gets whether named-profile admission and runtime dispatch treat this declaration as the built-in coverage producer.</summary>
+    /// <remarks>The case-insensitive comparison preserves the original kind for serialization.</remarks>
     internal bool IsCoverageProducer() => string.Equals(Kind, "coverage", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Determines whether this declaration uses a feature that requires an Evidence contract 1.1 plan.</summary>
@@ -461,7 +461,13 @@ public sealed record EvidenceProfile(
     EvidenceProfileScope Scope,
     IReadOnlyList<EvidenceResourceDeclaration> Resources,
     IReadOnlyList<EvidenceProducerDeclaration> Producers,
-    IReadOnlyList<EvidenceObligation> Obligations);
+    IReadOnlyList<EvidenceObligation> Obligations)
+{
+    /// <summary>Checks whether a profile's resource, producer, and obligation declarations are all empty.</summary>
+    /// <returns><see langword="true"/> when all three declaration collections are empty.</returns>
+    /// <remarks>Use this shape check when interpreting a profile as no evidence. Execution and gate eligibility are checked separately.</remarks>
+    internal bool IsEmpty() => Resources.Count == 0 && Producers.Count == 0 && Obligations.Count == 0;
+}
 
 /// <summary>
 /// Defines the shared v1 limits for one EvidenceHost profile declaration.
@@ -1587,7 +1593,7 @@ public static class EvidenceManifestBuilder
             && (result.Outcome == EvidenceResourceOutcome.Ready
                 || result.Outcome == EvidenceResourceOutcome.NotRequiredForExecution && !requiredByFresh.Contains(resource.Id)));
         var hasReusedResult = producerResults.Any(static result => result.Outcome == EvidenceProducerOutcome.Reused);
-        var noEvidence = plan.Profile.Resources.Count == 0 && plan.Profile.Producers.Count == 0 && plan.Profile.Obligations.Count == 0;
+        var noEvidence = plan.Profile.IsEmpty();
         var releaseEnvelopeAccepted = plan.Profile.Scope != EvidenceProfileScope.Release
             || envelopeStatus == EvidenceEnvelopeStatus.ValidatedNotAttested;
         var verdict = invalid

@@ -23,13 +23,13 @@ public sealed class EvidenceCliWorkflowMixedInputTests
             var request = selector switch
             {
                 "path-option" => EvidencePlanningRequest.FromOptions(
-                    missingPolicyPath, [], null, "full", pathOptionSpecified: true),
+                    missingPolicyPath, [], null, "full"),
                 "path-value" => EvidencePlanningRequest.FromOptions(
                     missingPolicyPath, ["src/one.cs"], null, "full"),
                 "diff-option" => EvidencePlanningRequest.FromOptions(
-                    missingPolicyPath, [], null, "full", diffFileOptionSpecified: true),
+                    missingPolicyPath, null, string.Empty, "full"),
                 "diff-value" => EvidencePlanningRequest.FromOptions(
-                    missingPolicyPath, [], TestPathUtils.PathUnder(directory.Path, "changes.diff"), "full"),
+                    missingPolicyPath, null, TestPathUtils.PathUnder(directory.Path, "changes.diff"), "full"),
                 _ => throw new ArgumentOutOfRangeException(nameof(selector)),
             };
             await workflow.ExplainAsync(request, CancellationToken.None);

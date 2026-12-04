@@ -580,29 +580,19 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     [CommandOption("path", Description = "Repeatable normalized repository-relative changed path.")]
     public string[] Paths
     {
-        get => _paths;
-        set
-        {
-            _paths = value ?? [];
-            PathOptionSpecified = true;
-        }
+        get => _paths ?? [];
+        set => _paths = value ?? [];
     }
-    private string[] _paths = [];
-    private bool PathOptionSpecified { get; set; }
+    private string[]? _paths;
 
     /// <summary>Gets or sets an optional unified diff used to derive changed paths.</summary>
     [CommandOption("diff-file", Description = "Unified diff file used to derive changed paths without local Git history.")]
     public string? DiffFile
     {
         get => _diffFile;
-        set
-        {
-            _diffFile = value ?? string.Empty;
-            DiffFileOptionSpecified = true;
-        }
+        set => _diffFile = value ?? string.Empty;
     }
     private string? _diffFile;
-    private bool DiffFileOptionSpecified { get; set; }
 
     /// <inheritdoc />
     public abstract ValueTask ExecuteAsync(IConsole console);
@@ -610,11 +600,7 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     /// <summary>
     /// Admits the bound selectors and creates the request consumed by the planning workflow.
     /// </summary>
-    protected EvidencePlanningRequest CreatePlanningRequest(string? profileId = null) => EvidencePlanningRequest.FromOptions(
-        PolicyPath,
-        Paths,
-        DiffFile,
-        profileId,
-        PathOptionSpecified,
-        DiffFileOptionSpecified);
+    /// <remarks>Pass the nullable bound paths so an explicitly empty selector still conflicts with a named profile.</remarks>
+    protected EvidencePlanningRequest CreatePlanningRequest(string? profileId = null) =>
+        EvidencePlanningRequest.FromOptions(PolicyPath, _paths, DiffFile, profileId);
 }

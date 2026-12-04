@@ -32,6 +32,8 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json
 | `run` | Runs selected built-in `coverage` and preview [`test`](#test-producer-preview) evidence one producer at a time, writes a canonical plan/manifest/summary, and writes a GitHub step summary when available. Once the new plan passes validation, the command deletes the earlier manifest, summary and the selected `test` producers' artifact directories before starting producers. Consumer-owned browser/E2E or resource-backed producers run through the separate Aspire EvidenceHost package. |
 | `verify` | Recomputes binding and digest verification and checks every manifest-listed artifact on disk, without running any producer. See [Verifying evidence](#verifying-evidence). |
 
+The `explain` summary labels a profile as an `explicit no-evidence profile` only when it declares no resources, producers, or obligations. A profile with resources or producers and no obligations still lists those requirements and shows `Obligations: none`.
+
 ### Named profile selector
 
 `explain` and `run` accept `--profile <id>` to select one declaration directly from the supplied trusted policy. The ID match is exact and case-sensitive, and the selected declaration is used as written. The selector does not read or infer a diff, evaluate path rules, apply fallback, or combine profiles. If `--profile` is absent, existing changed-path selection remains in effect.
@@ -41,7 +43,7 @@ appsurface evidence explain --policy .github/evidence.policy.json --profile full
 appsurface evidence run --policy .github/evidence.policy.json --profile full-suite --solution ForgeTrust.AppSurface.slnx --output "$RUN_DIR"
 ```
 
-`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file` is rejected as `ASEVD220` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Blank or malformed IDs use `ASEVD121`; an unknown exact ID uses `ASEVD150`. A named selection that requires patch-bound coverage fails as `ASEVD151` during planning, before producer work. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
+`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD220` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Blank or malformed IDs use `ASEVD121`; an unknown exact ID uses `ASEVD150`. A named selection that requires patch-bound coverage fails as `ASEVD151` during planning, before producer work. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
 
 ### Named-profile compatibility
 
