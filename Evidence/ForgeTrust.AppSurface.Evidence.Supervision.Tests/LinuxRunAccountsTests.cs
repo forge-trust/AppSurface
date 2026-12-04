@@ -150,9 +150,15 @@ public sealed class LinuxRunAccountsTests
         var names = LinuxRunAccountNames.Create(Run);
         AssertClosed(() => LinuxRunAccountUser.Parse(names.Worker, 600, 601, "/nonexistent", "/bin/sh"));
         AssertClosed(() => LinuxRunAccountUser.Parse(names.Worker, 600, 601, "relative", "/usr/sbin/nologin"));
+        AssertClosed(() => LinuxRunAccountUser.Parse(names.Worker, 600, 601, "", "/usr/sbin/nologin"));
+        var oversizedHome = "/" + new string('a', 4096);
+        AssertClosed(() => LinuxRunAccountUser.Parse(names.Worker, 600, 601, oversizedHome, "/usr/sbin/nologin"));
         AssertClosed(() => LinuxRunAccountUser.Parse(names.Worker, 600, 601, "/private-canary\n", "/usr/sbin/nologin"));
+        AssertClosed(() => LinuxRunAccountUser.Parse("private-account-canary", 600, 601,
+            "/nonexistent", "/usr/sbin/nologin"));
         AssertClosed(() => LinuxRunAccountGroup.Parse(names.Worker, 601, default));
         AssertClosed(() => LinuxRunAccountGroup.Parse(names.Results, 602, [names.Worker]));
+        AssertClosed(() => LinuxRunAccountGroup.Parse("private-account-canary", 602, []));
         AssertClosed(() => LinuxRunAccountGroup.Parse(names.Results, 0, []));
         AssertClosed(() => LinuxRunAccountGroup.Parse(names.Results, uint.MaxValue, []));
         Assert.Empty(LinuxRunAccountGroup.Parse(names.Results, 602, []).Members);
@@ -166,6 +172,25 @@ public sealed class LinuxRunAccountsTests
         AssertClosed(() => Parse(data with { Subject = data.Subject with { Shell = "/bin/sh" } }));
         AssertClosed(() => Parse(data with { Results = data.Results with { Members = [data.Names.Worker] } }));
         Assert.Equal(612u, Parse(data).ResultsGid);
+    }
+
+    [Fact]
+    public void SnapshotParserRejectsEveryMissingIdentityRecord()
+    {
+        var data = Data();
+
+        Assert.Throws<ArgumentNullException>(() => LinuxRunAccountSnapshot.Parse(null!, data.Worker,
+            data.Subject, data.WorkerGroup, data.SubjectGroup, data.Results));
+        Assert.Throws<ArgumentNullException>(() => LinuxRunAccountSnapshot.Parse(data.Names, null!,
+            data.Subject, data.WorkerGroup, data.SubjectGroup, data.Results));
+        Assert.Throws<ArgumentNullException>(() => LinuxRunAccountSnapshot.Parse(data.Names, data.Worker,
+            null!, data.WorkerGroup, data.SubjectGroup, data.Results));
+        Assert.Throws<ArgumentNullException>(() => LinuxRunAccountSnapshot.Parse(data.Names, data.Worker,
+            data.Subject, null!, data.SubjectGroup, data.Results));
+        Assert.Throws<ArgumentNullException>(() => LinuxRunAccountSnapshot.Parse(data.Names, data.Worker,
+            data.Subject, data.WorkerGroup, null!, data.Results));
+        Assert.Throws<ArgumentNullException>(() => LinuxRunAccountSnapshot.Parse(data.Names, data.Worker,
+            data.Subject, data.WorkerGroup, data.SubjectGroup, null!));
     }
 
     [Fact]
@@ -191,6 +216,7 @@ public sealed class LinuxRunAccountsTests
         AssertClosed(() => Parse(data with { Worker = data.Worker with { Name = other.Worker } }));
         AssertClosed(() => Parse(data with { Subject = data.Subject with { Name = data.Names.Worker } }));
         AssertClosed(() => Parse(data with { WorkerGroup = data.WorkerGroup with { Name = data.Names.Subject } }));
+        AssertClosed(() => Parse(data with { SubjectGroup = data.SubjectGroup with { Name = data.Names.Worker } }));
         AssertClosed(() => Parse(data with { Results = data.Results with { Name = other.Results } }));
         AssertClosed(() => Parse(data with { WorkerGroup = data.WorkerGroup with { Gid = 777 } }));
         AssertClosed(() => Parse(data with { SubjectGroup = data.SubjectGroup with { Gid = 777 } }));

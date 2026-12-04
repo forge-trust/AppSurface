@@ -16,7 +16,13 @@ import binding
 
 
 MODULE = "ForgeTrust.AppSurface.Evidence.Supervision"
-HIT_NAME = re.compile(re.escape(MODULE) + r"_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+QUALIFICATION_MODULE = "ForgeTrust.AppSurface.Evidence.Observation.Qualification"
+MODULES = (MODULE, QUALIFICATION_MODULE)
+HIT_NAME_PATTERNS = {
+    module: re.compile(re.escape(module) + r"_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+    for module in MODULES
+}
+HIT_NAME = HIT_NAME_PATTERNS[MODULE]
 MAX_HITS = 1024 * 1024
 EVENT = struct.Struct("=IBBHQii")
 FAN_CLOEXEC = 0x00000001
@@ -26,15 +32,17 @@ FAN_MARK_FILESYSTEM = 0x00000100
 FAN_CLOSE_WRITE = 0x00000008
 
 
-def hit_leaf(image, directory=Path("/tmp")):
+def hit_leaf(image, directory=Path("/tmp"), module=MODULE):
     # The pinned Coverlet console embeds the original absolute hit path as a
-    # UTF-16 IL user string. Require one exact tracker path in this module.
-    prefix = str(directory / (MODULE + "_")).encode("utf-16le")
+    # UTF-16 IL user string. Require one exact tracker path in the selected module.
+    if module not in HIT_NAME_PATTERNS:
+        raise ValueError("Unsupported Coverlet tracker module.")
+    prefix = str(directory / (module + "_")).encode("utf-16le")
     matches = re.findall(re.escape(prefix) + b"((?:[0-9a-f-]\x00){36})", image)
     if len(matches) != 1:
         raise ValueError("The instrumented module must have one exact hit path.")
-    leaf = MODULE + "_" + matches[0].decode("utf-16le")
-    if not HIT_NAME.fullmatch(leaf):
+    leaf = module + "_" + matches[0].decode("utf-16le")
+    if not HIT_NAME_PATTERNS[module].fullmatch(leaf):
         raise ValueError("Invalid Coverlet hit path.")
     return leaf
 
@@ -66,7 +74,7 @@ def open_observer():
     return fd
 
 
-def retain_events(observer, leaf, retained):
+def retain_events(observer, leaves, retained):
     try:
         events = list(EVENT.iter_unpack(os.read(observer, EVENT.size * 128)))
     except BlockingIOError:
@@ -78,11 +86,20 @@ def retain_events(observer, leaf, retained):
             if fd < 0:
                 raise ValueError("The native coverage observer received no file descriptor.")
             name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}")).removesuffix(" (deleted)")
-            if name != leaf:
+            # Ignore non-tracker files (including Coverlet's backup files).
+            # A different nonce with the exact tracker shape for either
+            # instrumented module is foreign custody and must fail closed.
+            module = next((candidate for candidate in leaves
+                           if HIT_NAME_PATTERNS[candidate].fullmatch(name)), None)
+            if module is None:
                 continue
-            if retained:
+            if name != leaves[module]:
+                raise ValueError("The worker closed an unexpected nonce tracker.")
+            if module in retained:
                 raise ValueError("Multiple processes or flushes wrote the worker hit path.")
-            retained.append((pid, os.dup(fd)))
+            if retained and any(existing_pid != pid for existing_pid, _ in retained.values()):
+                raise ValueError("Worker trackers were written by different processes.")
+            retained[module] = (pid, os.dup(fd))
     finally:
         for event in events:
             fd = event[-2]
@@ -120,10 +137,28 @@ def read_joined_hits(pid, fd, live, fixture):
     return raw
 
 
-def observe(leaf, plan, native, workflow):
-    if sys.platform != "linux" or os.geteuid() != 0 or not HIT_NAME.fullmatch(leaf):
+def validate_expected_leaves(leaves):
+    if (type(leaves) is not dict or set(leaves) != set(MODULES)
+            or any(type(leaves[module]) is not str for module in MODULES)
+            or len(set(leaves.values())) != len(MODULES)
+            or any(not HIT_NAME_PATTERNS[module].fullmatch(leaves[module]) for module in MODULES)):
+        raise ValueError("The native worker requires one exact tracker name per instrumented module.")
+
+
+def validate_tracker_set(leaves, retained):
+    validate_expected_leaves(leaves)
+    if set(retained) != set(MODULES):
+        raise ValueError("The native replay must produce one joined worker hit file per module.")
+    if len({pid for pid, _ in retained.values()}) != 1:
+        raise ValueError("Worker trackers were written by different processes.")
+
+
+def observe(supervision_leaf, qualification_leaf, plan, native, workflow):
+    leaves = {MODULE: supervision_leaf, QUALIFICATION_MODULE: qualification_leaf}
+    if sys.platform != "linux" or os.geteuid() != 0:
         raise ValueError("The hit observer requires the native Linux replay and a pinned hit name.")
-    retained = []
+    validate_expected_leaves(leaves)
+    retained = {}
     observer = open_observer()
     try:
         command = ["/usr/bin/python3", "-B", ".github/issue779-checkpoint1/run-native.py", "run",
@@ -134,7 +169,7 @@ def observe(leaf, plan, native, workflow):
                     # Let the original driver settle and retain its evidence
                     # even when coverage custody fails.
                     try:
-                        retain_events(observer, leaf, retained)
+                        retain_events(observer, leaves, retained)
                     except (OSError, ValueError) as error:
                         replay.wait()
                         raise ValueError("Native worker hit observation failed.") from error
@@ -146,21 +181,20 @@ def observe(leaf, plan, native, workflow):
         while select.select([observer], [], [], 0)[0]:
             if time.monotonic() >= deadline:
                 raise ValueError("The native coverage observer did not drain.")
-            retain_events(observer, leaf, retained)
-        if len(retained) != 1:
-            raise ValueError("The native replay must produce one joined worker hit file.")
+            retain_events(observer, leaves, retained)
+        validate_tracker_set(leaves, retained)
         output = Path(native)
         live = binding.decode(binding.read(output / "retained" / "worker-live.json", 4096, deadline=deadline))
         fixture = binding.decode(binding.read(output / "retained" / "fixture-result.json", 4096, deadline=deadline))
         result = binding.decode(binding.read(output / "result.json", deadline=deadline))
-        raw = read_joined_hits(*retained[0], live, fixture)
+        raw = {module: read_joined_hits(*retained[module], live, fixture) for module in MODULES}
         sys.stdout.buffer.write(binding.canonical({
             "result": result,
-            "hits": base64.b64encode(raw).decode("ascii"),
-            "hitsSha256": binding.digest(raw),
+            "hits": {module: base64.b64encode(raw[module]).decode("ascii") for module in MODULES},
+            "hitsSha256": {module: binding.digest(raw[module]) for module in MODULES},
         }))
     finally:
-        for _, fd in retained:
+        for _, fd in retained.values():
             os.close(fd)
         os.close(observer)
 

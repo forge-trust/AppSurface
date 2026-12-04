@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -257,6 +258,73 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
 
             Assert.Equal(defect is "failed-command" or "incomplete" ? 1 : 0, collectionCommands);
             Assert.False(File.Exists(Path.Join(output, "coverage", "collection-receipt.json")));
+            Assert.Empty(fixture.Writer.WrittenArtifacts);
+        });
+    }
+
+    [Theory]
+    [InlineData("source CLI", "requires the installed candidate CLI")]
+    [InlineData("no slug", "noncanonical project coverage path")]
+    [InlineData("invalid slug", "noncanonical project coverage path")]
+    [InlineData("duplicate slug", "noncanonical project coverage path")]
+    [InlineData("different report", "noncanonical project coverage path")]
+    [InlineData("report is a directory", "missing its canonical raw coverage report")]
+    [InlineData("empty report", "missing its canonical raw coverage report")]
+    public async Task CollectAsync_RejectsObservationCollectionWithoutCanonicalShards(string defect, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var coverage = TestPathUtils.PathUnder(collection, "coverage");
+            var timings = TestPathUtils.PathUnder(coverage, "timings.json");
+            var candidate = TestPathUtils.PathUnder(fixture.Root, "appsurface");
+            await File.WriteAllTextAsync(candidate, "installed candidate placeholder");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
+            {
+                CoverageCliPath = defect == "source CLI" ? null : candidate,
+                ObservationCoverageDirectory = TestPathUtils.PathUnder(fixture.Root, "observation-inputs"),
+            };
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                Assert.Contains("--solution", request.Arguments);
+                await fixture.CompleteCommandAsync(request);
+
+                var inventory = JsonNode.Parse(await File.ReadAllTextAsync(timings))!.AsObject();
+                var projects = inventory["projects"]!.AsArray();
+                for (var index = 0; index < projects.Count; index++)
+                {
+                    var canonicalSlug = index == 0 ? "alpha" : "beta";
+                    var project = projects[index]!.AsObject();
+                    project["slug"] = canonicalSlug;
+                    project["coverageFile"] = $"projects/{canonicalSlug}/coverage.cobertura.xml";
+                    var shardDirectory = TestPathUtils.PathUnder(coverage, "projects", canonicalSlug);
+                    Directory.CreateDirectory(shardDirectory);
+                    var shard = TestPathUtils.PathUnder(shardDirectory, "coverage.cobertura.xml");
+                    if (index == 1 && defect == "report is a directory")
+                        Directory.CreateDirectory(shard);
+                    else
+                        await File.WriteAllTextAsync(shard, index == 1 && defect == "empty report" ? "" : "<coverage />");
+                }
+                var secondProject = projects[1]!.AsObject();
+                switch (defect)
+                {
+                    case "no slug": secondProject["slug"] = null; break;
+                    case "invalid slug": secondProject["slug"] = "beta suite"; break;
+                    case "duplicate slug":
+                        secondProject["slug"] = "alpha";
+                        secondProject["coverageFile"] = projects[0]!["coverageFile"]!.GetValue<string>();
+                        break;
+                    case "different report": secondProject["coverageFile"] = "projects/beta/other.xml"; break;
+                }
+                await File.WriteAllTextAsync(timings, inventory.ToJsonString());
+                return Success();
+            });
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+
+            Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
             Assert.Empty(fixture.Writer.WrittenArtifacts);
         });
     }

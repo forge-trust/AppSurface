@@ -21,6 +21,11 @@ internal static class ObservationCoverageSupplement
     private const int MaximumReportBytes = 64 * 1024 * 1024;
     private const string SupervisionModule = "ForgeTrust.AppSurface.Evidence.Supervision";
     private const string SupervisionSourcePrefix = "Evidence/" + SupervisionModule + "/";
+    private const string WorkerContractsNamespace = "ForgeTrust.AppSurface.Evidence.Contracts";
+    private const string QualificationModule = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
+    private const string QualificationSourceFile = "EvidenceObservationWorkerExecution.cs";
+    private const string QualificationExecutionClass = QualificationModule + ".EvidenceObservationWorkerExecution";
+    private const string QualificationAuthenticatedStateMachinePrefix = QualificationExecutionClass + "/<RunAuthenticatedAsync>d__";
     private const string ReportGeneratorDoctype = "<!DOCTYPE coverage SYSTEM \"http://cobertura.sourceforge.net/xml/coverage-04.dtd\">";
     private static readonly string[] ReceiptFields =
     ["schemaVersion", "commit", "tree", "sdk", "repository", "runId", "runAttempt", "reportSha256",
@@ -276,7 +281,7 @@ internal static class ObservationCoverageSupplement
                 var reportBytes = await ReadBoundedRegularFileAsync(files.ReportPath, MaximumReportBytes, cancellationToken)
                     .ConfigureAwait(false);
                 reportFile = new ValidatedFile(ReportFileName, files.ReportPath, Hash(reportBytes), MaximumReportBytes);
-                var report = ValidateReport(reportBytes, repositoryRoot, ReportOrigin.NativeReplay);
+                var report = ValidateReport(reportBytes, repositoryRoot, ReportOrigin.NativeReplay, selector);
                 IncludePoints(points, report.Points);
             }
             else if (!NoFlushSelectors.Contains(selector))
@@ -595,7 +600,8 @@ internal static class ObservationCoverageSupplement
     private static bool IsLowercaseSha256(string value) => value.Length == 64
         && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private static ValidatedCoverage ValidateReport(byte[] bytes, string repositoryRoot, ReportOrigin origin)
+    private static ValidatedCoverage ValidateReport(byte[] bytes, string repositoryRoot, ReportOrigin origin,
+        string? selector = null)
     {
         var validatedBytes = origin == ReportOrigin.ReportGenerator ? RemoveKnownReportGeneratorDoctype(bytes) : bytes;
         XDocument document;
@@ -643,31 +649,63 @@ internal static class ObservationCoverageSupplement
         }
 
         var packages = root.Elements("packages").Elements("package").ToArray();
-        if (origin == ReportOrigin.NativeReplay && (packages.Length != 1 || packages[0].Attribute("name")?.Value != SupervisionModule))
-            throw new InvalidDataException("Observation coverage must contain the single Supervision module.");
-        var classes = packages.Elements("classes").Elements("class").ToArray();
-        if (classes.Length == 0) throw new InvalidDataException("Observation coverage report contains no class observations.");
-        var points = new Dictionary<SourceLine, LineCoverage>();
-        foreach (var coverageClass in classes)
+        if (origin == ReportOrigin.NativeReplay)
         {
-            var filename = coverageClass.Attribute("filename")?.Value;
-            if (string.IsNullOrWhiteSpace(filename)) throw new InvalidDataException("Observation coverage class is missing its source filename.");
-            var sourcePath = origin == ReportOrigin.NativeReplay
-                ? ResolveSupervisionFilename(filename, sources, repositoryRoot)
-                : Path.GetFullPath(filename, repositoryRoot);
-            foreach (var line in coverageClass.Elements("lines").Elements("line"))
-            {
-                var (number, hits) = ReadLineObservation(line);
-                var (branchesCovered, branchesValid) = ReadBranches(line);
-                var key = new SourceLine(sourcePath, number);
-                var previous = points.GetValueOrDefault(key);
-                points[key] = new LineCoverage(previous.Hit || hits > 0,
-                    checked(previous.BranchesCovered + branchesCovered), checked(previous.BranchesValid + branchesValid));
-            }
+            var expectedPackages = selector == "None"
+                ? new HashSet<string>([SupervisionModule, QualificationModule], StringComparer.Ordinal)
+                : new HashSet<string>([SupervisionModule], StringComparer.Ordinal);
+            var packageNames = packages.Select(package => package.Attribute("name")?.Value ?? string.Empty).ToArray();
+            if (packages.Length != expectedPackages.Count
+                || !expectedPackages.SetEquals(packageNames))
+                throw new InvalidDataException("Observation coverage selector report must contain its exact module package inventory.");
+        }
 
-            // Method rows repeat source observations already represented at class level.
-            foreach (var line in coverageClass.Elements("methods").Elements("method").Elements("lines").Elements("line"))
-                _ = ReadLineObservation(line);
+        if (!packages.Elements("classes").Elements("class").Any())
+            throw new InvalidDataException("Observation coverage report contains no class observations.");
+        var points = new Dictionary<SourceLine, LineCoverage>();
+        foreach (var package in packages)
+        {
+            var isQualificationReplay = origin == ReportOrigin.NativeReplay
+                && package.Attribute("name")?.Value == QualificationModule;
+            var packageHasHit = false;
+            var packageHasAuthenticatedStateMachineHit = false;
+            foreach (var coverageClass in package.Elements("classes").Elements("class"))
+            {
+                var className = coverageClass.Attribute("name")?.Value;
+                if (origin == ReportOrigin.NativeReplay && !(isQualificationReplay
+                        ? IsQualificationExecutionClass(className)
+                        : IsSupervisionClass(className)))
+                    throw new InvalidDataException("Observation coverage class falls outside its native replay module scope.");
+                var filename = coverageClass.Attribute("filename")?.Value;
+                if (string.IsNullOrWhiteSpace(filename)) throw new InvalidDataException("Observation coverage class is missing its source filename.");
+                var sourcePath = origin == ReportOrigin.NativeReplay
+                    ? isQualificationReplay
+                        ? ResolveQualificationFilename(filename, sources, repositoryRoot)
+                        : ResolveSupervisionFilename(filename, sources, repositoryRoot)
+                    : Path.GetFullPath(filename, repositoryRoot);
+                var isAuthenticatedStateMachine = isQualificationReplay && IsAuthenticatedStateMachine(className);
+                foreach (var line in coverageClass.Elements("lines").Elements("line"))
+                {
+                    var (number, hits) = ReadLineObservation(line);
+                    var (branchesCovered, branchesValid) = ReadBranches(line);
+                    packageHasHit |= hits > 0;
+                    packageHasAuthenticatedStateMachineHit |= hits > 0 && isAuthenticatedStateMachine;
+                    var key = new SourceLine(sourcePath, number);
+                    var previous = points.GetValueOrDefault(key);
+                    points[key] = new LineCoverage(previous.Hit || hits > 0,
+                        checked(previous.BranchesCovered + branchesCovered), checked(previous.BranchesValid + branchesValid));
+                }
+
+                // Method rows repeat source observations already represented at class level.
+                foreach (var line in coverageClass.Elements("methods").Elements("method").Elements("lines").Elements("line"))
+                    _ = ReadLineObservation(line);
+            }
+            if (origin == ReportOrigin.NativeReplay && !packageHasHit)
+                throw new InvalidDataException(selector == "None"
+                    ? "Observation coverage report contains a module with no observed source lines."
+                    : "Observation coverage report contains no observed source lines.");
+            if (isQualificationReplay && !packageHasAuthenticatedStateMachineHit)
+                throw new InvalidDataException("Observation coverage Qualification package contains no hits from the authenticated worker execution.");
         }
         if (!points.Values.Any(point => point.Hit))
             throw new InvalidDataException("Observation coverage report contains no observed source lines.");
@@ -721,6 +759,27 @@ internal static class ObservationCoverageSupplement
 
     private static string ResolveSupervisionFilename(string filename, IReadOnlyList<string> sources, string repositoryRoot)
     {
+        return ResolveCandidateFilename(filename, sources, repositoryRoot,
+            candidate => Path.GetRelativePath(repositoryRoot, candidate).Replace('\\', '/').StartsWith(SupervisionSourcePrefix, StringComparison.Ordinal),
+            "Observation coverage must identify one existing Supervision candidate source file per class.");
+    }
+
+    private static string ResolveQualificationFilename(string filename, IReadOnlyList<string> sources, string repositoryRoot)
+    {
+        var exactPath = Path.GetFullPath(PathUtils.PathUnder(repositoryRoot, "tools", QualificationModule,
+            QualificationSourceFile));
+        if (!File.Exists(exactPath))
+            throw new InvalidDataException("Observation coverage must identify the existing Qualification candidate source file.");
+        RejectLinkChain(exactPath);
+
+        return ResolveCandidateFilename(filename, sources, repositoryRoot,
+            candidate => string.Equals(candidate, exactPath, StringComparison.Ordinal),
+            "Observation coverage must identify the exact Qualification candidate source file per class.");
+    }
+
+    private static string ResolveCandidateFilename(string filename, IReadOnlyList<string> sources, string repositoryRoot,
+        Func<string, bool> isAllowed, string diagnostic)
+    {
         var candidates = new List<string>();
         if (Path.IsPathFullyQualified(filename))
             candidates.Add(Path.GetFullPath(filename));
@@ -736,10 +795,29 @@ internal static class ObservationCoverageSupplement
         }
 
         var existing = candidates.Where(File.Exists).Distinct(StringComparer.Ordinal).ToArray();
-        if (existing.Length != 1 || !IsWithin(repositoryRoot, existing[0])
-            || !Path.GetRelativePath(repositoryRoot, existing[0]).Replace('\\', '/').StartsWith(SupervisionSourcePrefix, StringComparison.Ordinal))
-            throw new InvalidDataException("Observation coverage must identify one existing Supervision candidate source file per class.");
+        if (existing.Length != 1 || !IsWithin(repositoryRoot, existing[0]) || !isAllowed(existing[0]))
+            throw new InvalidDataException(diagnostic);
         return existing[0];
+    }
+
+    private static bool IsSupervisionClass(string? className) => className is not null
+        && (className.StartsWith(SupervisionModule + ".", StringComparison.Ordinal)
+            || className.StartsWith(WorkerContractsNamespace + ".", StringComparison.Ordinal));
+
+    private static bool IsQualificationExecutionClass(string? className) =>
+        className == QualificationExecutionClass
+        || className is not null && className.StartsWith(QualificationExecutionClass + "/<", StringComparison.Ordinal);
+
+    private static bool IsAuthenticatedStateMachine(string? className)
+    {
+        if (className is null || !className.StartsWith(QualificationAuthenticatedStateMachinePrefix, StringComparison.Ordinal))
+            return false;
+
+        var suffix = className.AsSpan(QualificationAuthenticatedStateMachinePrefix.Length);
+        if (suffix.Length == 0) return false;
+        foreach (var character in suffix)
+            if (character is < '0' or > '9') return false;
+        return true;
     }
 
     private static bool ContainsExternalUri(string value)

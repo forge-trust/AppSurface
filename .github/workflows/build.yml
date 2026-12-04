@@ -1267,6 +1267,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Show combined patch coverage
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
+        run: |
+          report="TestResults/coverage-evidence/coverage-fanin/accepted/composed-gate.md"
+          {
+            echo "## Combined patch coverage"
+            echo
+            if [[ -f "$report" && ! -L "$report" && "$(wc -c < "$report")" -le 4096 ]]; then
+              cat "$report"
+            else
+              echo "The combined patch result is unavailable for this attempt. Check the solution coverage step and the coverage-gate-reports artifact."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload coverage gate reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
@@ -1306,6 +1320,27 @@ jobs:
     needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Explain why combined patch coverage was unavailable
+        if: ${{ !cancelled() && needs.build.result == 'skipped' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
+        env:
+          COLLECTION: ${{ needs.coverage-collection.result }}
+          PLATFORM: ${{ needs.coverage-security-platform.result }}
+          CONSUMERS: ${{ needs.packed-durable-consumers.result }}
+        run: |
+          {
+            echo "## Combined patch coverage"
+            echo
+            echo "The Build job was skipped before combined patch coverage could be measured."
+            echo
+            printf -- '- Solution collection: %s\n' "$COLLECTION"
+            printf -- '- Native platform coverage: %s\n' "$PLATFORM"
+            printf -- '- Packed consumers: %s\n' "$CONSUMERS"
+            if [[ "$COLLECTION" == skipped ]]; then
+              echo
+              echo "Check the CLI candidate and Observation worker qualification jobs for the reason collection was skipped."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Fail unless planning, selected native evidence, and the build passed
         if: ${{ needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
         run: exit 1

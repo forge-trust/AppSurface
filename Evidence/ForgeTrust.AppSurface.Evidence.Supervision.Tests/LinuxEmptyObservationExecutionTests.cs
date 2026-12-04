@@ -48,6 +48,115 @@ public sealed class LinuxEmptyObservationExecutionTests
     }
 
     [Fact]
+    public void CancellationDuringFinalClockSampleRemainsCallerCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var clock = new CancellingClock(cancellation);
+
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            LinuxEmptyObservationExecution.RequireFinalClose(clock, 0, TimeSpan.FromSeconds(1), cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+    }
+
+    [Fact]
+    public void FinalCloseAcceptsTheMaximumPositiveAllowance()
+    {
+        LinuxEmptyObservationExecution.RequireFinalClose(new Clock(), 0, TimeSpan.FromSeconds(660));
+    }
+
+    [Fact]
+    public void SuccessfulSynchronousCloseObservesItsPhaseAndLeavesFailureClear()
+    {
+        var phase = EvidenceNativeObservationPhase.Unknown;
+        var observedPhase = EvidenceNativeObservationPhase.Unknown;
+        var recordedErrors = new List<Exception>();
+        var resourceCloser = new LinuxEmptyObservationExecution.ResourceCloser(
+            closePhase => phase = closePhase, recordedErrors.Add);
+
+        resourceCloser.Close(EvidenceNativeObservationPhase.WorkerClose, () => observedPhase = phase);
+
+        Assert.Equal(EvidenceNativeObservationPhase.WorkerClose, observedPhase);
+        Assert.False(resourceCloser.Failed);
+        Assert.Empty(recordedErrors);
+    }
+
+    [Fact]
+    public void RecoverableSynchronousCloseFailureIsRecordedAndDoesNotEscape()
+    {
+        var phase = EvidenceNativeObservationPhase.Unknown;
+        var recordedErrors = new List<Exception>();
+        var resourceCloser = new LinuxEmptyObservationExecution.ResourceCloser(
+            closePhase => phase = closePhase, recordedErrors.Add);
+        var closeError = new IOException("close failed");
+        var phaseDuringClose = EvidenceNativeObservationPhase.Unknown;
+
+        resourceCloser.Close(EvidenceNativeObservationPhase.AccountsClose, () =>
+        {
+            phaseDuringClose = phase;
+            throw closeError;
+        });
+
+        Assert.Equal(EvidenceNativeObservationPhase.AccountsClose, phaseDuringClose);
+        Assert.True(resourceCloser.Failed);
+        Assert.Same(closeError, Assert.Single(recordedErrors));
+    }
+
+    [Fact]
+    public void NonRecoverableSynchronousCloseFailureEscapesWithoutBeingRecorded()
+    {
+        var recordedErrors = new List<Exception>();
+        var resourceCloser = new LinuxEmptyObservationExecution.ResourceCloser(
+            _ => { }, recordedErrors.Add);
+        var closeError = new OutOfMemoryException("close failed");
+
+        var thrown = Assert.Throws<OutOfMemoryException>(() =>
+            resourceCloser.Close(EvidenceNativeObservationPhase.WorkerClose, () => throw closeError));
+
+        Assert.Same(closeError, thrown);
+        Assert.False(resourceCloser.Failed);
+        Assert.Empty(recordedErrors);
+    }
+
+    [Fact]
+    public async Task SuccessfulAsynchronousCloseObservesItsPhaseAndLeavesFailureClear()
+    {
+        var phase = EvidenceNativeObservationPhase.Unknown;
+        var phaseDuringClose = EvidenceNativeObservationPhase.Unknown;
+        var recordedErrors = new List<Exception>();
+        var resourceCloser = new LinuxEmptyObservationExecution.ResourceCloser(
+            closePhase => phase = closePhase, recordedErrors.Add);
+
+        var succeeded = await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.ListenerClose, () =>
+        {
+            phaseDuringClose = phase;
+            return ValueTask.CompletedTask;
+        });
+
+        Assert.True(succeeded);
+        Assert.Equal(EvidenceNativeObservationPhase.ListenerClose, phaseDuringClose);
+        Assert.False(resourceCloser.Failed);
+        Assert.Empty(recordedErrors);
+    }
+
+    [Fact]
+    public async Task NonRecoverableAsynchronousCloseFailureEscapesWithoutBeingRecorded()
+    {
+        var recordedErrors = new List<Exception>();
+        var resourceCloser = new LinuxEmptyObservationExecution.ResourceCloser(
+            _ => { }, recordedErrors.Add);
+        var closeError = new OutOfMemoryException("close failed");
+
+        var thrown = await Assert.ThrowsAsync<OutOfMemoryException>(async () =>
+            await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.ListenerClose,
+                () => ValueTask.FromException(closeError)));
+
+        Assert.Same(closeError, thrown);
+        Assert.False(resourceCloser.Failed);
+        Assert.Empty(recordedErrors);
+    }
+
+    [Fact]
     public async Task RecoverableCloseFailureRetainsPhaseAndRejectionWhileLaterCloseRuns()
     {
         var phase = EvidenceNativeObservationPhase.Unknown;
@@ -82,5 +191,16 @@ public sealed class LinuxEmptyObservationExecutionTests
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => _timestamp;
         internal void Advance(int seconds) => _timestamp += TimeSpan.FromSeconds(seconds).Ticks;
+    }
+
+    private sealed class CancellingClock(CancellationTokenSource cancellation) : TimeProvider
+    {
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp()
+        {
+            cancellation.Cancel();
+            return TimeSpan.FromMilliseconds(1).Ticks;
+        }
     }
 }

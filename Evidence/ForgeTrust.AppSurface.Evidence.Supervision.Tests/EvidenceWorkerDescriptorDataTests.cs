@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -75,6 +76,214 @@ public sealed class EvidenceWorkerDescriptorDataTests
         var cancellation = Assert.Throws<OperationCanceledException>(
             () => EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(caller.Token, original, original));
         Assert.Equal(caller.Token, cancellation.CancellationToken);
+    }
+
+    [Fact]
+    public void WorkerPreparationRemainingRejectsInvalidBoundsAndAcceptsTheLargestLiveAllowance()
+    {
+        var maximum = TimeSpan.FromHours(1);
+        Assert.Equal(maximum, EvidenceLinuxWorkerSupervisor.WorkerPreparationRemaining(maximum, TimeSpan.Zero));
+
+        foreach (var (allowance, elapsed) in new[]
+        {
+            (TimeSpan.Zero, TimeSpan.Zero),
+            (maximum + TimeSpan.FromTicks(1), TimeSpan.Zero),
+            (TimeSpan.FromSeconds(1), TimeSpan.FromTicks(-1)),
+            (TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1)),
+        })
+        {
+            var rejection = Assert.Throws<EvidenceAdmissionException>(
+                () => EvidenceLinuxWorkerSupervisor.WorkerPreparationRemaining(allowance, elapsed));
+            Assert.Equal("ASEVD402", rejection.Code);
+        }
+    }
+
+    [Fact]
+    public void WorkerDescriptorParserReturnsBoundedImmutableData()
+    {
+        var fields = MakeDescriptorFields();
+        var descriptor = ParseDescriptor(fields);
+
+        Assert.Equal("evidence-worker-linux-v1", descriptor.Schema);
+        Assert.Equal("csharp/4523b7bf72a34fc7a36786857556e574", descriptor.RunId);
+        Assert.Equal(123, descriptor.WorkerPid);
+        Assert.Equal(456, descriptor.BrokerPid);
+        Assert.Equal("/opt/tool/policy.json", descriptor.PolicyFile);
+        Assert.Equal("/run/appsurface-evidence-4523b7bf72a34fc7a36786857556e574/worker/broker/control.sock", descriptor.SocketPath);
+        Assert.Equal(new[] { "src/Item.cs" }, descriptor.Paths);
+        Assert.Equal("profile-1", Assert.Single(descriptor.ObservationProfileIds));
+        Assert.Empty(descriptor.ObservationProducerIds);
+
+        var paths = Assert.IsAssignableFrom<IList<string>>(descriptor.Paths);
+        Assert.Throws<NotSupportedException>(() => paths[0] = "changed");
+    }
+
+    [Fact]
+    public void WorkerDescriptorParserRejectsUnknownMissingAndDuplicateFieldsWithoutEchoingInput()
+    {
+        var unknown = MakeDescriptorFields();
+        unknown["unexpected"] = "private-canary";
+        RejectDescriptor(unknown);
+
+        var missing = MakeDescriptorFields();
+        missing.Remove("policy_file");
+        RejectDescriptor(missing);
+
+        var validBytes = Make().DescriptorBytes;
+        var duplicate = Encoding.UTF8.GetString(validBytes);
+        duplicate = duplicate[..^1] + ",\"schema\":\"evidence-worker-linux-v1\"}";
+        var duplicateError = Assert.Throws<EvidenceAdmissionException>(() => ParseDescriptor(duplicate));
+        Assert.Equal("ASEVD402", duplicateError.Code);
+        Assert.Null(duplicateError.InnerException);
+        Assert.DoesNotContain("private-canary", duplicateError.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("schema", "unsupported")]
+    [InlineData("run_id", "bad-run")]
+    [InlineData("unit", "not-a-service")]
+    [InlineData("cgroup", "/system.slice/other.service")]
+    [InlineData("provider", "other-provider")]
+    [InlineData("platform", "linux-arm64")]
+    [InlineData("mode", "execution")]
+    [InlineData("proof_digest", "not-empty")]
+    [InlineData("output_slot", "../output")]
+    [InlineData("entry_sha256", "private-canary")]
+    [InlineData("job_deadline_utc", "not-a-date")]
+    public void WorkerDescriptorParserRejectsMalformedIdentityAndBoundedFields(string name, string value)
+    {
+        var fields = MakeDescriptorFields();
+        fields[name] = JsonValue.Create(value);
+        RejectDescriptor(fields);
+    }
+
+    [Fact]
+    public void WorkerDescriptorParserRejectsCrossFieldAndPathConflicts()
+    {
+        var fields = MakeDescriptorFields();
+        fields["subject_root"] = fields["tool_root"]?.DeepClone();
+        RejectDescriptor(fields);
+
+        fields = MakeDescriptorFields();
+        fields["policy_file"] = "/outside/policy.json";
+        RejectDescriptor(fields);
+
+        fields = MakeDescriptorFields();
+        fields["diff_file"] = "/opt/tool/changes.diff";
+        RejectDescriptor(fields);
+
+        fields = MakeDescriptorFields();
+        fields["diff_sha256"] = new string('c', 64);
+        RejectDescriptor(fields);
+
+        fields = MakeDescriptorFields();
+        fields["socket_path"] = "/run/other/broker/control.sock";
+        RejectDescriptor(fields);
+
+        fields = MakeDescriptorFields();
+        fields["output_parent_identity"]!["uid"] = 65012;
+        RejectDescriptor(fields);
+    }
+
+    [Fact]
+    public void WorkerDescriptorParserAcceptsPairedDiffMetadataAndCopiesItsLists()
+    {
+        var fields = MakeDescriptorFields();
+        fields["diff_file"] = "/opt/tool/changes.diff";
+        fields["diff_sha256"] = new string('c', 64);
+        fields["paths"] = new JsonArray("src/Item.cs", "docs/Readme.md");
+        var descriptor = ParseDescriptor(fields);
+
+        Assert.Equal("/opt/tool/changes.diff", descriptor.DiffFile);
+        Assert.Equal(new string('c', 64), descriptor.DiffSha256);
+        Assert.Equal(new[] { "src/Item.cs", "docs/Readme.md" }, descriptor.Paths);
+    }
+
+    [Theory]
+    [InlineData("{\"ok\":true,\"descriptor\":{},\"job_remaining_seconds\":0}")]
+    [InlineData("{\"ok\":true,\"descriptor\":{},\"job_remaining_seconds\":3601}")]
+    [InlineData("{\"ok\":true,\"descriptor\":[],\"job_remaining_seconds\":1}")]
+    [InlineData("{\"ok\":false,\"descriptor\":{},\"job_remaining_seconds\":1}")]
+    [InlineData("{\"ok\":true,\"descriptor\":{},\"job_remaining_seconds\":\"1\"}")]
+    [InlineData("{\"ok\":true,\"descriptor\":{},\"job_remaining_seconds\":1e999}")]
+    public void WorkerReadyAllowanceRejectsInvalidOrExtendedWrappers(string frame)
+    {
+        using var document = JsonDocument.Parse(frame);
+        var rejection = Assert.Throws<EvidenceAdmissionException>(
+            () => EvidenceLinuxWorkerSupervisor.ParseWorkerRemainingAllowance(document.RootElement));
+        Assert.Equal("ASEVD402", rejection.Code);
+    }
+
+    [Fact]
+    public void WorkerReadyAllowanceAcceptsBothPositiveBoundaries()
+    {
+        foreach (var seconds in new[] { 0.001, 3600d })
+        {
+            using var document = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                ok = true,
+                descriptor = new { schema = "data-only" },
+                job_remaining_seconds = seconds,
+            }));
+            Assert.Equal(TimeSpan.FromSeconds(seconds),
+                EvidenceLinuxWorkerSupervisor.ParseWorkerRemainingAllowance(document.RootElement));
+        }
+    }
+
+    [Fact]
+    public void WorkerRuntimeBindingRequiresEveryObservedIdentityAndAnUnexpiredDeadline()
+    {
+        var fields = MakeDescriptorFields();
+        fields["job_deadline_utc"] = DateTimeOffset.UtcNow.AddMinutes(5).ToString("O");
+        var descriptor = ParseDescriptor(fields);
+        var now = DateTimeOffset.UtcNow;
+
+        EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(
+            descriptor, descriptor.SocketPath, descriptor.BrokerPid, descriptor.WorkerPid,
+            descriptor.WorkerUid, descriptor.WorkerGid, now);
+
+        var rejectedBindings = new Action[]
+        {
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, "/wrong/socket", descriptor.BrokerPid,
+                descriptor.WorkerPid, descriptor.WorkerUid, descriptor.WorkerGid, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, 0,
+                descriptor.WorkerPid, descriptor.WorkerUid, descriptor.WorkerGid, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid + 1,
+                descriptor.WorkerPid, descriptor.WorkerUid, descriptor.WorkerGid, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid,
+                descriptor.WorkerPid + 1, descriptor.WorkerUid, descriptor.WorkerGid, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid,
+                descriptor.WorkerPid, 0, descriptor.WorkerGid, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid,
+                descriptor.WorkerPid, descriptor.WorkerUid + 1, descriptor.WorkerGid, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid,
+                descriptor.WorkerPid, descriptor.WorkerUid, 0, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid,
+                descriptor.WorkerPid, descriptor.WorkerUid, descriptor.WorkerGid + 1, now),
+            () => EvidenceLinuxWorkerSupervisor.ValidateWorkerRuntimeBinding(descriptor, descriptor.SocketPath, descriptor.BrokerPid,
+                descriptor.WorkerPid, descriptor.WorkerUid, descriptor.WorkerGid, descriptor.JobDeadlineUtc),
+        };
+
+        foreach (var reject in rejectedBindings)
+        {
+            var rejection = Assert.Throws<EvidenceAdmissionException>(reject);
+            Assert.Equal("ASEVD402", rejection.Code);
+        }
+    }
+
+    [Fact]
+    public void WorkerHandshakeFailureNormalizationPreservesOnlyTheSelectedAdmissionCode()
+    {
+        var expected = new EvidenceAdmissionException("ASEVD402", "fixed channel failure");
+        Assert.Same(expected, EvidenceLinuxWorkerSupervisor.NormalizeWorkerHandshakeFailure(expected));
+
+        var normalized = EvidenceLinuxWorkerSupervisor.NormalizeWorkerHandshakeFailure(
+            new EvidenceAdmissionException("ASEVD410", "private-canary"));
+        Assert.Equal("ASEVD402", normalized.Code);
+        Assert.Null(normalized.InnerException);
+        Assert.DoesNotContain("private-canary", normalized.Message, StringComparison.Ordinal);
+        Assert.Equal("ASEVD402", EvidenceLinuxWorkerSupervisor.NormalizeWorkerHandshakeFailure(
+            new IOException("private-canary")).Code);
     }
 
     [Fact]
@@ -312,6 +521,26 @@ public sealed class EvidenceWorkerDescriptorDataTests
         input = Valid();
         input["subject_root"] = Layout.Root;
         Reject(() => Make(Parse(input)));
+    }
+
+    private static JsonObject MakeDescriptorFields() => JsonNode.Parse(Make().DescriptorBytes)!.AsObject();
+
+    private static EvidenceLinuxWorkerDescriptor ParseDescriptor(JsonObject fields) =>
+        ParseDescriptor(fields.ToJsonString());
+
+    private static EvidenceLinuxWorkerDescriptor ParseDescriptor(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return EvidenceLinuxWorkerSupervisor.ParseWorkerDescriptor(document.RootElement);
+    }
+
+    private static void RejectDescriptor(JsonObject fields)
+    {
+        var error = Assert.Throws<EvidenceAdmissionException>(() => ParseDescriptor(fields));
+        Assert.Equal("ASEVD402", error.Code);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("private-canary", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("/run/", error.Message, StringComparison.Ordinal);
     }
 
     private static EvidenceWorkerDescriptorData Make(EvidenceSupervisorRequest? request = null,

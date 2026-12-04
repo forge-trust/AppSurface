@@ -2058,9 +2058,9 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
         var suffix = Guid.NewGuid().ToString("N");
         var upperKey = "PG_APPSURFACE_NATIVE_TEST_" + suffix;
         var lowerKey = "pg_APPSURFACE_NATIVE_TEST_" + suffix;
-        var scriptPath = Path.Join(_root, "bootstrap-child-protocol.sh");
+        var scriptPath = TestPathUtils.PathUnder(_root, "bootstrap-child-protocol.sh");
         const string secret = "bootstrap-protocol-private-secret";
-        WriteExecutableScript(scriptPath,
+        await File.WriteAllTextAsync(scriptPath,
             "#!/bin/sh\n"
             + "[ \"${" + upperKey + "+present}\" != present ] || exit 20\n"
             + "[ \"${" + lowerKey + "+present}\" != present ] || exit 21\n"
@@ -2079,8 +2079,9 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
             Environment.SetEnvironmentVariable(upperKey, secret);
             Environment.SetEnvironmentVariable(lowerKey, secret);
 
+            // Start an existing executable. The generated fixture only needs to be readable by the interpreter.
             var result = await new NativePostgreSqlBootstrapRunner().RunAsync(
-                new NativePostgreSqlBootstrapRequest(scriptPath, ["argument with spaces", "literal;argument"], _root,
+                new NativePostgreSqlBootstrapRequest("/bin/sh", [scriptPath, "argument with spaces", "literal;argument"], _root,
                     $"{secret}{Environment.NewLine}{secret}{Environment.NewLine}", 5_000),
                 CancellationToken.None);
 

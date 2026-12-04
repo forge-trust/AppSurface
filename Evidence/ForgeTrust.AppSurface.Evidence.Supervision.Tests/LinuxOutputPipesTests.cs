@@ -306,7 +306,57 @@ public sealed class LinuxOutputPipesTests
         AssertClosed(() => new SupervisionOutputPipeOwnership(stream, stream, writes.First, writes.Second));
         AssertClosed(() => new SupervisionOutputPipeOwnership(stream, other, writes.First, writes.First));
         AssertClosed(() => new SupervisionOutputPipeOwnership(stream, other, stream, writes.First));
+        AssertClosed(() => new SupervisionOutputPipeOwnership(stream, other, writes.First, stream));
+        AssertClosed(() => new SupervisionOutputPipeOwnership(stream, other, other, writes.First));
+        AssertClosed(() => new SupervisionOutputPipeOwnership(stream, other, writes.First, other));
         Assert.Equal(0, writes.First.CloseCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUnreadableEndpointCannotBeTransferred(bool unreadableStdout)
+    {
+        using var readable = new MemoryStream();
+        var unreadable = new MemoryStream();
+        unreadable.Dispose();
+        var writes = Writes();
+        var stdout = unreadableStdout ? unreadable : readable;
+        var stderr = unreadableStdout ? readable : unreadable;
+
+        var error = Assert.Throws<SupervisionOutputPipeException>(() =>
+            new SupervisionOutputPipeOwnership(stdout, stderr, writes.First, writes.Second));
+
+        Assert.Equal(SupervisionOutputPipeFailure.InvalidPipe, error.Failure);
+        Assert.True(readable.CanRead);
+        Assert.Equal(0, writes.First.CloseCount);
+        Assert.Equal(0, writes.Second.CloseCount);
+    }
+
+    [Fact]
+    public async Task AReaderLostBeforeCollectionProducesAStickyFailureAndStillClosesThePair()
+    {
+        var stdout = new MemoryStream();
+        var stderr = new GatedReadStream();
+        var writes = Writes();
+        var owner = new SupervisionOutputPipeOwnership(stdout, stderr, writes.First, writes.Second);
+        stdout.Dispose();
+        stderr.ReleaseEof();
+
+        var collection = owner.BeginCollectAsync(default);
+        var collectionError = await Assert.ThrowsAsync<SupervisionOutputPipeException>(() => collection.WaitAsync(Guard));
+        Assert.Equal(SupervisionOutputPipeFailure.CollectionFailed, collectionError.Failure);
+        Assert.Null(collectionError.InnerException);
+        Assert.Same(collection, owner.JoinAsync());
+
+        var disposal = owner.DisposeAsync().AsTask();
+        var closeError = await Assert.ThrowsAsync<SupervisionOutputPipeException>(() => disposal.WaitAsync(Guard));
+        Assert.Equal(SupervisionOutputPipeFailure.CollectionFailed, closeError.Failure);
+        Assert.Same(disposal, owner.DisposeAsync().AsTask());
+        Assert.Equal(0, stderr.ReadCount);
+        Assert.Equal(1, stderr.DisposeCount);
+        Assert.Equal(1, writes.First.CloseCount);
+        Assert.Equal(1, writes.Second.CloseCount);
     }
 
     [Fact]

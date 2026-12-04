@@ -96,6 +96,204 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public void ConstructorRejectsInvalidSupervisorAndLifecycleBudgets()
+    {
+        Assert.Throws<ArgumentNullException>(() => new EvidenceWorkerExecution(
+            null!, TimeProvider.System, JobAllowance, CleanupAllowance, StoppingAllowance));
+        Assert.Throws<ArgumentNullException>(() => new EvidenceWorkerExecution(
+            new FakeSupervisor(), null!, JobAllowance, CleanupAllowance, StoppingAllowance));
+
+        var unarmed = new FakeSupervisor { IsLeaseArmed = false };
+        Assert.Throws<ArgumentException>(() => new EvidenceWorkerExecution(
+            unarmed, TimeProvider.System, JobAllowance, CleanupAllowance, StoppingAllowance));
+
+        var missingRunId = new FakeSupervisor { RunIdValue = " " };
+        Assert.Throws<ArgumentException>(() => new EvidenceWorkerExecution(
+            missingRunId, TimeProvider.System, JobAllowance, CleanupAllowance, StoppingAllowance));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(cleanupAllowance: TimeSpan.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(cleanupAllowance: TimeSpan.FromMinutes(11)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(jobAllowance: TimeSpan.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(stoppingAllowance: TimeSpan.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(stoppingAllowance: TimeSpan.FromSeconds(31)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(stoppingAllowance: TimeSpan.FromSeconds(10), cleanupAllowance: TimeSpan.FromSeconds(5)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(collectionReserve: TimeSpan.FromSeconds(-1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(collectionReserve: TimeSpan.FromSeconds(61)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(
+            jobAllowance: TimeSpan.FromSeconds(1), collectionReserve: TimeSpan.FromSeconds(1)));
+
+        var clock = new ManualClock();
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateExecution(
+            timeProvider: clock, jobAllowanceSampledAt: 1));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PassesSuccessfulCallbackAndLatchesRecoverableFailure()
+    {
+        var successful = CreateExecution();
+        var passed = await successful.ExecuteAsync(
+            EvidenceRunStage.Resource,
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromResult("stage value"))
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Passed, passed.Outcome);
+        Assert.Equal("stage value", passed.Value);
+        Assert.Equal(EvidenceWorkerTerminalCode.None, successful.TerminalCode);
+        Assert.True(await successful.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+
+        var failed = CreateExecution();
+        var callbackFailure = new IOException("stage failed");
+        var result = await failed.ExecuteAsync(
+            EvidenceRunStage.Producer,
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromException<string>(callbackFailure))
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Failed, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, failed.TerminalCode);
+        Assert.Same(callbackFailure, failed.TerminalException);
+        Assert.True(failed.IsAdmissionClosed);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AlreadyCancelledCallerDoesNotStartCallbackAndKeepsFirstCause()
+    {
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor);
+        using var callerCancellation = new CancellationTokenSource();
+        callerCancellation.Cancel();
+        var callbackCalled = false;
+
+        var result = await execution.ExecuteAsync(
+            EvidenceRunStage.Admission,
+            TimeSpan.FromSeconds(2),
+            _ =>
+            {
+                callbackCalled = true;
+                return ValueTask.FromResult("unreachable");
+            },
+            callerCancellation.Token)
+            .AsTask()
+            .WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+        Assert.False(callbackCalled);
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+        Assert.Equal(callerCancellation.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+        await execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.DeadlineExceeded);
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+        Assert.Equal(1, supervisor.RequestStopCalls);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RejectsInvalidStageBoundsAndPreservesTheTestInterruption()
+    {
+        var execution = CreateExecution();
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => execution.ExecuteAsync(
+            (EvidenceRunStage)int.MaxValue,
+            TimeSpan.FromSeconds(1),
+            _ => ValueTask.FromResult("unreachable"))
+            .AsTask());
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => execution.ExecuteAsync(
+            EvidenceRunStage.Admission,
+            TimeSpan.Zero,
+            _ => ValueTask.FromResult("unreachable"))
+            .AsTask());
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => execution.ExecuteAsync(
+            EvidenceRunStage.Admission,
+            EvidenceRunBudgetLimits.Admission + TimeSpan.FromTicks(1),
+            _ => ValueTask.FromResult("unreachable"))
+            .AsTask());
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => execution.ExecuteAsync(
+            EvidenceRunStage.Start,
+            EvidenceRunBudgetLimits.Start + TimeSpan.FromTicks(1),
+            _ => ValueTask.FromResult("unreachable"))
+            .AsTask());
+
+        var interruption = new EvidenceWorkerTestInterruptionException("preserve test interruption");
+        var escaped = await Assert.ThrowsAsync<EvidenceWorkerTestInterruptionException>(() => execution.ExecuteAsync(
+            EvidenceRunStage.Resource,
+            TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromException<string>(interruption))
+            .AsTask());
+
+        Assert.Same(interruption, escaped);
+        Assert.Equal(EvidenceWorkerTerminalCode.None, execution.TerminalCode);
+        Assert.False(execution.OwnWorkStopped);
+    }
+
+    [Fact]
+    public async Task RequestTerminalStopAsyncRequiresACauseAndJoinedCleanupGuardTracksThePhase()
+    {
+        var execution = CreateExecution();
+        Assert.Throws<ArgumentOutOfRangeException>(() => execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.None));
+        Assert.Throws<EvidenceAdmissionException>(execution.RequireJoinedCleanupPhase);
+
+        Assert.True(execution.RegisterDisposer(_ =>
+        {
+            execution.RequireJoinedCleanupPhase();
+            return ValueTask.CompletedTask;
+        }));
+
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        execution.RequireJoinedCleanupPhase();
+        Assert.True(execution.CleanupCompleted);
+    }
+
+    [Fact]
+    public async Task TrackOwnedWorkAndDisposersCloseWithAdmissionOrAChangedRunLease()
+    {
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor);
+        Assert.Throws<ArgumentNullException>(() => { _ = execution.TrackOwnedWork(null!); });
+        Assert.Throws<ArgumentNullException>(() => execution.RegisterDisposer(null!));
+
+        supervisor.RunIdValue = "different-run";
+        var workStarted = false;
+        Assert.Null(execution.TrackOwnedWork(_ =>
+        {
+            workStarted = true;
+            return ValueTask.CompletedTask;
+        }));
+        Assert.False(workStarted);
+        Assert.Equal(EvidenceWorkerStageOutcome.Rejected,
+            (await execution.ExecuteAsync(EvidenceRunStage.Resource, TimeSpan.FromSeconds(2),
+                _ => ValueTask.FromResult("unreachable"))
+                .AsTask()
+                .WaitAsync(TestGuard)).Outcome);
+        Assert.False(execution.RegisterDisposer(_ => ValueTask.CompletedTask));
+    }
+
+    [Fact]
+    public async Task CollectAsyncRejectsBeforeOwnedExitAndRejectsInvalidDeadlines()
+    {
+        var execution = CreateExecution();
+        var collectorCalled = false;
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => execution.CollectAsync(
+            TimeSpan.Zero,
+            _ => ValueTask.FromResult("unreachable"))
+            .AsTask());
+
+        var result = await execution.CollectAsync(
+            TimeSpan.FromSeconds(2),
+            _ =>
+            {
+                collectorCalled = true;
+                return ValueTask.FromResult("unreachable");
+            });
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Rejected, result.Outcome);
+        Assert.False(collectorCalled);
+        Assert.False(execution.CollectionCompleted);
+    }
+
+    [Fact]
     public async Task StopAndDisposeAsync_SharesReverseOrderCleanupAfterOwnedExit()
     {
         var supervisor = new FakeSupervisor();
@@ -328,15 +526,102 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CollectionCompleted);
     }
 
+    public enum SupervisorFailure
+    {
+        None,
+        CloseAdmission,
+        RequestStop,
+        AcknowledgeExit,
+    }
+
+    [Theory]
+    [InlineData(SupervisorFailure.CloseAdmission, 0, 0, "Evidence admission could not be closed safely.")]
+    [InlineData(SupervisorFailure.RequestStop, 1, 0, "Evidence supervisor could not request owned-work stop.")]
+    [InlineData(SupervisorFailure.AcknowledgeExit, 1, 1, "Evidence supervisor failed to acknowledge owned-work exit.")]
+    public async Task StopAndJoinAsync_PreservesTheOriginalFailureAndBlocksCleanup(
+        SupervisorFailure failedPhase, int stopRequests, int exitRequests, string expectedFailure)
+    {
+        var supervisor = new FakeSupervisor { FailedPhase = failedPhase };
+        var execution = CreateExecution(supervisor);
+        var stageError = new IOException("original stage failure");
+
+        var stopError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            execution.ExecuteAsync(EvidenceRunStage.Resource, TimeSpan.FromSeconds(2),
+                _ => ValueTask.FromException<string>(stageError)).AsTask().WaitAsync(TestGuard));
+
+        Assert.Equal(expectedFailure, stopError.Message);
+        Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
+        Assert.Same(stageError, execution.TerminalException);
+        Assert.True(execution.IsAdmissionClosed);
+        Assert.False(execution.OwnWorkStopped);
+        Assert.False(execution.CleanupCompleted);
+        Assert.Equal(stopRequests, supervisor.RequestStopCalls);
+        Assert.Equal(exitRequests, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Fact]
+    public async Task StopAndJoinAsync_ExpiredJobBudgetDoesNotInventOwnedExit()
+    {
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        clock.Advance(JobAllowance);
+
+        var stopError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.StageFailed).AsTask().WaitAsync(TestGuard));
+
+        Assert.Equal("Evidence stopping budget exhausted.", stopError.Message);
+        Assert.True(execution.IsAdmissionClosed);
+        Assert.False(execution.OwnWorkStopped);
+        Assert.False(execution.CleanupCompleted);
+        Assert.Equal(0, supervisor.RequestStopCalls);
+        Assert.Equal(0, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACompletedCallbackCannotReturnItsValueAfterItsAdmissionEnds(bool lostLease)
+    {
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor);
+
+        var result = await execution.ExecuteAsync(EvidenceRunStage.Resource, TimeSpan.FromSeconds(2), _ =>
+        {
+            if (lostLease)
+                supervisor.IsLeaseArmed = false;
+            else
+                execution.LatchFailure();
+            return ValueTask.FromResult("completed callback value");
+        }).AsTask().WaitAsync(TestGuard);
+
+        Assert.Equal(lostLease ? EvidenceWorkerStageOutcome.Rejected : EvidenceWorkerStageOutcome.Failed, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(lostLease ? EvidenceWorkerTerminalCode.AdmissionClosed : EvidenceWorkerTerminalCode.StageFailed,
+            execution.TerminalCode);
+        Assert.True(execution.IsAdmissionClosed);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.False(execution.CollectionCompleted);
+        Assert.Equal(1, supervisor.RequestStopCalls);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
     private static EvidenceWorkerExecution CreateExecution(
         FakeSupervisor? supervisor = null,
-        TimeProvider? timeProvider = null) => new(
+        TimeProvider? timeProvider = null,
+        TimeSpan? jobAllowance = null,
+        TimeSpan? cleanupAllowance = null,
+        TimeSpan? stoppingAllowance = null,
+        TimeSpan? collectionReserve = null,
+        long? jobAllowanceSampledAt = null) => new(
             supervisor ?? new FakeSupervisor(),
             timeProvider ?? TimeProvider.System,
-            JobAllowance,
-            CleanupAllowance,
-            StoppingAllowance,
-            fatalTermination: static message => new InvalidOperationException(message));
+            jobAllowance ?? JobAllowance,
+            cleanupAllowance ?? CleanupAllowance,
+            stoppingAllowance ?? StoppingAllowance,
+            fatalTermination: static message => new InvalidOperationException(message),
+            collectionReserve: collectionReserve ?? TimeSpan.Zero,
+            jobAllowanceSampledAt: jobAllowanceSampledAt);
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -344,16 +629,20 @@ public sealed class EvidenceWorkerExecutionPortableTests
     {
         internal bool IsLeaseArmed { get; set; } = true;
         public bool IsArmed => IsLeaseArmed;
-        public string RunId => "portable-worker-run";
+        internal string RunIdValue { get; set; } = "portable-worker-run";
+        public string RunId => RunIdValue;
         internal int RequestStopCalls { get; private set; }
         internal int WaitForOwnedExitCalls { get; private set; }
         internal TaskCompletionSource WaitStarted { get; } = Signal();
 
-        public void CloseAdmission() { }
+        internal SupervisorFailure FailedPhase { get; init; }
+
+        public void CloseAdmission() => FailIfSelected(SupervisorFailure.CloseAdmission);
 
         public ValueTask RequestStopAsync(CancellationToken stoppingToken)
         {
             RequestStopCalls++;
+            FailIfSelected(SupervisorFailure.RequestStop);
             return ValueTask.CompletedTask;
         }
 
@@ -361,7 +650,13 @@ public sealed class EvidenceWorkerExecutionPortableTests
         {
             WaitForOwnedExitCalls++;
             WaitStarted.TrySetResult();
+            FailIfSelected(SupervisorFailure.AcknowledgeExit);
             return ValueTask.CompletedTask;
+        }
+
+        private void FailIfSelected(SupervisorFailure phase)
+        {
+            if (FailedPhase == phase) throw new IOException("test supervisor failed");
         }
     }
 

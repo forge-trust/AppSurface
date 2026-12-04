@@ -189,6 +189,16 @@ public sealed class LinuxRunWorkspaceTests
         }) Reject(() => LinuxWorkspaceLayout.RequireDirectory(invalid, policy));
     }
 
+    [Fact]
+    public void DirectoryAndParentChecksRejectMissingPolicies()
+    {
+        var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
+        var valid = Directory(layout.ControlDirectory);
+
+        Reject(() => LinuxWorkspaceLayout.RequireDirectory(valid, null!));
+        Reject(() => LinuxWorkspaceLayout.RequireParent(null!, null));
+    }
+
     [Theory]
     [InlineData(0x41c9)] // 0711 searchable root ancestor.
     [InlineData(0x41ed)] // 0755 readable root ancestor.

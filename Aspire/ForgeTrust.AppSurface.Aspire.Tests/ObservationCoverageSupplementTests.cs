@@ -44,6 +44,87 @@ public sealed class ObservationCoverageSupplementTests
             run: fixture.RunWith(runId: "222"));
     }
 
+    [Theory]
+    [InlineData("unsupported SDK", "Observation coverage requires the pinned 10.0.402 SDK.")]
+    [InlineData("invalid identity", "Coverage collection identity is invalid.")]
+    [InlineData("non-Linux runner", "Observation coverage intake requires a GitHub Linux workflow runner.")]
+    [InlineData("disabled Actions context", "Observation coverage intake requires a GitHub Linux workflow runner.")]
+    [InlineData("different workspace", "current GITHUB_WORKSPACE checkout")]
+    public async Task ComposeAsync_RejectsWorkflowContextThatDoesNotMatchTheCurrentCheckout(string defect, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var identity = fixture.Identity;
+        var workspace = fixture.RepositoryRoot;
+        var runnerOs = "Linux";
+        var githubActions = "true";
+        switch (defect)
+        {
+            case "unsupported SDK":
+                identity = identity with { Sdk = "10.0.401" };
+                break;
+            case "invalid identity":
+                identity = identity with { Commit = "invalid" };
+                break;
+            case "non-Linux runner":
+                runnerOs = "Windows";
+                break;
+            case "disabled Actions context":
+                githubActions = "false";
+                break;
+            case "different workspace":
+                workspace = fixture.Root;
+                break;
+        }
+
+        var mergeCalled = false;
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeWithContextAsync(
+            (_, _, _) => { mergeCalled = true; return Task.CompletedTask; }, identity, fixture.Run,
+            fixture.RepositoryRoot, workspace, runnerOs, githubActions, fixture.CandidateCli));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        Assert.False(mergeCalled);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.False(File.Exists(fixture.OriginalReport));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RequiresCompleteAndPositiveAsciiWorkflowRunIdentity()
+    {
+        using var fixture = new Fixture();
+        Dictionary<string, string?> CopyRun() => fixture.Run.ToDictionary(pair => pair.Key, pair => pair.Value,
+            StringComparer.Ordinal);
+
+        var missing = CopyRun();
+        missing.Remove("GITHUB_RUN_ATTEMPT");
+        var extra = CopyRun();
+        extra["GITHUB_JOB"] = "coverage";
+        var blankRepository = CopyRun();
+        blankRepository["GITHUB_REPOSITORY"] = " ";
+        var oversizedRepository = CopyRun();
+        oversizedRepository["GITHUB_REPOSITORY"] = new string('r', 129);
+        var zeroRun = CopyRun();
+        zeroRun["GITHUB_RUN_ID"] = "0";
+        var zeroPaddedAttempt = CopyRun();
+        zeroPaddedAttempt["GITHUB_RUN_ATTEMPT"] = "02";
+        var signedRun = CopyRun();
+        signedRun["GITHUB_RUN_ID"] = "+1";
+        var nonAsciiAttempt = CopyRun();
+        nonAsciiAttempt["GITHUB_RUN_ATTEMPT"] = "٢";
+
+        foreach (var (run, diagnostic) in new[]
+        {
+            (missing, "complete workflow repository, run and attempt identity"),
+            (extra, "complete workflow repository, run and attempt identity"),
+            (blankRepository, "complete workflow repository, run and attempt identity"),
+            (oversizedRepository, "complete workflow repository, run and attempt identity"),
+            (zeroRun, "positive ASCII decimal values"),
+            (zeroPaddedAttempt, "positive ASCII decimal values"),
+            (signedRun, "positive ASCII decimal values"),
+            (nonAsciiAttempt, "positive ASCII decimal values"),
+        })
+            await fixture.AssertInputRejectedAsync(diagnostic, run);
+    }
+
     [Fact]
     public async Task ComposeAsync_RejectsAlteredSupplementBytesBeforeCallingMerge()
     {
@@ -70,6 +151,23 @@ public sealed class ObservationCoverageSupplementTests
             Directory.CreateDirectory(fixture.SelectorDirectory("N99"));
 
         await fixture.AssertInputRejectedAsync("exactly the 14 current selector directories");
+    }
+
+    [Theory]
+    [InlineData("input")]
+    [InlineData("selector")]
+    public async Task ComposeAsync_RejectsUnexpectedEntriesInInputInventories(string inventory)
+    {
+        using var fixture = new Fixture();
+        if (inventory == "input")
+        {
+            File.WriteAllText(TestPathUtils.PathUnder(fixture.InputDirectory, "unexpected.txt"), "extra input entry");
+            await fixture.AssertInputRejectedAsync("exactly the 14 current selector directories");
+            return;
+        }
+
+        File.WriteAllText(TestPathUtils.PathUnder(fixture.SelectorDirectory("N04"), "unexpected.json"), "extra selector entry");
+        await fixture.AssertInputRejectedAsync("exactly its receipt, replay result and optional report");
     }
 
     [Fact]
@@ -171,6 +269,68 @@ public sealed class ObservationCoverageSupplementTests
         await fixture.AssertInputRejectedAsync("successful selector-bound measurement");
     }
 
+    [Fact]
+    public async Task ComposeAsync_RequiresClosedReceiptAndReplayResultMetadata()
+    {
+        using var fixture = new Fixture();
+        var receiptPath = fixture.InputFile("N04", ObservationCoverageSupplement.ReceiptFileName);
+
+        async Task RejectReceiptAsync(Action<JsonObject> mutate, string diagnostic)
+        {
+            var receipt = JsonNode.Parse(await File.ReadAllBytesAsync(receiptPath))!.AsObject();
+            mutate(receipt);
+            await File.WriteAllTextAsync(receiptPath, receipt.ToJsonString());
+            await fixture.AssertInputRejectedAsync(diagnostic);
+            fixture.WriteReceipt("N04");
+        }
+
+        await RejectReceiptAsync(receipt => receipt["unexpected"] = "value", "unknown or missing property");
+        await RejectReceiptAsync(receipt => receipt.Remove("selector"), "unknown or missing property");
+        await RejectReceiptAsync(receipt => receipt["schemaVersion"] = 3, "schema version is unsupported");
+
+        var resultPath = fixture.InputFile("N04", ObservationCoverageSupplement.ResultFileName);
+        var originalResult = await File.ReadAllBytesAsync(resultPath);
+        async Task RejectResultAsync(Action<JsonObject> mutate, string diagnostic)
+        {
+            var result = JsonNode.Parse(originalResult)!.AsObject();
+            mutate(result);
+            await File.WriteAllTextAsync(resultPath, result.ToJsonString());
+            fixture.WriteReceipt("N04");
+            await fixture.AssertInputRejectedAsync(diagnostic);
+        }
+
+        await RejectResultAsync(result => result["unexpected"] = "value", "unknown or missing property");
+        await RejectResultAsync(result => result.Remove("plan_sha256"), "unknown or missing property");
+        await RejectResultAsync(result => result["schema"] = "future-result-v2", "successful selector-bound measurement");
+        await RejectResultAsync(result => result["cases"]!.AsArray()[0]!.AsObject()["unexpected"] = true,
+            "unknown or missing case field");
+        await RejectResultAsync(result => result["cases"]!.AsArray()[0]!.AsObject().Remove("evidence_sha256"),
+            "unknown or missing case field");
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsDuplicateAndIllTypedReceiptMetadata()
+    {
+        using var fixture = new Fixture();
+        var receiptPath = fixture.InputFile("N04", ObservationCoverageSupplement.ReceiptFileName);
+        var receiptText = await File.ReadAllTextAsync(receiptPath);
+        var objectEnd = receiptText.LastIndexOf('}');
+        await File.WriteAllTextAsync(receiptPath, receiptText.Insert(objectEnd, ",\"sdk\":\"10.0.402\""));
+        await fixture.AssertInputRejectedAsync("duplicate property");
+        fixture.WriteReceipt("N04");
+
+        var receipt = JsonNode.Parse(await File.ReadAllBytesAsync(receiptPath))!.AsObject();
+        receipt["sdk"] = 10;
+        await File.WriteAllTextAsync(receiptPath, receipt.ToJsonString());
+        await fixture.AssertInputRejectedAsync("invalid string field");
+        fixture.WriteReceipt("N04");
+
+        receipt = JsonNode.Parse(await File.ReadAllBytesAsync(receiptPath))!.AsObject();
+        receipt["reportSha256"] = 10;
+        await File.WriteAllTextAsync(receiptPath, receipt.ToJsonString());
+        await fixture.AssertInputRejectedAsync("invalid report hash");
+    }
+
     [Theory]
     [InlineData("commit")]
     [InlineData("tree")]
@@ -189,10 +349,13 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
-    [InlineData("unrecognized module", "single Supervision module")]
+    [InlineData("unrecognized module", "exact module package inventory")]
     [InlineData("class outside the package inventory", "no class observations")]
     [InlineData("method-only hits", "no observed source lines")]
-    [InlineData("zero hits", "no observed source lines")]
+    [InlineData("Supervision zero hits", "module with no observed source lines")]
+    [InlineData("foreign Supervision class", "outside its native replay module scope")]
+    [InlineData("Qualification zero hits", "module with no observed source lines")]
+    [InlineData("Qualification state machine zero hits", "authenticated worker execution")]
     [InlineData("missing branch count", "invalid branch observation")]
     [InlineData("more covered than valid branches", "invalid branch observation")]
     [InlineData("invalid method line", "invalid line observation")]
@@ -202,7 +365,7 @@ public sealed class ObservationCoverageSupplementTests
         using var fixture = new Fixture();
         var report = XDocument.Load(fixture.InputReport);
         var root = report.Root!;
-        var package = root.Descendants("package").Single();
+        var package = fixture.SupervisionPackage(report);
         var coverageClass = package.Descendants("class").Single();
         var classLines = coverageClass.Element("lines")!.Elements("line").ToArray();
         switch (invalidReport)
@@ -211,15 +374,34 @@ public sealed class ObservationCoverageSupplementTests
                 package.SetAttributeValue("name", "Other.Module");
                 break;
             case "class outside the package inventory":
-                coverageClass.Remove();
-                root.Add(new XElement("unrecognized", coverageClass));
+                foreach (var sourceClass in root.Elements("packages").Elements("package")
+                    .Elements("classes").Elements("class").ToArray())
+                {
+                    sourceClass.Remove();
+                    root.Add(new XElement("unrecognized", sourceClass));
+                }
                 break;
             case "method-only hits":
-                coverageClass.Element("methods")!.Add(new XElement("method", new XElement("lines", classLines.Select(line => new XElement(line)))));
+            case "Supervision zero hits":
+                if (invalidReport == "method-only hits")
+                    coverageClass.Element("methods")!.Add(new XElement("method",
+                        new XElement("lines", classLines.Select(line => new XElement(line)))));
                 foreach (var line in classLines) line.SetAttributeValue("hits", 0);
                 break;
-            case "zero hits":
-                foreach (var line in classLines) line.SetAttributeValue("hits", 0);
+            case "foreign Supervision class":
+                coverageClass.SetAttributeValue("name", Fixture.QualificationExecutionClass);
+                break;
+            case "Qualification zero hits":
+                foreach (var line in root.Elements("packages").Elements("package")
+                    .Single(candidate => candidate.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification")
+                    .Elements("classes").Elements("class").Elements("lines").Elements("line"))
+                    line.SetAttributeValue("hits", 0);
+                break;
+            case "Qualification state machine zero hits":
+                root.Elements("packages").Elements("package")
+                    .Single(candidate => candidate.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification")
+                    .Elements("classes").Elements("class").Single()
+                    .SetAttributeValue("name", Fixture.QualificationExecutionClass + "/<WriteAndVerifyAsync>d__3");
                 break;
             case "missing branch count":
                 classLines[0].Attribute("condition-coverage")!.Remove();
@@ -239,6 +421,88 @@ public sealed class ObservationCoverageSupplementTests
         await fixture.WriteBoundReportAsync(report);
 
         await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
+    [InlineData("missing qualification", "None", "exact module package inventory")]
+    [InlineData("duplicate package", "None", "exact module package inventory")]
+    [InlineData("foreign package", "None", "exact module package inventory")]
+    [InlineData("qualification on another selector", "N04", "exact module package inventory")]
+    [InlineData("mismatched qualification source", "None", "exact Qualification candidate source file")]
+    [InlineData("foreign qualification class", "None", "outside its native replay module scope")]
+    public async Task ComposeAsync_EnforcesQualificationPackageAndSourceOnlyForNone(
+        string defect, string selector, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var reportPath = fixture.InputFile(selector, ObservationCoverageSupplement.ReportFileName);
+        var report = XDocument.Load(reportPath);
+        var packages = report.Root!.Element("packages")!;
+        var supervision = packages.Elements("package").Single(package =>
+            package.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Supervision");
+        var qualification = defect == "qualification on another selector"
+            ? XDocument.Load(fixture.InputReport).Root!.Element("packages")!.Elements("package")
+                .Single(package => package.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification")
+            : packages.Elements("package").SingleOrDefault(package =>
+                package.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification");
+
+        switch (defect)
+        {
+            case "missing qualification":
+                qualification!.Remove();
+                break;
+            case "duplicate package":
+                packages.Add(new XElement(supervision));
+                break;
+            case "foreign package":
+                qualification!.SetAttributeValue("name", "ForgeTrust.AppSurface.Evidence.Other");
+                break;
+            case "qualification on another selector":
+                packages.Add(new XElement(qualification!));
+                break;
+            case "mismatched qualification source":
+                qualification!.Descendants("class").Single()
+                    .SetAttributeValue("filename", "EvidenceObservationWorkerExecution.Entry.cs");
+                break;
+            case "foreign qualification class":
+                qualification!.Descendants("class").Single()
+                    .SetAttributeValue("name", "ForgeTrust.AppSurface.Evidence.Observation.Qualification.EvidenceObservationWorkerInputs");
+                break;
+        }
+
+        await fixture.WriteBoundReportAsync(report, selector);
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
+    [InlineData("missing count", "invalid counts")]
+    [InlineData("zero denominator", "counts are inconsistent")]
+    [InlineData("line totals", "counts are inconsistent")]
+    [InlineData("branch totals", "counts are inconsistent")]
+    public async Task ComposeAsync_RejectsInvalidReplaySummaryDuringPreflight(string invalidSummary, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        var root = report.Root!;
+        switch (invalidSummary)
+        {
+            case "missing count":
+                root.Attribute("lines-valid")!.Remove();
+                break;
+            case "zero denominator":
+                root.SetAttributeValue("lines-valid", 0);
+                break;
+            case "line totals":
+                root.SetAttributeValue("lines-covered", 5);
+                break;
+            case "branch totals":
+                root.SetAttributeValue("branches-covered", 3);
+                break;
+        }
+        await fixture.WriteBoundReportAsync(report);
+
+        await fixture.AssertInputRejectedAsync(diagnostic);
+
+        Assert.False(File.Exists(fixture.OriginalReport));
     }
 
     [Fact]
@@ -267,7 +531,7 @@ public sealed class ObservationCoverageSupplementTests
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             fixture.ComposeAsync(fixture.MergeCallback(report.ToString(SaveOptions.DisableFormatting))));
 
-        await fixture.AssertCompositionDiagnosticAsync("source-point-count", expected: 3, actual: 2);
+        await fixture.AssertCompositionDiagnosticAsync("source-point-count", expected: 4, actual: 3);
     }
 
     [Theory]
@@ -279,7 +543,8 @@ public sealed class ObservationCoverageSupplementTests
     {
         using var fixture = new Fixture();
         var report = fixture.MergedReport();
-        var lines = report.Descendants("class").Single().Element("lines")!.Elements("line").ToArray();
+        var lines = fixture.SupervisionPackage(report).Descendants("class").Single()
+            .Element("lines")!.Elements("line").ToArray();
         switch (point)
         {
             case "source line":
@@ -312,9 +577,9 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
-    [InlineData("lines-valid", 4, 3)]
+    [InlineData("lines-valid", 5, 4)]
     [InlineData("branches-valid", 3, 2)]
-    [InlineData("lines-covered", 1, 3)]
+    [InlineData("lines-covered", 1, 4)]
     [InlineData("branches-covered", 1, 2)]
     public async Task ComposeAsync_RejectsDenominatorDriftOrCoveredCountRegression(string attribute, int value, int expected)
     {
@@ -382,6 +647,46 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
+    [InlineData("empty", "exact timings-attested project reports")]
+    [InlineData("relative", "must be absolute after resolution")]
+    [InlineData("extra artifact", "does not contain exactly the timings-attested raw reports")]
+    [InlineData("unsafe project slug", "unique canonical project shards")]
+    public async Task ComposeAsync_RequiresCanonicalAttestedProjectArtifacts(string defect, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        IReadOnlyList<string> reports = fixture.RawReports;
+        if (defect == "empty")
+            reports = Array.Empty<string>();
+        else if (defect == "relative")
+            reports = ["relative/coverage.cobertura.xml"];
+        else if (defect == "extra artifact")
+        {
+            var directory = TestPathUtils.PathUnder(fixture.ProjectRoot, "UnattestedProject-00000000");
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(TestPathUtils.PathUnder(directory, ObservationCoverageSupplement.ReportFileName),
+                fixture.BaselineReport);
+        }
+        else if (defect == "unsafe project slug")
+        {
+            var originalDirectory = Path.GetDirectoryName(fixture.RawReports[0])!;
+            var unsafeDirectory = TestPathUtils.PathUnder(fixture.ProjectRoot, "Project with spaces");
+            Directory.Move(originalDirectory, unsafeDirectory);
+            reports = fixture.RawReports.Skip(1)
+                .Append(TestPathUtils.PathUnder(unsafeDirectory, ObservationCoverageSupplement.ReportFileName)).ToArray();
+        }
+
+        var mergeCalled = false;
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
+            (_, _, _) => { mergeCalled = true; return Task.CompletedTask; }, rawReports: reports));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        Assert.False(mergeCalled);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.True(File.Exists(fixture.RetainedFile("None", ObservationCoverageSupplement.ReceiptFileName)));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ComposeAsync_RejectsReplayResultChangedDuringMergeAndPreservesOriginalReport(bool mutateRetained)
@@ -423,6 +728,9 @@ public sealed class ObservationCoverageSupplementTests
         private const string RunId = "123456789";
         private const string Attempt = "2";
         private const string SupervisionModule = "ForgeTrust.AppSurface.Evidence.Supervision";
+        private const string QualificationModule = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
+        private const string QualificationSourceFile = "EvidenceObservationWorkerExecution.cs";
+        internal const string QualificationExecutionClass = QualificationModule + ".EvidenceObservationWorkerExecution";
         private const string SourceFilename = "LinuxWorkerProcess.cs";
         internal static readonly string[] Selectors = ["None", "N04", "N05", "N06", "N07", "N08", "N09", "N10", "N11", "N12", "N13", "N14", "N15", "N16"];
         private static readonly string SourceCaptureSha256 = new('c', 64);
@@ -430,6 +738,7 @@ public sealed class ObservationCoverageSupplementTests
         private readonly string _inputRunId;
         private readonly string _supervisionRoot;
         private readonly string _sourceRelativePath;
+        private readonly string _qualificationSourceRelativePath;
 
         internal Fixture(string runId = RunId, int replayBranchesCovered = 2)
         {
@@ -439,6 +748,9 @@ public sealed class ObservationCoverageSupplementTests
             _supervisionRoot = TestPathUtils.PathUnder(RepositoryRoot, "Evidence", SupervisionModule);
             var sourceFile = TestPathUtils.PathUnder(_supervisionRoot, SourceFilename);
             _sourceRelativePath = Path.GetRelativePath(RepositoryRoot, sourceFile).Replace('\\', '/');
+            var qualificationSourceFile = TestPathUtils.PathUnder(RepositoryRoot, "tools", QualificationModule,
+                QualificationSourceFile);
+            _qualificationSourceRelativePath = Path.GetRelativePath(RepositoryRoot, qualificationSourceFile).Replace('\\', '/');
             Root = _parent;
             CoverageDirectory = TestPathUtils.PathUnder(_parent, "coverage");
             ProjectRoot = TestPathUtils.PathUnder(CoverageDirectory, "projects");
@@ -453,7 +765,7 @@ public sealed class ObservationCoverageSupplementTests
 
             Directory.CreateDirectory(ProjectRoot);
             Directory.CreateDirectory(InputDirectory);
-            BaselineReport = MergedReport([new(1, true, 1, 2), new(2, false), new(3, true)])
+            BaselineReport = BuildReport(RepositoryRoot, _sourceRelativePath, [new(1, true, 1, 2), new(2, false), new(3, true)])
                 .ToString(SaveOptions.DisableFormatting);
             File.WriteAllText(PrimaryReport, BaselineReport, new UTF8Encoding(false));
             File.WriteAllText(Timings, "collector timings remain unchanged", new UTF8Encoding(false));
@@ -467,13 +779,16 @@ public sealed class ObservationCoverageSupplementTests
                 File.WriteAllText(path, $"<!-- {slug} -->\n" + BaselineReport, new UTF8Encoding(false));
                 return path;
             }).Order(StringComparer.Ordinal).ToArray();
-            var replayReport = ReplayReport([new(1, true, replayBranchesCovered, 2), new(2, true)])
+            var replayLines = new[] { new ReportLine(1, true, replayBranchesCovered, 2), new ReportLine(2, true) };
+            var replayReport = ReplayReport(replayLines, includeQualification: false)
+                .ToString(SaveOptions.DisableFormatting);
+            var noneReplayReport = ReplayReport(replayLines)
                 .ToString(SaveOptions.DisableFormatting);
             foreach (var selector in Selectors)
             {
                 Directory.CreateDirectory(SelectorDirectory(selector));
                 File.WriteAllText(InputFile(selector, ObservationCoverageSupplement.ReportFileName),
-                    $"<!-- Selector {selector} -->\n" + replayReport, new UTF8Encoding(false));
+                    $"<!-- Selector {selector} -->\n" + (selector == "None" ? noneReplayReport : replayReport), new UTF8Encoding(false));
                 WriteResult(selector, SourceCaptureSha256);
                 WriteReceipt(selector);
             }
@@ -582,17 +897,26 @@ public sealed class ObservationCoverageSupplementTests
                 JsonSerializer.Serialize(result), new UTF8Encoding(false));
         }
 
-        internal async Task WriteBoundReportAsync(XDocument report)
+        internal Task WriteBoundReportAsync(XDocument report) => WriteBoundReportAsync(report, "None");
+
+        internal async Task WriteBoundReportAsync(XDocument report, string selector)
         {
             var bytes = Encoding.UTF8.GetBytes(report.ToString(SaveOptions.DisableFormatting));
-            await File.WriteAllBytesAsync(InputReport, bytes);
-            WriteReceipt("None");
+            await File.WriteAllBytesAsync(InputFile(selector, ObservationCoverageSupplement.ReportFileName), bytes);
+            WriteReceipt(selector);
         }
 
         internal Task ComposeAsync(Func<string, IReadOnlyList<string>, CancellationToken, Task> merge,
             IReadOnlyDictionary<string, string?>? run = null, IReadOnlyList<string>? rawReports = null) =>
-            ObservationCoverageSupplement.ComposeAsync(InputDirectory, RepositoryRoot, CoverageDirectory,
-                rawReports ?? RawReports, Identity, run ?? Run, RepositoryRoot, "Linux", "true", CandidateCli,
+            ComposeWithContextAsync(merge, Identity, run ?? Run, RepositoryRoot, RepositoryRoot, "Linux", "true",
+                CandidateCli, rawReports);
+
+        internal Task ComposeWithContextAsync(Func<string, IReadOnlyList<string>, CancellationToken, Task> merge,
+            SolutionCoverageIdentity identity, IReadOnlyDictionary<string, string?> run, string repositoryRoot,
+            string? githubWorkspace, string? runnerOs, string? githubActions, string coverageCliPath,
+            IReadOnlyList<string>? rawReports = null) =>
+            ObservationCoverageSupplement.ComposeAsync(InputDirectory, repositoryRoot, CoverageDirectory,
+                rawReports ?? RawReports, identity, run, githubWorkspace, runnerOs, githubActions, coverageCliPath,
                 merge, CancellationToken.None);
 
         internal async Task AssertInputRejectedAsync(string diagnostic, IReadOnlyDictionary<string, string?>? run = null)
@@ -619,6 +943,10 @@ public sealed class ObservationCoverageSupplementTests
             Assert.Equal(maximum, diagnostic.GetProperty("maximum").Deserialize<long?>());
             Assert.Equal(BaselineReport, await File.ReadAllTextAsync(PrimaryReport));
             Assert.Equal(BaselineReport, await File.ReadAllTextAsync(OriginalReport));
+            Assert.True(File.Exists(RetainedFile("None", ObservationCoverageSupplement.ReceiptFileName)));
+            Assert.NotNull(ScratchRoot);
+            Assert.False(Directory.Exists(ScratchRoot));
+            Assert.False(File.Exists(TestPathUtils.PathUnder(CoverageDirectory, "coverage-composed.tmp")));
         }
 
         internal Func<string, IReadOnlyList<string>, CancellationToken, Task> MergeCallback(string report, bool fail = false)
@@ -626,12 +954,25 @@ public sealed class ObservationCoverageSupplementTests
             {
                 Assert.Equal(CandidateCli, executable);
                 var argumentArray = arguments.ToArray();
-                Assert.Equal(new[] { "coverage", "merge" }, argumentArray.Take(2));
                 var source = argumentArray[Array.IndexOf(argumentArray, "--source") + 1];
                 var output = argumentArray[Array.IndexOf(argumentArray, "--output") + 1];
+                Assert.Equal(new[] { "coverage", "merge", "--source", source, "--output", output,
+                    "--artifact-retention", "full" }, argumentArray);
                 ScratchRoot = Path.GetDirectoryName(source);
                 Assert.NotEqual(ProjectRoot, source);
                 Assert.NotEqual(CoverageDirectory, source);
+                Assert.NotNull(ScratchRoot);
+                Assert.Equal(TestPathUtils.PathUnder(ScratchRoot!, "input"), source);
+                Assert.Equal(TestPathUtils.PathUnder(ScratchRoot!, "output"), output);
+                var expectedDirectories = Enumerable.Range(0, RawReports.Count)
+                    .Select(index => "project-" + index.ToString("D3", System.Globalization.CultureInfo.InvariantCulture))
+                    .Concat(Selectors.Where(selector => File.Exists(InputFile(selector, ObservationCoverageSupplement.ReportFileName)))
+                        .Select(selector => "observation-" + selector))
+                    .Order(StringComparer.Ordinal).ToArray();
+                var stagedDirectories = Directory.EnumerateDirectories(source)
+                    .Select(directory => Path.GetFileName(directory)!)
+                    .Order(StringComparer.Ordinal).ToArray();
+                Assert.Equal(expectedDirectories, stagedDirectories);
                 var selectorReports = Selectors.Select(selector => InputFile(selector, ObservationCoverageSupplement.ReportFileName))
                     .Where(File.Exists);
                 var stagedReports = Directory.EnumerateFiles(source, ObservationCoverageSupplement.ReportFileName, SearchOption.AllDirectories);
@@ -647,10 +988,16 @@ public sealed class ObservationCoverageSupplementTests
                 .Order(StringComparer.Ordinal).ToArray();
 
         internal XDocument MergedReport(IReadOnlyList<ReportLine>? lines = null) =>
-            BuildReport(RepositoryRoot, _sourceRelativePath, lines ?? [new(1, true, 2, 2), new(2, true), new(3, true)]);
+            BuildReport(RepositoryRoot, _sourceRelativePath, lines ?? [new(1, true, 2, 2), new(2, true), new(3, true)],
+                _qualificationSourceRelativePath);
 
-        internal XDocument ReplayReport(IReadOnlyList<ReportLine> lines) =>
-            BuildReport(_supervisionRoot, SourceFilename, lines);
+        internal XDocument ReplayReport(IReadOnlyList<ReportLine> lines, bool includeQualification = true) =>
+            includeQualification
+                ? BuildReport(RepositoryRoot, _sourceRelativePath, lines, _qualificationSourceRelativePath)
+                : BuildReport(_supervisionRoot, SourceFilename, lines);
+
+        internal XElement SupervisionPackage(XDocument report) => report.Root!.Element("packages")!.Elements("package")
+            .Single(package => package.Attribute("name")?.Value == SupervisionModule);
 
         internal string ReportGeneratorOutput(bool includeKnownDoctype = false)
         {
@@ -660,22 +1007,37 @@ public sealed class ObservationCoverageSupplementTests
                 : report;
         }
 
-        private static XDocument BuildReport(string sourceRoot, string filename, IReadOnlyList<ReportLine> lines)
+        private static XDocument BuildReport(string sourceRoot, string filename, IReadOnlyList<ReportLine> lines,
+            string? qualificationFilename = null)
         {
             var coverageClass = new XElement("class",
-                new XAttribute("name", "Observation.Worker"),
+                new XAttribute("name", SupervisionModule + ".LinuxWorkerProcess"),
                 new XAttribute("filename", filename),
                 new XElement("methods"),
                 new XElement("lines", lines.Select(BuildLine)));
             var package = new XElement("package", new XAttribute("name", SupervisionModule),
                 new XElement("classes", coverageClass));
+            var packages = new List<XElement> { package };
+            var summaryLines = lines;
+            if (qualificationFilename is not null)
+            {
+                var qualificationLine = new ReportLine(1, true);
+                var qualificationClass = new XElement("class",
+                    new XAttribute("name", QualificationExecutionClass + "/<RunAuthenticatedAsync>d__0"),
+                    new XAttribute("filename", qualificationFilename),
+                    new XElement("methods"),
+                    new XElement("lines", BuildLine(qualificationLine)));
+                packages.Add(new XElement("package", new XAttribute("name", QualificationModule),
+                    new XElement("classes", qualificationClass)));
+                summaryLines = [.. lines, qualificationLine];
+            }
             return new XDocument(new XElement("coverage",
-                new XAttribute("lines-covered", lines.Count(line => line.Hit)),
-                new XAttribute("lines-valid", lines.Count),
-                new XAttribute("branches-covered", lines.Sum(line => line.BranchesCovered)),
-                new XAttribute("branches-valid", lines.Sum(line => line.BranchesValid)),
+                new XAttribute("lines-covered", summaryLines.Count(line => line.Hit)),
+                new XAttribute("lines-valid", summaryLines.Count),
+                new XAttribute("branches-covered", summaryLines.Sum(line => line.BranchesCovered)),
+                new XAttribute("branches-valid", summaryLines.Sum(line => line.BranchesValid)),
                 new XElement("sources", new XElement("source", sourceRoot)),
-                new XElement("packages", package)));
+                new XElement("packages", packages)));
         }
 
         private static XElement BuildLine(ReportLine line)

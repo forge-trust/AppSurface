@@ -50,6 +50,27 @@ public sealed class EvidenceObservationWorkerInputsTests
         Assert.Equal("ASEVD403", error.Code);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResolveAsync_RejectsEmptyAndOversizedPolicyBeforeParsing(bool oversized)
+    {
+        using var files = new PrivateWorkerInputs();
+        var boundPolicyBytes = Array.Empty<byte>();
+        var policyFile = files.WriteToolFile("policy.json", boundPolicyBytes);
+        if (oversized)
+        {
+            await using var stream = new FileStream(policyFile, FileMode.Open, FileAccess.Write, FileShare.None);
+            stream.SetLength(EvidenceCanonicalJson.MaximumInputBytes + 1);
+        }
+        var descriptor = Descriptor(files, policyFile, boundPolicyBytes, paths: ["docs/A.md"]);
+
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(
+            () => EvidenceObservationWorkerInputs.ResolveAsync(descriptor, CancellationToken.None));
+
+        Assert.Equal("ASEVD403", error.Code);
+    }
+
     [Fact]
     public async Task ResolveAsync_RejectsDiffLengthChangedAfterDigestBindingWith403()
     {

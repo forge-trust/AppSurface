@@ -34,6 +34,7 @@ REPLAY_EXCLUDED_FILES = (
     "**/LinuxProtectedDeployment.Platform.cs",
     "**/Worker/EvidenceLinuxWorkerSupervisor.cs",
 )
+WORKER_REPLAY_EXCLUDED_FILES = ("**/EvidenceObservationWorkerExecution.Entry.cs",)
 WORKER_CONTROL = "EvidenceLinuxWorkerSupervisor"
 ROOT_TYPES = (
     "EvidenceProtectedLaunchInput",
@@ -66,6 +67,12 @@ OWNER_DEATH_SELECTORS = ("N13", "N14", "N15")
 # These probes are reached only after successful worker authentication.
 WORKER_NAMESPACE = "ForgeTrust.AppSurface.Evidence.Contracts"
 WORKER_TYPES = ("EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution")
+QUALIFICATION_NAMESPACE = worker_hits.QUALIFICATION_MODULE
+QUALIFICATION_EXECUTION_CLASS = QUALIFICATION_NAMESPACE + ".EvidenceObservationWorkerExecution"
+QUALIFICATION_WORKER_INCLUDE = f"[{QUALIFICATION_NAMESPACE}]{QUALIFICATION_EXECUTION_CLASS}*"
+QUALIFICATION_AUTHENTICATED_STATE_MACHINE = re.compile(
+    re.escape(QUALIFICATION_EXECUTION_CLASS) + r"/<RunAuthenticatedAsync>d__[0-9]+"
+)
 MAX_REPORT = 16 * 1024 * 1024
 ROOT_ENV = ("PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8",
             "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_CLI_HOME=/tmp", "XDG_RUNTIME_DIR=/tmp")
@@ -110,8 +117,10 @@ def capture():
         worker = work / "worker"
         worker.mkdir(mode=0o700)
         report = worker / "coverage.cobertura.xml"
-        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE, (*WORKER_TYPES, WORKER_CONTROL),
-                "--single-hit", "--merge-with", str(supervisor))
+        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
+                (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", "--single-hit",
+                "--merge-with", str(supervisor), additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
+                additional_excluded_files=WORKER_REPLAY_EXCLUDED_FILES)
         replay_raw = verify_replay(worker, pristine, selector)
         flushed = True
     else:
@@ -167,14 +176,17 @@ def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
                    check=True, timeout=10, stdin=subprocess.DEVNULL)
 
 
-def measure(inputs, role, format_name, report, temp, namespace, types, *options):
+def measure(inputs, role, format_name, report, temp, namespace, types, *options,
+            additional_includes=(), additional_excluded_files=()):
     command = [str(inputs / "coverage-tool" / "coverlet"), str(inputs / "tool" / ENTRY),
                "--target", "/usr/bin/python3", "--targetargs", f"-B {SCRIPT} replay {role}",
                "--format", format_name, "--output", str(report), *options]
-    for pattern in REPLAY_EXCLUDED_FILES:
+    for pattern in (*REPLAY_EXCLUDED_FILES, *additional_excluded_files):
         command.extend(("--exclude-by-file", pattern))
     for name in types:
         command.extend(("--include", f"[{MODULE}]{namespace}.{name}*"))
+    for pattern in additional_includes:
+        command.extend(("--include", pattern))
     subprocess.run(command, check=True, timeout=1200, env={**os.environ, "TMPDIR": str(temp)},
                    stdin=subprocess.DEVNULL)
 
@@ -192,9 +204,28 @@ def verify_replay(work, pristine, selector):
 
 
 def verify_report(raw, selector):
-    classes = ET.fromstring(raw).findall("./packages/package/classes/class")
-    hit_types = {node.get("name", "").partition("/")[0] for node in classes
-                 if any(int(line.get("hits", "0")) > 0 for line in node.findall("./lines/line"))}
+    report = ET.fromstring(raw)
+    packages = report.findall("./packages/package")
+    package_names = [package.get("name", "") for package in packages]
+    expected_modules = {MODULE}
+    if selector == "None":
+        expected_modules.add(QUALIFICATION_NAMESPACE)
+    if len(package_names) != len(expected_modules) or set(package_names) != expected_modules:
+        raise ValueError("The native report must contain the exact replay module package inventory.")
+    positive_classes = set()
+    for package in packages:
+        for node in package.findall("./classes/class"):
+            name = node.get("name", "")
+            if package.get("name") == QUALIFICATION_NAMESPACE:
+                allowed = name == QUALIFICATION_EXECUTION_CLASS or name.startswith(
+                    QUALIFICATION_EXECUTION_CLASS + "/<")
+            else:
+                allowed = name.startswith((MODULE + ".", WORKER_NAMESPACE + "."))
+            if not allowed:
+                raise ValueError("The native report contains a class outside its exact replay module.")
+            if any(int(line.get("hits", "0")) > 0 for line in node.findall("./lines/line")):
+                positive_classes.add(name)
+    hit_types = {name.partition("/")[0] for name in positive_classes}
     roles = ((MODULE, SELECTOR_ROOT_TYPES),)
     if selector == "None":
         roles = ((MODULE, ROOT_TYPES), (WORKER_NAMESPACE, WORKER_TYPES))
@@ -207,6 +238,8 @@ def verify_report(raw, selector):
         for name in (*root_names, f"{WORKER_NAMESPACE}.{WORKER_CONTROL}"):
             if name not in hit_types:
                 raise ValueError(f"The native report must contain positive hits for {name}.")
+        if not any(QUALIFICATION_AUTHENTICATED_STATE_MACHINE.fullmatch(name) for name in positive_classes):
+            raise ValueError("The native report must contain positive post-authentication worker execution hits.")
 
 
 def replay(role):
@@ -227,7 +260,14 @@ def replay(role):
             or instrumented["files"].keys() != original["files"].keys()):
         raise ValueError("Coverage instrumentation changed the published tool inventory.")
     changed = {name for name, file in instrumented["files"].items() if file != original["files"][name]}
-    if MODULE + ".dll" not in changed or not changed <= {MODULE + ".dll", MODULE + ".pdb"}:
+    qualification_dll = worker_hits.QUALIFICATION_MODULE + ".dll"
+    required = {MODULE + ".dll"}
+    if role == "worker":
+        required.add(qualification_dll)
+    allowed = {MODULE + ".dll", MODULE + ".pdb"}
+    if role == "worker":
+        allowed.update({qualification_dll, worker_hits.QUALIFICATION_MODULE + ".pdb"})
+    if not required <= changed or not changed <= allowed:
         raise ValueError("Coverage instrumentation changed an unexpected published file.")
     build["tool"] = instrumented
     save(work / "build.json", build)
@@ -280,22 +320,37 @@ def return_selector_hits(work, tool, hits, selector, workflow):
 
 
 def replay_worker(root_command, work, tool, plan, native, workflow):
-    image = binding.read(tool / (MODULE + ".dll"), maximum=MAX_REPORT, deadline=time.monotonic() + 5)
-    leaf = worker_hits.hit_leaf(image)
+    supervision_image = binding.read(tool / (MODULE + ".dll"), maximum=MAX_REPORT,
+                                     deadline=time.monotonic() + 5)
+    qualification_image = binding.read(tool / (worker_hits.QUALIFICATION_MODULE + ".dll"),
+                                       maximum=MAX_REPORT, deadline=time.monotonic() + 5)
+    leaves = {
+        MODULE: worker_hits.hit_leaf(supervision_image),
+        worker_hits.QUALIFICATION_MODULE: worker_hits.hit_leaf(
+            qualification_image, module=worker_hits.QUALIFICATION_MODULE),
+    }
     receipt = work / "worker-hit-transfer.json"
     with receipt.open("xb") as transfer:
-        subprocess.run([*root_command, WORKER_OBSERVER, leaf, plan, native, workflow],
+        subprocess.run([*root_command, WORKER_OBSERVER, leaves[MODULE],
+                        leaves[worker_hits.QUALIFICATION_MODULE], plan, native, workflow],
                        check=True, timeout=920, stdin=subprocess.DEVNULL, stdout=transfer)
     payload = binding.decode(binding.read(receipt, deadline=time.monotonic() + 5))
     binding.exact(payload, ("result", "hits", "hitsSha256"), "coverage-worker-transfer")
-    raw = base64.b64decode(payload["hits"], validate=True)
-    worker_hits.validate_hits(raw)
-    binding.require(binding.digest(raw) == payload["hitsSha256"], "coverage-worker-hit-digest")
+    binding.exact(payload["hits"], worker_hits.MODULES, "coverage-worker-hit-modules")
+    binding.exact(payload["hitsSha256"], worker_hits.MODULES, "coverage-worker-hit-digests")
+    raw_by_module = {}
+    for module in worker_hits.MODULES:
+        raw = base64.b64decode(payload["hits"][module], validate=True)
+        worker_hits.validate_hits(raw)
+        binding.require(binding.digest(raw) == payload["hitsSha256"][module],
+                        "coverage-worker-hit-digest")
+        raw_by_module[module] = raw
+    for module in worker_hits.MODULES:
+        # Input to the same Coverlet invocation that generated the nonce. This
+        # exclusive create rejects any stray file written outside the worker.
+        with (Path("/tmp") / leaves[module]).open("xb") as hit:
+            hit.write(raw_by_module[module])
     save(work / "result.json", payload["result"])
-    # Input to the same Coverlet invocation that generated the nonce. This
-    # exclusive create rejects any stray file written outside the worker.
-    with (Path("/tmp") / leaf).open("xb") as hit:
-        hit.write(raw)
 
 
 def return_hits(directory, leaf, uid, gid, selector="None", workflow=None):

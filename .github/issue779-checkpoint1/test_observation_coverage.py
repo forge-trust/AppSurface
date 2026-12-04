@@ -1,5 +1,7 @@
 """Portable checks for coverage transport. Fixtures grant no native coverage."""
 
+import base64
+from contextlib import ExitStack
 import importlib.util
 import os
 from pathlib import Path
@@ -18,7 +20,8 @@ spec = importlib.util.spec_from_file_location(
     "observation_coverage", Path(__file__).with_name("observation-coverage.py"))
 coverage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coverage)
-NONE_COMPOSED_REPORT = b"""<coverage><packages><package><classes>
+NONE_COMPOSED_REPORT = b"""<coverage><packages>
+<package name="ForgeTrust.AppSurface.Evidence.Supervision"><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxEmptyObservationExecution/&lt;RunCoreAsync&gt;d__0"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxControlConnection"><lines><line hits="1"/></lines></class>
@@ -27,8 +30,11 @@ NONE_COMPOSED_REPORT = b"""<coverage><packages><package><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxRunAccountNss"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceWorkerExecution"><lines><line hits="1"/></lines></class>
   <class name="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxWorkerSupervisor"><lines><line hits="1"/></lines></class>
+</classes></package>
+<package name="ForgeTrust.AppSurface.Evidence.Observation.Qualification"><classes>
+  <class name="ForgeTrust.AppSurface.Evidence.Observation.Qualification.EvidenceObservationWorkerExecution/&lt;RunAuthenticatedAsync&gt;d__3"><lines><line hits="1"/></lines></class>
 </classes></package></packages></coverage>"""
-NEGATIVE_SUPERVISOR_REPORT = b"""<coverage><packages><package><classes>
+NEGATIVE_SUPERVISOR_REPORT = b"""<coverage><packages><package name="ForgeTrust.AppSurface.Evidence.Supervision"><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
 </classes></package></packages></coverage>"""
 
@@ -66,7 +72,10 @@ class ObservationCoverageTests(unittest.TestCase):
         self.commit = "a" * 40
         self.tree = "b" * 40
         self.build = {"sdk_version": "10.0.402", "tool": {
-            "directories": {}, "files": {coverage.MODULE + ".dll": {"sha256": "original"}}}}
+            "directories": {}, "files": {
+                coverage.MODULE + ".dll": {"sha256": "original"},
+                worker_hits.QUALIFICATION_MODULE + ".dll": {"sha256": "original-qualification"},
+            }}}
         coverage.save(self.evidence / "source.json", {"tree": self.tree})
         coverage.save(self.evidence / "build.json", self.build)
         coverage.save(self.evidence / "native" / "result.json", {
@@ -101,12 +110,19 @@ class ObservationCoverageTests(unittest.TestCase):
             namespace = "Supervision"
             selected = SUPERVISOR_REPLAY_TYPES if selector == "None" else NEGATIVE_SUPERVISOR_REPLAY_TYPES
             types = selected + ROOT_TYPES_REQUIRED_IN_NONE_REPORT
-        self.assertEqual([f"{prefix}{namespace}.{name}*" for name in types], includes,
+        expected_includes = [f"{prefix}{namespace}.{name}*" for name in types]
+        if worker:
+            expected_includes.append(coverage.QUALIFICATION_WORKER_INCLUDE)
+        self.assertEqual(expected_includes, includes,
                          "Replay instrumentation filters")
+        self.assertEqual(worker, "--include-test-assembly" in args)
         self.assertEqual(worker, "--single-hit" in args)
-        self.assertEqual(["**/obj/**/LibraryImports.g.cs", "**/LinuxEmptyObservationExecution.Entry.cs",
-                          "**/LinuxProtectedDeployment.Platform.cs",
-                          "**/Worker/EvidenceLinuxWorkerSupervisor.cs"], excludes)
+        expected_excludes = ["**/obj/**/LibraryImports.g.cs", "**/LinuxEmptyObservationExecution.Entry.cs",
+                             "**/LinuxProtectedDeployment.Platform.cs",
+                             "**/Worker/EvidenceLinuxWorkerSupervisor.cs"]
+        if worker:
+            expected_excludes.append("**/EvidenceObservationWorkerExecution.Entry.cs")
+        self.assertEqual(expected_excludes, excludes)
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
             report = NONE_COMPOSED_REPORT
@@ -245,6 +261,20 @@ class ObservationCoverageTests(unittest.TestCase):
                 coverage.replay("supervisor")
         command.assert_not_called()
 
+    def test_worker_replay_requires_both_expected_instrumented_assemblies(self):
+        original = self.build["tool"]
+        instrumented = {"directories": {}, "files": {
+            coverage.MODULE + ".dll": {"sha256": "instrumented-supervision"},
+            worker_hits.QUALIFICATION_MODULE + ".dll":
+                original["files"][worker_hits.QUALIFICATION_MODULE + ".dll"],
+        }}
+        (self.replay / "worker").mkdir(parents=True)
+        with (patch.object(binding, "inventory", return_value=instrumented),
+              patch.object(subprocess, "run") as command):
+            with self.assertRaisesRegex(ValueError, "changed an unexpected published file"):
+                coverage.replay("worker")
+        command.assert_not_called()
+
     def test_no_worker_counters_in_final_report_prevents_publishing(self):
         def drop_worker(args, **kwargs):
             self.fake_coverlet(args, **kwargs)
@@ -264,9 +294,38 @@ class ObservationCoverageTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"positive hits for .*{name}"):
                 coverage.verify_report(NONE_COMPOSED_REPORT.replace(name.encode(), (name + "Lookalike").encode()), "None")
 
+    def test_none_report_requires_the_qualification_module_and_post_auth_body(self):
+        without_qualification = NONE_COMPOSED_REPORT.replace(
+            b'<package name="ForgeTrust.AppSurface.Evidence.Observation.Qualification"><classes>\n'
+            b'  <class name="ForgeTrust.AppSurface.Evidence.Observation.Qualification.EvidenceObservationWorkerExecution/&lt;RunAuthenticatedAsync&gt;d__3"><lines><line hits="1"/></lines></class>\n'
+            b'</classes></package>', b"")
+        with self.assertRaisesRegex(ValueError, "exact replay module package inventory"):
+            coverage.verify_report(without_qualification, "None")
+        without_auth_body = NONE_COMPOSED_REPORT.replace(b"RunAuthenticatedAsync", b"OtherAsync")
+        with self.assertRaisesRegex(ValueError, "post-authentication worker execution"):
+            coverage.verify_report(without_auth_body, "None")
+
+    def test_none_report_rejects_classes_from_a_different_module(self):
+        report = NONE_COMPOSED_REPORT.replace(
+            b"class name=\"ForgeTrust.AppSurface.Evidence.Observation.Qualification.EvidenceObservationWorkerExecution/",
+            b"class name=\"ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess/",
+        )
+        with self.assertRaisesRegex(ValueError, "outside its exact replay module"):
+            coverage.verify_report(report, "None")
+
+    def test_negative_report_rejects_a_qualification_module(self):
+        report = NEGATIVE_SUPERVISOR_REPORT.replace(
+            b"</packages>",
+            b'<package name="ForgeTrust.AppSurface.Evidence.Observation.Qualification"><classes>'
+            b'<class name="ForgeTrust.AppSurface.Evidence.Observation.Qualification.UnexpectedType">'
+            b'<lines><line hits="0"/></lines></class></classes></package></packages>')
+        with self.assertRaisesRegex(ValueError, "exact replay module package inventory"):
+            coverage.verify_report(report, "N04")
+
 
 class WorkerHitCustodyTests(unittest.TestCase):
     leaf = coverage.MODULE + "_00000000-1111-2222-3333-444444444444"
+    qualification_leaf = worker_hits.QUALIFICATION_MODULE + "_00000000-1111-2222-3333-444444444445"
     raw = struct.pack("<iiii", 3, 0, 1, 1)
     unit = "appsurface-evidence-worker-" + "a" * 32 + ".service"
 
@@ -283,6 +342,13 @@ class WorkerHitCustodyTests(unittest.TestCase):
         self.assertEqual(self.leaf, worker_hits.hit_leaf(b"PE" + path, directory))
         with self.assertRaises(ValueError):
             worker_hits.hit_leaf(path, directory.parent)
+
+    def test_qualification_tracker_uses_its_exact_module_and_ignores_backup_suffixes(self):
+        path = ("/tmp/" + self.qualification_leaf).encode("utf-16le")
+        self.assertEqual(self.qualification_leaf, worker_hits.hit_leaf(
+            b"PE" + path, module=worker_hits.QUALIFICATION_MODULE))
+        with self.assertRaises(ValueError):
+            worker_hits.hit_leaf(path, module="Foreign.Assembly")
 
     def test_root_handoff_only_allows_a_missing_tracker_when_explicitly_expected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -324,26 +390,154 @@ class WorkerHitCustodyTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Invalid custody"):
                         worker_hits.read_joined_hits(42, stream.fileno(), {**live, "uid4": "876:876:876:876"}, fixture)
 
-    def test_close_events_retain_one_descriptor_and_close_every_original(self):
+    def test_close_events_retain_both_exact_trackers_from_one_worker_and_ignore_backups(self):
+        leaves = {coverage.MODULE: self.leaf,
+                  worker_hits.QUALIFICATION_MODULE: self.qualification_leaf}
+        retained = self.observe_events(
+            (self.leaf, self.qualification_leaf, self.leaf + ".backup"), leaves)
+        try:
+            worker_hits.validate_tracker_set(leaves, retained)
+            self.assertEqual(set(worker_hits.MODULES), set(retained))
+            self.assertEqual({42}, {pid for pid, _ in retained.values()})
+            for _, fd in retained.values():
+                self.assertEqual(self.raw, os.read(fd, len(self.raw)))
+        finally:
+            for _, fd in retained.values():
+                os.close(fd)
+
+    def test_foreign_exact_nonce_and_duplicate_module_flush_fail_closed(self):
+        foreign = coverage.MODULE + "_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        leaves = {coverage.MODULE: self.leaf,
+                  worker_hits.QUALIFICATION_MODULE: self.qualification_leaf}
+        cases = (((foreign,), "unexpected nonce"),
+                 ((self.leaf, self.leaf), "Multiple processes or flushes"))
+        for names, error in cases:
+            with self.subTest(names=names):
+                retained = self.observe_events(names, leaves, expected_error=error)
+                for _, fd in retained.values():
+                    os.close(fd)
+
+    def test_two_exact_trackers_cannot_be_split_across_worker_pids(self):
+        leaves = {coverage.MODULE: self.leaf,
+                  worker_hits.QUALIFICATION_MODULE: self.qualification_leaf}
+        retained = self.observe_events((self.leaf, self.qualification_leaf), leaves,
+                                       pids=(42, 43), expected_error="different processes")
+        for _, fd in retained.values():
+            os.close(fd)
+
+    def observe_events(self, names, leaves, *, pids=None, expected_error=None):
+        """Deliver synthetic native close events while retaining real test FDs."""
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / self.leaf
-            path.write_bytes(self.raw)
-            original = os.open(path, os.O_RDONLY)
-            duplicate = os.dup(original)
-            retained = []
-            event = worker_hits.EVENT
-            def packet(fd):
-                return event.pack(event.size, 3, 0, event.size, worker_hits.FAN_CLOSE_WRITE, fd, 42)
+            paths = [Path(directory) / name for name in names]
+            for path in set(paths):
+                path.write_bytes(self.raw)
+            originals = [os.open(path, os.O_RDONLY) for path in paths]
+            fd_names = {fd: str(path) for fd, path in zip(originals, paths)}
+            pids = pids or (42,) * len(originals)
+            events = b"".join(worker_hits.EVENT.pack(
+                worker_hits.EVENT.size, 3, 0, worker_hits.EVENT.size,
+                worker_hits.FAN_CLOSE_WRITE, fd, pid) for fd, pid in zip(originals, pids))
+            retained = {}
             try:
-                with (patch.object(os, "read", return_value=packet(original) + packet(duplicate)),
-                      patch.object(os, "readlink", return_value=str(path))):
-                    with self.assertRaisesRegex(ValueError, "Multiple processes or flushes"):
-                        worker_hits.retain_events(100, self.leaf, retained)
-                self.assertEqual([42], [pid for pid, _ in retained])
-                for fd in original, duplicate:
+                with (patch.object(os, "read", return_value=events),
+                      patch.object(os, "readlink", side_effect=lambda ref: fd_names[int(ref.rsplit("/", 1)[1])])):
+                    if expected_error:
+                        with self.assertRaisesRegex(ValueError, expected_error):
+                            worker_hits.retain_events(100, leaves, retained)
+                    else:
+                        worker_hits.retain_events(100, leaves, retained)
+                for fd in originals:
                     with self.assertRaises(OSError):
                         os.fstat(fd)
-                self.assertEqual(self.raw, os.read(retained[0][1], len(self.raw)))
-            finally:
-                for _, fd in retained:
+                return retained
+            except Exception:
+                for _, fd in retained.values():
                     os.close(fd)
+                for fd in originals:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
+
+
+class WorkerHitTransferTests(unittest.TestCase):
+    supervision_leaf = coverage.MODULE + "_00000000-1111-2222-3333-444444444444"
+    qualification_leaf = worker_hits.QUALIFICATION_MODULE + "_00000000-1111-2222-3333-444444444445"
+    supervision_raw = struct.pack("<ii", 1, 1)
+    qualification_raw = struct.pack("<iii", 2, 0, 1)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.worker = self.root / "worker"
+        self.worker.mkdir()
+        self.temp = self.root / "private-tmp"
+        self.temp.mkdir()
+        self.leaves = (self.supervision_leaf, self.qualification_leaf)
+        self.images = {
+            coverage.MODULE + ".dll": ("/tmp/" + self.supervision_leaf).encode("utf-16le"),
+            worker_hits.QUALIFICATION_MODULE + ".dll":
+                ("/tmp/" + self.qualification_leaf).encode("utf-16le"),
+        }
+        self.payload = {
+            "result": {"selector": "None", "joined": True},
+            "hits": {
+                coverage.MODULE: base64.b64encode(self.supervision_raw).decode("ascii"),
+                worker_hits.QUALIFICATION_MODULE:
+                    base64.b64encode(self.qualification_raw).decode("ascii"),
+            },
+            "hitsSha256": {
+                coverage.MODULE: binding.digest(self.supervision_raw),
+                worker_hits.QUALIFICATION_MODULE: binding.digest(self.qualification_raw),
+            },
+        }
+        self.commands = []
+        self.original_read = binding.read
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch.object(coverage, "Path", side_effect=self.mapped_path))
+        patches.enter_context(patch.object(coverage.binding, "read", side_effect=self.read))
+        patches.enter_context(patch.object(coverage.subprocess, "run", side_effect=self.observer))
+
+    def mapped_path(self, value):
+        return self.temp if value == "/tmp" else Path(value)
+
+    def read(self, path, *args, **kwargs):
+        name = Path(path).name
+        if name in self.images:
+            return self.images[name]
+        return self.original_read(path, *args, **kwargs)
+
+    def observer(self, command, **kwargs):
+        self.commands.append(command)
+        kwargs["stdout"].write(binding.canonical(self.payload))
+
+    def replay(self):
+        coverage.replay_worker(["sudo", "-n"], self.worker, self.root / "tool",
+                               "plan", "native", "workflow")
+
+    def test_replay_restores_both_hash_bound_counter_files_exclusively(self):
+        self.replay()
+        self.assertEqual([coverage.WORKER_OBSERVER, *self.leaves, "plan", "native", "workflow"],
+                         self.commands[0][2:])
+        self.assertEqual(self.supervision_raw, (self.temp / self.leaves[0]).read_bytes())
+        self.assertEqual(self.qualification_raw, (self.temp / self.leaves[1]).read_bytes())
+        self.assertEqual(self.payload["result"], binding.decode((self.worker / "result.json").read_bytes()))
+
+    def test_existing_tracker_blocks_transfer_without_publishing_the_result(self):
+        existing = self.temp / self.leaves[1]
+        existing.write_bytes(b"unexpected existing file")
+        with self.assertRaises(FileExistsError):
+            self.replay()
+        self.assertEqual(b"unexpected existing file", existing.read_bytes())
+        self.assertFalse((self.worker / "result.json").exists())
+
+    def test_replay_rejects_malformed_transfer_without_restoring_either_file(self):
+        self.payload["hitsSha256"][worker_hits.QUALIFICATION_MODULE] = "0" * 64
+        with self.assertRaisesRegex(binding.Rejected, "coverage-worker-hit-digest"):
+            self.replay()
+        self.assertFalse((self.temp / self.leaves[0]).exists())
+        self.assertFalse((self.temp / self.leaves[1]).exists())
+        self.assertFalse((self.worker / "result.json").exists())

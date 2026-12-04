@@ -280,10 +280,20 @@ supervisor and worker replays for `None`. Its report must contain positive hits
 from guarded root execution, authenticated root control connections, protected
 deployment and input handles, root-side NSS account reads, and the authenticated
 worker control client.
-The native replay leaves the root platform guard and the worker handshake and
-shared descriptor parser uninstrumented. N02 and N03 reject before reaching
-the measured code, and the root can still parse the worker descriptor without
-initializing the worker's tracker. The ordinary solution collector keeps its
+
+The authenticated `None` worker replay also measures the
+[Qualification execution body](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/EvidenceObservationWorkerExecution.cs).
+The [entry method](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/EvidenceObservationWorkerExecution.Entry.cs)
+authenticates the connection before entering that body and is excluded from
+this replay's instrumentation. The hit observer requires one tracker per
+assembly and binds both close events to the same joined worker. The selector's
+existing report and receipt bind the two package measurements together.
+Intake accepts Qualification lines only from the execution-body file in
+`None`; the other selectors retain the Supervision package.
+
+N02 and N03 reject before reaching the measured code. The root platform
+guard, the worker handshake, and the shared descriptor parser stay outside
+the replay instrumentation. The ordinary solution collector keeps its
 existing instrumentation. N04–N16 also measure these root paths and the fixed
 selector-specific supervisor types, using the original environment and limits.
 The completed native result must bind the exact
@@ -296,6 +306,20 @@ The [solution collector](../../tools/ForgeTrust.AppSurface.Evidence.Validation/R
 accepts the exact, same-attempt selector inventory. Its receipt binds each
 report and completed result to the source capture. The collector merges
 measured reports through the existing solution coverage path.
+
+Review the **Combined patch coverage** section of the [Build run](../workflows/build.yml)
+after each coverage iteration. It shows the composed line and branch results
+when the patch evaluator reaches a verdict, or identifies an attempt that ended
+before the measurement. Use the same-attempt `coverage-gate-reports` artifact
+for the exact covered and measurable counts. Track both counts and the number
+of additional covered points required by the effective thresholds. That keeps
+changes to the denominator visible.
+
+If collection or fan-in stops early, the last complete combined result remains
+the reference for progress. A reconstruction from the same commit, PR base and
+attempt can guide new tests. Label it diagnostic and link the input reports.
+Focused runs and macOS-only totals help locate gaps. A passing determination
+comes from the combined workflow and its verified evidence.
 
 ## Shared OS audit helper roots
 

@@ -78,6 +78,20 @@ public sealed class LinuxN12DescendantTests
         Assert.DoesNotContain("canary", error.Message, StringComparison.Ordinal);
     }
 
+#if !EVIDENCE_PRIVATE_N12
+    [Fact]
+    public async Task OrdinaryImageRejectsBothPrivateDescendantOperations()
+    {
+        var start = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => LinuxN12Descendant.StartAfterWorkerAsync(default));
+        var hold = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => LinuxN12Descendant.HoldOutputAsync("123", default));
+
+        Assert.Equal("ASEVD410", start.Code);
+        Assert.Equal(start.Code, hold.Code);
+        Assert.Null(start.InnerException);
+        Assert.Null(hold.InnerException);
+    }
+#endif
+
     [Theory]
     [InlineData("N12-descendant:123\n", true)]
     [InlineData("N12-descendant:0\n", false)]
