@@ -322,14 +322,15 @@ public sealed class DurableDoctorInstalledToolTests
             await RunProcessAsync(restore, RestoreTimeout, cancellationToken));
 
         var pack = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
+        // Build independent project references concurrently within the isolated artifacts directory.
         AddArguments(pack,
             "pack", cliProject,
             "--configuration", "Release",
             "--no-restore",
             "--artifacts-path", artifactsPath,
             "--output", feedPath,
-            "--verbosity", "quiet",
-            "-m:1", "-nr:false",
+            "--verbosity", "minimal",
+            "-m:2", "-nr:false",
             "-p:PackageVersion=" + candidateVersion,
             "-p:Version=" + candidateVersion,
             "-p:UseSharedCompilation=false");
