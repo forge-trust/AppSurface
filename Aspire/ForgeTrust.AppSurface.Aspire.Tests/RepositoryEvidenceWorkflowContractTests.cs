@@ -706,7 +706,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
 
         var coverageSecurity = jobs["coverage-security-platform"].AsMapping();
         Assert.Equal("Coverage security contracts (${{ matrix.os }})", coverageSecurity["name"].AsScalar());
-        AssertRunnerTimeouts(coverageSecurity, ("ubuntu-latest", "20"), ("windows-latest", "60"), ("macos-latest", "40"));
+        AssertRunnerTimeouts(coverageSecurity, ("ubuntu-latest", "20"), ("windows-latest", "60"), ("macos-latest", "60"));
         Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate"], coverageSecurity["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageSecurity["if"].AsScalar());
         var securitySteps = coverageSecurity["steps"].AsSequence();

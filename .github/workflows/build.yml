@@ -244,7 +244,8 @@ jobs:
           - os: windows-latest
             timeout: 60
           - os: macos-latest
-            timeout: 40
+            # Both test projects run serially. Leave time for coverage attestation after collection.
+            timeout: 60
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release
