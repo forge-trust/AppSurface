@@ -9,14 +9,20 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// <param name="outputDirectory">The invocation-owned output root.</param>
 /// <param name="clock">Clock used for bounded optional history capture.</param>
 /// <param name="enumerationCalls">Optional invocation-local native enumeration seam; null uses the host APIs.</param>
+/// <param name="maximumHistoryFiles">Positive history registration and enumeration limit, at most
+/// <see cref="CoverageArtifactLimits.MaximumFiles"/>. Tests can use a smaller limit to exercise the boundary.</param>
 /// <remarks>
 /// Writers register each attempted file publication and only invocation-unique subtrees. Hashing occurs after
 /// producers drain, under the caller's output lease. An incomplete inventory cannot publish complete history.
 /// </remarks>
 internal sealed class CoverageArtifactInventory(string outputDirectory, TimeProvider clock,
-    CoverageRunOutputLease.CoverageArtifactEnumerationCalls? enumerationCalls = null)
+    CoverageRunOutputLease.CoverageArtifactEnumerationCalls? enumerationCalls = null,
+    int maximumHistoryFiles = CoverageArtifactLimits.MaximumFiles)
 {
     private readonly object _sync = new();
+    private readonly int _maximumHistoryFiles = maximumHistoryFiles is > 0 and <= CoverageArtifactLimits.MaximumFiles
+        ? maximumHistoryFiles
+        : throw new ArgumentOutOfRangeException(nameof(maximumHistoryFiles));
     private readonly HashSet<string> _files = new(StringComparer.Ordinal);
     private readonly HashSet<string> _freshTrees = new(StringComparer.Ordinal);
     private bool _limited;
@@ -67,7 +73,7 @@ internal sealed class CoverageArtifactInventory(string outputDirectory, TimeProv
         lock (_sync)
         {
             _ordinaryFiles?.Add(relative);
-            if (_files.Count >= CoverageArtifactLimits.MaximumFiles && !_files.Contains(relative)) _limited = true;
+            if (_files.Count >= _maximumHistoryFiles && !_files.Contains(relative)) _limited = true;
             else _files.Add(relative);
         }
     }
@@ -86,7 +92,7 @@ internal sealed class CoverageArtifactInventory(string outputDirectory, TimeProv
         lock (_sync)
         {
             _ordinaryTrees?.Add(relative);
-            if (_freshTrees.Count >= CoverageArtifactLimits.MaximumFiles) _limited = true;
+            if (_freshTrees.Count >= _maximumHistoryFiles) _limited = true;
             else _freshTrees.Add(relative);
         }
     }
@@ -187,10 +193,10 @@ internal sealed class CoverageArtifactInventory(string outputDirectory, TimeProv
                 using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(pending.Pop(), false, false);
                 if (directory is null) continue;
                 foreach (var entry in directory.EnumerateArtifactEntries(
-                    ordinary ? int.MaxValue : CoverageArtifactLimits.MaximumFiles, token, enumerationCalls))
+                    ordinary ? int.MaxValue : _maximumHistoryFiles, token, enumerationCalls))
                 {
                     Check();
-                    if (!ordinary && files.Count >= CoverageArtifactLimits.MaximumFiles) throw new InvalidDataException("Writer inventory exceeded its file limit.");
+                    if (!ordinary && files.Count >= _maximumHistoryFiles) throw new InvalidDataException("Writer inventory exceeded its file limit.");
                     var path = Path.Join(directory.ArtifactDirectoryPath, entry.Name);
                     if (entry.IsDirectory) pending.Push(path);
                     else files.Add(Relative(path));

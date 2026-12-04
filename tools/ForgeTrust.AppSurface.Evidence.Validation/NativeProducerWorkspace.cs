@@ -30,11 +30,12 @@ internal sealed class NativeProducerWorkspace : IAsyncDisposable
     /// <summary>Checks logical scratch usage and actual volume free space.</summary>
     internal void CheckBudget() => _workspace.CheckBudget();
 
-    /// <summary>Marks the workspace for retention after unconfirmed subprocess cleanup.</summary>
+    /// <summary>Retains the workspace and releases its identity handles after unconfirmed subprocess cleanup.</summary>
     internal void RecordCommandFailure(EvidenceCommandException exception)
     {
         if (exception.CleanupUnconfirmed && Interlocked.Exchange(ref _cleanupUnconfirmed, 1) == 0)
         {
+            _workspace.ReleaseOwnership();
             Console.Error.WriteLine("Native producer scratch retained for inspection: " + RootPath);
         }
     }

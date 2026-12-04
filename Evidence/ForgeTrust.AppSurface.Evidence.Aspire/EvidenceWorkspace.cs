@@ -232,10 +232,17 @@ public sealed class EvidenceWorkspace : IAsyncDisposable
         var inventory = Inventory(RootPath, _options);
         ValidateOwnedRoot();
         DeleteOwnedTree(RootPath, inventory);
+        ReleaseOwnership();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>Closes this lease and its native identity handles, leaving any workspace bytes in place.</summary>
+    /// <remarks>Use this when child cleanup is unconfirmed. Later disposal cannot remove the retained workspace.</remarks>
+    internal void ReleaseOwnership()
+    {
+        Interlocked.Exchange(ref _disposed, 1);
         _linuxIdentity?.Dispose();
         _windowsIdentity?.Dispose();
-        Volatile.Write(ref _disposed, 1);
-        return ValueTask.CompletedTask;
     }
 
     internal static EvidenceWorkspace CreateForTests(

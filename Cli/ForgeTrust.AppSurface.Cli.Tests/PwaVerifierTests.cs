@@ -71,6 +71,29 @@ public sealed class PwaVerifierTests
     }
 
     [Theory]
+    [InlineData("install")]
+    [InlineData("all")]
+    public async Task ExecuteAsync_Returns130WithoutReport_WhenConsoleCancels(string surface)
+    {
+        var http = new WaitingPwaHttpClient();
+        var command = new PwaVerifyCommand(new PwaVerifier(http))
+        {
+            Url = "https://app.example.test",
+            Surface = surface,
+            Json = true
+        };
+        using var console = new FakeInMemoryConsole();
+
+        var run = command.ExecuteAsync(console).AsTask();
+        await http.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        console.RequestCancellation();
+
+        var exception = await Assert.ThrowsAsync<CommandException>(() => run.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(130, exception.ExitCode);
+        Assert.Equal(string.Empty, console.ReadOutputString());
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("not-a-url")]
     [InlineData("file:///tmp/app")]
@@ -2487,6 +2510,18 @@ public sealed class PwaVerifierTests
             return Task.FromResult(_responses.TryGetValue(uri.ToString().TrimEnd('/'), out var response)
                 ? response
                 : new PwaHttpResponse(HttpStatusCode.NotFound, "text/plain", [], null, false));
+        }
+    }
+
+    private sealed class WaitingPwaHttpClient : IPwaVerificationHttpClient
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<PwaHttpResponse> GetAsync(Uri uri, int maxBodyBytes, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The request must be cancelled by the test.");
         }
     }
 
