@@ -82,8 +82,15 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(namedPlan, 
         catch { await app.DisposeAsync(); throw; }
     });
     Console.WriteLine("packed-host: fresh RunAsync completed");
-    Check(first.ExecutionVerdict == EvidenceExecutionVerdict.Passed && first.ProducerResults.Single().Outcome == EvidenceProducerOutcome.Passed,
-        "fresh host passed");
+    var producerResult = first.ProducerResults.Single();
+    if (first.ExecutionVerdict != EvidenceExecutionVerdict.Passed || producerResult.Outcome != EvidenceProducerOutcome.Passed)
+    {
+        var decision = prepared.Decisions.Single();
+        Console.Error.WriteLine($"packed-host: fresh verdict={first.ExecutionVerdict}, outcome={producerResult.Outcome}, reuse={decision.Status}, reason={decision.Reason}. {decision.Diagnostic}");
+        if (producerResult.Diagnostic is { Length: > 0 } diagnostic)
+            Console.Error.WriteLine($"packed-host: fresh execution diagnostic: {diagnostic}");
+        throw new InvalidOperationException("fresh host passed");
+    }
     Check(first.ResourceResults.Single().Outcome == EvidenceResourceOutcome.Ready
         && prepared.Plan.PlanDigest == namedPlan.PlanDigest
         && EvidenceManifestBuilder.VerifyForGate(namedPlan, first), "fresh named plan closes through the gate");

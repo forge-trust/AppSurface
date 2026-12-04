@@ -1,0 +1,92 @@
+{
+  "cases": [
+    {
+      "case": "PR #960",
+      "paths": [
+        "packages/ci-evidence.md",
+        "releases/unreleased.entries/2026-11-28-package-only-ci-evidence.md"
+      ],
+      "requiredRisks": [
+        "docs-export",
+        "release-contract"
+      ],
+      "allowedPackageChecks": [],
+      "retainedCoverage": [
+        {
+          "risk": "docs-export",
+          "evidence": "docsExportOrdinaryRun"
+        },
+        {
+          "risk": "release-contract",
+          "evidence": "releaseContractPassed"
+        }
+      ]
+    },
+    {
+      "case": "package-index",
+      "paths": [
+        "packages/package-index.yml"
+      ],
+      "requiredRisks": [
+        "package/manifest@1",
+        "package/generated-docs@1",
+        "package/archives-and-consumers@1"
+      ],
+      "allowedPackageChecks": [
+        "package-checks"
+      ],
+      "retainedCoverage": []
+    },
+    {
+      "case": "mixed",
+      "paths": [
+        "packages/ci-evidence.md",
+        "packages/package-index.yml"
+      ],
+      "requiredRisks": [
+        "package/manifest@1",
+        "package/generated-docs@1",
+        "package/archives-and-consumers@1"
+      ],
+      "allowedPackageChecks": [
+        "package-checks"
+      ],
+      "retainedCoverage": []
+    },
+    {
+      "case": "fallback",
+      "paths": [
+        "eng/unknown.ext"
+      ],
+      "requiredRisks": [
+        "package/manifest@1",
+        "package/generated-docs@1",
+        "package/archives-and-consumers@1"
+      ],
+      "allowedPackageChecks": [
+        "package-checks"
+      ],
+      "retainedCoverage": []
+    },
+    {
+      "case": "no-evidence",
+      "paths": [
+        "docs/designs/ci-example.md"
+      ],
+      "requiredRisks": [],
+      "allowedPackageChecks": [],
+      "retainedCoverage": []
+    }
+  ],
+  "assertionFamilies": {
+    "package-checks": [
+      "package/manifest@1",
+      "package/generated-docs@1",
+      "package/archives-and-consumers@1"
+    ]
+  },
+  "retainedChecks": {
+    "docsExportOrdinaryRun": 46167211798,
+    "releaseContractPassed": true
+  }
+}

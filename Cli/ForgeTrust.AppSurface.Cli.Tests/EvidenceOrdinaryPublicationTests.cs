@@ -67,6 +67,47 @@ public sealed class EvidenceOrdinaryPublicationTests
         Assert.Equal(captured, Assert.Single(inventory.Capture(CancellationToken.None)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OrdinaryCapturePreservesOwnedFilesBeyondTheOptionalHistoryLimit(bool freshTree)
+    {
+        using var directory = TestDirectory.Create();
+        var tree = directory.CreateDirectory("reports");
+        var first = TestPathUtils.PathUnder(tree, "first.txt");
+        var second = TestPathUtils.PathUnder(tree, "second.txt");
+        var inventory = new CoverageArtifactInventory(directory.Path, new FrozenClock(), maximumHistoryFiles: 1);
+        inventory.EnableOrdinaryCapture();
+        File.WriteAllText(first, "first");
+        if (freshTree) inventory.RecordFreshTree(tree);
+        else inventory.RecordFile(first);
+        Assert.Equal("reports/first.txt", Assert.Single(inventory.Capture(CancellationToken.None)).Path);
+
+        File.WriteAllText(second, "second");
+        if (freshTree)
+        {
+            Assert.Throws<IOException>(() => inventory.Capture(CancellationToken.None));
+        }
+        else
+        {
+            inventory.RecordFile(second);
+            Assert.Throws<InvalidDataException>(() => inventory.Capture(CancellationToken.None));
+        }
+
+        Assert.Equal(["reports/first.txt", "reports/second.txt"],
+            inventory.CaptureOrdinary(CancellationToken.None).Select(entry => entry.Path));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(CoverageArtifactLimits.MaximumFiles + 1)]
+    public void HistoryLimitMustBePositiveAndWithinTheProductionCap(int limit)
+    {
+        using var directory = TestDirectory.Create();
+        Assert.Throws<ArgumentOutOfRangeException>("maximumHistoryFiles", () =>
+            new CoverageArtifactInventory(directory.Path, TimeProvider.System, maximumHistoryFiles: limit));
+    }
+
     [Fact]
     public void OrdinaryCaptureRequiresOptInBeforeIncompleteRegistration()
     {
@@ -87,5 +128,10 @@ public sealed class EvidenceOrdinaryPublicationTests
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         Assert.ThrowsAny<OperationCanceledException>(() => inventory.CaptureOrdinary(cancellation.Token));
+    }
+
+    private sealed class FrozenClock : TimeProvider
+    {
+        public override long GetTimestamp() => 0;
     }
 }
