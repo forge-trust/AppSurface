@@ -3,6 +3,12 @@ namespace ForgeTrust.AppSurface.Testing;
 /// <summary>Stages the built CoverageLeaseProbe as a renamed executable for test fixtures.</summary>
 public static class CoverageLeaseProbeStager
 {
+    private const int AccessDenied = unchecked((int)0x80070005);
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int LockViolation = unchecked((int)0x80070021);
+    private const int MaxDeleteRetries = 50;
+    private static readonly TimeSpan DeleteRetryDelay = TimeSpan.FromMilliseconds(100);
+
     /// <summary>
     /// Copies the current test configuration's CoverageLeaseProbe build output and creates a renamed apphost.
     /// </summary>
@@ -51,5 +57,40 @@ public static class CoverageLeaseProbeStager
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
         return stagedExecutable;
+    }
+
+    /// <summary>Deletes the staged apphost after its owning test has joined the probe process.</summary>
+    /// <param name="executablePath">The full path returned by <see cref="Stage"/>.</param>
+    /// <remarks>
+    /// Windows can briefly keep the executable image mapped after process exit. The retry allowance
+    /// is five seconds. A persistent access failure is propagated to the caller.
+    /// </remarks>
+    public static void DeleteAfterExit(string executablePath)
+    {
+        if (OperatingSystem.IsWindows())
+            DeleteWindowsAppHost(() => File.Delete(executablePath), static () => Thread.Sleep(DeleteRetryDelay));
+        else
+            File.Delete(executablePath);
+    }
+
+    /// <summary>Applies the Windows executable deletion retry policy.</summary>
+    /// <param name="delete">Attempts to delete the staged executable.</param>
+    /// <param name="waitForRetry">Waits before another deletion attempt.</param>
+    internal static void DeleteWindowsAppHost(Action delete, Action waitForRetry)
+    {
+        for (var retries = 0; ; retries++)
+        {
+            try
+            {
+                delete();
+                return;
+            }
+            catch (Exception exception) when (retries < MaxDeleteRetries &&
+                exception is IOException or UnauthorizedAccessException &&
+                exception.HResult is AccessDenied or SharingViolation or LockViolation)
+            {
+                waitForRetry();
+            }
+        }
     }
 }
