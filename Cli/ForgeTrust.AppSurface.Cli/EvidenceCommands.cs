@@ -611,9 +611,9 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     public abstract ValueTask ExecuteAsync(IConsole console);
 
     /// <summary>
-    /// Creates the explicit policy-and-diff input consumed by a planning operation.
+    /// Admits the bound selectors and creates the request consumed by the planning workflow.
     /// </summary>
-    protected EvidencePlanningRequest CreatePlanningRequest(string? profileId = null) => new(
+    protected EvidencePlanningRequest CreatePlanningRequest(string? profileId = null) => EvidencePlanningRequest.FromOptions(
         PolicyPath,
         Paths,
         DiffFile,

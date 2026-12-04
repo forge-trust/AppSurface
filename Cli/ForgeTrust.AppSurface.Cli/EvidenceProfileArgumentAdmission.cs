@@ -43,9 +43,9 @@ internal static class EvidenceProfileArgumentAdmission
             diffFileSupplied |= IsOption(argument, "--diff-file");
         }
 
-        if (profileOptionCount > 0 && (pathSupplied || diffFileSupplied))
+        if (EvidencePlanningRequest.CheckMixedSelectors(profileOptionCount > 0, pathSupplied, diffFileSupplied) is { } conflict)
         {
-            return EvidenceCliException.MixedNamedSelection().Message;
+            return conflict.Message;
         }
 
         if (profileOptionCount == 1 && blankProfileSupplied)

@@ -125,12 +125,12 @@ internal sealed class EvidenceCliWorkflow
     }
 
     /// <summary>
-    /// Resolves the checked-in policy and explicit changed paths into a deterministic evidence plan.
+    /// Resolves a checked-in policy by named profile or changed paths into a deterministic evidence plan.
     /// </summary>
     /// <remarks>
     /// Missing, malformed, or empty CLI inputs produce the stable <c>ASEVD204</c> through <c>ASEVD207</c> diagnostics.
-    /// A hunked diff without Git file headers reports <c>ASEVD128</c>. Combining profile and changed-path
-    /// selectors reports <c>ASEVD220</c> before reading policy or diff input.
+    /// A hunked diff without Git file headers reports <c>ASEVD128</c>. Construct the request at the input boundary
+    /// so a combination of named and changed-path selectors reports <c>ASEVD220</c> before any file reads.
     /// </remarks>
     public async Task<EvidencePlan> ExplainAsync(EvidencePlanningRequest request, CancellationToken cancellationToken)
     {
@@ -149,22 +149,16 @@ internal sealed class EvidenceCliWorkflow
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (request.ProfileId is not null
-            && (request.PathOptionSpecified || request.Paths.Count > 0
-                || request.DiffFileOptionSpecified || request.DiffFile is not null))
-        {
-            throw EvidenceCliException.MixedNamedSelection();
-        }
-
         var policy = await ReadJsonInputAsync<EvidencePolicy>(request.PolicyPath, JsonInputKind.Policy, cancellationToken)
             .ConfigureAwait(false);
 
-        if (request.ProfileId is { } profileId)
+        if (request.Selector is EvidencePlanningRequest.Selection.Named named)
         {
-            return new EvidencePlanningResolution(_planner.ResolveProfile(policy, profileId), diffSnapshot: null);
+            return new EvidencePlanningResolution(_planner.ResolveProfile(policy, named.ProfileId), diffSnapshot: null);
         }
 
-        var inputs = await ReadPathsAndSnapshotAsync(request, cancellationToken).ConfigureAwait(false);
+        var changedPaths = (EvidencePlanningRequest.Selection.ChangedPaths)request.Selector;
+        var inputs = await ReadPathsAndSnapshotAsync(changedPaths, cancellationToken).ConfigureAwait(false);
         var plan = inputs.Snapshot is null
             ? _planner.Resolve(policy, inputs.Paths)
             : _planner.ResolvePatch(policy, inputs.Snapshot.Bytes, inputs.Paths);
@@ -503,17 +497,17 @@ internal sealed class EvidenceCliWorkflow
     }
 
     private async Task<(IReadOnlyList<NormalizedDiffPath> Paths, EvidenceDiffSnapshot? Snapshot)> ReadPathsAndSnapshotAsync(
-        EvidencePlanningRequest request,
+        EvidencePlanningRequest.Selection.ChangedPaths selection,
         CancellationToken cancellationToken)
     {
-        var paths = request.Paths
+        var paths = selection.Paths
             .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Select(static path => new NormalizedDiffPath(path))
             .ToList();
         EvidenceDiffSnapshot? snapshot = null;
-        if (!string.IsNullOrWhiteSpace(request.DiffFile))
+        if (!string.IsNullOrWhiteSpace(selection.DiffFile))
         {
-            snapshot = await ReadDiffSnapshotAsync(request.DiffFile, cancellationToken).ConfigureAwait(false);
+            snapshot = await ReadDiffSnapshotAsync(selection.DiffFile, cancellationToken).ConfigureAwait(false);
         }
 
         if (paths.Count == 0 && (snapshot is null || EvidenceUnifiedDiffReader.Read(snapshot.Text).Count == 0))
@@ -737,7 +731,7 @@ internal sealed class EvidenceCliWorkflow
         {
             EvidenceClaimKind.ReleaseComplete => ("Release evidence is complete.", gateReady),
             EvidenceClaimKind.TargetedComplete => ("Targeted evidence is complete.", gateReady),
-            EvidenceClaimKind.NoEvidenceRequired => ("No evidence is required by the matched policy rule.", gateReady),
+            EvidenceClaimKind.NoEvidenceRequired => ("No evidence is required by the selected profile.", gateReady),
             EvidenceClaimKind.ObservationOnly => ("Observation recorded; it is not gate eligible.",
                 "Observation recorded as informational evidence. Run fresh evidence without --observation-only for gate admission."),
             EvidenceClaimKind.LocalReusedComplete => (LocalReusedNextAction, LocalReusedNextAction),
@@ -834,20 +828,56 @@ internal sealed class EvidenceCliWorkflow
         """;
 }
 
-/// <summary>Describes either a named policy profile or explicit changed-path input for an EvidenceHost planning operation.</summary>
+/// <summary>Pairs the checked-in policy path with one admitted planning selection.</summary>
 /// <param name="PolicyPath">Checked-in policy file.</param>
-/// <param name="Paths">Explicit changed repository-relative paths.</param>
-/// <param name="DiffFile">Optional unified diff file.</param>
-/// <param name="ProfileId">Optional exact profile ID. When present, changed-path selectors are rejected.</param>
-/// <param name="PathOptionSpecified">Whether the CLI supplied <c>--path</c>, including an empty value.</param>
-/// <param name="DiffFileOptionSpecified">Whether the CLI supplied <c>--diff-file</c>, including an empty value.</param>
-internal sealed record EvidencePlanningRequest(
-    string PolicyPath,
-    IReadOnlyList<string> Paths,
-    string? DiffFile,
-    string? ProfileId = null,
-    bool PathOptionSpecified = false,
-    bool DiffFileOptionSpecified = false);
+/// <param name="Selector">The named profile or changed-path inputs consumed by the planner.</param>
+internal sealed record EvidencePlanningRequest(string PolicyPath, EvidencePlanningRequest.Selection Selector)
+{
+    /// <summary>Constructs a request directly from changed paths and an optional diff file.</summary>
+    /// <remarks>Use this overload when the caller already knows it is selecting by changed paths.</remarks>
+    internal EvidencePlanningRequest(string policyPath, IReadOnlyList<string> paths, string? diffFile)
+        : this(policyPath, new Selection.ChangedPaths(paths, diffFile)) { }
+
+    /// <summary>Converts bound selector options to a planning request before any file is opened.</summary>
+    /// <param name="policyPath">Checked-in policy file.</param>
+    /// <param name="paths">Explicit changed repository-relative paths.</param>
+    /// <param name="diffFile">Optional unified diff file.</param>
+    /// <param name="profileId">Exact profile ID, or null when the option was absent.</param>
+    /// <param name="pathOptionSpecified">Whether a path option was supplied even if it has no values.</param>
+    /// <param name="diffFileOptionSpecified">Whether a diff option was supplied even if its value is null.</param>
+    /// <remarks>Keep presence information here so empty options still conflict and the workflow receives only the selected inputs.</remarks>
+    /// <exception cref="EvidenceCliException">The named selector is combined with changed-path inputs.</exception>
+    internal static EvidencePlanningRequest FromOptions(string policyPath, IReadOnlyList<string> paths, string? diffFile,
+        string? profileId, bool pathOptionSpecified = false, bool diffFileOptionSpecified = false)
+    {
+        if (CheckMixedSelectors(profileId is not null, pathOptionSpecified || paths.Count > 0,
+            diffFileOptionSpecified || diffFile is not null) is { } conflict)
+        {
+            throw conflict;
+        }
+
+        return profileId is null ? new(policyPath, paths, diffFile) : new(policyPath, new Selection.Named(profileId));
+    }
+
+    /// <summary>Returns the mixed-selection diagnostic for both raw and bound options, or null if they can coexist.</summary>
+    internal static EvidenceCliException? CheckMixedSelectors(bool profileSupplied, bool pathSupplied, bool diffFileSupplied) =>
+        profileSupplied && (pathSupplied || diffFileSupplied) ? EvidenceCliException.MixedNamedSelection() : null;
+
+    /// <summary>Represents the inputs for one mode of plan selection.</summary>
+    internal abstract record Selection
+    {
+        private Selection() { }
+
+        /// <summary>A named profile with an exact ID.</summary>
+        /// <param name="ProfileId">The caller-supplied, case-sensitive profile ID.</param>
+        internal sealed record Named(string ProfileId) : Selection;
+
+        /// <summary>Explicit paths, a unified diff, or both.</summary>
+        /// <param name="Paths">Explicit changed repository-relative paths.</param>
+        /// <param name="DiffFile">Optional path to a unified diff.</param>
+        internal sealed record ChangedPaths(IReadOnlyList<string> Paths, string? DiffFile) : Selection;
+    }
+}
 
 /// <summary>
 /// Binds a resolved plan to the immutable diff bytes used to derive its changed paths.

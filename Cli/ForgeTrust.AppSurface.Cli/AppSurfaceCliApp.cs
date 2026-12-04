@@ -169,63 +169,34 @@ internal static class AppSurfaceCliApp
         }
     }
 
-    private static async Task WriteCloudRunAdmissionFailureAsync(ConsoleOptions options, bool json)
-    {
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddLogging();
-            foreach (var customRegistration in options.CustomRegistrations) customRegistration(services);
-            await using var provider = services.BuildServiceProvider();
-            var configured = provider.GetService<IConsole>();
-            if (configured is not null)
-                Environment.ExitCode = await DeliverAsync(configured).ConfigureAwait(false);
-            else
-            {
-                using var console = new SystemConsole();
-                Environment.ExitCode = await DeliverAsync(console).ConfigureAwait(false);
-            }
-            Task<int> DeliverAsync(IConsole console) => new CloudRunExecutionOutput(console.Output, console.Error, json)
-                .DeliverAsync(CloudRunExecutionWorkflowResult.Invalid(), console.RegisterCancellationHandler());
-        }
-        catch (Exception exception) when (IsNonfatal(exception))
-        {
-            Environment.ExitCode = 2;
-        }
-    }
+    private static Task WriteCloudRunAdmissionFailureAsync(ConsoleOptions options, bool json) =>
+        WriteAdmissionFailureAsync(options, console => new CloudRunExecutionOutput(console.Output, console.Error, json)
+            .DeliverAsync(CloudRunExecutionWorkflowResult.Invalid(), console.RegisterCancellationHandler()), fallbackExitCode: 2);
 
-    private static async Task WriteEvidenceProfileAdmissionFailureAsync(ConsoleOptions options, string diagnostic)
-    {
-        try
+    private static Task WriteEvidenceProfileAdmissionFailureAsync(ConsoleOptions options, string diagnostic) =>
+        WriteAdmissionFailureAsync(options, async console =>
         {
-            var services = new ServiceCollection();
-            services.AddLogging();
-            foreach (var customRegistration in options.CustomRegistrations)
+            await console.Error.WriteLineAsync(diagnostic).ConfigureAwait(false);
+            return 2;
+        }, fallbackExitCode: 2);
+
+    private static Task WriteDoctorAdmissionFailureAsync(ConsoleOptions options, string format) =>
+        WriteAdmissionFailureAsync(options, async console =>
+        {
+            var result = DurableDoctorClassifier.Terminal(null, "invalid-input", ["input"]);
+            var output = DurableDoctorRenderer.Render(result, null, format);
+            if (output.Length == 0 || output[^1] != '\n')
             {
-                customRegistration(services);
+                output += "\n";
             }
 
-            await using var provider = services.BuildServiceProvider();
-            var configuredConsole = provider.GetService<IConsole>();
-            if (configuredConsole is not null)
-            {
-                await configuredConsole.Error.WriteLineAsync(diagnostic).ConfigureAwait(false);
-            }
-            else
-            {
-                using var systemConsole = new SystemConsole();
-                await systemConsole.Error.WriteLineAsync(diagnostic).ConfigureAwait(false);
-            }
+            await console.Output.WriteAsync(output).ConfigureAwait(false);
+            return result.ExitCode;
+        }, fallbackExitCode: 1);
 
-            Environment.ExitCode = 2;
-        }
-        catch (Exception exception) when (IsNonfatal(exception))
-        {
-            Environment.ExitCode = 2;
-        }
-    }
-
-    private static async Task WriteDoctorAdmissionFailureAsync(ConsoleOptions options, string format)
+    /// <summary>Delivers a command-specific diagnostic before the normal command host is built.</summary>
+    /// <remarks>Custom registrations own their console. This method owns the temporary provider and any system fallback.</remarks>
+    private static async Task WriteAdmissionFailureAsync(ConsoleOptions options, Func<IConsole, Task<int>> writeAsync, int fallbackExitCode)
     {
         try
         {
@@ -240,31 +211,18 @@ internal static class AppSurfaceCliApp
             var configuredConsole = serviceProvider.GetService<IConsole>();
             if (configuredConsole is not null)
             {
-                await WriteAsync(configuredConsole).ConfigureAwait(false);
+                Environment.ExitCode = await writeAsync(configuredConsole).ConfigureAwait(false);
             }
             else
             {
                 using var systemConsole = new SystemConsole();
-                await WriteAsync(systemConsole).ConfigureAwait(false);
-            }
-
-            async Task WriteAsync(IConsole console)
-            {
-                var result = DurableDoctorClassifier.Terminal(null, "invalid-input", ["input"]);
-                var output = DurableDoctorRenderer.Render(result, null, format);
-                if (output.Length == 0 || output[^1] != '\n')
-                {
-                    output += "\n";
-                }
-
-                await console.Output.WriteAsync(output).ConfigureAwait(false);
-                Environment.ExitCode = result.ExitCode;
+                Environment.ExitCode = await writeAsync(systemConsole).ConfigureAwait(false);
             }
         }
         catch (Exception exception) when (IsNonfatal(exception))
         {
             // A failing configured sink cannot safely report through that same sink.
-            Environment.ExitCode = 1;
+            Environment.ExitCode = fallbackExitCode;
         }
     }
 

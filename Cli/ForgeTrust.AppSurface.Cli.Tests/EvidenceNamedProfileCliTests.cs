@@ -75,6 +75,27 @@ public sealed class EvidenceNamedProfileCliTests
     }
 
     [Fact]
+    public async Task Run_ShouldAttributeNoEvidenceToTheSelectedProfile()
+    {
+        using var directory = TestDirectory.Create();
+        var policyPath = await WritePolicyAsync(directory.Path);
+        var outputPath = TestPathUtils.PathUnder(directory.Path, "run-output");
+
+        var result = await InvokeCliAsync(
+            ["evidence", "run", "--policy", policyPath, "--profile", "no-evidence", "--output", outputPath]);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("No evidence is required by the selected profile.", result.Output, StringComparison.Ordinal);
+        var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(outputPath, "evidence-plan.json")));
+        var manifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(outputPath, "evidence-manifest.json")));
+        Assert.Empty(plan.MatchedRuleIds);
+        Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, manifest.ClaimKind);
+        Assert.True(EvidenceManifestBuilder.VerifyForGate(plan, manifest));
+    }
+
+    [Fact]
     public async Task Explain_ShouldRetainCliFxRejectionOfJoinedNamedProfileOption()
     {
         using var directory = TestDirectory.Create();
@@ -256,7 +277,7 @@ public sealed class EvidenceNamedProfileCliTests
         var policyPath = await WritePolicyAsync(directory.Path);
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
         var expectedPlan = await workflow.ExplainAsync(
-            new EvidencePlanningRequest(policyPath, [], null, "full"),
+            EvidencePlanningRequest.FromOptions(policyPath, [], null, "full"),
             CancellationToken.None);
         var changedPathPlan = await workflow.ExplainAsync(
             new EvidencePlanningRequest(policyPath, ["docs/readme.md"], null),
@@ -290,7 +311,7 @@ public sealed class EvidenceNamedProfileCliTests
             new EvidencePlanningRequest(policyPath, ["docs/readme.md"], null),
             CancellationToken.None);
         var expectedPlan = await workflow.ExplainAsync(
-            new EvidencePlanningRequest(policyPath, [], null, "full"),
+            EvidencePlanningRequest.FromOptions(policyPath, [], null, "full"),
             CancellationToken.None);
         var runOutput = TestPathUtils.PathUnder(directory.Path, "run-output");
         await workflow.WritePlanAsync(expectedPlan, runOutput, CancellationToken.None);

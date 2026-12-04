@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -228,10 +229,7 @@ public sealed class EvidenceNamedPlanTests
     [Fact]
     public void Version12SchemaDescribesTheEmittedClosedShapes()
     {
-        var root = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
-        var schemaPath = TestPathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts", "schemas",
-            "evidence-contracts-1.2.schema.json");
-        using var schema = JsonDocument.Parse(File.ReadAllText(schemaPath));
+        using var schema = ReadSchema("1.2");
         var definitions = schema.RootElement.GetProperty("$defs");
         var planShape = definitions.GetProperty("Plan");
         var manifestShape = definitions.GetProperty("Manifest");
@@ -247,6 +245,52 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal(0, planProperties.GetProperty("MatchedRuleIds").GetProperty("maxItems").GetInt32());
         Assert.Equal(plan.DiffDigest, planProperties.GetProperty("DiffDigest").GetProperty("const").GetString());
         Assert.False(manifestShape.GetProperty("properties").TryGetProperty("RequestedProfileId", out _));
+    }
+
+    [Fact]
+    public void Version12SchemaPreservesTheSixteenSharedVersion11Definitions()
+    {
+        using var version11 = ReadSchema("1.1");
+        using var version12 = ReadSchema("1.2");
+        var version11Definitions = version11.RootElement.GetProperty("$defs");
+        var version12Definitions = version12.RootElement.GetProperty("$defs");
+        var expectedInheritedNames = version11Definitions.EnumerateObject()
+            .Where(definition => definition.Name is not ("NormalizedDiffPath" or "Plan" or "Manifest"))
+            .Select(definition => definition.Name)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+        var inheritedDefinitions = version12Definitions.EnumerateObject()
+            .Where(definition => definition.Name is not ("Plan" or "Manifest"))
+            .OrderBy(definition => definition.Name, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(16, inheritedDefinitions.Length);
+        Assert.Equal(expectedInheritedNames, inheritedDefinitions.Select(definition => definition.Name));
+        foreach (var definition in inheritedDefinitions)
+        {
+            Assert.True(version11Definitions.TryGetProperty(definition.Name, out var previousDefinition),
+                $"Version 1.1 is missing the inherited {definition.Name} definition.");
+            Assert.True(JsonElement.DeepEquals(previousDefinition, definition.Value),
+                $"The inherited {definition.Name} definition differs from version 1.1.");
+        }
+    }
+
+    [Fact]
+    public void Version12ManifestOnlyChangesTheContractVersionConstant()
+    {
+        using var version11 = ReadSchema("1.1");
+        using var version12 = ReadSchema("1.2");
+        var version11Manifest = JsonNode.Parse(version11.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!.AsObject();
+        var version12Manifest = JsonNode.Parse(version12.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!.AsObject();
+        var version11ContractVersion = version11Manifest["properties"]!["ContractVersion"]!.AsObject();
+        var version12ContractVersion = version12Manifest["properties"]!["ContractVersion"]!.AsObject();
+
+        Assert.Equal("1.1", version11ContractVersion["const"]!.GetValue<string>());
+        Assert.Equal("1.2", version12ContractVersion["const"]!.GetValue<string>());
+        version12ContractVersion["const"] = JsonValue.Create("1.1");
+
+        Assert.True(JsonNode.DeepEquals(version11Manifest, version12Manifest),
+            "The 1.2 Manifest differs from 1.1 beyond its ContractVersion constant.");
     }
 
     [Fact]
@@ -331,6 +375,14 @@ public sealed class EvidenceNamedPlanTests
         Assert.All(emitted.EnumerateObject(), property => Assert.True(properties.TryGetProperty(property.Name, out _), property.Name));
         Assert.All(schema.GetProperty("required").EnumerateArray(),
             property => Assert.True(emitted.TryGetProperty(property.GetString()!, out _), property.GetString()));
+    }
+
+    private static JsonDocument ReadSchema(string version)
+    {
+        var root = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
+        var path = TestPathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts", "schemas",
+            $"evidence-contracts-{version}.schema.json");
+        return JsonDocument.Parse(File.ReadAllText(path));
     }
 
     private static EvidenceProfile FullProfile() => new("full", EvidenceProfileScope.Targeted, [],

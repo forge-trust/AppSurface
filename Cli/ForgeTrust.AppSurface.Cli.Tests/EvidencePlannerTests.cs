@@ -1061,7 +1061,7 @@ public sealed class EvidencePlannerTests
         [
             (targeted, EvidenceClaimKind.TargetedComplete, "Targeted evidence is complete.", gateReady),
             (release, EvidenceClaimKind.ReleaseComplete, "Release evidence is complete.", gateReady),
-            (noEvidence, EvidenceClaimKind.NoEvidenceRequired, "No evidence is required by the matched policy rule.", gateReady),
+            (noEvidence, EvidenceClaimKind.NoEvidenceRequired, "No evidence is required by the selected profile.", gateReady),
             (incomplete, EvidenceClaimKind.None, "Evidence is incomplete. Review unmediated obligations and producer diagnostics.",
                 "Resolve the listed producer or obligation failure before gating."),
         ];

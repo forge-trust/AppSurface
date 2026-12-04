@@ -12,27 +12,28 @@ public sealed class EvidenceCliWorkflowMixedInputTests
     [InlineData("path-value")]
     [InlineData("diff-option")]
     [InlineData("diff-value")]
-    public async Task ExplainAsync_RejectsMixedSdkSelectorsBeforeReadingPolicy(string selector)
+    public async Task BoundRequestRejectsMixedSelectorsBeforeReadingPolicy(string selector)
     {
         using var directory = TestDirectory.Create();
         var missingPolicyPath = TestPathUtils.PathUnder(directory.Path, "missing-policy.json");
         var inputAccess = new CountingEvidenceInputFileAccess();
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
-        var request = selector switch
+        var exception = await Assert.ThrowsAsync<EvidenceCliException>(async () =>
         {
-            "path-option" => new EvidencePlanningRequest(
-                missingPolicyPath, [], null, "full", PathOptionSpecified: true),
-            "path-value" => new EvidencePlanningRequest(
-                missingPolicyPath, ["src/one.cs"], null, "full"),
-            "diff-option" => new EvidencePlanningRequest(
-                missingPolicyPath, [], null, "full", DiffFileOptionSpecified: true),
-            "diff-value" => new EvidencePlanningRequest(
-                missingPolicyPath, [], TestPathUtils.PathUnder(directory.Path, "changes.diff"), "full"),
-            _ => throw new ArgumentOutOfRangeException(nameof(selector)),
-        };
-
-        var exception = await Assert.ThrowsAsync<EvidenceCliException>(
-            () => workflow.ExplainAsync(request, CancellationToken.None));
+            var request = selector switch
+            {
+                "path-option" => EvidencePlanningRequest.FromOptions(
+                    missingPolicyPath, [], null, "full", pathOptionSpecified: true),
+                "path-value" => EvidencePlanningRequest.FromOptions(
+                    missingPolicyPath, ["src/one.cs"], null, "full"),
+                "diff-option" => EvidencePlanningRequest.FromOptions(
+                    missingPolicyPath, [], null, "full", diffFileOptionSpecified: true),
+                "diff-value" => EvidencePlanningRequest.FromOptions(
+                    missingPolicyPath, [], TestPathUtils.PathUnder(directory.Path, "changes.diff"), "full"),
+                _ => throw new ArgumentOutOfRangeException(nameof(selector)),
+            };
+            await workflow.ExplainAsync(request, CancellationToken.None);
+        });
 
         Assert.Equal("ASEVD220", exception.Code);
         Assert.Equal(0, inputAccess.OpenCount);
