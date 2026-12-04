@@ -29,10 +29,11 @@ public sealed class EvidencePlanner
     /// <remarks>
     /// Use named selection for a predetermined run such as a scheduled full suite. Use <see cref="ResolvePatch"/>
     /// for changed-line coverage. Named selection does not apply rules, fallbacks, or profile combination.
+    /// Coverage producer kinds are compared case-insensitively when validating every profile's execution and retention settings.
     /// </remarks>
     public EvidencePlan ResolveProfile(EvidencePolicy policy, string profileId)
     {
-        ValidatePolicy(policy);
+        ValidatePolicy(policy, namedSelection: true);
         RequireIdentifier(profileId, "requested profile id");
 
         var profile = policy.Profiles.FirstOrDefault(profile => string.Equals(profile.Id, profileId, StringComparison.Ordinal))
@@ -182,7 +183,7 @@ public sealed class EvidencePlanner
         var obligations = MergeDeclarations(ordered.SelectMany(static profile => profile.Obligations), static value => value.Id, "obligation");
         var identity = EvidenceDigest.CanonicalSha256(ordered)[..16];
         var combined = new EvidenceProfile($"combined-{identity}", ordered[0].Scope, resources, producers, obligations);
-        ValidateProfile(combined);
+        ValidateProfile(combined, namedSelection: false);
         return combined;
     }
 
@@ -205,10 +206,13 @@ public sealed class EvidencePlanner
     }
 
     /// <summary>
-    /// Validates that a policy can yield a conservative and truthful v1 plan.
+    /// Validates a policy for changed-path selection.
     /// </summary>
     /// <param name="policy">Policy to validate.</param>
-    public static void ValidatePolicy(EvidencePolicy policy)
+    /// <remarks>Use <see cref="ResolveProfile"/> to validate and select a profile for a named run.</remarks>
+    public static void ValidatePolicy(EvidencePolicy policy) => ValidatePolicy(policy, namedSelection: false);
+
+    private static void ValidatePolicy(EvidencePolicy policy, bool namedSelection)
     {
         ArgumentNullException.ThrowIfNull(policy);
         RequireIdentifier(policy.Id, "policy id");
@@ -239,7 +243,7 @@ public sealed class EvidencePlanner
         foreach (var profile in policy.Profiles)
         {
             RequireIdentifier(profile.Id, "profile id");
-            ValidateProfile(profile);
+            ValidateProfile(profile, namedSelection);
         }
 
         foreach (var rule in policy.Rules)
@@ -253,7 +257,7 @@ public sealed class EvidencePlanner
         }
     }
 
-    private static void ValidateProfile(EvidenceProfile profile)
+    private static void ValidateProfile(EvidenceProfile profile, bool namedSelection)
     {
         if (EvidenceProfileLimits.ExceedsLimits(profile))
         {
@@ -305,14 +309,17 @@ public sealed class EvidencePlanner
         {
             RequireIdentifier(producer.Id, "producer id");
             RequireIdentifier(producer.Kind, "producer kind");
-            if (string.Equals(producer.Kind, "coverage", StringComparison.Ordinal))
+            // Named planning follows runtime dispatch. Changed-path planning and replay preserve the legacy exact comparison.
+            var isCoverageProducer = namedSelection
+                ? producer.IsCoverageProducer()
+                : string.Equals(producer.Kind, "coverage", StringComparison.Ordinal);
+            if (isCoverageProducer)
             {
                 ValidateCoverageExecution(producer.Id, producer.CoverageExecution);
-            }
-            if (string.Equals(producer.Kind, "coverage", StringComparison.Ordinal)
-                && producer.CoverageArtifactRetention is not ("managed" or "full"))
-            {
-                throw new EvidencePlanningException("ASEVD132", $"Coverage producer '{producer.Id}' has invalid coverageArtifactRetention.", "Use managed (the default) or full without changing coverage gate requirements.");
+                if (producer.CoverageArtifactRetention is not ("managed" or "full"))
+                {
+                    throw new EvidencePlanningException("ASEVD132", $"Coverage producer '{producer.Id}' has invalid coverageArtifactRetention.", "Use managed (the default) or full without changing coverage gate requirements.");
+                }
             }
             if (producer.TimeoutSeconds <= 0)
             {

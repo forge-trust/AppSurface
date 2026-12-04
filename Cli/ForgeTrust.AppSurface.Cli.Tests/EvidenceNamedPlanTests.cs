@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Testing;
@@ -94,6 +95,73 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal("ASEVD106", Assert.Throws<EvidencePlanningException>(() =>
             _planner.ResolveProfile(policy with { Rules = [new EvidencePolicyRule("docs", "docs/**", "absent")] }, "full")).Code);
         Assert.Throws<ArgumentNullException>(() => _planner.ResolveProfile(null!, "full"));
+    }
+
+    [Theory]
+    [InlineData("coverage", false, "ASEVD132")]
+    [InlineData("CoVeRaGe", false, "ASEVD132")]
+    [InlineData("coverage", true, "ASEVD130")]
+    [InlineData("CoVeRaGe", true, "ASEVD130")]
+    public void NamedPlanningRejectsInvalidCoverageSettingsInUnselectedProfiles(string kind, bool invalidExecution, string expectedCode)
+    {
+        var full = FullProfile();
+        var coverage = full.Producers[0] with { Kind = kind };
+        var invalid = invalidExecution
+            ? coverage with { CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 0) }
+            : coverage with { CoverageArtifactRetention = "invalid" };
+        var unselected = full with { Id = "unselected", Producers = [invalid] };
+        var policy = CreatePolicy(full) with { Profiles = [full, unselected] };
+
+        var exception = Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(policy, "full"));
+
+        Assert.Equal(expectedCode, exception.Code);
+    }
+
+    [Fact]
+    public void NamedPlanningKeepsCoverageCapabilityValidationScopedToBuiltInKinds()
+    {
+        var full = FullProfile();
+        var custom = full.Producers[0] with
+        {
+            CoverageArtifactRetention = "invalid",
+            CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 0),
+        };
+        var policy = CreatePolicy(full with { Producers = [custom] });
+
+        Assert.Equal("full", _planner.ResolveProfile(policy, "full").RequestedProfileId);
+    }
+
+    [Theory]
+    [InlineData(false, "1.0")]
+    [InlineData(true, "1.1")]
+    public async Task LegacyMixedCaseCoveragePathPlanStillVerifiesAfterReplay(bool usesInputs, string contractVersion)
+    {
+        using var directory = TestDirectory.Create();
+        var full = FullProfile();
+        var producer = full.Producers[0] with
+        {
+            Kind = "CoVeRaGe",
+            CoverageArtifactRetention = "invalid",
+            CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 0),
+            Inputs = usesInputs ? new EvidenceProducerInputs(["src/**"], []) : null,
+        };
+        var policy = CreatePolicy(full with { Producers = [producer] });
+        EvidencePlanner.ValidatePolicy(policy);
+        var plan = _planner.Resolve(policy, [new NormalizedDiffPath("src/a.cs")]);
+        var manifest = EvidenceManifestBuilder.Build(plan, [PassingResult()]);
+        var workflow = new EvidenceCliWorkflow(_planner);
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+        await workflow.WritePlanAsync(plan, output, CancellationToken.None);
+        await workflow.WriteManifestAsync(manifest, output, CancellationToken.None);
+
+        var verified = await workflow.VerifyAsync(
+            TestPathUtils.PathUnder(output, "evidence-plan.json"),
+            TestPathUtils.PathUnder(output, "evidence-manifest.json"),
+            CancellationToken.None);
+
+        Assert.Equal(contractVersion, verified.Plan.ContractVersion);
+        Assert.Equal(plan.PlanDigest, verified.Plan.PlanDigest);
+        Assert.Equal(manifest.PlanDigest, verified.Manifest.PlanDigest);
     }
 
     [Theory]
