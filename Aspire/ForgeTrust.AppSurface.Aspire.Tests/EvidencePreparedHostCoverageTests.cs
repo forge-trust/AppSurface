@@ -66,6 +66,10 @@ public sealed class EvidencePreparedHostCoverageTests
         Assert.Equal(EvidenceClaimKind.None, result.ClaimKind);
         Assert.Equal(EvidenceProducerOutcome.Unavailable, Assert.Single(result.ProducerResults).Outcome);
         Assert.Equal(0, producer.Runs);
+
+        // No host was created, so the producer is disposed only by the run's background cleanup, which RunAsync starts
+        // but does not join. Disposal joins it; asserting before that races the cleanup.
+        await prepared.DisposeAsync();
         Assert.Equal(1, producer.Disposals);
     }
 

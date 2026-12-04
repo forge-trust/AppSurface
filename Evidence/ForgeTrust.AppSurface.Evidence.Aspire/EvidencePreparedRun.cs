@@ -193,6 +193,12 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
     /// Cancellation or a disposal request that wins the handoff retains any returned scope for cleanup without
     /// starting readiness or producers, even if disposal has yet to signal factory cancellation.
     /// Disposal after admission joins the owned run.
+    /// <para>
+    /// Returning does not mean cleanup finished. When no host was created, for example because the factory threw, was
+    /// cancelled or returned after disposal won, producer and resource disposal happens only in background cleanup that
+    /// this method starts but does not await. Await <see cref="DisposeAsync()"/> before relying on producer or resource
+    /// disposal, or on a cleanup failure being reported.
+    /// </para>
     /// </remarks>
     public async Task<EvidenceManifest> RunAsync(
         Func<IReadOnlyList<string>, CancellationToken, ValueTask<EvidenceHostResourceScope>> createResources,
