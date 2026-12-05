@@ -13,16 +13,9 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
     private const string ProducerId = "solution-coverage";
+    private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];
-    private static readonly string[] ExclusiveProjects =
-    [
-        "ForgeTrust.AppSurface.Config.Tests.csproj", "ForgeTrust.AppSurface.Aspire.Tests.csproj",
-        "AuthAspNetCoreDevAuthExample.Tests.csproj", "AuthWebRazorWireProofExample.Tests.csproj",
-        "ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj",
-        "ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj", "ForgeTrust.AppSurface.DurableExternalActivationExample.Tests.csproj",
-        "ForgeTrust.RazorWire.Cli.Tests.csproj", "ForgeTrust.AppSurface.Web.Tailwind.Tests.csproj",
-    ];
     private readonly RepositoryCheckSettings _settings;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
 
@@ -270,7 +263,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
-        foreach (var project in ExclusiveProjects) { runArgs.Add("--exclusive-test-project"); runArgs.Add(project); }
+        runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, ExclusiveProjectPolicyPath)]);
+
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath).ConfigureAwait(false);

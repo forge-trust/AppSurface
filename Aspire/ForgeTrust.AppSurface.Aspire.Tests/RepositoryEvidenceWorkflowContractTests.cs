@@ -46,6 +46,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceReusePackageProofTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePackedReuseJourneyTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeEvidenceProgramTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceOutputTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceCommandRunnerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryGitChangesTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowContractTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PackageChecksProducerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeProducerCleanupTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.ObservationCoverageSupplementTests",
     ];
 
@@ -93,16 +102,19 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         using var global = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(repository, "global.json")));
         var sdk = global.RootElement.GetProperty("sdk");
-        Assert.Equal("10.0.402", sdk.GetProperty("version").GetString());
+        var pinnedSdk = sdk.GetProperty("version").GetString();
+        Assert.Equal("10.0.402", pinnedSdk);
         Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
 
         var setups = 0;
         foreach (var path in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml"))
         {
-            var workflow = LoadWorkflow(repository, Path.GetFileName(path));
-            foreach (var job in workflow["jobs"].AsMapping().Children.Values.OfType<YamlMappingNode>())
+            var workflowName = Path.GetFileName(path);
+            var workflow = LoadWorkflow(repository, workflowName);
+            foreach (var (jobId, jobNode) in workflow["jobs"].AsMapping().Children)
             {
+                var job = jobNode.AsMapping();
                 if (!job.Children.TryGetValue(new YamlScalarNode("steps"), out var steps))
                     continue;
                 foreach (var step in steps.AsSequence().Children.Cast<YamlMappingNode>())
@@ -113,13 +125,119 @@ public sealed class RepositoryEvidenceWorkflowContractTests
                     setups++;
                     var inputs = step["with"].AsMapping();
                     Assert.Equal("${{ runner.temp }}/appsurface-dotnet", step["env"].AsMapping()["DOTNET_INSTALL_DIR"].AsScalar());
-                    Assert.Contains(inputs["dotnet-version"].AsScalar().Trim(), new[] { "10.0.402", "${{ env.COVERAGE_SDK_VERSION }}" });
-                    if (inputs["dotnet-version"].AsScalar().Trim() == "${{ env.COVERAGE_SDK_VERSION }}")
-                        Assert.Equal("10.0.402", workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar());
+                    var binding = inputs["dotnet-version"].AsScalar().Trim();
+                    Assert.Equal(pinnedSdk, ResolveWorkerSdk(repository, workflowName, workflow, jobId.AsScalar(), step, binding));
                 }
             }
         }
         Assert.True(setups > 0);
+    }
+
+    [Theory]
+    [InlineData("untimed")]
+    [InlineData("pairs")]
+    [InlineData("first")]
+    [InlineData("second")]
+    public void StudySdkContractRejectsMiswiredInputs(string jobId)
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var study = LoadWorkflow(repository, "evidence-profile-study.yml");
+        var pair = LoadWorkflow(repository, "evidence-profile-study-pair.yml");
+        var arm = LoadWorkflow(repository, "evidence-profile-study-arm.yml");
+        var workflow = jobId is "untimed" or "pairs" ? study : pair;
+        var inputs = workflow["jobs"].AsMapping()[jobId].AsMapping()["with"].AsMapping();
+        inputs.Children[new YamlScalarNode("sdk-version")] = new YamlScalarNode("${{ inputs.node-version }}");
+
+        Assert.Throws<Xunit.Sdk.EqualException>(() => AssertStudySdkForwarding(study, pair, arm));
+    }
+
+    private static string? ResolveWorkerSdk(
+        string repository, string workflowName, YamlMappingNode workflow, string jobId, YamlMappingNode setup, string binding)
+    {
+        if (binding == "${{ env.COVERAGE_SDK_VERSION }}")
+            return workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar();
+
+        switch (workflowName, jobId, binding)
+        {
+            case ("evidence-profile-study.yml", "seed", "${{ steps.config.outputs.sdk }}"):
+                AssertStudySdkSeed(workflow, setup);
+                break;
+            case ("evidence-profile-study-arm.yml", "sample", "${{ inputs.sdk-version }}"):
+                AssertStudySdkForwarding(
+                    LoadWorkflow(repository, "evidence-profile-study.yml"),
+                    LoadWorkflow(repository, "evidence-profile-study-pair.yml"),
+                    workflow);
+                break;
+            default:
+                return binding;
+        }
+
+        using var definition = JsonDocument.Parse(File.ReadAllText(
+            TestPathUtils.PathUnder(repository, ".github", "studies", "issue-780", "definition.json")));
+        return definition.RootElement.GetProperty("runner").GetProperty("sdk").GetString();
+    }
+
+    private static void AssertStudySdkSeed(YamlMappingNode study, YamlMappingNode setup)
+    {
+        var seed = study["jobs"].AsMapping()["seed"].AsMapping();
+        Assert.Equal("${{ steps.config.outputs.sdk }}", seed["outputs"].AsMapping()["sdk"].AsScalar());
+        var steps = seed["steps"].AsSequence();
+        var configure = FindStep(steps, "Prepare study configuration");
+        Assert.Equal("config", configure["id"].AsScalar());
+        Assert.Equal("control/.github/studies/issue-780/arm.sh configure", configure["run"].AsScalar());
+        Assert.True(IndexOf(steps, configure) < IndexOf(steps, setup));
+    }
+
+    [Fact]
+    public void StudySeedChecksTimingWithFixtureHistoryBeforeUploadingTheWarmArchive()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var study = LoadWorkflow(repository, "evidence-profile-study.yml");
+        var steps = study["jobs"].AsMapping()["seed"].AsMapping()["steps"].AsSequence();
+        var fixture = FindStep(steps, "Checkout pinned fixture");
+        var inputs = fixture["with"].AsMapping();
+        Assert.Equal("${{ steps.config.outputs.fixture }}", inputs["ref"].AsScalar());
+        Assert.Equal("0", inputs["fetch-depth"].AsScalar());
+
+        var freeze = FindStep(steps, "Freeze prewarmed restore cache");
+        var smoke = FindStep(steps, "Verify timing instrumentation contract");
+        var upload = FindStep(steps, "Upload warm input");
+        Assert.Equal("bash control/.github/studies/issue-780/verify-timing.sh subject", smoke["run"].AsScalar());
+        Assert.True(IndexOf(steps, fixture) < IndexOf(steps, freeze));
+        Assert.True(IndexOf(steps, freeze) < IndexOf(steps, smoke));
+        Assert.True(IndexOf(steps, smoke) < IndexOf(steps, upload));
+    }
+
+    private static void AssertStudySdkForwarding(YamlMappingNode study, YamlMappingNode pair, YamlMappingNode arm)
+    {
+        var studyJobs = study["jobs"].AsMapping();
+        Assert.Equal("${{ steps.config.outputs.sdk }}", studyJobs["seed"].AsMapping()["outputs"].AsMapping()["sdk"].AsScalar());
+        var untimed = studyJobs["untimed"].AsMapping();
+        Assert.Equal("seed", untimed["needs"].AsScalar());
+        AssertStudySdkBinding(untimed, "evidence-profile-study-arm.yml", "${{ needs.seed.outputs.sdk }}");
+        var pairs = studyJobs["pairs"].AsMapping();
+        Assert.Contains(pairs["needs"].AsSequence().Children, dependency => dependency.AsScalar() == "seed");
+        AssertStudySdkBinding(pairs, "evidence-profile-study-pair.yml", "${{ needs.seed.outputs.sdk }}");
+
+        AssertRequiredSdkInput(pair);
+        AssertRequiredSdkInput(arm);
+        var pairJobs = pair["jobs"].AsMapping();
+        foreach (var job in new[] { "first", "second" })
+            AssertStudySdkBinding(pairJobs[job].AsMapping(), "evidence-profile-study-arm.yml", "${{ inputs.sdk-version }}");
+    }
+
+    private static void AssertRequiredSdkInput(YamlMappingNode workflow)
+    {
+        var inputs = workflow["on"].AsMapping()["workflow_call"].AsMapping()["inputs"].AsMapping();
+        var input = inputs["sdk-version"].AsMapping();
+        Assert.Equal("true", input["required"].AsScalar());
+        Assert.Equal("string", input["type"].AsScalar());
+    }
+
+    private static void AssertStudySdkBinding(YamlMappingNode job, string workflow, string binding)
+    {
+        Assert.Equal($"./.github/workflows/{workflow}", job["uses"].AsScalar());
+        Assert.Equal(binding, job["with"].AsMapping()["sdk-version"].AsScalar());
     }
 
     [Fact]
@@ -162,7 +280,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             .ToArray();
 
         Assert.Equal(expected, selectors);
-        Assert.Equal(1526, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
+        Assert.Equal(2276, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
         var lockedRestore = FindStep(securitySteps, "Restore coverage security tests (locked)")["run"].AsScalar();
         const string loadProjects = "$projects = @(Get-Content -LiteralPath '.github/workflows/native-coverage-test-projects.txt')";
         Assert.Contains(loadProjects, lockedRestore);
@@ -203,9 +321,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
-    public void NativeWindowsLaneRetainsBothSuitesWithItsBoundedExecutionAllowance()
+    public void NativeMacAndWindowsLanesRetainBothSuitesWithTheirBoundedExecutionAllowance()
     {
-        Assert.Equal("${{ matrix.os == 'windows-latest' && 45 || 25 }}", NativeJob["timeout-minutes"].AsScalar());
+        Assert.Equal("${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 45 || 25 }}",
+            NativeJob["timeout-minutes"].AsScalar());
         var command = FindStep(NativeJob["steps"].AsSequence(), "Test native lifecycle contracts for selected producers")["run"].AsScalar();
         Assert.Contains("dotnet test Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj", command);
         Assert.Contains("dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj", command);
@@ -381,6 +500,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("ignore", failureArtifact["if-no-files-found"].AsScalar());
         Assert.Contains("capture-path=$env:COVERAGE_DOGFOOD_OUTPUT", capture);
         Assert.DoesNotContain("python", capture, StringComparison.OrdinalIgnoreCase);
+        var packedDiagnosticsUpload = FindStep(securitySteps, "Upload packed reuse journey diagnostics");
+        Assert.Equal(
+            "packed-reuse-journey-diagnostics-${{ matrix.os }}-${{ github.run_attempt }}",
+            packedDiagnosticsUpload["with"].AsMapping()["name"].AsScalar());
 
         var build = jobs["build"].AsMapping();
         Assert.Contains("coverage-security-platform", build["needs"].AsSequence().Select(node => node.AsScalar()));
@@ -530,6 +653,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         AssertCommandOption(neutralProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
 
         var reuseCommand = reuseProof["run"].AsScalar();
+        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", reuseCommand, StringComparison.Ordinal);
+        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"proof-path=$proof\"", reuseCommand, StringComparison.Ordinal);
         var extendFeedCommand = FindDotnetInvocation(reuseCommand, "--operation", "pack-candidate-feed");
         AssertCommandOption(extendFeedCommand, "--mode", "extend-neutral");
         AssertCommandOption(extendFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
@@ -553,7 +678,35 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("native-coverage-library-proof/proof.json", upload);
         Assert.Contains("native-coverage-library-proof/published-proof/runs/**", upload);
         Assert.Contains("${{ runner.temp }}/native-coverage-library-feed/pack-logs/pack-*.log", upload);
-        Assert.Contains("${{ runner.temp }}/native-evidence-reuse-package-proof/packed-progress.jsonl", upload);
+        var packedUpload = FindStep(steps, "Preserve packed reuse acceptance proof");
+        Assert.Equal("${{ always() && steps.reuse-package-proof.outputs.proof-path != '' }}", packedUpload["if"].AsScalar());
+        var packedPaths = packedUpload["with"].AsMapping()["path"].AsScalar()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        const string packedRoot = "${{ steps.reuse-package-proof.outputs.proof-path }}/";
+        Assert.All(packedPaths, path => Assert.StartsWith(packedRoot, path, StringComparison.Ordinal));
+        Assert.Contains(packedRoot + "packed-progress.jsonl", packedPaths);
+        Assert.Contains(packedRoot + "proof.json", packedPaths);
+        Assert.Contains(packedRoot + "*.log", packedPaths);
+    }
+
+    [Fact]
+    public void NativeLaneSummaryLinksAvailableEvidenceArtifacts()
+    {
+        var steps = NativeJob["steps"].AsSequence();
+        Assert.Equal("upload-packed-reuse", FindStep(steps, "Preserve packed reuse acceptance proof")["id"].AsScalar());
+        var summary = FindStep(steps, "Write lane summary");
+        var environment = summary["env"].AsMapping();
+        Assert.Equal("${{ steps.upload.outputs.artifact-url }}", environment["ARTIFACT_URL"].AsScalar());
+        Assert.Equal("${{ steps.upload-packed-reuse.outputs.artifact-url }}", environment["PACKED_REUSE_ARTIFACT_URL"].AsScalar());
+        var script = summary["run"].AsScalar();
+        var artifactUrls = new[] { "ARTIFACT_URL", "PACKED_REUSE_ARTIFACT_URL" }
+            .Select(variable => Regex.Escape($"$env:{variable}"));
+        foreach (var url in artifactUrls)
+        {
+            Assert.Matches(
+                $$"""(?im)^[ \t]*if\s*\(\s*{{url}}\s*\)\s*\{\s*\$lines\.Add\s*\(\s*"[^"]*{{url}}(?!\w)[^"]*"\s*\)\s*\}""",
+                script);
+        }
     }
 
     [Fact]

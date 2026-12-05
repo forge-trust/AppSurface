@@ -21,20 +21,51 @@ internal static class RepositoryEvidenceWorkflow
 {
     private const int MaximumJsonBytes = 16 * 1024 * 1024;
 
-    /// <summary>Carries in-process services for a local repository evidence execution.</summary>
-    /// <param name="VerifySourceAsync">Rechecks the pinned source and policy before coverage can use a local patch.</param>
-    /// <param name="ManagedRun">Cache and cleanup tracking for managed output. Explicit output passes null.</param>
-    internal sealed record LocalExecutionContext(Func<CancellationToken, Task> VerifySourceAsync, LocalEvidenceOutput.ManagedRun? ManagedRun);
+    /// <summary>Carries source verification and managed cleanup state for a local repository evidence execution.</summary>
+    /// <param name="verifySourceAsync">Rechecks the pinned source and policy before coverage can use a local patch.</param>
+    /// <param name="managedRun">The required cleanup tracker and its optional package restore cache.</param>
+    /// <exception cref="ArgumentNullException">Either required dependency is null.</exception>
+    internal sealed class LocalExecutionContext(Func<CancellationToken, Task> verifySourceAsync, LocalEvidenceOutput.ManagedRun managedRun)
+    {
+        /// <summary>Gets the verifier for the pinned local source and policy.</summary>
+        internal Func<CancellationToken, Task> VerifySourceAsync { get; } = verifySourceAsync
+            ?? throw new ArgumentNullException(nameof(verifySourceAsync));
+
+        /// <summary>Gets the cleanup state that execution and publication share.</summary>
+        internal LocalEvidenceOutput.ManagedRun ManagedRun { get; } = managedRun
+            ?? throw new ArgumentNullException(nameof(managedRun));
+    }
 
     /// <summary>Runs one explicit repository planning, execution, or gate operation; incomplete evidence returns nonzero.</summary>
     /// <param name="options">Validated command options and trusted plan inputs.</param>
     /// <param name="cancellationToken">Cancels execution and artifact verification.</param>
-    /// <param name="localExecution">Local execution services, required for patch overrides. Direct CLI callers omit these services.</param>
-    internal static async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken,
-        LocalExecutionContext? localExecution = null)
+    internal static async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
+    {
+        await RunCoreAsync(options, cancellationToken, localExecution: null);
+        return 0;
+    }
+
+    /// <summary>Runs only a local repository execution and returns its candidate manifest without publishing it.</summary>
+    /// <param name="options">Validated run options and trusted plan inputs.</param>
+    /// <param name="cancellationToken">Cancels execution and artifact production.</param>
+    /// <param name="localExecution">Source verification and managed cleanup state for the local run.</param>
+    internal static async Task<EvidenceManifest> RunLocalAsync(IReadOnlyDictionary<string, string> options,
+        CancellationToken cancellationToken, LocalExecutionContext localExecution)
+    {
+        ArgumentNullException.ThrowIfNull(localExecution);
+        if (Required(options, "--operation") != "run")
+            throw new ArgumentException("Local repository evidence requires the run operation.", nameof(options));
+
+        return await RunCoreAsync(options, cancellationToken, localExecution)
+            ?? throw new InvalidOperationException("Local repository execution did not produce a manifest.");
+    }
+
+    private static async Task<EvidenceManifest?> RunCoreAsync(IReadOnlyDictionary<string, string> options,
+        CancellationToken cancellationToken, LocalExecutionContext? localExecution)
     {
         var operation = Required(options, "--operation");
         if (operation is not ("plan" or "run" or "verify")) throw new ArgumentException("Operation must be plan, run or verify.");
+        var managedRun = localExecution?.ManagedRun;
         ValidateOptions(options, operation);
         var policy = Read<EvidencePolicy>(Required(options, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(Required(options, "--changed-paths"), cancellationToken);
@@ -63,7 +94,7 @@ internal static class RepositoryEvidenceWorkflow
             var manifest = Read<EvidenceManifest>(Required(options, "--manifest"), cancellationToken);
             await VerifyAsync(plan, manifest, Required(options, "--artifact-root"), cancellationToken);
             Console.WriteLine($"Evidence gate passed: {manifest.ClaimKind} ({plan.PlanDigest})");
-            return 0;
+            return null;
         }
 
         var output = Path.GetFullPath(Required(options, "--output"));
@@ -79,7 +110,6 @@ internal static class RepositoryEvidenceWorkflow
         }
         ValidationSettings? settings = null;
         RepositoryCheckSettings? checks = null;
-        var managedRun = localExecution?.ManagedRun;
         if (operation == "run" && plan.Profile.Producers.Count > 0)
         {
             var dotnet = Path.GetFullPath(Required(options, "--dotnet"));
@@ -126,7 +156,7 @@ internal static class RepositoryEvidenceWorkflow
         }, Program.JsonOptions), cancellationToken);
         var summaryPath = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
         await File.WriteAllTextAsync(summaryPath, Summary(plan), cancellationToken);
-        if (operation == "plan") return 0;
+        if (operation == "plan") return null;
 
         var runner = new EvidenceCommandRunner();
         var command = managedRun?.Settlement.Track(runner.RunAsync) ?? runner.RunAsync;
@@ -146,13 +176,99 @@ internal static class RepositoryEvidenceWorkflow
                 registration.AddProducer(producer);
             }
         }, new EvidenceHostOptions(ArtifactDirectory: artifactRoot));
+        managedRun?.BeginHostExecution();
         var result = await host.RunAsync(cancellationToken: cancellationToken);
+        managedRun?.RecordHostCleanup(result.Metrics.CleanupCompleted);
+
+        if (localExecution is not null)
+        {
+            foreach (var producer in result.ProducerResults)
+                Console.WriteLine($"{producer.ProducerId}: {producer.Outcome} {producer.Diagnostic}");
+            return result;
+        }
+
         await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName),
             EvidenceCanonicalJson.Serialize(result), CancellationToken.None);
-        await File.AppendAllTextAsync(summaryPath, $"\nClaim: `{result.ClaimKind}`; cleanup: `{result.Metrics.CleanupCompleted}`.\n", CancellationToken.None);
+        await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath,
+            RepositoryEvidenceOutputMessages.CompletedSummaryNote(result));
         foreach (var producer in result.ProducerResults) Console.WriteLine($"{producer.ProducerId}: {producer.Outcome} {producer.Diagnostic}");
         await VerifyAsync(plan, result, artifactRoot, cancellationToken);
-        return 0;
+        return null;
+    }
+
+    /// <summary>Persists a local candidate as ObservationOnly until cleanup, artifacts and pinned source are verified.</summary>
+    /// <remarks>The local output publisher records the final claim or publication failure in the retained summary.</remarks>
+    /// <param name="plan">The plan used to produce the candidate manifest.</param>
+    /// <param name="result">The candidate returned by <see cref="RunLocalAsync"/>.</param>
+    /// <param name="output">The proof output directory that contains the plan and producer artifacts.</param>
+    /// <param name="execution">The local source verifier and managed cleanup state.</param>
+    /// <param name="cancellationToken">Cancels verification before gate-eligible publication.</param>
+    internal static async Task FinalizeLocalManifestAsync(EvidencePlan plan, EvidenceManifest result, string output,
+        LocalExecutionContext execution, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(result);
+        ArgumentNullException.ThrowIfNull(execution);
+
+        var proofDirectory = Path.GetFullPath(output);
+        var summaryPath = PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.SummaryFileName);
+        var provisional = result.Eligibility == EvidenceClaimEligibility.PullRequestGate
+            ? EvidenceManifestBuilder.Build(plan, result.ProducerResults, observationOnly: true,
+                envelopeStatus: result.EnvelopeStatus, resourceResults: result.ResourceResults, metrics: result.Metrics)
+            : result;
+        var provisionalManifestPersisted = false;
+
+        try
+        {
+            await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(provisional), CancellationToken.None);
+            provisionalManifestPersisted = true;
+            ValidationProof.Require(!execution.ManagedRun.CleanupUnconfirmed,
+                "local repository and command cleanup is confirmed");
+            await VerifyAsync(plan, result,
+                PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName), cancellationToken);
+            await execution.VerifySourceAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(result), cancellationToken);
+        }
+        catch (Exception failure) when (EvidenceHostBootstrap.IsNonFatalException(failure))
+        {
+            var claimWasDowngraded = provisionalManifestPersisted
+                && result.ClaimKind != provisional.ClaimKind
+                && provisional.ClaimKind == EvidenceClaimKind.ObservationOnly;
+            var note = claimWasDowngraded
+                ? "\nClaim downgraded to ObservationOnly; rerun evidence.\n"
+                : "\nLocal evidence verification failed; rerun evidence.\n";
+            await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note);
+            throw;
+        }
+    }
+
+    /// <summary>Stages and atomically replaces the manifest, reporting file cleanup failures without replacing the write error.</summary>
+    /// <param name="proofDirectory">The directory containing the manifest and its staging file.</param>
+    /// <param name="manifestBytes">The canonical manifest to publish.</param>
+    /// <param name="cancellationToken">Cancels publication before the staged file replaces the manifest.</param>
+    /// <param name="deleteTemporaryFile">Optional replacement for deleting the staging file.</param>
+    internal static async Task WriteManifestAtomicallyAsync(string proofDirectory, byte[] manifestBytes,
+        CancellationToken cancellationToken, Action<string>? deleteTemporaryFile = null)
+    {
+        var manifestPath = PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.ManifestFileName);
+        var temporaryPath = PathUtils.PathUnder(proofDirectory,
+            RepositoryEvidenceOutputLayout.ManifestFileName + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            await File.WriteAllBytesAsync(temporaryPath, manifestBytes, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, manifestPath, overwrite: true);
+        }
+        finally
+        {
+            try { (deleteTemporaryFile ?? File.Delete)(temporaryPath); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                RepositoryEvidenceOutputMessages.ReportFileFailure(
+                    $"Could not delete temporary evidence manifest at '{temporaryPath}': {exception.Message}");
+            }
+        }
     }
 
     /// <summary>Returns the closed declaration implemented by each repository producer; unknown IDs fail closed.</summary>

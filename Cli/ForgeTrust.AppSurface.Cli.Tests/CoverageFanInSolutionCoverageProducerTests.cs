@@ -64,10 +64,10 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             Assert.Equal("85", ValueAfter(command.Arguments, "--min-branch"));
             Assert.Equal("0.5", ValueAfter(command.Arguments, "--tolerance"));
         });
-        var exclusiveProjects = run.Arguments.Zip(run.Arguments.Skip(1))
-            .Where(pair => pair.First == "--exclusive-test-project").Select(pair => pair.Second).ToArray();
-        Assert.Equal(9, exclusiveProjects.Length);
-        Assert.Contains("ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj", exclusiveProjects);
+        Assert.Equal(
+            TestPathUtils.PathUnder(fixture.Root, "scripts", "coverage-exclusive-projects.txt"),
+            ValueAfter(run.Arguments, "--exclusive-test-project-file"));
+        Assert.DoesNotContain("--exclusive-test-project", run.Arguments);
         Assert.Equal("2", ValueAfter(run.Arguments, "--parallelism"));
         Assert.Equal("longest-first", ValueAfter(run.Arguments, "--schedule"));
         Assert.DoesNotContain("--schedule-timings", run.Arguments);
@@ -1422,6 +1422,8 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         public string Output => _output;
         private readonly string[] _projects = ["tests/Alpha.Tests/Alpha.Tests.csproj", "tests/Beta.IntegrationTests/Beta.IntegrationTests.csproj"];
         public string[] Projects => _projects;
+        public string[] ExclusiveProjects { get; } = ["Beta.IntegrationTests.csproj", "Alpha.Tests.csproj"];
+        private string ExclusiveProjectList { get; }
         private readonly EvidenceProducerDeclaration _declaration;
         public EvidenceProducerContext Context { get; }
         public EvidenceArtifactWriter Writer { get; }
@@ -1440,6 +1442,9 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             Directory.CreateDirectory(_output);
             var solution = new XDocument(new XElement("Solution", _projects.Select(path => new XElement("Project", new XAttribute("Path", path)))));
             solution.Save(TestPathUtils.PathUnder(_root, "ForgeTrust.AppSurface.slnx"));
+            Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "scripts"));
+            ExclusiveProjectList = TestPathUtils.PathUnder(_root, "scripts", "coverage-exclusive-projects.txt");
+            File.WriteAllText(ExclusiveProjectList, string.Join("\r\n\r\n", ExclusiveProjects));
             _declaration = RepositoryEvidenceWorkflow.Declaration("solution-coverage");
             Writer = new EvidenceArtifactWriter(_declaration, TestPathUtils.PathUnder(_root, "artifacts"));
             var plan = new EvidencePlan("1", "policy", "digest", "diff", new("profile", EvidenceProfileScope.Targeted, [], [_declaration], []), [], [], "input");

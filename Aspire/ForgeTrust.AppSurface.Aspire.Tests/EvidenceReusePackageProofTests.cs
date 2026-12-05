@@ -1074,6 +1074,9 @@ public sealed class EvidenceReusePackageProofTests
                 await File.WriteAllTextAsync(probe.StopPath, "stop");
                 await fixture.WaitForSettlementAsync(run, ownedProcess?.WaitForExitAsync(), TimeSpan.FromSeconds(10));
             }
+
+            if (rejectTreeKill && !rejectRootKill)
+                await fixture.DeleteSettledWindowsProbeExecutableAsync(probe.ExecutablePath);
         }
 
         Assert.False(fixture.Retain, "The proof task and its owned SDK probe must both be joined.");
@@ -1441,6 +1444,9 @@ public sealed class EvidenceReusePackageProofTests
 
     private sealed class ProofScratch : IDisposable
     {
+        private static readonly TimeSpan ProbeExecutableDeleteRetryWindow = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan ProbeExecutableDeleteRetryInterval = TimeSpan.FromMilliseconds(20);
+
         internal string Root { get; } = Directory.CreateTempSubdirectory("evidence-proof-output-").FullName;
 
         internal bool Retain { get; private set; }
@@ -1473,10 +1479,48 @@ public sealed class EvidenceReusePackageProofTests
                 => await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
+        /// <summary>Deletes the staged executable after a forced Windows probe exit.</summary>
+        /// <param name="executablePath">The path to the executable staged for this probe.</param>
+        /// <remarks>Call after settlement and disposal of the process handle. A failed deletion retains scratch and propagates the original error.</remarks>
+        internal async Task DeleteSettledWindowsProbeExecutableAsync(string executablePath)
+        {
+            if (Retain || !OperatingSystem.IsWindows()) return;
+
+            // Windows can still deny deletion of the mapped image after the forced process has exited.
+            Retain = true;
+            var retryWindow = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    var attributes = File.GetAttributes(executablePath);
+                    if (attributes.HasFlag(FileAttributes.ReadOnly))
+                        File.SetAttributes(executablePath, attributes & ~FileAttributes.ReadOnly);
+                    File.Delete(executablePath);
+                    break;
+                }
+                catch (FileNotFoundException) { break; }
+                catch (Exception exception) when (retryWindow.Elapsed < ProbeExecutableDeleteRetryWindow
+                    && IsRetryableWindowsExecutableDeleteFailure(exception))
+                {
+                    await Task.Delay(ProbeExecutableDeleteRetryInterval);
+                }
+            }
+
+            Retain = false;
+        }
+
+        private static bool IsRetryableWindowsExecutableDeleteFailure(Exception exception)
+        {
+            var nativeErrorCode = exception.HResult & 0xFFFF;
+            return exception is UnauthorizedAccessException && nativeErrorCode == 5
+                || exception is IOException && nativeErrorCode is 32 or 33;
+        }
+
         public void Dispose()
         {
             if (Retain)
-                global::System.Console.Error.WriteLine($"Retained probe diagnostics in {Root} because settlement could not be confirmed.");
+                global::System.Console.Error.WriteLine($"Retained probe diagnostics in {Root} because cleanup did not complete.");
             else NativeEvidenceTestDirectory.Delete(Root);
         }
     }
