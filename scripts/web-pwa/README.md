@@ -43,6 +43,8 @@ A publication message identifies this run’s complete schema-v3 JSON. The runne
 
 Verification failure can produce a valid `passed: false` report and the public CLI’s nonzero status. Binding, startup, malformed output and file errors produce a nonzero exit. An existing destination can belong to an earlier run. Check stderr and the exit code, and use a fresh path in CI. If startup fails, check the child port and the example build. If publication fails, choose a writable file path. The runner tears down processes it started on success, failure and cooperative cancellation.
 
+Ctrl+C preserves any prior report and exits 130 after cleanup. The verifier also honors the [public CLI's cancellation status](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-pwa-verify) if the CLI sees the interrupt first. If cleanup fails, the verifier exits 1.
+
 When a child causes a harness failure, look for `Child stderr diagnostic` on stderr. The verifier checks the last 4,096 characters of that child's stderr for a compiler, MSBuild, NuGet, .NET SDK or PWA diagnostic code, or a recognized runtime exception name. It prints only the identifier. For full compiler output, run the project build named in the failure message.
 
 The command uses a local `[OptionConfigKey]` attribute beside each CliFx switch to choose the Config key for an omitted value. CliFx handles parsing. One final settings object owns validation. The pilot adds no package API. The [repository tooling guide](../../guides/repository-tooling.md) describes how to choose a file or project for the next tool.

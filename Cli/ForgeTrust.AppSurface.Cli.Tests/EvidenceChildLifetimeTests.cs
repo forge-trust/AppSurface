@@ -460,24 +460,46 @@ public sealed class EvidenceChildLifetimeTests
     public async Task MoreThanMaximumChildren_ShouldBeRejectedBeforeWork()
     {
         await using var session = EvidenceChildLifetimeSession.Start("capacity-" + Guid.NewGuid().ToString("N"));
-        var entered = 0;
-        var allEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var environment = session.Environment;
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var children = Enumerable.Range(0, EvidenceOwnedChild.MaximumChildren)
-            .Select(_ => RunAsync(async _ =>
-            {
-                if (Interlocked.Increment(ref entered) == EvidenceOwnedChild.MaximumChildren) allEntered.TrySetResult();
-                await release.Task;
-            }, CancellationToken.None, session.Environment)).ToArray();
+        var children = new List<Task>(EvidenceOwnedChild.MaximumChildren);
+        using var enrollmentDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         try
         {
-            await allEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // Keep every enrolled child active while isolating the capacity check from simultaneous pipe connections.
+            for (var index = 0; index < EvidenceOwnedChild.MaximumChildren; index++)
+            {
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var child = RunAsync(async _ =>
+                {
+                    started.SetResult();
+                    await release.Task;
+                }, CancellationToken.None, environment);
+                children.Add(child);
+
+                var first = await Task.WhenAny(started.Task, child).WaitAsync(enrollmentDeadline.Token);
+                await first;
+                Assert.True(started.Task.IsCompletedSuccessfully);
+            }
+
+            await using (var pipe = new NamedPipeClientStream(".", environment[EvidenceChildLifetimeSession.PipeEnvironmentName],
+                PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+            {
+                using var rejectionDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await pipe.ConnectAsync(rejectionDeadline.Token);
+                var begin = EvidenceOwnedChildWire.FormatBegin(session.ExecutionId,
+                    environment[EvidenceChildLifetimeSession.NonceEnvironmentName]);
+                await EvidenceOwnedChildWire.WriteFrameAsync(pipe, begin, rejectionDeadline.Token);
+                var response = await EvidenceOwnedChildWire.ReadFrameAsync(pipe, rejectionDeadline.Token);
+                Assert.Equal("REJECT|capacity", response);
+            }
+
             var rejectedWork = false;
             await Assert.ThrowsAsync<InvalidOperationException>(() => RunAsync(_ =>
             {
                 rejectedWork = true;
                 return Task.CompletedTask;
-            }, CancellationToken.None, session.Environment));
+            }, CancellationToken.None, environment));
             Assert.False(rejectedWork);
             session.CloseEnrollment();
             release.SetResult();
