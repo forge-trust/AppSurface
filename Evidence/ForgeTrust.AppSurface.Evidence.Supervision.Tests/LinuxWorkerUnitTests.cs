@@ -644,6 +644,96 @@ public sealed class LinuxWorkerUnitTests
         Assert.Equal(monitor.Token, cancelled.CancellationToken);
     }
 
+    [Fact]
+    public async Task SettlementWaitRequiresTheOriginalStoppedMainBeforeInspectingItsGroup()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var cleanup = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var running = Running(recipe);
+        var stopped = Stopped(running);
+        var samples = new Queue<LinuxUnitProperties>(
+            [running, stopped with { ExecMainPid = stopped.ExecMainPid + 1 }, stopped, stopped, stopped]);
+        var empty = new LinuxCgroupSample(true, false, false, 0, 28, 100);
+        var groups = new Queue<LinuxCgroupSample>([empty with { Populated = true }, empty with { Frozen = true }, empty]);
+        var calls = new List<string>();
+
+        await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, running.MainPid, token =>
+        {
+            Assert.Equal(cleanup.Token, token);
+            calls.Add("unit");
+            return Task.FromResult(samples.Dequeue());
+        }, token =>
+        {
+            Assert.Equal(cleanup.Token, token);
+            calls.Add("group");
+            return groups.Dequeue();
+        }, cleanup.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["unit", "unit", "unit", "group", "unit", "group", "unit", "group"], calls);
+        Assert.Empty(samples);
+        Assert.Empty(groups);
+    }
+
+    [Fact]
+    public async Task SettlementWaitAllowsAnAbsentGroupAfterAStopWithoutCapturedMain()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        var recipe = Create(output, error);
+        var stopped = Stopped(Running(recipe));
+        var reads = 0;
+
+        await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ =>
+        {
+            Assert.Equal(1, ++reads);
+            return Task.FromResult(stopped);
+        }, _ => new LinuxCgroupSample(false, null, null, null, null, null), default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, reads);
+    }
+
+    [Fact]
+    public async Task SettlementWaitRejectsIncompleteGroupDataInsteadOfAssumingItIsEmpty()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        var recipe = Create(output, error);
+        var stopped = Stopped(Running(recipe));
+
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, stopped.ExecMainPid, _ => Task.FromResult(stopped),
+                _ => new LinuxCgroupSample(true, false, false, 0, 28, null), default).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("ASEVD410", failure.Code);
+    }
+
+    [Fact]
+    public async Task SettlementWaitHonorsTheOriginalCancellationBeforeAnotherSample()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var cleanup = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var stopped = Stopped(Running(recipe));
+        var reads = 0;
+
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, stopped.ExecMainPid, _ =>
+            {
+                Assert.Equal(1, ++reads);
+                return Task.FromResult(stopped);
+            }, token =>
+            {
+                Assert.Equal(cleanup.Token, token);
+                cleanup.Cancel();
+                return new LinuxCgroupSample(true, true, false, 0, 28, 100);
+            }, cleanup.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(cleanup.Token, cancelled.CancellationToken);
+    }
+
     /// <summary>Invalid signal endpoints retain the fixed rejection beside a valid terminal signal.</summary>
     [Theory]
     [InlineData(2, 0)]
@@ -721,6 +811,9 @@ public sealed class LinuxWorkerUnitTests
         ActiveState = status == 0 ? "active" : "failed",
         SubState = status == 0 ? "exited" : "failed",
     };
+
+    private static LinuxUnitProperties Stopped(LinuxUnitProperties running) =>
+        Exited(running, status: 0) with { ActiveState = "inactive", SubState = "dead" };
 
     private static LinuxWorkerUnit Create(SafeFileHandle output, SafeFileHandle error, string socket = "/run/broker/control.sock",
         uint uid = 65010, uint gid = 65011, string entry = "/run/tool/appsurface.dll", string outputParent = "/run/output",

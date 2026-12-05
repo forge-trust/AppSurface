@@ -17,6 +17,7 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 /// </remarks>
 internal sealed class LinuxWorkerProcess : IAsyncDisposable
 {
+    private static readonly TimeSpan UnitPollInterval = TimeSpan.FromMilliseconds(25);
     private readonly object _gate = new();
     private readonly EvidenceProtectedLaunchInput _input;
     private readonly LinuxOwnerActivation _owner;
@@ -654,7 +655,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             if (state == LinuxWorkerStartupState.Running) return facts;
             if (state == LinuxWorkerStartupState.Terminal) throw LinuxSystemdBackend.InvalidControl();
             requireOutput();
-            await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
+            await Task.Delay(UnitPollInterval, token).ConfigureAwait(false);
         }
     }
 
@@ -678,7 +679,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             }
             if (!recipe.HasRunningMain(facts) || facts.MainPid != workerPid)
                 throw LinuxSystemdBackend.InvalidControl();
-            await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
+            await Task.Delay(UnitPollInterval, token).ConfigureAwait(false);
         }
     }
 
@@ -737,21 +738,14 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         {
             if (!groupJoined)
             {
-                while (true)
+                await WaitForStoppedUnitAndGroupAsync(_recipe!, _worker?.Pid, ct =>
                 {
-                    _owner.RequireCleanup(_cleanupDeadline!.Token);
-                    // Read on the retained original start connection. Cancellation/error here loses
-                    // retention and cannot publish settlement. A job path and empty group are insufficient.
-                    var stopped = await _backend!.ReadUnitAsync(Unit, _cleanupDeadline.Token).ConfigureAwait(false);
-                    if (_recipe!.HasStopped(stopped)
-                        && (_worker is null || stopped.ExecMainPid == _worker.Pid)
-                        && LinuxAccountUtility.GroupEmpty(LinuxCgroupProbe.Read(Unit, _cleanupDeadline.Token)))
-                    {
-                        _stopTiming?.Observe(LinuxWorkerStopMilestone.UnitAndGroupStopped);
-                        groupJoined = true; unitJoined = true; break;
-                    }
-                    await Task.Delay(TimeSpan.FromMilliseconds(25), _cleanupDeadline.Token).ConfigureAwait(false);
-                }
+                    _owner.RequireCleanup(ct);
+                    return _backend!.ReadUnitAsync(Unit, ct);
+                }, ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token).ConfigureAwait(false);
+                _stopTiming?.Observe(LinuxWorkerStopMilestone.UnitAndGroupStopped);
+                groupJoined = true;
+                unitJoined = true;
             }
         }
         catch { failed = true; }
@@ -807,7 +801,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             // Keep the original AddRef through the final authenticated terminal and cgroup observations.
             var stopped = await _backend!.ReadUnitAsync(Unit, _cleanupDeadline!.Token).ConfigureAwait(false);
             _failedSettlementUnit = stopped;
-            unitJoined &= _recipe!.HasStopped(stopped) && (_worker is null || stopped.ExecMainPid == _worker.Pid);
+            unitJoined &= IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid);
             var finalGroup = LinuxCgroupProbe.Read(Unit, default);
             _failedSettlementGroup = finalGroup;
             _failedSettlementGroupAfterPumps = true;
@@ -823,6 +817,29 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             return settled;
         }
     }
+
+    /// <summary>Waits for matching stopped-unit metadata and an empty, unfrozen group.</summary>
+    /// <param name="recipe">The originally selected worker unit and policy.</param>
+    /// <param name="workerPid">The retained main PID, if startup reached identity capture.</param>
+    /// <param name="readUnit">Reads the same unit through the original start connection and owner check.</param>
+    /// <param name="readGroup">Reads the actual selected group only after the unit sample matches.</param>
+    /// <param name="token">The original cleanup token used for reads and delays.</param>
+    /// <remarks>The caller still joins the monitor and output and performs its final post-pump inspection.</remarks>
+    internal static async Task WaitForStoppedUnitAndGroupAsync(LinuxWorkerUnit recipe, uint? workerPid,
+        Func<CancellationToken, Task<LinuxUnitProperties>> readUnit, Func<CancellationToken, LinuxCgroupSample> readGroup,
+        CancellationToken token)
+    {
+        while (true)
+        {
+            var stopped = await readUnit(token).ConfigureAwait(false);
+            if (IsStoppedOriginalMain(recipe, stopped, workerPid) && LinuxAccountUtility.GroupEmpty(readGroup(token)))
+                return;
+            await Task.Delay(UnitPollInterval, token).ConfigureAwait(false);
+        }
+    }
+
+    private static bool IsStoppedOriginalMain(LinuxWorkerUnit recipe, LinuxUnitProperties stopped, uint? workerPid) =>
+        recipe.HasStopped(stopped) && (workerPid is null || stopped.ExecMainPid == workerPid);
 
     /// <summary>Joins the original worker monitor before finalizing both original output streams.</summary>
     /// <param name="monitor">The original terminal monitor, when started.</param>
