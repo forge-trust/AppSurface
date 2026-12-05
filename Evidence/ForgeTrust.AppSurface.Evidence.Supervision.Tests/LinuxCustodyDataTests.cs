@@ -66,6 +66,25 @@ public sealed class LinuxCustodyDataTests
         }) Reject(() => LinuxCustodyData.RequireTerminal(kind, before, invalid));
     }
 
+    [Fact]
+    public void TerminalComparisonRejectsOutOfRangeNanosecondsOnEitherSample()
+    {
+        var kind = LinuxCustodyNodeKind.Plan;
+        var before = Original(kind);
+        var after = Terminal(kind, before);
+
+        foreach (var invalid in new[]
+        {
+            before with { ChangeNanoseconds = 1_000_000_000 },
+            before with { ModifyNanoseconds = 1_000_000_000 },
+        }) Reject(() => LinuxCustodyData.RequireTerminal(kind, invalid, after));
+        foreach (var invalid in new[]
+        {
+            after with { ChangeNanoseconds = 1_000_000_000 },
+            after with { ModifyNanoseconds = 1_000_000_000 },
+        }) Reject(() => LinuxCustodyData.RequireTerminal(kind, before, invalid));
+    }
+
     [Theory]
     [InlineData((int)LinuxCustodyNodeKind.Descriptor, 65536UL)]
     [InlineData((int)LinuxCustodyNodeKind.Plan, 20971520UL)]
@@ -196,6 +215,12 @@ public sealed class LinuxCustodyDataTests
     }
 
     [Fact]
+    public void NegativeReportedInventoryCountRejectsBeforeEnumeration()
+    {
+        Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Slot, new NegativeCountNames()));
+    }
+
+    [Fact]
     public void EnumerationCannotEvadeTheThreeNameBoundByMisreportingCount()
     {
         var names = new MisreportedNames();
@@ -279,6 +304,14 @@ public sealed class LinuxCustodyDataTests
             }
             throw new InvalidOperationException("Enumeration continued beyond the custody bound.");
         }
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class NegativeCountNames : IReadOnlyList<string>
+    {
+        public int Count => -1;
+        public string this[int index] => throw new InvalidOperationException("Unexpected inventory access.");
+        public IEnumerator<string> GetEnumerator() => throw new InvalidOperationException("Unexpected inventory enumeration.");
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }

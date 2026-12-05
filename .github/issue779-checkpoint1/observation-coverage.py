@@ -25,9 +25,10 @@ DRIVER = ".github/issue779-checkpoint1/run-native.py"
 WORKER_OBSERVER = ".github/issue779-checkpoint1/observation_worker_hits.py"
 MODULE = worker_hits.MODULE
 ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
-# N02 rejects at the root entry guard. N03 rejects during the worker handshake.
-# Neither can reach an instrumented method. The root also uses the shared
-# descriptor parser, so that parser must stay out of the worker tracker.
+# N02 rejects at the root entry guard. N03 runs the worker image with a
+# rejected peer. Keep code reached by that probe and the shared descriptor
+# parser out of the worker tracker. The worker-only exchange after the peer
+# check is measured from EvidenceLinuxWorkerSupervisor.Handshake.cs.
 REPLAY_EXCLUDED_FILES = (
     "**/obj/**/LibraryImports.g.cs",
     "**/LinuxEmptyObservationExecution.Entry.cs",
@@ -37,6 +38,7 @@ REPLAY_EXCLUDED_FILES = (
 WORKER_REPLAY_EXCLUDED_FILES = ("**/EvidenceObservationWorkerExecution.Entry.cs",)
 WORKER_CONTROL = "EvidenceLinuxWorkerSupervisor"
 ROOT_TYPES = (
+    "EvidenceEmptyObservationPlan",
     "EvidenceProtectedLaunchInput",
     "LinuxAccountUtility",
     "LinuxCgroupProbe",
@@ -50,12 +52,14 @@ ROOT_TYPES = (
     "LinuxRunWorkspace",
     "LinuxSystemdBackend",
     "LinuxWorkerProcess",
+    "SupervisionControlSequence",
 )
 # These types are reached only by the root owner, including the private
 # qualification paths. Keep the shared entrypoint outside the root probes.
 SELECTOR_ROOT_TYPES = ROOT_TYPES + (
-    "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner",
+    "EvidenceAcceptedBlockedWorkControlRequest", "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner",
     "LinuxN10PendingStartCheckpoint", "LinuxN12LeaderExitObservation",
+    "LinuxOriginalCancellationSignal",
 )
 # All supervisor replays measure these guarded types. The completed None
 # report must show a positive hit for each one.

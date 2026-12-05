@@ -159,11 +159,18 @@ public sealed class LinuxAccountUnitTests
     [Fact]
     public void EmptyGroupDataRequiresCompleteShapeAndCannotCreateExecutorAuthority()
     {
-        Assert.True(LinuxAccountUtility.GroupEmpty(new(false, null, null, null, null, null)));
+        var absent = new LinuxCgroupSample(false, null, null, null, null, null);
+        Assert.True(LinuxAccountUtility.GroupEmpty(absent));
         Assert.True(LinuxAccountUtility.GroupEmpty(new(true, false, false, 0, 28, 100)));
         Assert.False(LinuxAccountUtility.GroupEmpty(new(true, true, false, 0, 28, 100)));
         Assert.False(LinuxAccountUtility.GroupEmpty(new(true, false, true, 0, 28, 100)));
-        AssertClosed(() => LinuxAccountUtility.GroupEmpty(new(false, false, null, null, null, null)));
+        foreach (var inconsistent in new[]
+        {
+            absent with { Populated = false }, absent with { Frozen = false },
+            absent with { DeviceMajor = 0 }, absent with { DeviceMinor = 28 },
+            absent with { KernelInode = 100 },
+        })
+            AssertClosed(() => LinuxAccountUtility.GroupEmpty(inconsistent));
         AssertClosed(() => LinuxAccountUtility.GroupEmpty(new(true, null, false, 0, 28, 100)));
         AssertClosed(() => LinuxAccountUtility.GroupEmpty(new(true, false, null, 0, 28, 100)));
         AssertClosed(() => LinuxAccountUtility.GroupEmpty(new(true, false, false, null, 28, 100)));
@@ -187,12 +194,18 @@ public sealed class LinuxAccountUnitTests
         Assert.Equal(((int?)1, (int?)0), LinuxAccountUtility.ObserveTerminalData(Terminal(recipe), recipe.Unit));
         Assert.Equal(((int?)2, (int?)9), LinuxAccountUtility.ObserveTerminalData(
             terminal with { ActiveState = "failed", SubState = "failed", ExecMainCode = 2, ExecMainStatus = 9 }, recipe.Unit));
+        Assert.Equal(((int?)6, (int?)255), LinuxAccountUtility.ObserveTerminalData(
+            terminal with { ActiveState = "inactive", SubState = "dead", ExecMainCode = 6, ExecMainStatus = 255 }, recipe.Unit));
         foreach (var bad in new[] { terminal with { MainPid = 100 }, terminal with { ExecMainPid = 0 },
             terminal with { ExecMainCode = 0 }, terminal with { ActiveState = "activating", SubState = "start" },
+            terminal with { ActiveState = "active", SubState = "dead" },
+            terminal with { ActiveState = "inactive", SubState = "exited" },
+            terminal with { ActiveState = "failed", SubState = "dead" },
             terminal with { Id = "foreign.service" }, terminal with { LoadState = "not-found" },
             terminal with { ExecMainCode = 7 }, terminal with { ExecMainStatus = -1 }, terminal with { ExecMainStatus = 256 } })
             Assert.Equal(((int?)null, (int?)null), LinuxAccountUtility.ObserveTerminalData(bad, recipe.Unit));
         Assert.Equal(((int?)null, (int?)null), LinuxAccountUtility.ObserveTerminalData(null, recipe.Unit));
+        Assert.Equal(((int?)null, (int?)null), LinuxAccountUtility.ObserveTerminalData(terminal, null!));
         // Diagnostic copying cannot relax the existing nonzero-result rejection.
         AssertClosed(() => recipe.HasFinished(terminal));
     }

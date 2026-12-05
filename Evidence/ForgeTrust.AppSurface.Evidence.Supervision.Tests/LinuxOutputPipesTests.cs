@@ -1,13 +1,23 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Portable actual-pipe and counted ownership controls; no Linux factory, D-Bus or native acceptance is exercised.</summary>
+/// <summary>Portable actual-pipe and counted ownership controls, with the native factory's platform rejection.</summary>
 public sealed class LinuxOutputPipesTests
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
+
+    [OutsideRootLinuxX64Fact]
+    public void NativePipeFactoryRejectsUnsupportedOrUnprivilegedCallersWithClosedFailure()
+    {
+        var failure = Assert.Throws<SupervisionOutputPipeException>(() => LinuxOutputPipes.Create());
+
+        Assert.Equal(SupervisionOutputPipeFailure.InvalidPipe, failure.Failure);
+        Assert.Null(failure.InnerException);
+    }
 
     [Fact]
     public async Task RealAnonymousPipesObserveBothEofsOnlyAfterLocalWritersClose()
@@ -559,5 +569,18 @@ public sealed class LinuxOutputPipesTests
             Dispose();
             if (fail) throw new IOException("private-canary");
         }
+    }
+
+    private sealed class OutsideRootLinuxX64FactAttribute : FactAttribute
+    {
+        public OutsideRootLinuxX64FactAttribute()
+        {
+            if (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
+                && GetEffectiveUid() == 0)
+                Skip = "Requires a caller outside the root Linux x64 native pipe platform.";
+        }
+
+        [DllImport("libc", EntryPoint = "geteuid")]
+        private static extern uint GetEffectiveUid();
     }
 }

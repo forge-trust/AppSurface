@@ -240,6 +240,17 @@ public sealed class LinuxRunAccountsTests
         Assert.Throws<ArgumentNullException>(() => new LinuxRunAccountReservations(null!));
     }
 
+    [Fact]
+    public async Task NativeAccountObserversRejectMissingOwnerBeforeConsultingNss()
+    {
+        await Assert.ThrowsAsync<ArgumentNullException>("owner", () => LinuxRunAccountNss.ReadAsync(null!, default));
+        await Assert.ThrowsAsync<ArgumentNullException>("owner", () => LinuxRunAccountNss.RequireNamesAbsentAsync(null!, default));
+        await Assert.ThrowsAsync<ArgumentNullException>("owner", () =>
+            LinuxRunAccountNss.RequireNamesAbsentAfterCleanupAsync(null!, default));
+        await Assert.ThrowsAsync<ArgumentNullException>("owner", () =>
+            LinuxRunAccountNss.IsCleanupNameAbsentAsync(null!, null!, null, default));
+    }
+
     private static IdentityData Data()
     {
         var names = LinuxRunAccountNames.Create(Run);

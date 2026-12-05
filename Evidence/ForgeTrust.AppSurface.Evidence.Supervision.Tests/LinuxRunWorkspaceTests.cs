@@ -35,6 +35,12 @@ public sealed class LinuxRunWorkspaceTests
     }
 
     [Fact]
+    public void NativeWorkspaceCreationRejectsMissingOwnerBeforePlatformOrFilesystemWork()
+    {
+        Assert.Throws<ArgumentNullException>("owner", () => LinuxRunWorkspace.Create(null!, null!, default));
+    }
+
+    [Fact]
     public void ControlRootMatchesDescriptorContractAndBrokerCannotUseGenerationOrOutputAsParent()
     {
         var layout = LinuxWorkspaceLayout.Create(Id, Accounts);

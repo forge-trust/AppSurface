@@ -270,7 +270,8 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     [InlineData("different report", "noncanonical project coverage path")]
     [InlineData("report is a directory", "missing its canonical raw coverage report")]
     [InlineData("empty report", "missing its canonical raw coverage report")]
-    public async Task CollectAsync_RejectsObservationCollectionWithoutCanonicalShards(string defect, string diagnostic)
+    [InlineData("empty observation inventory", "exactly the 14 current selector directories")]
+    public async Task CollectAsync_RequiresCanonicalShardsAndObservationInventory(string defect, string diagnostic)
     {
         using var fixture = new Fixture();
         await WithWorkflowAsync(async () =>
@@ -279,12 +280,15 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             var coverage = TestPathUtils.PathUnder(collection, "coverage");
             var timings = TestPathUtils.PathUnder(coverage, "timings.json");
             var candidate = TestPathUtils.PathUnder(fixture.Root, "appsurface");
+            var observationInputs = TestPathUtils.PathUnder(fixture.Root, "observation-inputs");
+            Directory.CreateDirectory(observationInputs);
             await File.WriteAllTextAsync(candidate, "installed candidate placeholder");
             var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
             {
                 CoverageCliPath = defect == "source CLI" ? null : candidate,
-                ObservationCoverageDirectory = TestPathUtils.PathUnder(fixture.Root, "observation-inputs"),
+                ObservationCoverageDirectory = observationInputs,
             };
+            fixture.SdkResponses.Enqueue(ObservationCoverageSupplement.RequiredSdk);
             var collector = fixture.CreateWithSettings(settings, async (request, _) =>
             {
                 Assert.Contains("--solution", request.Arguments);
@@ -326,13 +330,19 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
             Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
             Assert.Empty(fixture.Writer.WrittenArtifacts);
-        });
+        }, fixture.Root);
     }
 
-    private static async Task WithWorkflowAsync(Func<Task> action)
+    private static async Task WithWorkflowAsync(Func<Task> action, string? observationWorkspace = null)
     {
         var values = new Dictionary<string, string>
         { ["GITHUB_REPOSITORY"] = "forge-trust/AppSurface", ["GITHUB_RUN_ID"] = "123", ["GITHUB_RUN_ATTEMPT"] = "1" };
+        if (observationWorkspace is not null)
+        {
+            values["GITHUB_WORKSPACE"] = observationWorkspace;
+            values["RUNNER_OS"] = "Linux";
+            values["GITHUB_ACTIONS"] = "true";
+        }
         var original = values.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
         try
         {

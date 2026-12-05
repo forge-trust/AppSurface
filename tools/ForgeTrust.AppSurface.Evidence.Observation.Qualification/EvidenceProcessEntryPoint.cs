@@ -53,15 +53,7 @@ internal static class EvidenceProcessEntryPoint
                 supervisorSelected = true;
                 var manifest = await LinuxEmptyObservationExecution.RunAsync(selected.Path!,
                     console.RegisterCancellationHandler()).ConfigureAwait(false);
-                var summary = EvidenceCanonicalJson.Serialize(new
-                {
-                    Mode = EvidenceExecutionMode.Observation,
-                    manifest.ClaimKind,
-                    manifest.Eligibility,
-                    manifest.ExecutionVerdict,
-                    CleanupCompleted = manifest.Metrics.CleanupCompleted
-                });
-                await console.Output.WriteLineAsync(Encoding.UTF8.GetString(summary));
+                await console.Output.WriteLineAsync(FormatSupervisorSummary(manifest));
                 return 0;
             }
 
@@ -103,4 +95,18 @@ internal static class EvidenceProcessEntryPoint
             return 1;
         }
     }
+
+    /// <summary>Formats the fixed, informational supervisor output fields in canonical order.</summary>
+    /// <param name="manifest">The detached fields from the existing evidence manifest.</param>
+    /// <returns>One JSON object without a trailing line break.</returns>
+    /// <remarks>The caller emits this summary only after guarded execution returns its manifest.</remarks>
+    internal static string FormatSupervisorSummary(EvidenceManifest manifest) =>
+        Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(new
+        {
+            Mode = EvidenceExecutionMode.Observation,
+            manifest.ClaimKind,
+            manifest.Eligibility,
+            manifest.ExecutionVerdict,
+            CleanupCompleted = manifest.Metrics.CleanupCompleted
+        }));
 }

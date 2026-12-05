@@ -39,14 +39,15 @@ NEGATIVE_SUPERVISOR_REPORT = b"""<coverage><packages><package name="ForgeTrust.A
 </classes></package></packages></coverage>"""
 
 SUPERVISOR_REPLAY_TYPES = (
+    "EvidenceEmptyObservationPlan",
     "EvidenceProtectedLaunchInput", "LinuxAccountUtility", "LinuxCgroupProbe",
     "LinuxControlListener", "LinuxEmptyObservationControlServer", "LinuxOutputPipes",
     "LinuxOwnerActivation", "LinuxOwnerGuard", "LinuxProcessIdentity", "LinuxRunAccounts",
-    "LinuxRunWorkspace", "LinuxSystemdBackend", "LinuxWorkerProcess",
+    "LinuxRunWorkspace", "LinuxSystemdBackend", "LinuxWorkerProcess", "SupervisionControlSequence",
 )
 NEGATIVE_SUPERVISOR_REPLAY_TYPES = SUPERVISOR_REPLAY_TYPES + (
-    "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner", "LinuxN10PendingStartCheckpoint",
-    "LinuxN12LeaderExitObservation",
+    "EvidenceAcceptedBlockedWorkControlRequest", "LinuxN04CheckpointOwner", "LinuxN07CheckpointOwner", "LinuxN10PendingStartCheckpoint",
+    "LinuxN12LeaderExitObservation", "LinuxOriginalCancellationSignal",
 )
 WORKER_REPLAY_TYPES = (
     "EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution",

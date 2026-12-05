@@ -187,6 +187,18 @@ public sealed class LinuxCgroupProbeTests
         Assert.Throws<ArgumentNullException>(() => LinuxCgroupProbe.Read(null!, CancellationToken.None));
     }
 
+    [Fact]
+    public void CancelledReadPreservesTheOwnerTokenBeforeNativeAcquisition()
+    {
+        var unit = LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid());
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var failure = Assert.Throws<OperationCanceledException>(() => LinuxCgroupProbe.Read(unit, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
+    }
+
     [Theory]
     [InlineData("acquisition")]
     [InlineData("inspection")]

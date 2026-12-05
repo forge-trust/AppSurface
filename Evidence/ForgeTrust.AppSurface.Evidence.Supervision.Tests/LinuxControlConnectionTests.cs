@@ -231,6 +231,40 @@ public sealed class LinuxControlConnectionTests
     }
 
     [Fact]
+    public async Task PreparationWriteErrorIsSanitizedAndClosesOwnedStream()
+    {
+        using var stream = new ScriptedStream(Ready, failWrite: true);
+        using var framing = new SupervisionControlLineFraming(stream);
+        await framing.ReadRequestAsync(default);
+
+        var error = await Assert.ThrowsAsync<ControlLineException>(() =>
+            framing.WritePreparationAsync(120000, default));
+
+        Assert.Equal(ControlLineFailure.IoFailed, error.Failure);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("private-io-canary", error.ToString());
+        Assert.Equal(1, stream.WriteCalls);
+        Assert.Equal(1, stream.DisposeCount);
+    }
+
+    [Fact]
+    public async Task PreCancelledPreparationClosesWithoutWriting()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        using var stream = new ScriptedStream(Ready);
+        using var framing = new SupervisionControlLineFraming(stream);
+        await framing.ReadRequestAsync(default);
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            framing.WritePreparationAsync(120000, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Equal(0, stream.WriteCalls);
+        Assert.Equal(1, stream.DisposeCount);
+    }
+
+    [Fact]
     public async Task PreCancellationHasNoIoAndActualCloseErrorRejectsCompletedReply()
     {
         using var cancellation = new CancellationTokenSource();

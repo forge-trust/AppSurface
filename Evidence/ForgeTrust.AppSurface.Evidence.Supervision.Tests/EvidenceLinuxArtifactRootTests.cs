@@ -1,0 +1,300 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
+
+public sealed class EvidenceLinuxArtifactRootTests
+{
+    [Theory]
+    [InlineData("")]
+    [InlineData("relative-directory")]
+    public void DirectoryOperationsRejectUnqualifiedPathsBeforeAccessingTheFilesystem(string path)
+    {
+        Assert.Equal("directoryPath", Assert.ThrowsAny<ArgumentException>(
+            () => EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(path)).ParamName);
+        Assert.Equal("parentPath", Assert.ThrowsAny<ArgumentException>(
+            () => EvidenceLinuxArtifactRoot.Allocate(path, default, "artifacts", 0, 0)).ParamName);
+    }
+
+    [Fact]
+    public void AllocationReportsInvalidArgumentsBeforeOpeningTheParentDirectory()
+    {
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+        var error = Assert.Throws<ArgumentException>(() => EvidenceLinuxArtifactRoot.Allocate(
+            Path.GetTempPath(), default, "", 0, 0, out operation));
+
+        Assert.Equal("slotName", error.ParamName);
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.ValidateArguments, operation);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task WritesAndVerifiesIndependentNestedArtifacts()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] first = [10, 20, 30, 40];
+        byte[] second = [90, 80, 70];
+
+        Assert.Equal(parent.Identity, EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(parent.ParentPath));
+        Assert.Matches("^linux:[0-9a-f]{8}:[0-9a-f]{8}:[0-9a-f]{16}:[0-9a-f]{8}:[0-9a-f]{8}$",
+            root.Identity.ToString());
+
+        await root.WriteAsync("run/first.bin", first, CancellationToken.None);
+        await root.WriteAsync("run/nested/second.bin", second, CancellationToken.None);
+        await root.VerifyAsync("run/first.bin", first.Length, Digest(first), CancellationToken.None);
+        await root.VerifyAsync("run/nested/second.bin", second.Length, Digest(second), CancellationToken.None);
+
+        var firstPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "first.bin");
+        var secondPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "nested", "second.bin");
+        Assert.Equal(first, await File.ReadAllBytesAsync(firstPath));
+        Assert.Equal(second, await File.ReadAllBytesAsync(secondPath));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, GetUnixFileMode(firstPath));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+            GetUnixFileMode(TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "nested")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task VerificationRejectsWrongLengthAndDigestWithoutChangingTheArtifact()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [1, 3, 5, 7, 9];
+        var digest = Digest(contents);
+
+        await root.WriteAsync("reports/result.bin", contents, CancellationToken.None);
+
+        await Assert.ThrowsAsync<IOException>(async () => await root.VerifyAsync(
+            "reports/result.bin", contents.Length + 1, digest, CancellationToken.None));
+        await Assert.ThrowsAsync<IOException>(async () => await root.VerifyAsync(
+            "reports/result.bin", contents.Length, new string('0', 64), CancellationToken.None));
+        await root.VerifyAsync("reports/result.bin", contents.Length, digest, CancellationToken.None);
+        Assert.Equal(contents, await File.ReadAllBytesAsync(
+            TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "reports", "result.bin")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task EmptyArtifactRequiresItsOwnRecordedPathAndDigest()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        var digest = Digest([]).ToLowerInvariant();
+
+        await root.WriteAsync("empty.bin", ReadOnlyMemory<byte>.Empty, CancellationToken.None);
+        await root.VerifyAsync("empty.bin", 0, digest, CancellationToken.None);
+
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync("unwritten.bin", 0, digest, CancellationToken.None));
+        var invalidLength = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await root.VerifyAsync("empty.bin", -1, digest, CancellationToken.None));
+        var invalidDigest = await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await root.VerifyAsync("empty.bin", 0, new string('z', 64), CancellationToken.None));
+        Assert.Equal("expectedLength", invalidLength.ParamName);
+        Assert.Equal("expectedSha256", invalidDigest.ParamName);
+        Assert.Empty(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "empty.bin")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task DuplicateWritesAndSlotCollisionsPreserveTheOriginalAllocation()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("exclusive", out var operation);
+        byte[] original = [6, 2, 6, 4];
+        byte[] duplicate = [0, 0, 0];
+
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.Completed, operation);
+        await root.WriteAsync("nested/value.bin", original, CancellationToken.None);
+        await Assert.ThrowsAsync<IOException>(async () => await root.WriteAsync(
+            "nested/value.bin", duplicate, CancellationToken.None));
+
+        EvidenceLinuxArtifactAllocationOperation collisionOperation = default;
+        await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await using var duplicateRoot = parent.Allocate("exclusive", out collisionOperation);
+        });
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CreateSlot, collisionOperation);
+
+        await root.VerifyAsync("nested/value.bin", original.Length, Digest(original), CancellationToken.None);
+        Assert.Equal(original, await File.ReadAllBytesAsync(
+            TestPathUtils.PathUnder(parent.ParentPath, "exclusive", "nested", "value.bin")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task AfterAFileBlocksDirectoryCreationOtherNestedWritesStillSucceed()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] original = [2, 7, 1];
+        byte[] neighbor = [8, 2, 8];
+
+        await root.WriteAsync("run/payload.bin", original, CancellationToken.None);
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await root.WriteAsync("run/payload.bin/child.bin", neighbor, CancellationToken.None));
+
+        await root.WriteAsync("run/neighbor.bin", neighbor, CancellationToken.None);
+        await root.VerifyAsync("run/payload.bin", original.Length, Digest(original), CancellationToken.None);
+        await root.VerifyAsync("run/neighbor.bin", neighbor.Length, Digest(neighbor), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task AnExtendedArtifactNoLongerMatchesItsRecordedLength()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [1, 2, 3];
+        const string fileName = "result.bin";
+        var path = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", fileName);
+
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+        await File.AppendAllTextAsync(path, "trailing");
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None));
+
+        Assert.Equal("Retained artifact identity, link count, owner, mode or size changed.", error.Message);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task DetachedMetadataCopiesTheRealFileIdentityAndSize()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        const string fileName = "sample.bin";
+        byte[] contents = [4, 9, 16];
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+        var path = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", fileName);
+        var modifiedAt = DateTimeOffset.FromUnixTimeSeconds(1_700_000_000);
+        File.SetLastWriteTimeUtc(path, modifiedAt.UtcDateTime);
+        using var handle = File.OpenHandle(path);
+
+        var sampled = EvidenceLinuxFileSystem.StatFd(handle);
+        var metadata = LinuxProtectedMetadata.From(sampled);
+
+        Assert.NotEqual(0UL, metadata.Inode);
+        Assert.Equal(sampled.Inode, metadata.Inode);
+        Assert.Equal(parent.Identity.DeviceMajor, metadata.DeviceMajor);
+        Assert.Equal(parent.Identity.DeviceMinor, metadata.DeviceMinor);
+        Assert.Equal(parent.Identity.Uid, metadata.Uid);
+        Assert.Equal(parent.Identity.Gid, metadata.Gid);
+        Assert.Equal(1U, metadata.LinkCount);
+        Assert.Equal((ulong)contents.Length, metadata.Length);
+        Assert.Equal(sampled.ChangeSeconds, metadata.ChangeSeconds);
+        Assert.Equal(sampled.ChangeNanoseconds, metadata.ChangeNanoseconds);
+        Assert.Equal(modifiedAt.ToUnixTimeSeconds(), metadata.ModifySeconds);
+        Assert.Equal(0U, metadata.ModifyNanoseconds);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task ReadOnlySubdirectoryRejectsWritesWithoutAffectingOtherArtifacts()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [1, 2, 3];
+        var directory = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "read-only");
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.WriteAsync("read-only/result.bin", contents, CancellationToken.None));
+
+        Assert.Equal("Artifact subdirectory owner or mode is unsafe.", error.Message);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(directory));
+        await root.WriteAsync("result.bin", contents, CancellationToken.None);
+        await root.VerifyAsync("result.bin", contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task AllocationRequiresTheSelectedParentIdentityBeforeCreatingTheSlot()
+    {
+        using var parent = new ParentDirectory();
+        using var other = new ParentDirectory();
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+
+        await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await using var unexpected = EvidenceLinuxArtifactRoot.Allocate(
+                parent.ParentPath, other.Identity, "artifacts", parent.Identity.Uid, parent.Identity.Gid,
+                out operation);
+        });
+
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CheckParentIdentity, operation);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(parent.ParentPath));
+        await using var root = parent.Allocate("artifacts");
+        Assert.Equal(root.Identity, EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(
+            TestPathUtils.PathUnder(parent.ParentPath, "artifacts")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task InvalidPathsPreCanceledWritesAndDisposedRootsFailClosed()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [4, 2];
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await root.WriteAsync(
+            "../outside.bin", contents, CancellationToken.None));
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await root.WriteAsync(
+            "cancelled/item.bin", contents, canceled.Token));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "cancelled", "item.bin")));
+
+        await root.DisposeAsync();
+        await root.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await root.WriteAsync(
+            "after-dispose.bin", contents, CancellationToken.None));
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await root.VerifyAsync(
+            "after-dispose.bin", contents.Length, Digest(contents), CancellationToken.None));
+    }
+
+    private static string Digest(byte[] contents) => Convert.ToHexString(SHA256.HashData(contents));
+
+    private static UnixFileMode GetUnixFileMode(string path)
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        return File.GetUnixFileMode(path);
+    }
+
+    private sealed class ParentDirectory : IDisposable
+    {
+        internal ParentDirectory()
+        {
+            ParentPath = Directory.CreateTempSubdirectory("evidence-linux-artifact-root-").FullName;
+            try
+            {
+                Identity = EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(ParentPath);
+            }
+            catch
+            {
+                Directory.Delete(ParentPath, recursive: true);
+                throw;
+            }
+        }
+
+        internal string ParentPath { get; }
+        internal EvidenceLinuxArtifactIdentity Identity { get; }
+
+        internal EvidenceLinuxArtifactRoot Allocate(string slotName) => EvidenceLinuxArtifactRoot.Allocate(
+            ParentPath, Identity, slotName, Identity.Uid, Identity.Gid);
+
+        internal EvidenceLinuxArtifactRoot Allocate(string slotName,
+            out EvidenceLinuxArtifactAllocationOperation operation) => EvidenceLinuxArtifactRoot.Allocate(
+            ParentPath, Identity, slotName, Identity.Uid, Identity.Gid, out operation);
+
+        public void Dispose() => Directory.Delete(ParentPath, recursive: true);
+    }
+
+    private sealed class LinuxX64ArtifactFactAttribute : FactAttribute
+    {
+        public LinuxX64ArtifactFactAttribute()
+        {
+            if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64
+                || GetEffectiveUid() == 0)
+                Skip = "Requires non-root Linux x64 with openat2 artifact storage.";
+        }
+
+        [DllImport("libc", EntryPoint = "geteuid")]
+        private static extern uint GetEffectiveUid();
+    }
+}

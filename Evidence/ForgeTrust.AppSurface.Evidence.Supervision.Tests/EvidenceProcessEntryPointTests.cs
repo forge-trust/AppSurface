@@ -1,10 +1,28 @@
 using CliFx.Infrastructure;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Observation.Qualification;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 public sealed class EvidenceProcessEntryPointTests
 {
+    [Fact]
+    public void FormatSupervisorSummary_EmitsOnlyTheFixedCanonicalFields()
+    {
+        var manifest = new EvidenceManifest(EvidencePlan.CurrentContractVersion, "unused-plan-digest",
+            EvidenceExecutionVerdict.Incomplete, EvidenceClaimKind.None, EvidenceClaimEligibility.None,
+            EvidenceEnvelopeStatus.NotRequired, [], [], [], [], [],
+            new EvidenceExecutionMetrics(CleanupCompleted: false, CleanupDiagnostic: "unpublished detail"),
+            "unused-manifest-digest");
+
+        var summary = EvidenceProcessEntryPoint.FormatSupervisorSummary(manifest);
+
+        Assert.Equal(
+            """{"ClaimKind":"None","CleanupCompleted":false,"Eligibility":"None","ExecutionVerdict":"Incomplete","Mode":"Observation"}""",
+            summary);
+    }
+
     [Theory]
     [InlineData(
         "worker",
@@ -56,5 +74,35 @@ public sealed class EvidenceProcessEntryPointTests
         Assert.Contains("ASEVD4", error, StringComparison.Ordinal);
         Assert.DoesNotContain(requestPath, error, StringComparison.Ordinal);
         Assert.Empty(console.ReadOutputString());
+    }
+
+    [Fact]
+    public async Task RunAsync_WorkerMissingControlSocketReturnsClosedFailure()
+    {
+        var directory = Directory.CreateTempSubdirectory("asw-");
+        try
+        {
+            var controlPath = OperatingSystem.IsLinux()
+                ? TestPathUtils.PathUnder(directory.FullName, "missing.sock")
+                : $"/run/{directory.Name}/missing.sock";
+            using var console = new FakeInMemoryConsole();
+
+            var exitCode = await EvidenceProcessEntryPoint.RunAsync(
+                ["evidence", "worker", "--control", controlPath],
+                console);
+            var error = console.ReadErrorString();
+
+            Assert.Equal(1, exitCode);
+            var diagnostic = OperatingSystem.IsLinux()
+                ? "Protected worker control or input validation failed."
+                : "Linux worker supervision is unavailable on this platform.";
+            Assert.StartsWith("ASEVD402: " + diagnostic, error, StringComparison.Ordinal);
+            Assert.DoesNotContain(controlPath, error, StringComparison.Ordinal);
+            Assert.Empty(console.ReadOutputString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 }

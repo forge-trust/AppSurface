@@ -84,37 +84,8 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         {
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), handshakeCancellation.Token).ConfigureAwait(false);
             brokerPid = RequireRootPeer(socket);
-            var response = await ExchangeHandshakeAsync(socket, brokerPid, handshakeCancellation.Token).ConfigureAwait(false);
-            TimeSpan? preparationAllowance = null;
-            if (response.TryGetProperty("phase", out _))
-            {
-                // Only an already authenticated root can announce preparation. The first connect/read
-                // remains bounded by Admission; preparation consumes the original job allowance.
-                preparationAllowance = ParseWorkerPreparationAllowance(response);
-                handshakeCancellation.Token.ThrowIfCancellationRequested();
-                handshakeDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
-                var remaining = WorkerPreparationRemaining(preparationAllowance.Value,
-                    TimeProvider.System.GetElapsedTime(handshakeStarted));
-                using var preparationDeadline = new CancellationTokenSource(remaining);
-                using var preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                    cancellationToken, preparationDeadline.Token);
-                response = await ReadHandshakeResponseAsync(socket, brokerPid, preparationCancellation.Token).ConfigureAwait(false);
-                ValidateWorkerAdmissionStart(response);
-                remaining = WorkerPreparationRemaining(preparationAllowance.Value,
-                    TimeProvider.System.GetElapsedTime(handshakeStarted));
-                using var admissionDeadline = new CancellationTokenSource(remaining < EvidenceRunBudgetLimits.Admission
-                    ? remaining : EvidenceRunBudgetLimits.Admission);
-                using var admissionCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                    preparationCancellation.Token, admissionDeadline.Token);
-                response = await ReadHandshakeResponseAsync(socket, brokerPid, admissionCancellation.Token).ConfigureAwait(false);
-                (descriptor, allowance) = ParseAndBindReadyResponse(response, socket, socketPath, brokerPid,
-                    handshakeStarted, preparationAllowance, admissionCancellation.Token);
-            }
-            else
-            {
-                (descriptor, allowance) = ParseAndBindReadyResponse(response, socket, socketPath, brokerPid,
-                    handshakeStarted, null, handshakeCancellation.Token);
-            }
+            (descriptor, allowance) = await ReadAuthenticatedReadyAsync(socket, socketPath, brokerPid,
+                handshakeStarted, handshakeDeadline, handshakeCancellation.Token, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (handshakeDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -130,119 +101,6 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         { throw NormalizeWorkerHandshakeFailure(error); }
 
         return new EvidenceLinuxWorkerSupervisor(socketPath, brokerPid, descriptor, handshakeStarted, allowance);
-    }
-
-    private static (EvidenceLinuxWorkerDescriptor Descriptor, TimeSpan Allowance) ParseAndBindReadyResponse(
-        JsonElement response, Socket socket, string socketPath, int brokerPid, long started,
-        TimeSpan? originalPreparationAllowance, CancellationToken admissionToken)
-    {
-        admissionToken.ThrowIfCancellationRequested();
-        var allowance = ParseWorkerRemainingAllowance(response);
-        if (originalPreparationAllowance is { } original && allowance > original) allowance = original;
-        var descriptor = ParseWorkerDescriptor(response.GetProperty("descriptor"));
-        ValidateWorkerRuntimeBinding(descriptor, socketPath, brokerPid, Environment.ProcessId, GetUid(), GetGid(), DateTimeOffset.UtcNow);
-        if (RequireRootPeer(socket) != brokerPid) throw InvalidWorkerDescriptor();
-        ValidateWorkerPreparationCompletion(admissionToken, originalPreparationAllowance,
-            TimeProvider.System.GetElapsedTime(started));
-        return (descriptor, allowance);
-    }
-
-    /// <summary>Requires the live original admission token and preparation allowance after final synchronous validation.</summary>
-    /// <param name="admissionToken">The actual still-owned admission/job token; caller cancellation stays cancellation.</param>
-    /// <param name="originalPreparationAllowance">Original root preparation allowance, or null for the legacy ready exchange.</param>
-    /// <param name="elapsed">All monotonic elapsed connection time, including final parsing and runtime validation.</param>
-    /// <exception cref="OperationCanceledException">The original admission/job token has expired or been cancelled.</exception>
-    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD402 when the original preparation allowance has expired.</exception>
-    /// <remarks>Data-only guard; no supervisor, authentication or admission can be issued by this method.</remarks>
-    internal static void ValidateWorkerPreparationCompletion(CancellationToken admissionToken,
-        TimeSpan? originalPreparationAllowance, TimeSpan elapsed)
-    {
-        admissionToken.ThrowIfCancellationRequested();
-        if (originalPreparationAllowance is { } original) _ = WorkerPreparationRemaining(original, elapsed);
-    }
-
-    /// <summary>Parses an authenticated-root preparation announcement as bounded data, never admission.</summary>
-    /// <param name="response">Exactly ok, phase and remaining_job_ms; phase must be pre-admission.</param>
-    /// <returns>The positive original root job allowance, at most one hour.</returns>
-    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD402 for any invalid or ambiguous announcement.</exception>
-    internal static TimeSpan ParseWorkerPreparationAllowance(JsonElement response)
-    {
-        try
-        {
-            WorkerObject(response, ["ok", "phase", "remaining_job_ms"], []);
-            if (response.GetProperty("ok").ValueKind != JsonValueKind.True
-                || response.GetProperty("phase").GetString() != "pre-admission") throw InvalidWorkerDescriptor();
-            var number = response.GetProperty("remaining_job_ms");
-            if (number.ValueKind != JsonValueKind.Number || !number.TryGetInt64(out var milliseconds)
-                || milliseconds is <= 0 or > 3600000) throw InvalidWorkerDescriptor();
-            return TimeSpan.FromMilliseconds(milliseconds);
-        }
-        catch (Exception error) when (error is InvalidOperationException
-            or KeyNotFoundException or FormatException or OverflowException)
-        { throw InvalidWorkerDescriptor(); }
-    }
-
-    /// <summary>Requires the exact root phase transition; it conveys no descriptor or admission capability.</summary>
-    /// <param name="response">Exactly ok=true and phase=admission-start.</param>
-    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD402 for malformed or unexpected transitions.</exception>
-    internal static void ValidateWorkerAdmissionStart(JsonElement response)
-    {
-        try
-        {
-            WorkerObject(response, ["ok", "phase"], []);
-            if (response.GetProperty("ok").ValueKind != JsonValueKind.True
-                || response.GetProperty("phase").GetString() != "admission-start") throw InvalidWorkerDescriptor();
-        }
-        catch (Exception error) when (error is InvalidOperationException
-            or KeyNotFoundException or FormatException or OverflowException)
-        { throw InvalidWorkerDescriptor(); }
-    }
-
-    /// <summary>Subtracts all observed connection time from the original preparation allowance without resetting it.</summary>
-    /// <param name="allowance">Authenticated positive root allowance, at most one hour.</param>
-    /// <param name="elapsed">Monotonic elapsed time since this worker began its original connection.</param>
-    /// <returns>Strictly positive remaining preparation time.</returns>
-    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD402 for invalid bounds or expiry.</exception>
-    /// <remarks>This arithmetic helper creates no peer, supervisor, owner or admission.</remarks>
-    internal static TimeSpan WorkerPreparationRemaining(TimeSpan allowance, TimeSpan elapsed)
-    {
-        if (allowance <= TimeSpan.Zero || allowance > TimeSpan.FromHours(1)
-            || elapsed < TimeSpan.Zero || elapsed >= allowance) throw InvalidWorkerDescriptor();
-        return allowance - elapsed;
-    }
-
-    private static async Task<JsonElement> ExchangeHandshakeAsync(Socket socket, int brokerPid, CancellationToken token)
-    {
-        if (RequireRootPeer(socket) != brokerPid) throw InvalidWorkerDescriptor();
-        using var stream = new NetworkStream(socket, ownsSocket: false);
-        await stream.WriteAsync(EvidenceCanonicalJson.Serialize(new { op = "ready" }), token).ConfigureAwait(false);
-        await stream.WriteAsync(new byte[] { (byte)'\n' }, token).ConfigureAwait(false);
-        return await ReadHandshakeResponseAsync(socket, brokerPid, token).ConfigureAwait(false);
-    }
-
-    private static async Task<JsonElement> ReadHandshakeResponseAsync(Socket socket, int brokerPid, CancellationToken token)
-    {
-        // Reading one bounded byte preserves the next phase even if root frames arrive in one packet.
-        // Artifact exchanges retain their separate existing bulk reader.
-        using var stream = new NetworkStream(socket, ownsSocket: false);
-        using var output = new MemoryStream();
-        var one = new byte[1];
-        while (output.Length < 64 * 1024)
-        {
-            token.ThrowIfCancellationRequested();
-            if (RequireRootPeer(socket) != brokerPid || await stream.ReadAsync(one, token).ConfigureAwait(false) != 1)
-                throw InvalidWorkerDescriptor();
-            if (RequireRootPeer(socket) != brokerPid) throw InvalidWorkerDescriptor();
-            token.ThrowIfCancellationRequested();
-            if (one[0] == '\n')
-            {
-                var response = EvidenceCanonicalJson.Deserialize<JsonElement>(output.ToArray(), 64 * 1024);
-                token.ThrowIfCancellationRequested();
-                return response;
-            }
-            output.WriteByte(one[0]);
-        }
-        throw InvalidWorkerDescriptor();
     }
 
     /// <summary>Preserves a host-selected channel diagnostic and normalizes malformed handshake failures.</summary>
@@ -329,42 +187,6 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         return allowance;
     }
 
-    /// <summary>Compares parsed facts to independently observed runtime identity; constructs no supervisor or admission.</summary>
-    /// <param name="descriptor">Parsed protected metadata.</param>
-    /// <param name="socketPath">Actual requested control channel.</param>
-    /// <param name="authenticatedBrokerPid">PID read from the actual root SO_PEERCRED.</param>
-    /// <param name="currentPid">Actual current worker process ID.</param>
-    /// <param name="currentUid">Actual current worker UID.</param>
-    /// <param name="currentGid">Actual current worker primary GID.</param>
-    /// <param name="utcNow">Actual current time, used only for expiry comparison.</param>
-    internal static void ValidateWorkerRuntimeBinding(EvidenceLinuxWorkerDescriptor descriptor, string socketPath,
-        int authenticatedBrokerPid, int currentPid, uint currentUid, uint currentGid, DateTimeOffset utcNow)
-    {
-        WorkerRequire(descriptor is not null && descriptor.SocketPath == socketPath && authenticatedBrokerPid > 0
-            && descriptor.BrokerPid == authenticatedBrokerPid && descriptor.WorkerPid == currentPid
-            && currentUid > 0 && currentGid > 0 && descriptor.WorkerUid == currentUid && descriptor.WorkerGid == currentGid
-            && descriptor.JobDeadlineUtc > utcNow);
-    }
-
-    private static int RequireRootPeer(Socket socket)
-    {
-        // Socket.GetSocketOption rejects SO_PEERCRED on .NET. Read the Linux ucred directly
-        // through libc while SafeSocketHandle retains ownership for the native call.
-        uint length = 12;
-        if (GetPeerCredentials(socket.SafeHandle, 1, 17, out var credentials, ref length) != 0
-            || length != 12 || credentials.Pid <= 0 || credentials.Uid != 0)
-            throw new EvidenceAdmissionException("ASEVD402", "A root-owned independent supervisor is required.");
-        return credentials.Pid;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PeerCredentials
-    {
-        internal int Pid;
-        internal uint Uid;
-        internal uint Gid;
-    }
-
     private static bool Contained(string root, string file) => file.StartsWith(root.TrimEnd('/') + "/", StringComparison.Ordinal);
 
     private static EvidenceLinuxArtifactIdentity ReadParentIdentity(JsonElement identity)
@@ -443,6 +265,25 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
     private static bool WorkerRootsOverlap(string left, string right) => left == right || Contained(left, right) || Contained(right, left);
     private static void WorkerRequire([DoesNotReturnIf(false)] bool condition) { if (!condition) throw InvalidWorkerDescriptor(); }
     private static EvidenceAdmissionException InvalidWorkerDescriptor() => new("ASEVD402", "The protected worker descriptor or acknowledgement is invalid.");
+
+    private static int RequireRootPeer(Socket socket)
+    {
+        // Socket.GetSocketOption rejects SO_PEERCRED on .NET. Read the Linux ucred directly
+        // through libc while SafeSocketHandle retains ownership for the native call.
+        uint length = 12;
+        if (GetPeerCredentials(socket.SafeHandle, 1, 17, out var credentials, ref length) != 0
+            || length != 12 || credentials.Pid <= 0 || credentials.Uid != 0)
+            throw new EvidenceAdmissionException("ASEVD402", "A root-owned independent supervisor is required.");
+        return credentials.Pid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PeerCredentials
+    {
+        internal int Pid;
+        internal uint Uid;
+        internal uint Gid;
+    }
 
     [LibraryImport("libc", EntryPoint = "getuid")]
     private static partial uint GetUid();

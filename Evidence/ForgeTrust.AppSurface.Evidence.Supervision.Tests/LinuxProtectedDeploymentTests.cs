@@ -120,6 +120,19 @@ public sealed class LinuxProtectedDeploymentTests
     }
 
     [Fact]
+    public void RejectedLaunchInputHasOnlyTheClosedDeploymentDiagnostic()
+    {
+        var failure = Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.Open("relative-request.json", CancellationToken.None));
+
+        Assert.Equal("ASEVD402", failure.Code);
+        Assert.StartsWith("ASEVD402: The protected deployment or launch input is unavailable or changed.", failure.Message,
+            StringComparison.Ordinal);
+        Assert.Null(failure.InnerException);
+        Assert.DoesNotContain("relative-request.json", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void KernelDirectoryGrammarReturnsSortedDetachedNamesAndIgnoresDots()
     {
         var bytes = Block(".", "..", "z.dll", "a.dll");

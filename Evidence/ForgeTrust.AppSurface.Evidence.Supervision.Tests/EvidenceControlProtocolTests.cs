@@ -11,7 +11,8 @@ public sealed class EvidenceControlProtocolTests
     [Fact]
     public void PrivateAcceptedWorkOperationAcceptsOnlyItsExactOperationField()
     {
-        Assert.IsType<EvidenceAcceptedBlockedWorkControlRequest>(Parse("{\"op\":\"n16-accepted-work\"}"));
+        var request = Assert.IsType<EvidenceAcceptedBlockedWorkControlRequest>(Parse("{\"op\":\"n16-accepted-work\"}"));
+        Assert.Equal(EvidenceControlOperation.AcceptedBlockedWork, request.Operation);
         Assert.Throws<EvidenceAdmissionException>(() => Parse("{\"op\":\"n16-accepted-work\",\"callback\":\"canary\"}"));
     }
 #else
@@ -23,20 +24,16 @@ public sealed class EvidenceControlProtocolTests
 #endif
 
     [Theory]
-    [InlineData("ready")]
-    [InlineData("stop")]
-    [InlineData("wait")]
-    [InlineData("exit")]
-    public void OperationOnlyRequestsDecodeToTheirClosedTypes(string operation)
+    [InlineData("ready", typeof(EvidenceReadyControlRequest), nameof(EvidenceControlOperation.Ready))]
+    [InlineData("stop", typeof(EvidenceStopControlRequest), nameof(EvidenceControlOperation.Stop))]
+    [InlineData("wait", typeof(EvidenceWaitControlRequest), nameof(EvidenceControlOperation.Wait))]
+    [InlineData("exit", typeof(EvidenceExitControlRequest), nameof(EvidenceControlOperation.Exit))]
+    public void OperationOnlyRequestsDecodeToTheirClosedTypes(string operation, Type expectedType, string expectedOperation)
     {
         var request = Parse(JsonSerializer.Serialize(new { op = operation }));
-        switch (operation)
-        {
-            case "ready": Assert.IsType<EvidenceReadyControlRequest>(request); break;
-            case "stop": Assert.IsType<EvidenceStopControlRequest>(request); break;
-            case "wait": Assert.IsType<EvidenceWaitControlRequest>(request); break;
-            case "exit": Assert.IsType<EvidenceExitControlRequest>(request); break;
-        }
+
+        Assert.IsType(expectedType, request);
+        Assert.Equal(expectedOperation, request.Operation.ToString());
     }
 
     [Fact]
@@ -51,6 +48,7 @@ public sealed class EvidenceControlProtocolTests
         });
         var request = Assert.IsType<EvidenceRunControlRequest>(EvidenceControlProtocol.Parse(bytes));
         Array.Fill(bytes, (byte)'x');
+        Assert.Equal(EvidenceControlOperation.Run, request.Operation);
         Assert.Equal("/unselected/tool", request.Executable);
         Assert.Equal("/unselected/source", request.WorkingDirectory);
         Assert.Equal(new[] { "test", "", "値" }, request.Arguments);
@@ -67,21 +65,25 @@ public sealed class EvidenceControlProtocolTests
     {
         var artifacts = Assert.IsType<EvidenceArtifactsControlRequest>(
             Parse("""{"op":"artifacts","relative_root":"results-1"}"""));
+        Assert.Equal(EvidenceControlOperation.Artifacts, artifacts.Operation);
         Assert.Equal("results-1", artifacts.RelativeRoot);
+        var entryDigest = "0123456789abcdef" + new string('a', 48);
         var app = Assert.IsType<EvidenceApplicationStartControlRequest>(Parse(JsonSerializer.Serialize(new
         {
             op = "application-start",
-            application_id = "app-1",
-            entry_digest = new string('a', 64),
+            application_id = "App._-1",
+            entry_digest = entryDigest,
         })));
-        Assert.Equal("app-1", app.ApplicationId);
-        Assert.Equal(new string('a', 64), app.EntryDigest);
+        Assert.Equal(EvidenceControlOperation.ApplicationStart, app.Operation);
+        Assert.Equal("App._-1", app.ApplicationId);
+        Assert.Equal(entryDigest, app.EntryDigest);
         var resource = Assert.IsType<EvidenceResourceWaitControlRequest>(Parse(JsonSerializer.Serialize(new
         {
             op = "resource-wait",
             lease_id = new string('b', 32),
             resource_id = "http-1",
         })));
+        Assert.Equal(EvidenceControlOperation.ResourceWait, resource.Operation);
         Assert.Equal(new string('b', 32), resource.LeaseId);
         Assert.Equal("http-1", resource.ResourceId);
     }
@@ -98,6 +100,7 @@ public sealed class EvidenceControlProtocolTests
             relative_path = "nested/値.xml",
             offset,
         })));
+        Assert.Equal(EvidenceControlOperation.Artifact, request.Operation);
         Assert.Equal("nested/値.xml", request.Path);
         Assert.Equal(offset, request.Offset);
     }
@@ -213,7 +216,10 @@ public sealed class EvidenceControlProtocolTests
             op = "artifacts",
             relative_root = new string('a', 96),
         })));
-        foreach (var digest in new[] { new string('a', 63), new string('A', 64), new string('g', 64) })
+        foreach (var digest in new[]
+        {
+            new string('a', 63), new string('A', 64), new string('g', 64), "-" + new string('a', 63),
+        })
         {
             Reject(JsonSerializer.Serialize(new
             {

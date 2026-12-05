@@ -45,6 +45,206 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
+    [InlineData("absolute class filenames")]
+    [InlineData("relative source root")]
+    [InlineData("implicit checkout source root")]
+    public async Task ComposeAsync_AcceptsSupportedReplaySourcePathShapes(string shape)
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        var root = report.Root!;
+        switch (shape)
+        {
+            case "absolute class filenames":
+                foreach (var coverageClass in root.Elements("packages").Elements("package")
+                    .Elements("classes").Elements("class"))
+                {
+                    var filename = coverageClass.Attribute("filename")!;
+                    filename.Value = Path.GetFullPath(filename.Value, fixture.RepositoryRoot);
+                }
+                break;
+            case "relative source root":
+                root.Element("sources")!.Elements("source").Single().Value = ".";
+                break;
+            case "implicit checkout source root":
+                root.Element("sources")!.Remove();
+                break;
+        }
+
+        await fixture.WriteBoundReportAsync(report);
+        await fixture.ComposeAsync(fixture.MergeCallback(fixture.ReportGeneratorOutput()));
+
+        Assert.Equal(await File.ReadAllBytesAsync(fixture.InputReport),
+            await File.ReadAllBytesAsync(fixture.RetainedFile("None", ObservationCoverageSupplement.ReportFileName)));
+    }
+
+    [Theory]
+    [InlineData(ObservationCoverageSupplement.ReceiptFileName)]
+    [InlineData(ObservationCoverageSupplement.ResultFileName)]
+    public async Task ComposeAsync_RejectsMissingSelectorReceiptOrResult(string fileName)
+    {
+        using var fixture = new Fixture();
+        File.Delete(fixture.InputFile("N04", fileName));
+
+        await fixture.AssertInputRejectedAsync("exactly its receipt, replay result and optional report");
+    }
+
+    [Theory]
+    [InlineData(ObservationCoverageSupplement.ReceiptFileName)]
+    [InlineData(ObservationCoverageSupplement.ResultFileName)]
+    [InlineData(ObservationCoverageSupplement.ReportFileName)]
+    public async Task ComposeAsync_RejectsEmptySelectorFiles(string fileName)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.InputFile("N04", fileName);
+        await File.WriteAllBytesAsync(path, []);
+        if (fileName == ObservationCoverageSupplement.ReportFileName)
+            fixture.WriteReceipt("N04");
+
+        await fixture.AssertInputRejectedAsync("input file is empty or exceeds its size bound");
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsReceiptExceedingTheInputBound()
+    {
+        using var fixture = new Fixture();
+        await File.WriteAllBytesAsync(fixture.InputFile("N04", ObservationCoverageSupplement.ReceiptFileName),
+            new byte[4097]);
+
+        await fixture.AssertInputRejectedAsync("input file is empty or exceeds its size bound");
+    }
+
+    [Fact]
+    public async Task ComposeAsync_HonorsCancellationBeforeReadingSelectorFiles()
+    {
+        using var fixture = new Fixture();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var mergeCalled = false;
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ObservationCoverageSupplement.ComposeAsync(
+            fixture.InputDirectory, fixture.RepositoryRoot, fixture.CoverageDirectory, fixture.RawReports,
+            fixture.Identity, fixture.Run, fixture.RepositoryRoot, "Linux", "true", fixture.CandidateCli,
+            (_, _, _) => { mergeCalled = true; return Task.CompletedTask; }, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.False(mergeCalled);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.False(File.Exists(fixture.OriginalReport));
+        Assert.False(Directory.Exists(fixture.RetainedSupplement));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsPrimaryReportPathOccupiedByDirectory()
+    {
+        using var fixture = new Fixture();
+        File.Delete(fixture.PrimaryReport);
+        Directory.CreateDirectory(fixture.PrimaryReport);
+        var mergeCalled = false;
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
+            (_, _, _) => { mergeCalled = true; return Task.CompletedTask; }));
+
+        Assert.Contains("regular unlinked file", error.Message, StringComparison.Ordinal);
+        Assert.False(mergeCalled);
+        Assert.True(Directory.Exists(fixture.PrimaryReport));
+        Assert.False(File.Exists(fixture.OriginalReport));
+    }
+
+    [Theory]
+    [InlineData("original report")]
+    [InlineData("retained supplement directory")]
+    [InlineData("composed temporary report")]
+    public async Task ComposeAsync_RequiresFreshSupplementStagingPaths(string occupiedPath)
+    {
+        using var fixture = new Fixture();
+        var path = occupiedPath switch
+        {
+            "original report" => fixture.OriginalReport,
+            "retained supplement directory" => fixture.RetainedSupplement,
+            "composed temporary report" => TestPathUtils.PathUnder(fixture.CoverageDirectory, "coverage-composed.tmp"),
+            _ => throw new ArgumentOutOfRangeException(nameof(occupiedPath)),
+        };
+        if (occupiedPath == "retained supplement directory")
+            Directory.CreateDirectory(path);
+        else
+            await File.WriteAllTextAsync(path, "existing staging data");
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
+            (_, _, _) => throw new Xunit.Sdk.XunitException("Pre-existing staging paths must reject before merge.")));
+
+        Assert.Contains("requires fresh supplement staging paths", error.Message, StringComparison.Ordinal);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.True(File.Exists(path) || Directory.Exists(path));
+    }
+
+    [Theory]
+    [InlineData("malformed XML", "not safe Cobertura XML")]
+    [InlineData("wrong root", "root must be Cobertura coverage")]
+    [InlineData("missing summary attribute", "summary contains invalid counts")]
+    public async Task ComposeAsync_RejectsMalformedCoberturaDocuments(string defect, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        string document;
+        if (defect == "malformed XML")
+            document = "<coverage><packages></coverage>";
+        else if (defect == "wrong root")
+            document = "<report />";
+        else
+        {
+            var report = XDocument.Load(fixture.InputReport);
+            report.Root!.Attribute("lines-covered")!.Remove();
+            document = report.ToString(SaveOptions.DisableFormatting);
+        }
+        await File.WriteAllTextAsync(fixture.InputReport, document);
+        fixture.WriteReceipt("None");
+
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsProcessingInstructionsInReplayReports()
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        report.Root!.AddFirst(new XProcessingInstruction("coverage", "export"));
+        await fixture.WriteBoundReportAsync(report);
+
+        await fixture.AssertInputRejectedAsync("cannot contain a DTD or processing instruction");
+    }
+
+    [Theory]
+    [InlineData("include element", "cannot include external XML resources")]
+    [InlineData("include namespace", "cannot include external XML resources")]
+    [InlineData("metadata URI", "cannot reference external resources")]
+    [InlineData("source URI", "source paths cannot be external URIs")]
+    public async Task ComposeAsync_RejectsExternalReferencesInReplayReports(string reference, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        var root = report.Root!;
+        const string externalUri = "https://example.invalid/coverage";
+        switch (reference)
+        {
+            case "include element":
+                root.Add(new XElement("include"));
+                break;
+            case "include namespace":
+                root.Add(new XElement(XNamespace.Get("urn:xinclude") + "report"));
+                break;
+            case "metadata URI":
+                root.SetAttributeValue("metadata", externalUri);
+                break;
+            case "source URI":
+                root.Descendants("source").Single().Value = externalUri;
+                break;
+        }
+
+        await fixture.WriteBoundReportAsync(report);
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
     [InlineData("unsupported SDK", "Observation coverage requires the pinned 10.0.402 SDK.")]
     [InlineData("invalid identity", "Coverage collection identity is invalid.")]
     [InlineData("non-Linux runner", "Observation coverage intake requires a GitHub Linux workflow runner.")]
@@ -84,6 +284,28 @@ public sealed class ObservationCoverageSupplementTests
         Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
         Assert.False(mergeCalled);
         Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.False(File.Exists(fixture.OriginalReport));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsMissingInputDirectory()
+    {
+        using var fixture = new Fixture();
+        Directory.Move(fixture.InputDirectory, TestPathUtils.PathUnder(fixture.Root, "moved-input"));
+
+        await fixture.AssertInputRejectedAsync("input path is missing");
+        Assert.False(File.Exists(fixture.OriginalReport));
+    }
+
+    [UnixDirectoryLinkFact]
+    public async Task ComposeAsync_RejectsLinkedInputDirectory()
+    {
+        using var fixture = new Fixture();
+        var movedInput = TestPathUtils.PathUnder(fixture.Root, "moved-input");
+        Directory.Move(fixture.InputDirectory, movedInput);
+        Directory.CreateSymbolicLink(fixture.InputDirectory, movedInput);
+
+        await fixture.AssertInputRejectedAsync("paths cannot contain symbolic links or reparse points");
         Assert.False(File.Exists(fixture.OriginalReport));
     }
 
@@ -308,6 +530,45 @@ public sealed class ObservationCoverageSupplementTests
             "unknown or missing case field");
     }
 
+    [Theory]
+    [InlineData("cases", "[]", "invalid selector case set")]
+    [InlineData("cases", "{}", "invalid selector case set")]
+    [InlineData("cases", "[null]", "invalid case record")]
+    [InlineData("build_receipt_sha256", "\"bad digest\"", "successful selector-bound measurement")]
+    [InlineData("plan_sha256", "42", "invalid string field")]
+    public async Task ComposeAsync_RejectsIllTypedReplayResultFields(string field, string json, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.InputFile("N04", ObservationCoverageSupplement.ResultFileName);
+        var result = JsonNode.Parse(await File.ReadAllBytesAsync(path))!.AsObject();
+        result[field] = JsonNode.Parse(json);
+        await File.WriteAllTextAsync(path, result.ToJsonString());
+        fixture.WriteReceipt("N04");
+
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
+    [InlineData("case", "\"N05\"")]
+    [InlineData("case", "null")]
+    [InlineData("passed", "false")]
+    [InlineData("skipped", "true")]
+    [InlineData("procedure_sha256", "null")]
+    [InlineData("procedure_sha256", "\"bad digest\"")]
+    [InlineData("evidence_sha256", "null")]
+    [InlineData("evidence_sha256", "\"bad digest\"")]
+    public async Task ComposeAsync_RejectsAnUnsuccessfulOrUnboundReplayCase(string field, string json)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.InputFile("N04", ObservationCoverageSupplement.ResultFileName);
+        var result = JsonNode.Parse(await File.ReadAllBytesAsync(path))!.AsObject();
+        result["cases"]!.AsArray()[0]!.AsObject()[field] = JsonNode.Parse(json);
+        await File.WriteAllTextAsync(path, result.ToJsonString());
+        fixture.WriteReceipt("N04");
+
+        await fixture.AssertInputRejectedAsync("unsuccessful or unbound case record");
+    }
+
     [Fact]
     public async Task ComposeAsync_RejectsDuplicateAndIllTypedReceiptMetadata()
     {
@@ -332,6 +593,35 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
+    [InlineData(ObservationCoverageSupplement.ReceiptFileName)]
+    [InlineData(ObservationCoverageSupplement.ResultFileName)]
+    public async Task ComposeAsync_RejectsNonObjectReplayMetadata(string fileName)
+    {
+        using var fixture = new Fixture();
+        await File.WriteAllTextAsync(fixture.InputFile("N04", fileName), "[]");
+        if (fileName == ObservationCoverageSupplement.ResultFileName)
+            fixture.WriteReceipt("N04");
+
+        await fixture.AssertInputRejectedAsync("must be an object");
+    }
+
+    [Theory]
+    [InlineData("selector", "\" \"", "invalid string field")]
+    [InlineData("sourceCaptureSha256", "\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"", "lowercase SHA-256")]
+    [InlineData("replayResultSha256", "\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"", "lowercase SHA-256")]
+    [InlineData("reportSha256", "\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"", "lowercase SHA-256")]
+    public async Task ComposeAsync_RejectsBlankReceiptStringsAndNoncanonicalHashes(
+        string field, string json, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var receipt = JsonNode.Parse(await File.ReadAllBytesAsync(fixture.InputReceipt))!.AsObject();
+        receipt[field] = JsonNode.Parse(json);
+        await File.WriteAllTextAsync(fixture.InputReceipt, receipt.ToJsonString());
+
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
     [InlineData("commit")]
     [InlineData("tree")]
     [InlineData("sdk")]
@@ -353,6 +643,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("class outside the package inventory", "no class observations")]
     [InlineData("method-only hits", "no observed source lines")]
     [InlineData("Supervision zero hits", "module with no observed source lines")]
+    [InlineData("negative class hit count", "invalid line observation")]
     [InlineData("foreign Supervision class", "outside its native replay module scope")]
     [InlineData("Qualification zero hits", "module with no observed source lines")]
     [InlineData("Qualification state machine zero hits", "authenticated worker execution")]
@@ -387,6 +678,9 @@ public sealed class ObservationCoverageSupplementTests
                     coverageClass.Element("methods")!.Add(new XElement("method",
                         new XElement("lines", classLines.Select(line => new XElement(line)))));
                 foreach (var line in classLines) line.SetAttributeValue("hits", 0);
+                break;
+            case "negative class hit count":
+                classLines[0].SetAttributeValue("hits", -1);
                 break;
             case "foreign Supervision class":
                 coverageClass.SetAttributeValue("name", Fixture.QualificationExecutionClass);
@@ -429,8 +723,9 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("foreign package", "None", "exact module package inventory")]
     [InlineData("qualification on another selector", "N04", "exact module package inventory")]
     [InlineData("mismatched qualification source", "None", "exact Qualification candidate source file")]
+    [InlineData("Supervision source outside module", "None", "existing Supervision candidate source file")]
     [InlineData("foreign qualification class", "None", "outside its native replay module scope")]
-    public async Task ComposeAsync_EnforcesQualificationPackageAndSourceOnlyForNone(
+    public async Task ComposeAsync_EnforcesSelectorPackageAndSourceScope(
         string defect, string selector, string diagnostic)
     {
         using var fixture = new Fixture();
@@ -463,6 +758,12 @@ public sealed class ObservationCoverageSupplementTests
                 qualification!.Descendants("class").Single()
                     .SetAttributeValue("filename", "EvidenceObservationWorkerExecution.Entry.cs");
                 break;
+            case "Supervision source outside module":
+                var qualificationSource = TestPathUtils.PathUnder(fixture.RepositoryRoot, "tools",
+                    "ForgeTrust.AppSurface.Evidence.Observation.Qualification", "EvidenceObservationWorkerExecution.cs");
+                supervision.Descendants("class").Single().SetAttributeValue("filename",
+                    Path.GetRelativePath(fixture.RepositoryRoot, qualificationSource).Replace('\\', '/'));
+                break;
             case "foreign qualification class":
                 qualification!.Descendants("class").Single()
                     .SetAttributeValue("name", "ForgeTrust.AppSurface.Evidence.Observation.Qualification.EvidenceObservationWorkerInputs");
@@ -471,6 +772,47 @@ public sealed class ObservationCoverageSupplementTests
 
         await fixture.WriteBoundReportAsync(report, selector);
         await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
+    [InlineData(false, "existing Supervision candidate source file per class")]
+    [InlineData(true, "source roots must remain in the current checkout")]
+    public async Task ComposeAsync_RejectsReplayPathsOutsideTheRepository(bool changeSourceRoot, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        if (changeSourceRoot)
+            report.Descendants("source").Single().Value = fixture.Root;
+        else
+            fixture.SupervisionPackage(report).Descendants("class").Single()
+                .SetAttributeValue("filename", fixture.CandidateCli);
+
+        await fixture.WriteBoundReportAsync(report);
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsPrimaryReportWithOnlyMethodLevelHits()
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.PrimaryReport);
+        var coverageClass = report.Root!.Elements("packages").Elements("package")
+            .Elements("classes").Elements("class").Single();
+        var classLines = coverageClass.Element("lines")!.Elements("line").ToArray();
+        coverageClass.Element("methods")!.Add(new XElement("method",
+            new XElement("lines", classLines.Select(line => new XElement(line)))));
+        foreach (var line in classLines) line.SetAttributeValue("hits", 0);
+        await File.WriteAllTextAsync(fixture.PrimaryReport, report.ToString(SaveOptions.DisableFormatting));
+        var rejectedReport = await File.ReadAllBytesAsync(fixture.PrimaryReport);
+        var mergeCalled = false;
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
+            (_, _, _) => { mergeCalled = true; return Task.CompletedTask; }));
+
+        Assert.Equal("Observation coverage report contains no observed source lines.", error.Message);
+        Assert.False(mergeCalled);
+        Assert.False(File.Exists(fixture.OriginalReport));
+        Assert.Equal(rejectedReport, await File.ReadAllBytesAsync(fixture.PrimaryReport));
     }
 
     [Theory]
@@ -628,6 +970,24 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
+    [InlineData("<!DOCTYPE coverage>", "unrecognized DTD declaration")]
+    [InlineData(ReportGeneratorDoctype + "\n" + ReportGeneratorDoctype, "unexpected DTD declaration")]
+    public async Task ComposeAsync_RejectsOtherMergeOutputDoctypes(string declaration, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var report = declaration + "\n" + fixture.ReportGeneratorOutput();
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fixture.ComposeAsync(fixture.MergeCallback(report)));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.NotNull(fixture.ScratchRoot);
+        Assert.False(Directory.Exists(fixture.ScratchRoot));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ComposeAsync_RejectsRawShardsThatDoNotMatchTheCollectorInventory(bool duplicatePath)
@@ -686,6 +1046,22 @@ public sealed class ObservationCoverageSupplementTests
         Assert.True(File.Exists(fixture.RetainedFile("None", ObservationCoverageSupplement.ReceiptFileName)));
     }
 
+    [Fact]
+    public async Task ComposeAsync_RejectsCanonicalReportOutsideTheProjectShardTree()
+    {
+        using var fixture = new Fixture();
+        var reports = fixture.RawReports.Skip(1).Append(fixture.PrimaryReport).ToArray();
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
+            (_, _, _) => throw new Xunit.Sdk.XunitException("A noncanonical report path must not start merge."),
+            rawReports: reports));
+
+        Assert.Contains("unique canonical project shards", error.Message, StringComparison.Ordinal);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.True(File.Exists(fixture.RetainedFile("None", ObservationCoverageSupplement.ReceiptFileName)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -716,6 +1092,48 @@ public sealed class ObservationCoverageSupplementTests
         Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.OriginalReport));
         Assert.NotNull(fixture.ScratchRoot);
         Assert.False(Directory.Exists(fixture.ScratchRoot));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ComposeAsync_RejectsChangesToReportPresenceDuringMerge(bool reportInitiallyPresent)
+    {
+        const string selector = "N13";
+        const string reportName = ObservationCoverageSupplement.ReportFileName;
+        using var fixture = new Fixture();
+        var selectorReport = fixture.InputFile(selector, reportName);
+        var originalBytes = await File.ReadAllBytesAsync(selectorReport);
+        if (!reportInitiallyPresent)
+            fixture.RemoveReport(selector);
+        var merge = fixture.MergeCallback(fixture.ReportGeneratorOutput());
+
+        async Task ChangeReportPresenceAsync(string executable, IReadOnlyList<string> arguments, CancellationToken token)
+        {
+            await merge(executable, arguments, token);
+            if (reportInitiallyPresent)
+                File.Delete(selectorReport);
+            else
+                await File.WriteAllBytesAsync(selectorReport, originalBytes, token);
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(ChangeReportPresenceAsync));
+
+        Assert.Equal("Observation selector report presence changed during merge.", error.Message);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.Equal(reportInitiallyPresent, File.Exists(fixture.RetainedFile(selector, reportName)));
+        Assert.NotNull(fixture.ScratchRoot);
+        Assert.False(Directory.Exists(fixture.ScratchRoot));
+    }
+
+    private sealed class UnixDirectoryLinkFactAttribute : FactAttribute
+    {
+        public UnixDirectoryLinkFactAttribute()
+        {
+            if (OperatingSystem.IsWindows())
+                Skip = "Requires a Unix directory symbolic link.";
+        }
     }
 
     private readonly record struct ReportLine(int Number, bool Hit, int BranchesCovered = 0, int BranchesValid = 0);

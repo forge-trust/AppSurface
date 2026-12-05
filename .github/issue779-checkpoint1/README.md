@@ -309,9 +309,10 @@ measured reports through the existing solution coverage path.
 
 Review the **Combined patch coverage** section of the [Build run](../workflows/build.yml)
 after each coverage iteration. It shows the composed line and branch results
-when the patch evaluator reaches a verdict, or identifies an attempt that ended
-before the measurement. Use the same-attempt `coverage-gate-reports` artifact
-for the exact covered and measurable counts. Track both counts and the number
+and their exact point counts when the patch evaluator reaches a verdict.
+If the attempt ends earlier, the summary identifies the missing measurement.
+The same-attempt `coverage-gate-reports` artifact retains the underlying measurements.
+Track both counts and the number
 of additional covered points required by the effective thresholds. That keeps
 changes to the denominator visible.
 

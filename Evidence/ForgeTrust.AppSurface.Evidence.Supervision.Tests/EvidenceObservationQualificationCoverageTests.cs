@@ -15,6 +15,26 @@ public sealed class EvidenceObservationQualificationCoverageTests
     private static readonly TimeSpan CleanupAllowance = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StoppingAllowance = TimeSpan.FromSeconds(5);
 
+    [Fact]
+    public void OrdinaryImageLeavesPrivateQualificationDisabled()
+    {
+        Assert.Equal(EvidenceNativeQualificationKind.None, EvidenceNativeQualification.Current);
+        Assert.False(EvidenceNativeQualification.PeerReplacementEnabled);
+        Assert.False(EvidenceNativeQualification.SlotNegativeEnabled);
+        Assert.False(EvidenceNativeQualification.ParentReplacementEnabled);
+        Assert.False(EvidenceNativeQualification.CancellationEnabled);
+        Assert.False(EvidenceNativeQualification.DescendantEnabled);
+        Assert.False(EvidenceNativeQualification.PendingStartRaceEnabled);
+        Assert.False(EvidenceNativeQualification.WorkerStallEnabled);
+        Assert.False(EvidenceNativeQualification.AcceptedBlockedWorkEnabled);
+        Assert.False(EvidenceNativeQualification.OwnerDeathAcceptedWorkEnabled);
+        Assert.False(EvidenceNativeQualification.N16StopWaitEnabled);
+        Assert.False(EvidenceNativeQualification.PendingStartOwnerDeathEnabled);
+        Assert.Null(EvidenceNativeQualification.OwnerDeathAcceptedWorkPhaseLine);
+        Assert.False(EvidenceNativeQualification.IsOwnerDeathAcceptedWorkPhaseFrame("ready\n"u8));
+        Assert.Null(EvidenceNativeQualification.CreateCancellationCheckpoint());
+    }
+
     [Theory]
     [InlineData("none", nameof(EvidenceAllocationErrorClass.None))]
     [InlineData("out-of-memory", nameof(EvidenceAllocationErrorClass.OutOfMemory))]
@@ -192,6 +212,93 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.False(factory.RegisterDisposer(execution, writer));
         Assert.False(factory.RegisterDisposer(execution, writer));
         Assert.Empty(writer.ToString());
+    }
+
+    [Fact]
+    public async Task OriginalCancellationCheckpoint_ReportsOnlyAfterTheCancelledStageJoins()
+    {
+        var checkpoint = new EvidenceOriginalCancellationCheckpoint();
+        var selectedPhase = EvidenceOriginalCancellationCheckpoint.SelectedPhase;
+        var otherPhase = selectedPhase == EvidenceOriginalCancellationPhase.BeforeAllocation
+            ? EvidenceOriginalCancellationPhase.BeforeActivation
+            : EvidenceOriginalCancellationPhase.BeforeAllocation;
+        var execution = CreateExecution();
+        using var caller = new CancellationTokenSource();
+        using var error = new MemoryStream();
+        var frameWritten = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var testGuard = TimeSpan.FromSeconds(10);
+
+        await checkpoint.WaitAtAsync(otherPhase, error, default, caller.Token);
+        Assert.Equal(0, error.Length);
+
+        var stage = execution.ExecuteAsync(EvidenceRunStage.Resource, TimeSpan.FromMinutes(1), async token =>
+        {
+            var waiting = checkpoint.WaitAtAsync(selectedPhase, error, token, caller.Token);
+            frameWritten.TrySetResult();
+            await waiting;
+            token.ThrowIfCancellationRequested();
+            return true;
+        }, caller.Token).AsTask();
+
+        try
+        {
+            await frameWritten.Task.WaitAsync(testGuard);
+            var frame = error.ToArray();
+            Assert.Equal((byte)'\n', frame[^1]);
+            using var document = JsonDocument.Parse(frame);
+            Assert.Equal("issue779-cancellation-phase-v1", document.RootElement.GetProperty("schema").GetString());
+            Assert.Equal(selectedPhase.ToString(), document.RootElement.GetProperty("phase").GetString());
+            Assert.False(document.RootElement.GetProperty("native_authority").GetBoolean());
+            Assert.Throws<InvalidOperationException>(() => checkpoint.ObserveJoined(execution));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                checkpoint.WaitAtAsync(selectedPhase, error, default, caller.Token).AsTask());
+        }
+        finally
+        {
+            caller.Cancel();
+            await stage.WaitAsync(testGuard);
+        }
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, (await stage).Outcome);
+        var reports = new List<EvidenceOriginalCancellationObservation>();
+        checkpoint.ReportJoined(execution, null);
+        checkpoint.ReportJoined(execution, static _ => throw new IOException("diagnostic sink closed"));
+        checkpoint.ReportJoined(execution, reports.Add);
+        var report = Assert.Single(reports);
+        Assert.True(report.OwnWorkStopped);
+        Assert.True(report.CallerTokenCancelled);
+        Assert.True(report.LifecycleCallerCancelled);
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+
+        using var detached = JsonDocument.Parse(EvidenceOriginalCancellationCheckpoint.Encode(report));
+        Assert.Equal("issue779-original-cancellation-v1", detached.RootElement.GetProperty("schema").GetString());
+        Assert.Equal(report.Case, detached.RootElement.GetProperty("case").GetString());
+        Assert.False(detached.RootElement.GetProperty("nativeAuthority").GetBoolean());
+        Assert.Throws<InvalidOperationException>(() =>
+            EvidenceOriginalCancellationCheckpoint.Encode(report with { OwnWorkStopped = false }));
+    }
+
+    [Fact]
+    public async Task OriginalCancellationCheckpoint_DoesNotReportWhenPhaseTransferFails()
+    {
+        var checkpoint = new EvidenceOriginalCancellationCheckpoint();
+        var execution = CreateExecution();
+        using var stage = new CancellationTokenSource();
+        using var error = new MemoryStream();
+        error.Close();
+
+        var waiting = checkpoint.WaitAtAsync(
+            EvidenceOriginalCancellationCheckpoint.SelectedPhase, error, stage.Token, default).AsTask();
+        var completedBeforeStageCancellation = waiting.IsCompleted;
+        stage.Cancel();
+        await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(completedBeforeStageCancellation);
+
+        Assert.True(await execution.StopAndDisposeAsync());
+        Assert.Throws<InvalidOperationException>(() => checkpoint.ObserveJoined(execution));
+        var reports = new List<EvidenceOriginalCancellationObservation>();
+        checkpoint.ReportJoined(execution, reports.Add);
+        Assert.Empty(reports);
     }
 
     [Fact]

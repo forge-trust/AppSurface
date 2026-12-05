@@ -157,6 +157,79 @@ public sealed class EvidenceWorkerDescriptorDataTests
         RejectDescriptor(fields);
     }
 
+    [Theory]
+    [InlineData("worker_uid", "0")]
+    [InlineData("worker_gid", "0")]
+    [InlineData("subject_uid", "65010")]
+    [InlineData("subject_gid", "65011")]
+    [InlineData("worker_uid", "-1")]
+    [InlineData("worker_pid", "0")]
+    [InlineData("worker_pid", "1.5")]
+    [InlineData("admission_seconds", "31")]
+    [InlineData("base_revision", "\"\\u0001\"")]
+    [InlineData("tool_root", "\"relative\"")]
+    [InlineData("tool_root", "\"/opt/tool/../outside\"")]
+    [InlineData("socket_path", "\"/run/appsurface\\\\control.sock\"")]
+    [InlineData("observation_profile_ids", "[\"bad id\"]")]
+    [InlineData("paths", "[\"src/../secret.cs\"]")]
+    [InlineData("policy_sha256", "\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddg\"")]
+    public void WorkerDescriptorParserRejectsInvalidScalarAndListGrammar(string name, string json)
+    {
+        var facts = MakeDescriptorFields();
+        facts[name] = JsonNode.Parse(json);
+
+        RejectDescriptor(facts);
+    }
+
+    [Fact]
+    public void WorkerDescriptorParserRejectsArrayBoundsDuplicatesAndOversizedUtf8Items()
+    {
+        RejectMutatedDescriptor(facts => facts["observation_profile_ids"] = JsonSerializer.SerializeToNode(
+            Enumerable.Range(0, 33).Select(index => $"profile-{index}").ToArray()));
+        RejectMutatedDescriptor(facts => facts["observation_profile_ids"] = JsonSerializer.SerializeToNode(
+            new[] { "profile-1", "profile-1" }));
+        RejectMutatedDescriptor(facts => facts["paths"] = JsonSerializer.SerializeToNode(
+            new[] { new string('值', 1400) }));
+        RejectMutatedDescriptor(facts => facts["paths"] = JsonSerializer.SerializeToNode(
+            Enumerable.Repeat("src/Item.cs", 4097).ToArray()));
+        RejectMutatedDescriptor(facts => facts["tool_root"] = "/" + new string('值', 1400));
+    }
+
+    [Fact]
+    public void WorkerDescriptorParserRejectsOverlappingRootsAndWrongOutputIdentity()
+    {
+        RejectMutatedDescriptor(facts =>
+        {
+            var subjectRoot = facts["subject_root"]!.GetValue<string>();
+            facts["tool_root"] = subjectRoot;
+            facts["policy_file"] = subjectRoot + "/policy.json";
+        });
+        RejectMutatedDescriptor(facts =>
+        {
+            var outputParent = facts["output_parent"]!.GetValue<string>();
+            facts["tool_root"] = outputParent + "/tool";
+            facts["policy_file"] = outputParent + "/tool/policy.json";
+        });
+        RejectMutatedDescriptor(facts => facts["subject_root"] = facts["output_parent"]!.DeepClone());
+        RejectMutatedDescriptor(facts => facts["solution"] = "/outside/App.sln");
+        RejectMutatedDescriptor(facts =>
+        {
+            var controlRoot = facts["descriptor_path"]!.GetValue<string>();
+            controlRoot = controlRoot[..controlRoot.LastIndexOf('/')];
+            facts["tool_root"] = controlRoot;
+            facts["policy_file"] = controlRoot + "/policy.json";
+        });
+        RejectMutatedDescriptor(facts => facts["output_parent_identity"]!.AsObject()["inode"] = 0);
+        RejectMutatedDescriptor(facts => facts["output_parent_identity"]!.AsObject()["gid"] = 65013);
+        RejectMutatedDescriptor(facts =>
+        {
+            var toolRoot = facts["tool_root"]!.GetValue<string>();
+            facts["descriptor_path"] = toolRoot + "/worker-control.json";
+            facts["socket_path"] = toolRoot + "/broker/control.sock";
+            facts["policy_file"] = toolRoot + "/policy.json";
+        });
+    }
+
     [Fact]
     public void WorkerDescriptorParserRejectsCrossFieldAndPathConflicts()
     {
@@ -521,6 +594,13 @@ public sealed class EvidenceWorkerDescriptorDataTests
         input = Valid();
         input["subject_root"] = Layout.Root;
         Reject(() => Make(Parse(input)));
+    }
+
+    private static void RejectMutatedDescriptor(Action<JsonObject> mutate)
+    {
+        var fields = MakeDescriptorFields();
+        mutate(fields);
+        RejectDescriptor(fields);
     }
 
     private static JsonObject MakeDescriptorFields() => JsonNode.Parse(Make().DescriptorBytes)!.AsObject();

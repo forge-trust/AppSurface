@@ -1276,6 +1276,15 @@ jobs:
             echo
             if [[ -f "$report" && ! -L "$report" && "$(wc -c < "$report")" -le 4096 ]]; then
               cat "$report"
+              counts="${report%.md}.json"
+              if [[ -f "$counts" && ! -L "$counts" && "$(wc -c < "$counts")" -le 65536 ]]; then
+                echo
+                jq -r '
+                  [["Line", .patchLine], ["Branch", .patchBranch]][] |
+                  select(.[1].outcome == "measured") |
+                  "- \(.[0]) points covered \(.[1].covered)/\(.[1].measurable)"
+                ' "$counts" || echo "Exact point counts are unavailable. See the coverage-gate-reports artifact."
+              fi
             else
               echo "The combined patch result is unavailable for this attempt. Check the solution coverage step and the coverage-gate-reports artifact."
             fi
