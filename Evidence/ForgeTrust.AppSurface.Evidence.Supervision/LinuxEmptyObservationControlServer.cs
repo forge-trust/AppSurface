@@ -411,6 +411,8 @@ internal sealed class LinuxEmptyObservationControlServer
             using var accepts = CancellationTokenSource.CreateLinkedTokenSource(requests.Token);
             stage = LinuxControlFailureStage.RequestLifetime;
             var handlers = new List<Task>(SupervisionWorkRegistry.MaximumActiveControls);
+            Task[] acceptWakeSignals = [_exitIntent.Task, _exitCommitted.Task, naturalExit, _cancellationFailed.Task];
+            Action<LinuxControlFailureStage> atStage = currentStage => stage = currentStage;
             Task<LinuxControlConnection>? pending = null;
             using var cancellationLifetime = CancellationTokenSource.CreateLinkedTokenSource(requests.Token);
             var signalDispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -425,22 +427,9 @@ internal sealed class LinuxEmptyObservationControlServer
                     stage = LinuxControlFailureStage.AcceptLoop;
                     requests.Token.ThrowIfCancellationRequested();
                     if (_cancellationFailed.Task.IsCompleted) await _cancellationSignal.ConfigureAwait(false);
-                    // Join each original completed handler before removing its retained task. No proxy
-                    // wait or success snapshot substitutes for observing the actual procedure.
-                    for (var index = handlers.Count - 1; index >= 0; index--)
-                        if (handlers[index].IsCompleted)
-                        {
-                            stage = LinuxControlFailureStage.HandlerJoin;
-                            await handlers[index].ConfigureAwait(false);
-                            handlers.RemoveAt(index);
-                        }
-                    if (handlers.Count == SupervisionWorkRegistry.MaximumActiveControls)
-                    {
-                        stage = LinuxControlFailureStage.CapacityWait;
-                        await Task.WhenAny(handlers.Append(_exitIntent.Task).Append(_exitCommitted.Task).Append(naturalExit).Append(_cancellationFailed.Task))
-                            .WaitAsync(requests.Token).ConfigureAwait(false);
+                    if (!await TryReclaimHandlerCapacityAsync(handlers, acceptWakeSignals, atStage, requests.Token)
+                        .ConfigureAwait(false))
                         continue;
-                    }
                     // This pause occurs before RegisterAccept's synchronous worker/name checks.
                     // It is separate from the irreversible EXIT admission-close barrier.
                     if (_n04 is not null) await _n04.BeforeNextAcceptAsync(requests.Token).ConfigureAwait(false);
@@ -554,6 +543,31 @@ internal sealed class LinuxEmptyObservationControlServer
         }
         catch (Exception error) when (Recoverable(error))
         { _failures.Capture(stage, null, error); throw; }
+    }
+
+    /// <summary>Reclaims completed handlers or waits for an original task to wake a full accept loop.</summary>
+    /// <param name="handlers">The accept loop's retained handler tasks, owned exclusively by that loop.</param>
+    /// <param name="wakeSignals">The original signals that can interrupt a wait for handler capacity.</param>
+    /// <param name="atStage">Records the active join or wait for the caller's failure diagnostics.</param>
+    /// <param name="token">The original request-lifetime token for the capacity wait.</param>
+    /// <returns>True if the caller may proceed to its accept checks. After a wake, false requires the
+    /// caller to recheck exit and cancellation and reclaim capacity before accepting.</returns>
+    /// <remarks>A wake does not join its task. Only a successful await removes a retained handler.</remarks>
+    internal static async ValueTask<bool> TryReclaimHandlerCapacityAsync(List<Task> handlers,
+        IReadOnlyList<Task> wakeSignals, Action<LinuxControlFailureStage> atStage, CancellationToken token)
+    {
+        for (var index = handlers.Count - 1; index >= 0; index--)
+            if (handlers[index].IsCompleted)
+            {
+                atStage(LinuxControlFailureStage.HandlerJoin);
+                await handlers[index].ConfigureAwait(false);
+                handlers.RemoveAt(index);
+            }
+
+        if (handlers.Count != SupervisionWorkRegistry.MaximumActiveControls) return true;
+        atStage(LinuxControlFailureStage.CapacityWait);
+        await Task.WhenAny(handlers.Concat(wakeSignals)).WaitAsync(token).ConfigureAwait(false);
+        return false;
     }
 
     private async Task HandleRegisteredAsync(Task dispatch, LinuxControlConnection connection,
