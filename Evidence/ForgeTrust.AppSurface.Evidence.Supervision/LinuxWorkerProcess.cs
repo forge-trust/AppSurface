@@ -833,7 +833,12 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
 
     private void RequireOutputNotFailed()
     {
-        var collected = _pipes!.JoinAsync();
+        RequireCollectorTaskNotFailed(_pipes!.JoinAsync());
+    }
+
+    /// <summary>Rejects an already-failed original collector without detaching or waiting on its task.</summary>
+    internal static void RequireCollectorTaskNotFailed(Task<SupervisionOutputReceipt> collected)
+    {
         if (collected.IsCompleted && (!collected.IsCompletedSuccessfully || !collected.Result.Successful))
             throw LinuxSystemdBackend.InvalidControl();
     }
