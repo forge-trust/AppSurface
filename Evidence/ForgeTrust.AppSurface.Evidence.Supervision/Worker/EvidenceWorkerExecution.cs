@@ -389,7 +389,7 @@ internal sealed class EvidenceWorkerExecution
     private async Task<bool> StopAndDisposeCoreAsync()
     {
         await StopAndJoinAsync(null, null).ConfigureAwait(false);
-        if (await HasUnsettledOwnedWorkAsync().ConfigureAwait(false)) return false;
+        RequireOwnedWorkSettled();
 
         Func<CancellationToken, ValueTask>[] disposers;
         lock (_gate)
@@ -402,13 +402,13 @@ internal sealed class EvidenceWorkerExecution
         foreach (var disposer in disposers)
         {
             var remaining = CleanupRemaining;
-            if (remaining <= TimeSpan.Zero) return await FailStopAsync("Evidence cleanup budget exhausted.").ConfigureAwait(false);
+            if (remaining <= TimeSpan.Zero) throw _fatalTermination("Evidence cleanup budget exhausted.");
             using var disposeCancellation = new CancellationTokenSource(remaining, _timeProvider);
             var disposeTask = Task.Run(async () => await disposer(disposeCancellation.Token).ConfigureAwait(false), CancellationToken.None);
             lock (_gate) _ownedWork.Add(disposeTask);
             if (await Task.WhenAny(disposeTask, DelayForRemainingAsync(remaining)).ConfigureAwait(false) != disposeTask)
             {
-                return await FailStopAsync("Evidence cleanup did not settle within its budget.").ConfigureAwait(false);
+                throw _fatalTermination("Evidence cleanup did not settle within its budget.");
             }
 
             try { await disposeTask.ConfigureAwait(false); }
@@ -420,7 +420,7 @@ internal sealed class EvidenceWorkerExecution
 
             if (CleanupRemaining <= TimeSpan.Zero)
             {
-                return await FailStopAsync("Evidence cleanup completed after its budget expired.").ConfigureAwait(false);
+                throw _fatalTermination("Evidence cleanup completed after its budget expired.");
             }
         }
 
@@ -480,7 +480,7 @@ internal sealed class EvidenceWorkerExecution
             var settle = Task.WhenAll(task, cancelTask);
             if (grace <= TimeSpan.Zero || await Task.WhenAny(settle, DelayForRemainingAsync(grace)).ConfigureAwait(false) != settle
                 || Remaining(grace, graceStartedAt) <= TimeSpan.Zero)
-                await FailStopAsync("Evidence collection did not settle within its bounded grace.").ConfigureAwait(false);
+                throw _fatalTermination("Evidence collection did not settle within its bounded grace.");
             try { await task.ConfigureAwait(false); }
             catch (Exception ex) when (IsRecoverableException(ex)) { }
             return (cause == EvidenceWorkerTerminalCode.CallerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, default);
@@ -532,7 +532,7 @@ internal sealed class EvidenceWorkerExecution
         }
 
         var grace = Min(_stoppingAllowance, Min(CleanupRemaining, JobRemaining));
-        if (grace <= TimeSpan.Zero) { await FailStopAsync("Evidence stopping budget exhausted.").ConfigureAwait(false); return; }
+        if (grace <= TimeSpan.Zero) throw _fatalTermination("Evidence stopping budget exhausted.");
         var stopStartedAt = _timeProvider.GetTimestamp();
 
         var closeTask = Task.Run(_supervisor.CloseAdmission, CancellationToken.None);
@@ -544,8 +544,7 @@ internal sealed class EvidenceWorkerExecution
         using var stoppingCancellation = new CancellationTokenSource(grace, _timeProvider);
         if (!await WaitWithinStopDeadlineAsync(Task.WhenAll(closeTask, cancelTask), stopStartedAt, grace).ConfigureAwait(false))
         {
-            await FailStopAsync("Evidence admission did not close within its bounded stopping grace.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Evidence admission did not close within its bounded stopping grace.");
         }
 
         try
@@ -555,31 +554,27 @@ internal sealed class EvidenceWorkerExecution
         }
         catch (Exception ex) when (IsRecoverableException(ex))
         {
-            await FailStopAsync("Evidence admission could not be closed safely.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Evidence admission could not be closed safely.");
         }
 
         var requestTask = Task.Run(async () => await _supervisor.RequestStopAsync(stoppingCancellation.Token).ConfigureAwait(false), CancellationToken.None);
         if (!await WaitWithinStopDeadlineAsync(requestTask, stopStartedAt, grace).ConfigureAwait(false))
         {
-            await FailStopAsync("Evidence stop request did not settle within its bounded grace.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Evidence stop request did not settle within its bounded grace.");
         }
 
         try { await requestTask.ConfigureAwait(false); }
         catch (Exception ex) when (IsRecoverableException(ex))
         {
             Latch(EvidenceWorkerTerminalCode.CleanupFailed, ex);
-            await FailStopAsync("Evidence supervisor could not request owned-work stop.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Evidence supervisor could not request owned-work stop.");
         }
 
         var exitTask = Task.Run(async () => await _supervisor.WaitForOwnedExitAsync(stoppingCancellation.Token).ConfigureAwait(false), CancellationToken.None);
         var callbackJoins = Task.WhenAll(tasks.Select(SettleIgnoringCallbackFailureAsync));
         if (!await WaitWithinStopDeadlineAsync(callbackJoins, stopStartedAt, grace).ConfigureAwait(false))
         {
-            await FailStopAsync("Owned Evidence callback or write remained active after its bounded grace.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Owned Evidence callback or write remained active after its bounded grace.");
         }
 
         try { await callbackJoins.ConfigureAwait(false); }
@@ -587,15 +582,13 @@ internal sealed class EvidenceWorkerExecution
 
         if (!await WaitWithinStopDeadlineAsync(exitTask, stopStartedAt, grace).ConfigureAwait(false))
         {
-            await FailStopAsync("Evidence supervisor did not acknowledge owned-work exit within its bounded grace.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Evidence supervisor did not acknowledge owned-work exit within its bounded grace.");
         }
 
         try { await exitTask.ConfigureAwait(false); }
         catch (Exception ex) when (IsRecoverableException(ex))
         {
-            await FailStopAsync("Evidence supervisor failed to acknowledge owned-work exit.").ConfigureAwait(false);
-            return;
+            throw _fatalTermination("Evidence supervisor failed to acknowledge owned-work exit.");
         }
 
         lock (_gate) _ownedExitEstablished = true;
@@ -644,22 +637,12 @@ internal sealed class EvidenceWorkerExecution
         catch (Exception ex) when (IsRecoverableException(ex)) { /* A faulted callback is settled; its stage outcome already latched failure. */ }
     }
 
-    private async ValueTask<bool> HasUnsettledOwnedWorkAsync()
+    private void RequireOwnedWorkSettled()
     {
         Task[] tasks;
         lock (_gate) tasks = _ownedWork.ToArray();
         if (tasks.Any(static task => !task.IsCompleted))
-        {
-            await FailStopAsync("Owned Evidence work remained active before cleanup.").ConfigureAwait(false);
-            return true;
-        }
-
-        return false;
-    }
-
-    private ValueTask<bool> FailStopAsync(string message)
-    {
-        throw _fatalTermination(message);
+            throw _fatalTermination("Owned Evidence work remained active before cleanup.");
     }
 
     private void Latch(EvidenceWorkerTerminalCode code, Exception? exception)
