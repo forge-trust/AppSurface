@@ -754,8 +754,18 @@ internal static partial class LinuxRunAccountNss
         if (!Contains(address, 1, buffer, size)) throw NssFailed();
         var available = (int)((nuint)buffer + (nuint)size - (nuint)address);
         var bytes = new ReadOnlySpan<byte>((void*)address, Math.Min(available, maximum + 1));
+        return DecodeBoundedText(bytes);
+    }
+
+    /// <summary>Decodes one already-bounded NUL-terminated NSS field using strict UTF-8.</summary>
+    /// <remarks>
+    /// The caller supplies only the field's bounded span (at most its limit plus the terminator).
+    /// Decoding stops at the first NUL; missing terminators and malformed bytes map to the closed NSS failure.
+    /// </remarks>
+    internal static string DecodeBoundedText(ReadOnlySpan<byte> bytes)
+    {
         var length = bytes.IndexOf((byte)0);
-        if (length < 0 || length > maximum) throw NssFailed();
+        if (length < 0) throw NssFailed();
         try { return StrictUtf8.GetString(bytes[..length]); }
         catch (DecoderFallbackException) { throw NssFailed(); }
     }

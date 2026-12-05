@@ -251,6 +251,27 @@ public sealed class LinuxRunAccountsTests
             LinuxRunAccountNss.IsCleanupNameAbsentAsync(null!, null!, null, default));
     }
 
+    [Fact]
+    public void BoundedNssTextDecoderAcceptsTerminatedUtf8()
+    {
+        byte[] field = [0xf0, 0x9d, 0x84, 0x9e, 0, 0xff];
+        Assert.Equal("𝄞", LinuxRunAccountNss.DecodeBoundedText(field));
+    }
+
+    [Fact]
+    public void BoundedNssTextDecoderRejectsMissingTerminatorAsClosedNssFailure()
+    {
+        byte[] field = [(byte)'w', (byte)'o', (byte)'r', (byte)'k', (byte)'e', (byte)'r', 0];
+        AssertNssFailed(() => LinuxRunAccountNss.DecodeBoundedText(field.AsSpan(0, field.Length - 1)));
+    }
+
+    [Fact]
+    public void BoundedNssTextDecoderRejectsInvalidUtf8BeforeTerminatorAsClosedNssFailure()
+    {
+        byte[] bytes = [0xc3, 0x28, 0];
+        AssertNssFailed(() => LinuxRunAccountNss.DecodeBoundedText(bytes));
+    }
+
     private static IdentityData Data()
     {
         var names = LinuxRunAccountNames.Create(Run);
@@ -268,6 +289,13 @@ public sealed class LinuxRunAccountsTests
     private static void AssertClosed(Action action)
     {
         var error = Assert.Throws<LinuxRunAccountException>(action);
+        Assert.Null(error.InnerException);
+    }
+
+    private static void AssertNssFailed(Action action)
+    {
+        var error = Assert.Throws<LinuxRunAccountException>(action);
+        Assert.Equal(LinuxRunAccountFailure.NssFailed, error.Failure);
         Assert.Null(error.InnerException);
     }
 
