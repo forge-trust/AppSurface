@@ -64,7 +64,7 @@ internal sealed class LinuxN10PendingStartCheckpoint
     /// <remarks>This validates data only. It neither claims the checkpoint nor issues a reply frame.</remarks>
     internal static void RequireStartReply(LinuxUnitName? unit, string? jobPath)
     {
-        if (unit is null || !unit.Value.StartsWith("appsurface-evidence-worker-", StringComparison.Ordinal)
+        if (unit is null || unit.Role != LinuxUnitRole.Worker
             || string.IsNullOrEmpty(jobPath) || !jobPath.StartsWith(JobPrefix, StringComparison.Ordinal)
             || jobPath.Length <= JobPrefix.Length || jobPath.Length > MaximumFrameBytes || jobPath.Any(char.IsControl))
             throw LinuxSystemdBackend.InvalidControl();

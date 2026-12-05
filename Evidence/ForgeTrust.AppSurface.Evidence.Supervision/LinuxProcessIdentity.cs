@@ -131,14 +131,14 @@ internal static class LinuxProcessData
     internal static void RequireSelection(uint pid, uint uid, uint gid, LinuxUnitName unit,
         LinuxProcessSamplingRole role)
     {
-        var label = role switch
+        var unitRole = role switch
         {
-            LinuxProcessSamplingRole.Worker => "worker",
-            LinuxProcessSamplingRole.Owner => "owner",
+            LinuxProcessSamplingRole.Worker => LinuxUnitRole.Worker,
+            LinuxProcessSamplingRole.Owner => LinuxUnitRole.Owner,
             _ => throw LinuxProcessIdentity.Rejected(),
         };
         if (unit is null || pid is 0 or > int.MaxValue || uid == uint.MaxValue || gid == uint.MaxValue
-            || !unit.Value.StartsWith($"appsurface-evidence-{label}-", StringComparison.Ordinal)
+            || unit.Role != unitRole
             || (role == LinuxProcessSamplingRole.Owner ? uid != 0 || gid != 0 : uid == 0 || gid == 0))
             throw LinuxProcessIdentity.Rejected();
     }
@@ -309,12 +309,9 @@ internal sealed class LinuxProcessIdentity : IDisposable
     /// <remarks>Caller cancellation remains unlatched; no exception or sampled kernel tuple is retained.</remarks>
     internal LinuxControlFailure? FirstFailure => _failures.First;
 
-    /// <summary>Captures a generated nonroot worker, or explicitly the generated owner with UID/GID zero.</summary>
-    /// <remarks>The closed generated unit role selects the tuple policy; zero IDs never select a worker.</remarks>
-    internal static LinuxProcessIdentity Capture(uint pid, uint uid, uint gid, LinuxUnitName unit,
-        CancellationToken token) => CaptureCore(pid, uid, gid, unit,
-            unit is not null && unit.Value.StartsWith("appsurface-evidence-owner-", StringComparison.Ordinal)
-                ? LinuxProcessSamplingRole.Owner : LinuxProcessSamplingRole.Worker, token);
+    /// <summary>Captures a generated worker and requires its exact nonroot UID and GID.</summary>
+    internal static LinuxProcessIdentity CaptureWorker(uint pid, uint uid, uint gid, LinuxUnitName unit,
+        CancellationToken token) => CaptureCore(pid, uid, gid, unit, LinuxProcessSamplingRole.Worker, token);
 
     /// <summary>Explicitly captures a root generated owner, never a root worker.</summary>
     internal static LinuxProcessIdentity CaptureOwner(uint pid, LinuxUnitName unit, CancellationToken token) =>

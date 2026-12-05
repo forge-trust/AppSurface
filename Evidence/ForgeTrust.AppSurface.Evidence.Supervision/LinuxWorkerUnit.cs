@@ -127,14 +127,7 @@ internal sealed class LinuxWorkerUnit
             ["InaccessiblePaths"] = VariantValue.Array(new[] { _deniedSubjectResults }),
             ["StandardInput"] = "null",
             ["PassEnvironment"] = VariantValue.Array(Array.Empty<string>()),
-            ["UnsetEnvironment"] = VariantValue.Array(new[]
-            {
-                "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS", "DOTNET_SHARED_STORE", "DOTNET_ROOT",
-                "DOTNET_ROOT_X64", "DOTNET_HOST_PATH", "DOTNET_ROLL_FORWARD", "DOTNET_ROLL_FORWARD_TO_PRERELEASE",
-                "DOTNET_MULTILEVEL_LOOKUP", "CORECLR_ENABLE_PROFILING", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
-                "CORECLR_PROFILER_PATH_64", "COR_ENABLE_PROFILING", "COR_PROFILER", "COR_PROFILER_PATH",
-                "COMPlus_ReadyToRun", "COMPlus_ZapDisable"
-            }),
+            ["UnsetEnvironment"] = VariantValue.Array(LinuxOwnerFacts.UnsafeEnvironment.ToArray()),
             ["Environment"] = VariantValue.Array(LinuxOwnerFacts.FixedEnvironment.ToArray())
         });
 

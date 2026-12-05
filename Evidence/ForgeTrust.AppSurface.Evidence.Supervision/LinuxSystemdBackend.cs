@@ -11,13 +11,17 @@ internal enum LinuxUnitRole { Owner, Worker, Producer, Application, AccountUtili
 /// <summary>A generated unit name, not proof that the unit exists or belongs to the caller.</summary>
 internal sealed class LinuxUnitName
 {
-    private LinuxUnitName(string value)
+    private LinuxUnitName(string value, LinuxUnitRole role)
     {
         Value = value;
+        Role = role;
     }
 
     /// <summary>Gets the generated service name.</summary>
     internal string Value { get; }
+
+    /// <summary>Gets the closed role used to generate the name.</summary>
+    internal LinuxUnitRole Role { get; }
 
     /// <summary>Creates a name from a closed role and a fresh run identifier.</summary>
     internal static LinuxUnitName Create(LinuxUnitRole role, Guid runId)
@@ -32,7 +36,7 @@ internal sealed class LinuxUnitName
             _ => throw LinuxSystemdBackend.InvalidControl(),
         };
         if (runId == Guid.Empty) throw LinuxSystemdBackend.InvalidControl();
-        return new($"appsurface-evidence-{label}-{runId:N}.service");
+        return new($"appsurface-evidence-{label}-{runId:N}.service", role);
     }
 }
 

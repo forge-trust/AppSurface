@@ -305,14 +305,18 @@ public sealed class LinuxProcessIdentityTests
             LinuxProcessIdentity.ReadBounded(handle, maximum, CancellationToken.None));
     }
 
-    [Fact]
-    public void CancelledCapturePreservesTheOriginalTokenBeforeSampling()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CancelledCapturePreservesTheOriginalTokenBeforeSampling(bool owner)
     {
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
+        var pid = (uint)Environment.ProcessId;
 
-        var error = Assert.ThrowsAny<OperationCanceledException>(() =>
-            LinuxProcessIdentity.CaptureOwner((uint)Environment.ProcessId, Owner, cancellation.Token));
+        var error = Assert.ThrowsAny<OperationCanceledException>(() => owner
+            ? LinuxProcessIdentity.CaptureOwner(pid, Owner, cancellation.Token)
+            : LinuxProcessIdentity.CaptureWorker(pid, 65010, 65011, Worker, cancellation.Token));
 
         Assert.Equal(cancellation.Token, error.CancellationToken);
     }

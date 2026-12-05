@@ -16,8 +16,9 @@ public sealed class LinuxSystemdBackendTests
     public void UnitNamesUseOnlyTheClosedRoleAndRunIdentity(int role, string label)
     {
         var id = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
-        Assert.Equal($"appsurface-evidence-{label}-00112233445566778899aabbccddeeff.service",
-            LinuxUnitName.Create((LinuxUnitRole)role, id).Value);
+        var unit = LinuxUnitName.Create((LinuxUnitRole)role, id);
+        Assert.Equal((LinuxUnitRole)role, unit.Role);
+        Assert.Equal($"appsurface-evidence-{label}-00112233445566778899aabbccddeeff.service", unit.Value);
         Assert.Throws<EvidenceAdmissionException>(() => LinuxUnitName.Create((LinuxUnitRole)role, Guid.Empty));
     }
 

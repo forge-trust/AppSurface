@@ -82,8 +82,7 @@ internal sealed class LinuxAccountUnit
         TimeSpan remaining, TimeSpan stopping, SafeHandle stdout, SafeHandle stderr)
     {
         if (unit is null || owner is null || command is null
-            || !unit.Value.StartsWith("appsurface-evidence-utility-", StringComparison.Ordinal)
-            || !owner.Value.StartsWith("appsurface-evidence-owner-", StringComparison.Ordinal)
+            || unit.Role != LinuxUnitRole.AccountUtility || owner.Role != LinuxUnitRole.Owner
             || remaining <= stopping || remaining > TimeSpan.FromHours(1)
             || stopping < TimeSpan.FromTicks(10) || stopping > TimeSpan.FromSeconds(5)
             || stdout is null || stderr is null || stdout.IsClosed || stdout.IsInvalid || stderr.IsClosed || stderr.IsInvalid)

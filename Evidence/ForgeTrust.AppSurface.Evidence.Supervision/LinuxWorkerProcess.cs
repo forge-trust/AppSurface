@@ -480,7 +480,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         _owner.RequireCleanupLaunchInput(_input, token);
         var pid = checked((uint)await _descendant.Observed.WaitAsync(token).ConfigureAwait(false));
         if (pid == _worker.Pid) throw LinuxSystemdBackend.InvalidControl();
-        using var child = LinuxProcessIdentity.Capture(pid, _accountData.WorkerUid, _accountData.WorkerGid, Unit, token);
+        using var child = LinuxProcessIdentity.CaptureWorker(pid, _accountData.WorkerUid, _accountData.WorkerGid, Unit, token);
         child.Recheck(token);
         var group = LinuxCgroupProbe.Read(Unit, token);
         var outputJoined = _pipes.JoinAsync().IsCompleted;
@@ -601,7 +601,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                 RequireActive(ct);
                 return _observations.ReadUnitAsync(Unit, ct);
             }, RequireOutputNotFailed, startup.Token).ConfigureAwait(false);
-            _worker = LinuxProcessIdentity.Capture(running.MainPid, _accountData.WorkerUid,
+            _worker = LinuxProcessIdentity.CaptureWorker(running.MainPid, _accountData.WorkerUid,
                 _accountData.WorkerGid, Unit, startup.Token);
             RequireActive(startup.Token);
             _workspace.WriteDescriptor(Descriptor(_worker, _owner.Remaining).DescriptorBytes, startup.Token);
