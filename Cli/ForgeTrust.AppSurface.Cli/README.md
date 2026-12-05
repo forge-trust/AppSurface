@@ -867,6 +867,7 @@ Options:
 - `--list-projects`: Lists selected and skipped projects without running tests.
 - `--no-discover-exclusive`: Disables automatic exclusive classification for integration or Playwright-shaped projects.
 - `--exclusive-test-project`: Repeatable project path or file name that should run exclusively.
+- `--exclusive-test-project-file`: Reads solution test project basenames to run exclusively from a UTF-8 policy file.
 - `--logger`: Repeatable `dotnet test` logger value forwarded as `--logger:<value>`.
 - `--test-argument`: Repeatable extra argument token appended to every `dotnet test` invocation. Supports split and joined forms; split form consumes exactly the next token, including dash-prefixed values.
 - `--test-results`: Managed test-result format. Use `junit` to write AppSurface-owned top-level JUnit files. Other values fail before tests run.
@@ -897,6 +898,14 @@ dotnet tool run appsurface coverage run \
 ```
 
 Use `--priority-test-project` for a known bottleneck that should start first even when its timing is missing or temporarily shorter. Priority projects must match one selected non-exclusive project. Duplicate, unmatched, ambiguous, or exclusive priority values fail before tests run so a typo does not silently change CI behavior.
+
+#### Exclusive Project Policy File
+
+Use `--exclusive-test-project-file` to apply a repository policy to solution discovery. A relative policy-file path resolves from the current working directory. The file must use strict UTF-8 without a byte-order mark and LF or CRLF line endings. Each nonblank line must contain one project basename with no directory separators. Basenames are case-insensitively unique, and each entry must match exactly one discovered solution test project using case-insensitive matching. Blank lines are ignored. The final entry may omit its line terminator.
+
+The command reports unreadable files, invalid encoding or line endings, duplicate entries, and missing or ambiguous project matches with `ASCOV101` before capability preflight, build, or test-suite execution. The option requires solution discovery, so it cannot be combined with explicit `--test-project` selection. Repeatable `--exclusive-test-project` remains available to external callers and can be combined with a policy file.
+
+The repository [shell coverage wrapper](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) and [solution coverage producer](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers) forward the policy-file path to this command.
 
 #### Exclude Discovered Test Projects
 
@@ -1132,7 +1141,7 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 
 | Code | Meaning | Fix |
 | --- | --- | --- |
-| `ASCOV101` | A command option or project path is invalid. | Correct the option value, pass an existing test project, or use a valid dedicated output path. |
+| `ASCOV101` | A command option, project path, or exclusive project policy file or selection is invalid. | Correct the option value, pass an existing test project, or use a valid dedicated output path. |
 | `ASCOV102` | Solution discovery or `dotnet sln <solution> list` failed. | Pass a valid `.sln`/`.slnx`, fix the solution file, or use repeated `--test-project`. |
 | `ASCOV103` | No Coverlet Cobertura files were produced. | Add the package required by the selected driver to every selected VSTest project, then rerun. |
 | `ASCOV104` | ReportGenerator merge failed. | Inspect per-project Cobertura files and rerun with `--dry-run` to verify selected projects. |

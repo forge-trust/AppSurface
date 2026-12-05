@@ -1,0 +1,10 @@
+ForgeTrust.AppSurface.Config.Tests.csproj
+ForgeTrust.AppSurface.Aspire.Tests.csproj
+ForgeTrust.AppSurface.Cli.Tests.csproj
+AuthAspNetCoreDevAuthExample.Tests.csproj
+AuthWebRazorWireProofExample.Tests.csproj
+ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj
+ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj
+ForgeTrust.AppSurface.DurableExternalActivationExample.Tests.csproj
+ForgeTrust.RazorWire.Cli.Tests.csproj
+ForgeTrust.AppSurface.Web.Tailwind.Tests.csproj

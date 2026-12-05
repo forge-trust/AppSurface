@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -238,7 +239,7 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
         catch (Exception exception) when (EvidenceExceptionPolicy.IsNonFatalException(exception))
         {
             session.Unavailable("reuse.coordination_unavailable",
-                $"Safe receipt preparation failed ({exception.GetType().Name}; contract {plan.ContractVersion}). Inspect the private store and retry after its owners settle; never delete unresolved authority."
+                $"Safe receipt preparation failed ({DescribeCoordinationFailure(exception)}; contract {plan.ContractVersion}). Inspect the private store and retry after its owners settle; never delete unresolved authority."
                 + (exception is PlatformNotSupportedException ? " Durable local storage requires directory synchronization on Linux/macOS or NTFS write-through metadata on Windows; choose a supported private store or run fresh without reuse." : string.Empty)
                 + SafeUnexpectedStack(exception));
         }
@@ -548,7 +549,10 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
                 var (probe, _) = await ProbeIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
                 if (!prepared.HasSameReceiptKey(probe.Identity) || IsUnavailable)
                 {
-                    Unavailable("reuse.prepared_inputs_changed", "Prepared repository namespace or inputs changed before execution. Start a new preparation; no resource or producer was started.");
+                    var diagnostic = probe.Identity is null
+                        ? $"Prepared repository identity could not be rechecked before execution ({probe.Reason})."
+                        : "Prepared repository namespace or inputs changed before execution.";
+                    Unavailable("reuse.prepared_inputs_changed", diagnostic + " Start a new preparation; no resource or producer was started.");
                     return false;
                 }
             }
@@ -584,7 +588,7 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
         }
         catch (Exception exception) when (EvidenceExceptionPolicy.IsNonFatalException(exception))
         {
-            Unavailable("reuse.authority_unavailable", $"Durable execution authority could not be established ({exception.GetType().Name}). No producer or resource was started; inspect private store capacity and existing owners before retrying.");
+            Unavailable("reuse.authority_unavailable", $"Durable execution authority could not be established ({DescribeCoordinationFailure(exception)}). No producer or resource was started; inspect private store capacity and existing owners before retrying.");
             await RollBackUnstartedAdmissionAsync().ConfigureAwait(false);
             return false;
         }
@@ -929,6 +933,14 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
     {
         foreach (var lease in _leases.OrderByDescending(static pair => pair.Key, StringComparer.Ordinal).Select(static pair => pair.Value)) lease.Dispose();
         _leases.Clear();
+    }
+
+    private static string DescribeCoordinationFailure(Exception exception)
+    {
+        var type = exception.GetType().Name;
+        if (exception.InnerException is Win32Exception native)
+            return $"{type}; native error {native.NativeErrorCode}";
+        return exception is IOException or UnauthorizedAccessException ? $"{type}; HRESULT 0x{exception.HResult:X8}" : type;
     }
 
     private static string SafeUnexpectedStack(Exception exception)

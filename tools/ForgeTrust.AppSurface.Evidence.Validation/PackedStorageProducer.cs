@@ -15,8 +15,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed class PackedStorageProducer(ValidationSettings settings,
     Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? command = null) : IEvidenceProducer, IAsyncDisposable
 {
-    private EvidenceWorkspace? _workspace;
-    private EvidenceCommandException? _cleanupFailure;
+    private NativeProducerWorkspace? _workspace;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command =
         command ?? new EvidenceCommandRunner().RunAsync;
     private readonly List<object> _transcript = [];
@@ -45,13 +44,14 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
         }
         finally
         {
-            await DisposeWorkspaceAsync().ConfigureAwait(false);
+            if (_workspace is not null && !_workspace.CleanupUnconfirmed)
+                await _workspace.DisposeAsync().ConfigureAwait(false);
         }
     }
 
     private async ValueTask<EvidenceProducerResult> RunJourneyAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
     {
-        _workspace = EvidenceWorkspace.Create(settings.ScratchParent,
+        _workspace = NativeProducerWorkspace.Create(settings.ScratchParent,
             new EvidenceWorkspaceOptions(settings.MaximumScratchBytes, settings.MinimumFreeBytes));
         var root = _workspace.RootPath;
         using var package = ZipFile.OpenRead(settings.PackagePath);
@@ -200,11 +200,7 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
         }
         catch (EvidenceCommandException exception)
         {
-            if (RepositoryCommandSettlement.IsUnconfirmedCleanup(exception))
-            {
-                _cleanupFailure = exception;
-                _workspace.ReleaseOwnership();
-            }
+            _workspace.RecordCommandFailure(exception);
             return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Failed, [], "Packed storage command failed: " + exception.Code + ". " + exception.Message);
         }
         finally
@@ -216,10 +212,7 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
 
     /// <summary>Disposes owned scratch or reports unconfirmed child cleanup to the supervisor.</summary>
     /// <exception cref="EvidenceCommandException">A child command reported unconfirmed cleanup and scratch was retained.</exception>
-    public ValueTask DisposeAsync() => _cleanupFailure is { } failure
-        ? ValueTask.FromException(failure) : DisposeWorkspaceAsync();
-
-    private ValueTask DisposeWorkspaceAsync() => _workspace?.DisposeAsync() ?? ValueTask.CompletedTask;
+    public ValueTask DisposeAsync() => _workspace?.DisposeAsync() ?? ValueTask.CompletedTask;
 
     /// <summary>Writes this journey's zero-history policy inside its freshly owned scratch domain.</summary>
     /// <param name="path">Policy path in the producer-owned domain; never a caller-owned policy.</param>
