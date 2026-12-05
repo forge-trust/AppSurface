@@ -279,7 +279,15 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
 
     private static void RequireReply(Message message, string sender, string signature)
     {
-        if (message.SenderAsString != sender || message.SignatureAsString != signature) throw InvalidControl();
+        RequireReplyField(message.SenderAsString, sender);
+        RequireReplyField(message.SignatureAsString, signature);
+    }
+
+    /// <summary>Checks an exact reply header field without decoding the reply body.</summary>
+    /// <remarks>The caller checks the sender before accessing the signature.</remarks>
+    internal static void RequireReplyField(string? value, string expected)
+    {
+        if (value != expected) throw InvalidControl();
     }
 
     /// <summary>Creates a fixed backend failure without raw wire values or dependency exceptions.</summary>

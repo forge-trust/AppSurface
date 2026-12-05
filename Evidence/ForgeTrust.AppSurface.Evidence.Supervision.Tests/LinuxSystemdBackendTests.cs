@@ -28,6 +28,22 @@ public sealed class LinuxSystemdBackendTests
     public void AnUnknownRoleCannotSelectAnotherUnit(int role) =>
         Assert.Throws<EvidenceAdmissionException>(() => LinuxUnitName.Create((LinuxUnitRole)role, Guid.NewGuid()));
 
+    [Fact]
+    public void ReplyHeaderAllowsTheSelectedSenderAndSignature()
+    {
+        LinuxSystemdBackend.RequireReplyField(":1.7", ":1.7");
+        LinuxSystemdBackend.RequireReplyField("a{sv}", "a{sv}");
+    }
+
+    [Theory]
+    [InlineData(null, ":1.7")]
+    [InlineData(":1.8", ":1.7")]
+    [InlineData("org.freedesktop.systemd1", ":1.7")]
+    [InlineData(null, "a{sv}")]
+    [InlineData("s", "a{sv}")]
+    public void ReplyHeaderRejectsMissingOrUnexpectedSenderOrSignature(string? value, string expected) =>
+        AssertClosed(() => LinuxSystemdBackend.RequireReplyField(value, expected));
+
     [Theory]
     [InlineData(":1.0")]
     [InlineData(":1.123456")]

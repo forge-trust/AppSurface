@@ -96,9 +96,7 @@ internal sealed partial class LinuxSystemdBackend
     internal async Task<string> StartWorkerForN10Async(LinuxWorkerUnit worker,
         LinuxN10PendingStartCheckpoint checkpoint, CancellationToken token)
     {
-        if (worker is null) throw InvalidControl();
-        var jobPath = await StartOwnedUnitAsync(worker.Unit, worker.Arguments, worker.Properties,
-            worker.StandardOutput, worker.StandardError, token).ConfigureAwait(false);
+        var jobPath = await StartWorkerAsync(worker, token).ConfigureAwait(false);
         await checkpoint.WaitAfterStartReplyAsync(worker.Unit, jobPath, token).ConfigureAwait(false);
         return jobPath;
     }

@@ -10,8 +10,7 @@ internal sealed partial class LinuxSystemdBackend
     {
         var path = await CallAsync(ManagerRequest("GetUnitByPID", "u", processId: (uint)Environment.ProcessId),
             "o", static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
-        if (!path.StartsWith(ManagerPath + "/unit/", StringComparison.Ordinal)
-            || path.Length > 4096 || path.Any(char.IsControl)) throw InvalidControl();
+        ValidateManagerObjectPath(path, ManagerPath + "/unit/");
         var unit = await ReadInterfaceAsync(path, UnitInterface, token).ConfigureAwait(false);
         var service = await ReadInterfaceAsync(path, ServiceInterface, token).ConfigureAwait(false);
         RequireOwnerWireShape(unit, service);
