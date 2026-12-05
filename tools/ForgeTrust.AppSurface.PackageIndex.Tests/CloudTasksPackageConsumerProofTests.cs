@@ -214,6 +214,76 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             finally { Directory.Delete(root, recursive: true); }
         }
 
+        // protects=the package scan prunes only validator-owned local scratch while still inspecting archived CLI projects; fails_when=the exact scratch subtree is scanned or the unpacked Archived.csproj reference is missed; why_new=the shared path policy adds one exact managed-evidence exclusion; seam=temporary repository tree; no_claim=does not validate other evidence directories.
+        [Fact]
+        public void FindNeutralProjectReferenceViolations_SkipsOnlyValidatorScratchAndScansArchivedProjects()
+        {
+            var root = TestPathUtils.PathUnder(Path.GetTempPath(), "cloudtasks-neutral-path-fixture", Guid.NewGuid().ToString("N"));
+            try
+            {
+                var scratchProject = TestPathUtils.PathUnder(root, "TestResults", "repository-evidence", "local", ".scratch", "Ignored.csproj");
+                var archivedProject = TestPathUtils.PathUnder(root, "TestResults", "repository-evidence", "local", "unpacked", "Cli", "Archived.csproj");
+                Directory.CreateDirectory(Path.GetDirectoryName(scratchProject)!);
+                Directory.CreateDirectory(Path.GetDirectoryName(archivedProject)!);
+                File.WriteAllText(scratchProject, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+                File.WriteAllText(archivedProject, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root);
+
+                Assert.Equal(
+                    new[] { Path.GetRelativePath(root, archivedProject) + ":Google.Cloud.Tasks.V2" },
+                    violations);
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+        }
+
+        // protects=project discovery follows in-worktree directory links and reports the logical .gstack/Cli project path; fails_when=linked content is skipped or reported through its physical target; why_new=the shared package path policy must retain logical paths while pruning selected directories; seam=temporary repository tree with relative links; no_claim=does not scan links that leave the repository root.
+        [Fact]
+        public void FindNeutralProjectReferenceViolations_FollowsInWorktreeLinksAndReportsLogicalPath()
+        {
+            var root = TestPathUtils.PathUnder(Path.GetTempPath(), "cloudtasks-neutral-symlink-fixture", Guid.NewGuid().ToString("N"));
+            try
+            {
+                var linkedProjectDirectory = TestPathUtils.PathUnder(root, "unclassified-projects");
+                var projectSourceDirectory = TestPathUtils.PathUnder(root, "project-source");
+                var project = TestPathUtils.PathUnder(projectSourceDirectory, "Archived.csproj");
+                var cliLink = TestPathUtils.PathUnder(root, ".gstack", "Cli");
+                var nestedLink = TestPathUtils.PathUnder(linkedProjectDirectory, "nested");
+                Directory.CreateDirectory(Path.GetDirectoryName(cliLink)!);
+                Directory.CreateDirectory(linkedProjectDirectory);
+                Directory.CreateDirectory(projectSourceDirectory);
+                File.WriteAllText(project, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+
+                try
+                {
+                    Directory.CreateSymbolicLink(
+                        cliLink,
+                        Path.GetRelativePath(Path.GetDirectoryName(cliLink)!, linkedProjectDirectory));
+                    Directory.CreateSymbolicLink(
+                        nestedLink,
+                        Path.GetRelativePath(Path.GetDirectoryName(nestedLink)!, projectSourceDirectory));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException or NotSupportedException)
+                {
+                    throw Xunit.Sdk.SkipException.ForSkip("This host does not allow the directory symlinks needed for the project-discovery check.");
+                }
+
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root);
+                var logicalProject = TestPathUtils.PathUnder(root, ".gstack", "Cli", "nested", "Archived.csproj");
+
+                Assert.Equal(
+                    new[] { Path.GetRelativePath(root, logicalProject) + ":Google.Cloud.Tasks.V2" },
+                    violations);
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+        }
+
         // protects=consumer-accessible API leak scanning inspects Google SDK types in signatures and generic constraints; fails_when=externally callable or subclass-visible SDK types are missed, or hidden members are reported; no_claim=does not validate XML docs or execute SDK methods.
         [Fact]
         public void ScanPublicApiForGoogleTypes_DetectsProviderTypesInPublicMemberSignatures()

@@ -4,11 +4,16 @@ using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.RepositoryTooling;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>A pinned repository snapshot and its canonical changed-path inventory.</summary>
-internal sealed record RepositoryChangeSet(string HeadCommit, string BaseCommit, IReadOnlyList<NormalizedDiffPath> Paths, string SourceDigest);
+internal sealed record RepositoryChangeSet(string HeadCommit, string BaseCommit, IReadOnlyList<NormalizedDiffPath> Paths, string SourceDigest)
+{
+    /// <summary>Gets the resolved local comparison revision before taking its merge base with HEAD.</summary>
+    internal string ComparisonCommit { get; init; } = BaseCommit;
+}
 
 /// <summary>Collects a deterministic, bounded Git change inventory for local development and workflow events.</summary>
 internal sealed class RepositoryGitChanges
@@ -31,7 +36,7 @@ internal sealed class RepositoryGitChanges
         if (indexEntries.Any(entry => entry.Length > 0 && (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')))
             throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
         var head = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
-        var baseSha = await GitText(root, ct, "rev-parse", "--verify", baseRevision + "^{commit}");
+        var baseSha = await ResolveCommitAsync(root, baseRevision, ct);
         var merge = await GitText(root, ct, "merge-base", baseSha, head);
         var paths = new List<NormalizedDiffPath>();
         paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", merge, head, "--")));
@@ -41,7 +46,55 @@ internal sealed class RepositoryGitChanges
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
         var digest = await ComputeLocalDigest(root, head, merge, normalized, ct);
-        return new(head, merge, normalized, digest);
+        return new(head, merge, normalized, digest) { ComparisonCommit = baseSha };
+    }
+
+    /// <summary>Resolves the requested comparison revision independently of its merge base with HEAD.</summary>
+    internal static Task<string> ResolveLocalBaseAsync(string root, string revision, CancellationToken cancellationToken)
+    {
+        ValidateBaseRevision(revision);
+        return ResolveCommitAsync(root, revision, cancellationToken);
+    }
+
+    private static Task<string> ResolveCommitAsync(string root, string revision, CancellationToken cancellationToken) =>
+        GitText(root, cancellationToken, "rev-parse", "--verify", revision + "^{commit}");
+
+    /// <summary>Lists ignored worktree inputs, excluding the local validator's output inside the test results tree.</summary>
+    internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken)
+    {
+        var paths = ParseFields(await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"));
+        var directories = paths.Where(path => path.EndsWith('/')).ToArray();
+        if (directories.Length > 0)
+        {
+            // --directory can report an unignored parent alongside a nested ignored directory or file.
+            var request = StrictUtf8.GetBytes(string.Join('\0', directories) + '\0');
+            // check-ignore exits with 1 when none of the supplied directories match.
+            var checkedDirectories = await GitBytes(root, cancellationToken, request, acceptedExitCode: 1, "check-ignore", "-z", "--stdin");
+            var ignored = ParseFields(checkedDirectories)
+                .ToHashSet(StringComparer.Ordinal);
+            paths.RemoveAll(path => path.EndsWith('/') && !ignored.Contains(path));
+        }
+
+        var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var resultsPrefix = resultsDirectory + "/";
+        if (!paths.Any(path => path.StartsWith(resultsPrefix, comparison)))
+            return paths;
+
+        // Package discovery can read ignored projects elsewhere in TestResults. Exclude the large
+        // validator scratch subtree in Git, then filter the six retained archives by exact filename.
+        var literal = OperatingSystem.IsWindows() ? "icase,top,literal" : "top,literal";
+        var scratchPath = RepositoryEvidenceOutputLayout.LocalManagedDirectory + "/" +
+            RepositoryPackageProjectPaths.LocalEvidenceScratchName;
+        var testResults = await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
+            $":({literal}){resultsDirectory}", $":(exclude,{literal}){scratchPath}");
+        paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison));
+        var localPrefix = RepositoryEvidenceOutputLayout.LocalManagedDirectory + "/";
+        var retainedArchives = LocalEvidenceArchive.RetainedArchiveFileNames
+            .Select(name => localPrefix + name)
+            .ToHashSet(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        paths.AddRange(ParseFields(testResults).Where(path => !retainedArchives.Contains(path)));
+        return paths;
     }
 
     internal async Task<RepositoryChangeSet> CollectEventAsync(string repository, string eventFile, string eventName, string? workflowSha, CancellationToken ct)
@@ -279,7 +332,11 @@ internal sealed class RepositoryGitChanges
     }
     private static List<string> ParsePathList(ReadOnlySpan<byte> data) => ParseFields(data).Select(ValidatePath).ToList();
     private static async Task<string> GitText(string root, CancellationToken ct, params string[] args) => StrictUtf8.GetString(await GitBytes(root, ct, args)).Trim();
-    private static async Task<byte[]> GitBytes(string root, CancellationToken ct, params string[] args)
+    private static Task<byte[]> GitBytes(string root, CancellationToken ct, params string[] args) =>
+        GitBytes(root, ct, ReadOnlyMemory<byte>.Empty, null, args);
+
+    private static async Task<byte[]> GitBytes(string root, CancellationToken ct, ReadOnlyMemory<byte> input,
+        int? acceptedExitCode, params string[] args)
     {
         ct.ThrowIfCancellationRequested();
         using var process = new Process
@@ -322,10 +379,13 @@ internal sealed class RepositoryGitChanges
         var capture = Task.WhenAll(output, error);
         try
         {
+            if (!input.IsEmpty)
+                await process.StandardInput.BaseStream.WriteAsync(input, timeout.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(timeout.Token);
             var (bytes, stderr) = RequireCompleteOutput(await capture.WaitAsync(timeout.Token));
-            if (process.ExitCode != 0) throw new InvalidOperationException("Git command failed: " + StrictUtf8.GetString(stderr));
+            if (process.ExitCode != 0 && process.ExitCode != acceptedExitCode)
+                throw new InvalidOperationException("Git command failed: " + StrictUtf8.GetString(stderr));
             return bytes;
         }
         catch (Exception failure)

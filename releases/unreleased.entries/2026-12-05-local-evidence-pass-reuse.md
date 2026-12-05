@@ -1,0 +1,2 @@
+<!-- appsurface:unreleased-entry section="included" -->
+- **Reuse passing local validation between iterations.** [`task evidence`](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) reuses the last verified pass in the same worktree when the validation inputs and retained proof still match. It runs the selected checks again when either changes. Use `task evidence -- --fresh true` to run the checks on demand.

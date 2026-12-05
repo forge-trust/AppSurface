@@ -175,6 +175,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     [Theory]
     [InlineData(".github/evidence.policy.json")]
     [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryEvidenceWorkflow.cs")]
+    [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs")]
     public async Task PolicyAndWorkflowEdits_UseConservativeProfile(string path)
     {
         var planned = await PlanAsync([path]);

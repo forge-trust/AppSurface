@@ -1,6 +1,7 @@
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.RepositoryTooling;
 using static ForgeTrust.AppSurface.Evidence.Validation.RepositoryEvidenceOutputLayout;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
@@ -10,12 +11,16 @@ internal static class LocalEvidenceOutput
 {
     /// <summary>Tracks worktree cleanup and the callback's outcome for one execution or plan.</summary>
     /// <param name="packageRestoreCache">The private restore cache, or null for explicit output.</param>
-    internal sealed class ManagedRun(string? packageRestoreCache)
+    /// <param name="reuse">The previous-pass receipt for managed execution, or null for planning or explicit output.</param>
+    internal sealed class ManagedRun(string? packageRestoreCache, LocalEvidenceReuse? reuse = null)
     {
         private bool _hostCleanupUnconfirmed;
 
         /// <summary>Gets the private package-gate restore cache when output is managed.</summary>
         internal string? PackageRestoreCache { get; } = packageRestoreCache;
+
+        /// <summary>Gets the previous-pass receipt and archive when this is a managed execution.</summary>
+        internal LocalEvidenceReuse? Reuse { get; } = reuse;
 
         /// <summary>Gets the tracker for command cleanup, including nested source checks.</summary>
         internal RepositoryCommandSettlement Settlement { get; } = new();
@@ -85,13 +90,24 @@ internal static class LocalEvidenceOutput
     /// <summary>Describes a successful invocation with no changes, a plan, or finalized proof. Failures propagate as exceptions.</summary>
     internal sealed class RunOutcome
     {
-        private RunOutcome(LocalEvidenceArchive.Publication? publication = null)
+        private RunOutcome(LocalEvidenceArchive.Publication? publication = null, string? reusableInputDigest = null, bool reusedPass = false)
         {
             Publication = publication;
+            ReusableInputDigest = reusableInputDigest;
+            ReusedPass = reusedPass;
         }
 
         /// <summary>Gets the archive inputs for a completed plan or execution.</summary>
         internal LocalEvidenceArchive.Publication? Publication { get; }
+
+        /// <summary>Gets the confirmed identity eligible for reuse after successful publication.</summary>
+        internal string? ReusableInputDigest { get; }
+
+        /// <summary>Gets whether the original proof was reused without producer execution.</summary>
+        internal bool ReusedPass { get; }
+
+        /// <summary>Completes a managed execution using its retained verified archive without replacing it.</summary>
+        internal static RunOutcome Reused { get; } = new(reusedPass: true);
 
         /// <summary>Completes a run with an empty change inventory without replacing any archive.</summary>
         internal static RunOutcome NoChanges { get; } = new();
@@ -106,11 +122,12 @@ internal static class LocalEvidenceOutput
         /// <param name="plan">The plan used for the execution.</param>
         /// <param name="replayInputs">The original policy, changed-path inventory, and source record identities.</param>
         /// <param name="manifest">The verified and finalized execution manifest.</param>
+        /// <param name="reusableInputDigest">The confirmed execution identity, if reusable.</param>
         internal static RunOutcome Executed(EvidencePlan plan, LocalEvidenceArchive.ReplayInputs replayInputs,
-            EvidenceManifest manifest)
+            EvidenceManifest manifest, string? reusableInputDigest = null)
         {
             ArgumentNullException.ThrowIfNull(manifest);
-            return new(LocalEvidenceArchive.Publication.Capture(plan, replayInputs, manifest));
+            return new(LocalEvidenceArchive.Publication.Capture(plan, replayInputs, manifest), reusableInputDigest);
         }
     }
 
@@ -141,7 +158,7 @@ internal static class LocalEvidenceOutput
 
         return explicitOutput is not null
             ? await RunExplicitOutputAsync(explicitOutput, pending, operation, run)
-            : await RunManagedOutputAsync(repository, operation, pending, run, cancellationToken);
+            : await RunManagedOutputAsync(repository, operation, control, pending, run, cancellationToken);
     }
 
     private static async Task<int> RunExplicitOutputAsync(string output, string pending, string operation,
@@ -160,22 +177,27 @@ internal static class LocalEvidenceOutput
         return 0;
     }
 
-    private static async Task<int> RunManagedOutputAsync(string repository, string operation, string pending,
+    private static async Task<int> RunManagedOutputAsync(string repository, string operation, string control, string pending,
         Func<string, ManagedRun, Task<RunOutcome>> run, CancellationToken cancellationToken)
     {
-        var results = RequireDirectory(PathUtils.PathUnder(repository, "TestResults"));
-        var evidence = RequireDirectory(PathUtils.PathUnder(results, "repository-evidence"));
-        var root = RequireDirectory(PathUtils.PathUnder(evidence, "local"));
+        var root = repository;
+        foreach (var segment in LocalManagedDirectory.Split('/'))
+            root = RequireDirectory(PathUtils.PathUnder(root, segment));
 
-        // Package discovery skips hidden directories. Generated consumer projects belong in scratch.
-        var scratch = RequireDirectory(PathUtils.PathUnder(root, ".scratch"));
+        // Package discovery excludes the validator-owned scratch directory.
+        var scratch = RequireDirectory(PathUtils.PathUnder(root, RepositoryPackageProjectPaths.LocalEvidenceScratchName));
         var packageCache = PathUtils.PathUnder(scratch, "package-restore");
         RequirePlainPath(packageCache);
         var workspace = EvidenceWorkspace.Create(scratch, new(MinimumFreeBytes: 0));
         var output = workspace.GetPath("run");
-        var archivePrefix = operation == "local-plan" ? "latest-plan" : "latest";
+        var archivePrefix = operation == "local-plan"
+            ? LocalEvidenceArchive.PlanArchivePrefix
+            : LocalEvidenceArchive.ExecutionArchivePrefix;
         var publisher = new LocalEvidenceArchive(workspace, output, root, archivePrefix);
-        var state = new ManagedRun(packageCache);
+        var reuse = operation == "local"
+            ? new LocalEvidenceReuse(control, publisher.SuccessfulArchivePath)
+            : null;
+        var state = new ManagedRun(packageCache, reuse);
         var cleanup = false;
         var runFailed = false;
         var archivePublished = false;
@@ -188,8 +210,11 @@ internal static class LocalEvidenceOutput
                 outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
                 if (outcome.Publication is { } publication)
                 {
-                    publisher.PublishSuccess(publication, cancellationToken);
+                    var inputDigest = outcome.ReusableInputDigest;
+                    var archiveDigest = await publisher.PublishSuccessAsync(publication, inputDigest is not null, cancellationToken);
                     archivePublished = true;
+                    if (inputDigest is not null && archiveDigest is not null)
+                        reuse?.RecordSuccess(inputDigest, archiveDigest);
                 }
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
@@ -239,7 +264,17 @@ internal static class LocalEvidenceOutput
             }
         }
 
-        ReportGateSuccess(outcome);
+        if (outcome.ReusedPass)
+        {
+            RepositoryEvidenceOutputMessages.AnnounceBestEffort("Local evidence output: " + publisher.SuccessfulArchivePath);
+            RepositoryEvidenceOutputMessages.AnnounceBestEffort(
+                "Local evidence gate reused the verified pass for unchanged inputs. This proof covers the current OS. CI requires its native matrix.");
+        }
+        else
+        {
+            ReportGateSuccess(outcome);
+        }
+
         return 0;
     }
 
