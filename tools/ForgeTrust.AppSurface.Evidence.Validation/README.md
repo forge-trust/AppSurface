@@ -4,6 +4,26 @@ AppSurface repository validation has two distinct evidence workflows. `--operati
 
 An empty local inventory or the direct package receipt is not a policy-backed empty-profile result. Policy-selected execution can produce the manifest and claim consumed by the repository evidence gate; `verify` checks that manifest.
 
+## Repository filesystem path policy
+
+Use the same [path policy](../../CONTRIBUTING.md#git-aware-pull-request-check) locally and in PR CI.
+
+```bash
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation path-policy --repository . --base origin/main
+```
+
+The `path-policy` operation compares committed `HEAD` with the unique merge base of the selected `--base` ref and `HEAD`. It does not include staged, unstaged, or untracked changes. Fetch the base ref when local history is incomplete. PR CI checks out the immutable event head with full history and passes `--event-file` and `--event-name pull_request` instead of `--base`. The job invokes the same built validator DLL after a locked restore and Release build.
+
+The check uses Roslyn to resolve `System.IO.Path.Combine` and `Path.Join` overloads and checks the calls directly. This includes literal-only children, aliases, static imports, generated names, and expected fixture paths. It reports two-argument `Path.GetFullPath(child, root)` when the child is statically relative or has a proven relative-path contract. It also reports a root and child joined with a directory separator through interpolation or the string concatenation operators `+` and `+=` when the value reaches a path-taking parameter on the actual `System.IO.File` or `System.IO.Directory` type. Local assignments and copies are followed within one method. An overwrite ends the earlier value’s flow. For a local passed as an `out` argument, that happens when a method or constructor returns normally, before an object initializer runs.
+
+The hand-built string rule permits strings used only as URLs, display text, or file contents. One-argument normalization of an arbitrary absolute destination, temporary-directory lookup, and filename extraction also pass. The verifier analyzes production and test sources through their owning project contexts, including linked files, file-based programs, and nested templates. A project edit can introduce a violation in an unchanged linked file, including one that already has an exception for another occurrence. Directory-scoped build props and targets also trigger analysis of linked or included sources belonging to affected compiler owners, even when those sources are outside the directory. Missing history, ambiguous merge bases or occurrences, invalid source entries, unresolved required contexts, and stale or invalid exceptions fail as check errors. A docs-only PR still validates the exception entries.
+
+The Linux, macOS, and Windows coverage jobs run the validator's focused path-policy tests as part of the native coverage selection. Their branch measurements contribute to the existing aggregate coverage evidence. The dedicated path-policy job checks the PR independently.
+
+Existing approved exceptions apply to one uniquely identified occurrence using its file, containing member, rule, normalized expression, and occurrence anchor. Line and column are diagnostic locations rather than identity. The validator checks category, reason, optional expiry, uniqueness, and stale entries. Use the rule category printed by the command for new entries. The existing fixture-policy test continues to validate the migrated `DynamicUnderBasePath` entries and honors matching `Path.Combine` and `Path.Join` exceptions for calls in its scope. A changed expression or copied call requires a new review. A separate filesystem use cannot reuse an exception from another occurrence. See the [test helper reference](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#policy-failures) for helper selection and exception examples.
+
+Exit code `0` means the policy passes. Exit code `1` means a path-policy violation was found. Exit code `2` means the check could not establish a valid comparison or analysis context, or exception validation failed. Exit code `130` means cancellation. For code `1`, follow the diagnostic and helper guidance, preserve every path segment, then rerun. For code `2`, restore missing Git history or required source context, simplify an ambiguous occurrence change, or correct the exact exception through review. Do not treat an analysis error as a policy exception. Rerun a cancelled check after the cause has cleared.
+
 ## Local development
 
 Run the same checked-in [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) locally before a push:
@@ -124,6 +144,15 @@ The [native acceptance workflow](https://github.com/forge-trust/AppSurface/blob/
 each Ubuntu, Windows and macOS lane must complete. Its final `Evidence manifest gate` requires successful
 verification in all three lanes. Configure that check as required in repository branch protection when
 adopting this workflow; a workflow file cannot configure branch protection itself.
+
+The native acceptance and [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path) jobs
+select a fresh run-owned scratch root before building or testing. On Windows, they use the runner's
+temporary directory if it is on a fixed NTFS volume and fall back to local application data on NTFS.
+The native storage, reuse, and coverage proofs verify the selected filesystem through their normal
+checks. Windows child processes inherit a temporary directory under that root, and diagnostics are
+uploaded from the same root. The jobs resolve the paths before running the producers so the upload
+can find partial diagnostics after a producer fails. A runner without a suitable directory fails at
+scratch selection.
 
 | Selected profile | Required producers | Selection |
 | --- | --- | --- |
@@ -563,7 +592,7 @@ keeps snapshots only for reports it parses. The CLI inventory retains its 128-fi
 
 The native [acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) runs this proof against its same-source candidate packages. The [packed journey test](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs) also supports the test-only `APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS` environment variable. When set, its value must be an existing absolute parent physically outside the checkout. The test creates a random child directly under that parent with Unix mode `0700`, or a protected Windows ACL granting the current user FullControl with file and directory inheritance. It does not move the directory from platform temporary storage, so the parent needs no same-filesystem relationship to the temp directory. When unset, the test keeps its existing BCL temporary-directory behavior. Successful journeys delete their scratch child; failed or interrupted journeys preserve it. The existing two-minute VSTest [per-test hang timeout](https://learn.microsoft.com/dotnet/core/tools/dotnet-test-vstest#options) is unchanged.
 
-The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) creates this parent under `runner.temp` on Unix and on Windows runners with a fixed NTFS temp drive. When the Windows temp drive uses ReFS, the runner selects a fixed NTFS drive through the runner user's local application-data directory. The receipt store still checks the filesystem on the opened handle before publishing durable metadata. The coverage diagnostics artifact includes the staged feed logs from `runner.temp/packed-reuse-journey-feed/pack-logs/pack-*.log`. A separate packed reuse journey artifact collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and both progress journals from the selected diagnostics parent, so the upload uses one volume. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
+The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) exposes the selected diagnostics parent through the `packed-reuse-diagnostics` step output. On Unix, it creates the directory under `runner.temp`. On Windows, it uses `runner.temp` when that location is on a fixed NTFS drive. Otherwise, it selects the runner user's local application-data directory when that location is on a fixed NTFS drive. If neither location qualifies, setup fails before the proof starts. The receipt store independently checks the filesystem of the opened handle before publishing durable metadata. The coverage diagnostics artifact includes staged feed logs from `runner.temp/packed-reuse-journey-feed/pack-logs/pack-*.log`. A separate packed reuse journey artifact collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and both progress journals from the selected diagnostics parent, keeping those uploaded files on one volume. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
 
 The [native EvidenceHost acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) uses the same volume selection for its standalone packed reuse proof. It retains the shared feed's `pack-logs/pack-*.log` in the native evidence artifact and uploads the proof and its `packed-progress.jsonl` in a separate packed reuse artifact.
 

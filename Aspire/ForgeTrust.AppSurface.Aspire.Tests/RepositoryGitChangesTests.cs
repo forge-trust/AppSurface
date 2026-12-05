@@ -16,37 +16,35 @@ public sealed class RepositoryGitChangesTests : IDisposable
     public async Task ReadBoundedAsync_DrainsThePipeAfterOutputLimitIsExceeded()
     {
         using var stream = new MemoryStream(new byte[32 * 1024]);
-        using var commandLifetime = new CancellationTokenSource();
+        var overflowCount = 0;
 
-        var output = await RepositoryGitChanges.ReadBoundedAsync(stream, 8, commandLifetime, CancellationToken.None);
+        var output = await RepositoryGitChanges.ReadBoundedAsync(stream, 8, () => overflowCount++, CancellationToken.None);
 
         Assert.Null(output);
         Assert.Equal(stream.Length, stream.Position);
-        Assert.True(commandLifetime.IsCancellationRequested);
+        Assert.Equal(1, overflowCount);
     }
 
     [Fact]
-    public async Task ReadBoundedAsync_AcceptsExactLimitWithoutCancelingGit()
+    public async Task ReadBoundedAsync_AcceptsExactLimitWithoutReportingOverflow()
     {
         var expected = Enumerable.Range(0, 8).Select(value => (byte)value).ToArray();
         using var stream = new MemoryStream(expected);
-        using var commandLifetime = new CancellationTokenSource();
 
-        var output = await RepositoryGitChanges.ReadBoundedAsync(stream, expected.Length, commandLifetime, CancellationToken.None);
+        var output = await RepositoryGitChanges.ReadBoundedAsync(
+            stream, expected.Length, () => Assert.Fail("The exact limit is allowed."), CancellationToken.None);
 
         Assert.Equal(expected, output);
-        Assert.False(commandLifetime.IsCancellationRequested);
     }
 
     [Fact]
     public async Task ReadBoundedAsync_TypesReaderFailureAsUnconfirmedGitCapture()
     {
         using var stream = new FailingReadStream();
-        using var commandLifetime = new CancellationTokenSource();
-        var reader = RepositoryGitChanges.ReadBoundedAsync(stream, 8, commandLifetime, CancellationToken.None);
+        var reader = RepositoryGitChanges.ReadBoundedAsync(
+            stream, 8, () => Assert.Fail("A read failure is not an overflow."), CancellationToken.None);
 
         await Assert.ThrowsAsync<IOException>(() => reader);
-        Assert.True(commandLifetime.IsCancellationRequested);
 
         var failure = await Assert.ThrowsAsync<EvidenceCommandException>(() => EvidenceProcessShutdown.ConfirmAsync(
             () => { }, () => Task.CompletedTask, [reader], TimeSpan.FromSeconds(1), EvidenceCommandException.CaptureFailedCode));
@@ -288,6 +286,27 @@ public sealed class RepositoryGitChangesTests : IDisposable
     {
         using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _collector.CollectLocalAsync(_root, "main", cancellation.Token));
+    }
+
+    [Fact]
+    public async Task ReadIdentityAsync_ReportsCallerCancellationAfterGitStarts()
+    {
+        Initialize();
+        var marker = TestPathUtils.PathUnder(_root, ".git", "git-cleanup-started");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var command = RepositoryGitChanges.ReadIdentityAsync(_root, cancellation.Token,
+            "-c", "alias.wait-for-cleanup=!printf ready > .git/git-cleanup-started && sleep 30", "wait-for-cleanup");
+
+        while (!File.Exists(marker))
+        {
+            Assert.False(command.IsCompleted, "Git exited before creating the in-flight marker.");
+            await Task.Delay(TimeSpan.FromMilliseconds(20), cancellation.Token);
+        }
+
+        await cancellation.CancelAsync();
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
     }
 
     [Fact]
