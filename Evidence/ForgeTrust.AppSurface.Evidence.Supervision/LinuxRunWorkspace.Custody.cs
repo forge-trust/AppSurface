@@ -15,6 +15,20 @@ internal sealed partial class LinuxRunWorkspace
         get { lock (_gate) return _activeCustody?.FirstFailure; }
     }
 
+    /// <summary>Maps one fixed artifact filename to its closed custody role; the result grants no filesystem authority.</summary>
+    internal static LinuxCustodyNodeKind KindForEvidenceName(string? name) => name switch
+    {
+        "evidence-plan.json" => LinuxCustodyNodeKind.Plan,
+        "evidence-manifest.json" => LinuxCustodyNodeKind.Manifest,
+        "evidence-summary.json" => LinuxCustodyNodeKind.Summary,
+        _ => throw LinuxWorkspaceLayout.Invalid(),
+    };
+
+    /// <summary>Compares detached inventory lists independent of enumeration order while preserving duplicate counts.</summary>
+    internal static bool CustodyInventoriesMatch(IEnumerable<string> observed, IEnumerable<string> retained) =>
+        observed.Order(StringComparer.Ordinal)
+            .SequenceEqual(retained.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+
     /// <summary>Claims and joins one native root transfer after actual server and worker settlement.</summary>
     /// <remarks>
     /// No pathname, Boolean, JSON receipt or callback supplies custody authority. Repeated callers observe
@@ -170,13 +184,7 @@ internal sealed partial class LinuxRunWorkspace
                     LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Slot, files);
                     foreach (var name in files)
                     {
-                        var kind = name switch
-                        {
-                            "evidence-plan.json" => LinuxCustodyNodeKind.Plan,
-                            "evidence-manifest.json" => LinuxCustodyNodeKind.Manifest,
-                            "evidence-summary.json" => LinuxCustodyNodeKind.Summary,
-                            _ => throw LinuxWorkspaceLayout.Invalid(),
-                        };
+                        var kind = LinuxRunWorkspace.KindForEvidenceName(name);
                         // Inspect through O_PATH before content open, so special files cannot stall a read.
                         At(LinuxCustodyOperation.Open, kind);
                         using var probe = OpenAt2(Fd(slot.Handle), name, PathFlags, 0, ChildResolution);
@@ -464,8 +472,8 @@ internal sealed partial class LinuxRunWorkspace
                     At(LinuxCustodyOperation.InventoryPolicy, node.Kind);
                     LinuxCustodyData.RequireInventory(node.Kind.Value, names);
                     At(LinuxCustodyOperation.InventoryComparison, node.Kind);
-                    if (!names.Order(StringComparer.Ordinal).SequenceEqual(_nodes.Where(child => ReferenceEquals(child.Parent, node))
-                        .Select(static child => child.Name).Order(StringComparer.Ordinal))) throw LinuxWorkspaceLayout.Invalid();
+                    if (!LinuxRunWorkspace.CustodyInventoriesMatch(names, _nodes.Where(child => ReferenceEquals(child.Parent, node))
+                        .Select(static child => child.Name))) throw LinuxWorkspaceLayout.Invalid();
                 }
                 else if (node.Hash is not null)
                 {
