@@ -6,7 +6,7 @@ using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
-/// <summary>Closed listener metadata checks; sampled values cannot bind a socket or authenticate a worker.</summary>
+/// <summary>Validates listener metadata and normalizes the original socket accept outcome.</summary>
 internal static class LinuxControlListenerPolicy
 {
     /// <summary>Fixed filename beneath the actual retained broker parent.</summary>
@@ -48,6 +48,23 @@ internal static class LinuxControlListenerPolicy
     /// <remarks>The caller must separately observe the original close before treating the error as expected.</remarks>
     internal static bool IsInterruptedAccept(SocketError error) =>
         error is SocketError.OperationAborted or SocketError.Interrupted;
+
+    /// <summary>Awaits the original socket accept and distinguishes owner shutdown from unrelated failures.</summary>
+    /// <param name="socket">The socket already bound and retained by the listener.</param>
+    /// <param name="ownerClosedListener">Reads the listener owner's irreversible socket-close latch.</param>
+    /// <param name="token">The pending accept's original cancellation token.</param>
+    /// <returns>The original accepted socket, still requiring retained-owner and peer validation.</returns>
+    /// <exception cref="SupervisionAcceptShutdownException">Original cancellation or an interrupted accept after the owner's close.</exception>
+    internal static async Task<Socket> AcceptSocketAsync(Socket socket, Func<bool> ownerClosedListener, CancellationToken token)
+    {
+        try { return await socket.AcceptAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        { throw new SupervisionAcceptShutdownException(); }
+        catch (ObjectDisposedException) when (ownerClosedListener())
+        { throw new SupervisionAcceptShutdownException(); }
+        catch (SocketException error) when (ownerClosedListener() && IsInterruptedAccept(error.SocketErrorCode))
+        { throw new SupervisionAcceptShutdownException(); }
+    }
 
     /// <summary>Checks selected worker data against this owner's generation and independently selected account IDs.</summary>
     /// <remarks>Only the private native factory's retained process object establishes actual kernel continuity.</remarks>
@@ -332,7 +349,9 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             }
             using var cancellation = token.UnsafeRegister(static state => ((LinuxControlListener)state!).CloseSocket(), this);
             stage = LinuxControlFailureStage.ListenerNativeAccept;
-            return await SupervisionAcceptedResource.CompleteAsync(AcceptNativeAsync(), (accepted, checkToken) =>
+            var accept = LinuxControlListenerPolicy.AcceptSocketAsync(_socket,
+                () => Volatile.Read(ref _socketClosed) != 0, token);
+            return await SupervisionAcceptedResource.CompleteAsync(accept, (accepted, checkToken) =>
             {
                 lock (_gate)
                 {
@@ -361,18 +380,6 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             lock (_gate) { _failures.Capture(stage, null, error); Fail(); }
             throw LinuxControlListenerPolicy.Invalid();
         }
-
-        async Task<Socket> AcceptNativeAsync()
-        {
-            try { return await _socket.AcceptAsync(token).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            { throw new SupervisionAcceptShutdownException(); }
-            catch (ObjectDisposedException) when (Volatile.Read(ref _socketClosed) != 0)
-            { throw new SupervisionAcceptShutdownException(); }
-            catch (SocketException error) when (Volatile.Read(ref _socketClosed) != 0
-                && LinuxControlListenerPolicy.IsInterruptedAccept(error.SocketErrorCode))
-            { throw new SupervisionAcceptShutdownException(); }
-        }
     }
 
     private void Check(CancellationToken token)
@@ -400,9 +407,10 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         stage = LinuxControlFailureStage.ListenerSocketName;
         RequireNamed(_parent, _socketMetadata);
         stage = LinuxControlFailureStage.ListenerEndpoint;
+        // All callers hold _gate, which also guards CloseSocket. Only a check that permits
+        // an already-closed listener can reach this endpoint check after the socket closes.
         if (Volatile.Read(ref _socketClosed) == 0)
             LinuxControlListenerPolicy.RequireBoundSocketPath(_socket, SocketPath);
-        else if (!allowClosedListener) throw LinuxControlListenerPolicy.Invalid();
         stage = LinuxControlFailureStage.ListenerCancellation;
         token.ThrowIfCancellationRequested();
     }

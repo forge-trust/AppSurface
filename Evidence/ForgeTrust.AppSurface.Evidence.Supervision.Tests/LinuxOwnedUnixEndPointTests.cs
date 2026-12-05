@@ -177,6 +177,34 @@ public sealed class LinuxOwnedUnixEndPointTests
     }
 
     [UnixSocketFact]
+    public async Task OwnerCloseJoinsAnAcceptThatWasPendingOnTheUnixSocket()
+    {
+        var directory = FreshDirectory();
+        var path = TestPathUtils.PathUnder(directory, "control.sock");
+        using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        var gate = new object();
+        var closed = 0;
+        try
+        {
+            listener.Bind(new LinuxOwnedUnixEndPoint(path));
+            listener.Listen(1);
+            var accept = LinuxControlListenerPolicy.AcceptSocketAsync(listener, () => Volatile.Read(ref closed) != 0, default);
+
+            Assert.False(accept.IsCompleted);
+            SupervisionAcceptedResource.CloseUnderGate(gate, ref closed, listener.Dispose);
+
+            await Assert.ThrowsAsync<SupervisionAcceptShutdownException>(
+                () => accept.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            listener.Dispose();
+            File.Delete(path);
+            Directory.Delete(directory);
+        }
+    }
+
+    [UnixSocketFact]
     public void ExistingSocketCollisionDoesNotDeleteTheFirstOwnedName()
     {
         var directory = FreshDirectory();
@@ -241,7 +269,7 @@ public sealed class LinuxOwnedUnixEndPointTests
         return path;
     }
 
-    // Uses only the original BCL socket tasks. Closing every actual socket precedes joining all tasks;
+    // Joins the original socket tasks. Closing every actual socket precedes joining all tasks;
     // no canceled WaitAsync proxy, sleep, root factory, peer identity or filesystem custody seam is involved.
     private static async Task ExchangeAndJoinAsync(Socket listener, string path, CancellationToken token)
     {
@@ -252,7 +280,7 @@ public sealed class LinuxOwnedUnixEndPointTests
         Exception? failure = null;
         try
         {
-            accept = listener.AcceptAsync(token).AsTask();
+            accept = LinuxControlListenerPolicy.AcceptSocketAsync(listener, static () => false, token);
             operations.Add(accept);
             var connect = client.ConnectAsync(new UnixDomainSocketEndPoint(path), token).AsTask();
             operations.Add(connect);

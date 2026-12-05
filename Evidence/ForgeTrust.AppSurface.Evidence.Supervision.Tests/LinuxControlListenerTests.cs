@@ -1,9 +1,10 @@
+using System.Net;
 using System.Net.Sockets;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Sampled socket/worker policy controls; none binds a listener or creates a kernel identity.</summary>
+/// <summary>Sampled listener policy checks and unprivileged socket accept tests.</summary>
 public sealed class LinuxControlListenerTests
 {
     [Fact]
@@ -32,6 +33,34 @@ public sealed class LinuxControlListenerTests
     [InlineData(SocketError.ConnectionAborted, false)]
     public void InterruptedAcceptClassificationRecognizesOnlyTheClosedSocketErrors(SocketError error, bool expected) =>
         Assert.Equal(expected, LinuxControlListenerPolicy.IsInterruptedAccept(error));
+
+    [Fact]
+    public async Task CallerCancellationJoinsThePendingAccept()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(1);
+        using var caller = new CancellationTokenSource();
+        var accept = LinuxControlListenerPolicy.AcceptSocketAsync(listener, static () => false, caller.Token);
+
+        Assert.False(accept.IsCompleted);
+        caller.Cancel();
+
+        await Assert.ThrowsAsync<SupervisionAcceptShutdownException>(
+            () => accept.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task UnexpectedDisposalRemainsAnAcceptFailure()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            LinuxControlListenerPolicy.AcceptSocketAsync(listener, static () => false, default));
+        await Assert.ThrowsAsync<SupervisionAcceptShutdownException>(() =>
+            LinuxControlListenerPolicy.AcceptSocketAsync(listener, static () => true, default));
+    }
 
     [Fact]
     public void FreshRootSocketMayHaveAnyUmaskButCannotAlreadyCarryAnotherOwnerOrLink()
