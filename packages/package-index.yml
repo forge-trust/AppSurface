@@ -661,6 +661,16 @@ packages:
       - ForgeTrust.AppSurface.Evidence.Contracts
     expected_dependency_package_ids:
       - ForgeTrust.AppSurface.Evidence.Contracts
+  - project: Evidence/ForgeTrust.AppSurface.Evidence.Supervision/ForgeTrust.AppSurface.Evidence.Supervision.csproj
+    classification: excluded
+    publish_decision: do_not_publish
+    product_family: internal_support
+    publish_reason: The Linux supervisor and worker support the repository's private Observation qualification executable.
+    release_status: excluded
+    commercial_status: not_applicable
+    release_notes_path: releases/unreleased.md
+    order: 57
+    note: Nonpackable Linux process supervision and retained artifact custody used by the [Observation qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/issue779-checkpoint1-worker.yml).
   - project: Evidence/ForgeTrust.AppSurface.Evidence.Cli/ForgeTrust.AppSurface.Evidence.Cli.csproj
     release_guidance_variant: default
     classification: public
