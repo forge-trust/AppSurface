@@ -1,0 +1,247 @@
+{
+  "changes": [
+    "current full source/build/maps verifier replaces historical receipt/capture/review literals",
+    "current fixed parser SHA and explicit actual source/capture in finalizer ABI",
+    "sixth fixed environment entry in launch/retry/property readback",
+    "actual current-source materialization reuses original copy/custody helpers under the already-running original clock"
+  ],
+  "deadline_sample_before_verification_and_staging": true,
+  "entry_points": {
+    "execute": "execute(context, *, deadline) -> exact row5",
+    "verify_retained_evidence": "verify_retained_evidence(context, *, deadline) -> exact row5"
+  },
+  "files": {
+    "README.md": {
+      "bytes": 6099,
+      "mode": "0644",
+      "sha256": "9c57c5343bebdb7c9a46b60b8fe06f1b4f9234db14d1c7888c565bebe9aced50"
+    },
+    "adapter.py": {
+      "bytes": 15019,
+      "mode": "0644",
+      "sha256": "de55e2158c1ce8326234e3349894db40d8591d5df79072b442129ed8b62d9774"
+    },
+    "checkpoint-n15-pending-start-death.sh": {
+      "bytes": 11855,
+      "mode": "0644",
+      "sha256": "86ceef068c85dd506264fd98f471ff855cf448e32bae62259acc8f772a5e85ec"
+    },
+    "dispatch.sh.in": {
+      "bytes": 961,
+      "sha256": "0e125ad55dbc431a2c977539742dbefb72c5223848e982b0acad2f20d7ee49dc"
+    },
+    "finalize_n15_observation.py": {
+      "bytes": 15872,
+      "mode": "0644",
+      "sha256": "6f69187b2b663ad9597d4bc57e12de69d62569517eeaf18f0cb241f2c172cfe6"
+    },
+    "materialize.py": {
+      "bytes": 6109,
+      "mode": "0644",
+      "sha256": "ccfb69cbb21292ce6f2e2c0e653a507c2a6ddae05510ecf666909fada65c96c9"
+    },
+    "n15-guard-reactivation-retry.sh": {
+      "bytes": 24702,
+      "mode": "0644",
+      "sha256": "8f1c45d185aaef69bfa3eb82906808f9049e5ef37bc248b1004d390f25b23cb7"
+    },
+    "observe_n15_pending_start.py": {
+      "bytes": 35838,
+      "mode": "0644",
+      "sha256": "bf0b41a01c403cf4c8e22593ff761da8296254872e1dac4b30923193e611389c"
+    },
+    "process.py": {
+      "bytes": 18718,
+      "mode": "0644",
+      "sha256": "3437be3c1bce9d01d9a3cb8b8dd73072178b16042fe0e75e1a638a1b26d8e501"
+    },
+    "records.py": {
+      "bytes": 16420,
+      "mode": "0644",
+      "sha256": "a4eae2542f661bae2ab30d98510bc3e0c54f4a647e58ead83ff6ecb910978401"
+    },
+    "test_data.py": {
+      "bytes": 6920,
+      "mode": "0644",
+      "sha256": "c1af36d264bfb1d7b353338685200e566c478348eaf44cb5f3235b403136ac5a"
+    },
+    "retain-native.sh.in": {
+      "bytes": 3573,
+      "mode": "0644",
+      "sha256": "6689728fefe2d3b45e4eec913e320aa70d8c817200a7bb019bd3ca77fe7da4e8"
+    }
+  },
+  "historical_case_root": "packet/cases/N15/tooling/.github/issue779-csharp-native/",
+  "historical_files": {
+    "check_n15_records.py": {
+      "bytes": 18061,
+      "sha256": "b5716563df8a7b5e26c25b3e23ef77732395d55dc9063a818a1b885740d481cf"
+    },
+    "checkpoint-n15-pending-start-death.sh": {
+      "bytes": 11522,
+      "sha256": "86df71b46ca0cd96f7c0f207fa9b6dd67a09e4ce3d7d6251a8e97e73e9ad50fd"
+    },
+    "finalize_n15_observation.py": {
+      "bytes": 15641,
+      "sha256": "77eead09df4cb29855efd263e7dfd7663c1e051d5089b0ee3725b91ba3f0b8c6"
+    },
+    "n15-guard-reactivation-retry.sh": {
+      "bytes": 24635,
+      "sha256": "9b297512f3a91e4735b3663bdd5263f590e1766b78d6affdfa89694f70bc9f70"
+    },
+    "observe_n15_pending_start.py": {
+      "bytes": 35838,
+      "sha256": "43dd0f71d07dc028fba88b538a1c9fe45aa7afab8cc21ae91b36c51fe657580f"
+    },
+    "prepare-case-workspace.py": {
+      "bytes": 47244,
+      "sha256": "d970e2ab458a1cf6f8f3f5559ebaa15c81896aa513ce90975fb4b0d97dd99293"
+    },
+    "retain-native.sh": {
+      "bytes": 12118,
+      "sha256": "6ba3f76b69e95eb1084e22f4745da1f28dd93bcf7b7a59ac27fe47b8597d461c"
+    },
+    "run-native.py": {
+      "bytes": 83635,
+      "sha256": "b8d2a51179b9fee75e16db3bdfc74486d02ce244dba19fff12bfdbe2595fe676"
+    }
+  },
+  "materialized_dispatcher": {
+    "delivery": "in-memory",
+    "sha256": "8a44ace4c3b37a68f9c8c41ac94b9f04e6c903670024dc4aa22bf406658eae8f",
+    "source_inventory": "../inventory.json#/ports/N15/procedures",
+    "source_renderer": "../dispatcher_source.py"
+  },
+  "materialized_retainer": {
+    "installed_mode": "0500",
+    "installed_path": "retain-native.sh",
+    "prior_file": {
+      "bytes": 12118,
+      "mode": "0644",
+      "sha256": "6ba3f76b69e95eb1084e22f4745da1f28dd93bcf7b7a59ac27fe47b8597d461c"
+    },
+    "sha256": "6ba3f76b69e95eb1084e22f4745da1f28dd93bcf7b7a59ac27fe47b8597d461c",
+    "source_inventory": "../inventory.json#/ports/N15/procedures",
+    "source_renderer": "../retainer_source.py"
+  },
+  "native_executed": false,
+  "original_cleanup_seconds": 60,
+  "original_job_seconds": 240,
+  "original_request_admission_seconds": 10,
+  "original_start_seconds": 30,
+  "ownership_prefix": ".github/issue779-checkpoint1/procedures/n15/",
+  "parent_portable_correction": {
+    "failed": 0,
+    "native_executed": false,
+    "passed": 6,
+    "scope": "test clock namespace only, no runtime fallback",
+    "skipped": 0
+  },
+  "predicate_ast_equal": {
+    "archive_unmodified": {
+      "decode_data": true,
+      "fixture_arguments": true,
+      "inspect_archive": true
+    },
+    "finalizer_except_main": {
+      "Reject": true,
+      "account_rows": true,
+      "canonical": true,
+      "decode": true,
+      "digest_matches": true,
+      "lookup": true,
+      "need": true,
+      "now_ms": true,
+      "nss_identity_matches": true,
+      "read_fixed": true,
+      "save_fixed": true,
+      "utility_succeeded": true,
+      "validate_join_observation": true,
+      "validate_replay_observation": true,
+      "validate_utility_rows": true,
+      "verify_absent": true,
+      "verify_present": true,
+      "workspace": true
+    },
+    "observer": {
+      "InitialIdentityPending": true,
+      "Reject": true,
+      "TerminalIdentityPending": true,
+      "UnitReference": true,
+      "account_id": true,
+      "account_snapshot": true,
+      "boot_ms": true,
+      "cgroup_members": true,
+      "consumed_guard": true,
+      "failure_diagnostic": true,
+      "hold_reference_until_release": true,
+      "identity": true,
+      "load_pinned_parser": true,
+      "main": true,
+      "observe_and_kill": true,
+      "proc_file": true,
+      "proc_identity": true,
+      "publish_reference_released": true,
+      "read_fd": true,
+      "record_parser": true,
+      "reference_markers": true,
+      "remaining": true,
+      "require": true,
+      "systemd": true,
+      "terminal_failure_diagnostic": true,
+      "unit_identity": true,
+      "validate_phase": true,
+      "wait_phase": true,
+      "wait_worker_terminal": true
+    },
+    "process": {
+      "Rejected": true,
+      "Runner": true,
+      "absent": true,
+      "decode": true,
+      "ident": true,
+      "read": true,
+      "require": true,
+      "root_deadline": true,
+      "save": true,
+      "sha": true,
+      "unique": true
+    }
+  },
+  "required_helpers": [],
+  "retainer_byte_equal": true,
+  "schema": "issue779-n15-current-native-port-v1",
+  "shared_archive_reader": {
+    "source": "procedures/parsers/inspect_retained_archive.py",
+    "comparison_scope": "inspect_archive AST equality records the original port before extraction of the shared member scan",
+    "prior_records_sha256": "6fdc64a11e9dade6cc76a412bafdf6c927d87fa12dcdb59896c9310a3f0d256b"
+  },
+  "source44_followup": {
+    "fresh_linux_required": true,
+    "native_execution": false,
+    "scope": "case-sensitive Linux maps, explicit empty-helper modes, or failure-only terminal diagnostics as applicable",
+    "updated_paths": [
+      ".github/issue779-checkpoint1/procedures/n15/adapter.py"
+    ]
+  },
+  "source48_materializer_correction": {
+    "native_execution": false,
+    "policy_request_clocks_custody_unchanged": true,
+    "portable_control": "../../test_n15_materializer.py",
+    "runtime_delta": "import only",
+    "scope": "missing json import before actual policy serialization"
+  },
+  "source_only": true,
+  "static_validation": {
+    "all_live_chain_pins_match_current_files": true,
+    "defined_portable_test_methods": 6,
+    "native_executed": false,
+    "python_ast_sources": 7,
+    "shell_syntax_exit": 0,
+    "shell_syntax_sources": 3,
+    "six_environment_entries_all_three_replay_forms": true,
+    "unit_tests_executed": false
+  },
+  "status": "SOURCE_READY_SOURCE_ONLY_NOT_NATIVE_VALIDATED",
+  "tests_executed": false
+}

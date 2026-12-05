@@ -1,0 +1,538 @@
+{
+  "current_files": {
+    "README.md": {
+      "bytes": 23782,
+      "sha256": "4168a88dd313f8945fc555c309a88c3efcb6a977f6500910e117fc9d0fbe54c6"
+    },
+    "adapter.py": {
+      "bytes": 1565,
+      "sha256": "fbfacc0c3a79e334b315e5ccda37c70a68ca5d3fcee4d47a88d56f7b5b443bb2"
+    },
+    "bridge.py": {
+      "bytes": 24826,
+      "sha256": "461f8a8a095d1281960e137f57a7c81aefd2ea0174be0249f7540f4bff1b9927"
+    },
+    "checkpoint-n04.sh.in": {
+      "bytes": 38005,
+      "sha256": "6cd3754953f3dbac150eac35ead1a353a8f262eb389b4baa040594b571cb1a9a"
+    },
+    "checkpoint-n05-n06.sh.in": {
+      "bytes": 33431,
+      "sha256": "916eaf5bd5b6b0c54f54506d8e0802b3f0a7c5bcfdfc61415660b3f89048070a"
+    },
+    "checkpoint-n07.sh.in": {
+      "bytes": 45704,
+      "sha256": "f941ddfbbbb096d187f98f5a2b4a3546b11c4f7c4f2baf4099785ce39220ba7c"
+    },
+    "checkpoint-n08.sh.in": {
+      "bytes": 19516,
+      "sha256": "31dfc335220c804a7923d1f74d1ba8ff737a56f75915cb81696a037e2c65dd5c"
+    },
+    "checkpoint-none.sh.in": {
+      "bytes": 17498,
+      "sha256": "fef1a0e422a5c3dd7cf7a3aa979df33d1c9a8818939427288dcae2caf137a165"
+    },
+    "dispatch.sh.in": {
+      "bytes": 616,
+      "sha256": "e384bb7f64fabbe24699ad92e8af4f23424a3a94c7aef47f0cbac2176cd12bd9"
+    },
+    "helpers.py": {
+      "bytes": 4674,
+      "sha256": "f689b5807c2936eb2bb7ae1ceef9855be5cc36eda7da0f832458e40f013a702d"
+    },
+    "records-n05-n06.py": {
+      "bytes": 25350,
+      "sha256": "7b4addf5916bc65c45f881ab012b699bfef498c6932105365d8409833f3a8c01"
+    },
+    "retain-n04.sh.in": {
+      "bytes": 3279,
+      "sha256": "fc51e570f4cb2f2a29212606a4b09c757fa85c68c48b0094fabbd7c4d2165459"
+    },
+    "retain-n05-n06.sh.in": {
+      "bytes": 2583,
+      "sha256": "8e2795a35bb7d50a0bbc1e654fb9cb38ea2e1bcafceb6c10be4e04af761bb6e2"
+    },
+    "retain-n07.sh.in": {
+      "bytes": 2830,
+      "sha256": "c31dbac5a4c8afdb7ee5a813de11910a4880d642390843bce9f15655cb4590dd"
+    },
+    "retain-n08.sh.in": {
+      "bytes": 2883,
+      "sha256": "eb689eaa7ef2477a9027d59fdebc4459e28df1156d55e0d16524d1ba358f1a0f"
+    },
+    "retain-none.sh.in": {
+      "bytes": 1760,
+      "sha256": "82ed23ca4f5b21cafed05af6e5b4b5109fc93657693f54e1b70a2c0cc760a911"
+    }
+  },
+  "materialized_dispatcher": {
+    "installed_mode": "0444",
+    "installed_path": "dispatch.sh",
+    "sha256": "b9c94b96ab6fe54ceeaa425e24e77ed2f270506eed2be222b7fd0dd527e6fade",
+    "source_inventory": "../inventory.json#/ports/None/procedures",
+    "source_renderer": "../dispatcher_source.py"
+  },
+  "materialized_retainers": {
+    "N04": {
+      "installed_mode": "0500",
+      "installed_path": "retain-native.sh",
+      "sha256": "096b1f8672839560ded52dd18b0faa19123164b854c55aacec43352618ba6346",
+      "source_inventory": "../inventory.json#/ports/N04/procedures",
+      "source_renderer": "../retainer_source.py"
+    },
+    "N05": {
+      "installed_mode": "0500",
+      "installed_path": "retain-native.sh",
+      "sha256": "a6427331feee6fb9c065fa4f1e5461d7b5e2a3751bdbeb320840a63ac506fc3e",
+      "source_inventory": "../inventory.json#/ports/N05/procedures",
+      "source_renderer": "../retainer_source.py"
+    },
+    "N06": {
+      "installed_mode": "0500",
+      "installed_path": "retain-native.sh",
+      "sha256": "a6427331feee6fb9c065fa4f1e5461d7b5e2a3751bdbeb320840a63ac506fc3e",
+      "source_inventory": "../inventory.json#/ports/N06/procedures",
+      "source_renderer": "../retainer_source.py"
+    },
+    "N07": {
+      "installed_mode": "0500",
+      "installed_path": "retain-native.sh",
+      "sha256": "6d1abb54b5b6f518bda64de754a2b8ff5fdb7dd94124ddaadba75af27a904f01",
+      "source_inventory": "../inventory.json#/ports/N07/procedures",
+      "source_renderer": "../retainer_source.py"
+    },
+    "N08": {
+      "installed_mode": "0500",
+      "installed_path": "retain-native.sh",
+      "sha256": "f1e1851742b098c92c03adda7588593b9b9efb80198e928dbf68ffa918d3074a",
+      "source_inventory": "../inventory.json#/ports/N08/procedures",
+      "source_renderer": "../retainer_source.py"
+    },
+    "None": {
+      "installed_mode": "0500",
+      "installed_path": "retain-native.sh",
+      "sha256": "30e643a42b4d0d65fb77d07f34a0efdd811328240d25f4f30b8c0d11714b909f",
+      "source_inventory": "../inventory.json#/ports/None/procedures",
+      "source_renderer": "../retainer_source.py"
+    }
+  },
+  "native_execution": false,
+  "portable_controls": {
+    "exit": 0,
+    "passed": 8,
+    "scope": "portable data/file regressions only; fresh Linux required",
+    "sha256": "5cab993980a0bc34261b1d4379ecccd33148f56a9c3da75fcf3532341bac4063",
+    "test": "../../test_slot.py"
+  },
+  "review_corrections": [
+    "archive-specific exclusive original-byte retention under 33619968-byte bound",
+    "exact two ordinal stdout/stderr records and actual reads including empty files",
+    "N04/N05/N06/N08 raw N03-member binding without nonexistent enclosing digest field"
+  ],
+  "schema": "issue779-current-slot-ports-v1",
+  "shared_sources": {
+    "procedures/checkpoint-fixtures.json": {
+      "bytes": 25261,
+      "sha256": "7b6c88fcfe828378a349c59e877def975ca7bcd45cbba3b56eab8ce3f95052c7"
+    },
+    "procedures/dispatcher_source.py": {
+      "bytes": 2170,
+      "sha256": "1a469d826d272473d3708eda1cee2d7ea06497279c8db2b15198eea621f19a5d"
+    },
+    "procedures/fixture_source.py": {
+      "bytes": 8837,
+      "sha256": "902883526f824404ba5217266e3b8277f25565e702be5d1394a5d1fc5cf4444c"
+    },
+    "procedures/fragments/batch-parse-snapshot.sh": {
+      "bytes": 2068,
+      "sha256": "b7c6fa780a62e3073aa6277766aaa70bb584273ce3a61a126f8e543fdcb37a4f"
+    },
+    "procedures/fragments/batch-scratch-snapshot.sh": {
+      "bytes": 1436,
+      "sha256": "755fcb0ebe6bbef384695b09e71f0479387fadf5b489089120710ac4cab678a1"
+    },
+    "procedures/fragments/bounded-failure-reporting.sh.in": {
+      "bytes": 838,
+      "sha256": "892c8db9162922f22f4b02af39dd2060ea5686b353a3be06d79493cbff3e4c51"
+    },
+    "procedures/fragments/checkpoint-preflight.sh.in": {
+      "bytes": 9471,
+      "sha256": "0a2d83c55553b570a63236e134b8ea4c889cda6814396aa2b31ad0ef22e3e975"
+    },
+    "procedures/fragments/dispatcher-prefix.sh": {
+      "bytes": 1874,
+      "sha256": "d07b3f08ea6ea2a94de3b0068b630f5d7fb5ab95e62b3457b992d0196b639286"
+    },
+    "procedures/fragments/fixture-root-preflight.sh": {
+      "bytes": 730,
+      "sha256": "d6850ee3f38ea19dc1ec2e5c45754ec36e531186661b9a9b13ed827fa3b10091"
+    },
+    "procedures/fragments/fixture-workspace-layout.sh": {
+      "bytes": 697,
+      "sha256": "64984b1329ed74bf35cac9ffa079dd82f0dfa42f21fbcef217526365497ae9a5"
+    },
+    "procedures/fragments/join-owned-process-group-recheck.sh": {
+      "bytes": 825,
+      "sha256": "ef6ea6c943a472f5fdfacdbcefc56a18439f2d9aac67881f31bbd985b5d5f5ee"
+    },
+    "procedures/fragments/join-owned-process-group.sh": {
+      "bytes": 789,
+      "sha256": "efbd4b474c3a2429df68f374de799f0aed9f991d6b5e7a52fed7621124b42a51"
+    },
+    "procedures/fragments/n02-observation.sh": {
+      "bytes": 1290,
+      "sha256": "653d0da1ac6bcfa4b7d74cfa0dbc4041be0eeb4cb3431cc6db1bac6d3e06bacf"
+    },
+    "procedures/fragments/n03-n01-run.sh": {
+      "bytes": 10070,
+      "sha256": "d133e986ebb2da96fbedf80f231a88d80c50d1d814e96673301f6af1d65ddea5"
+    },
+    "procedures/fragments/n03-prerequisite.sh": {
+      "bytes": 2690,
+      "sha256": "68ab33cc5a335247c6f1d545604b25cfb228b590b93a782e90e00d6fd114f357"
+    },
+    "procedures/fragments/n03-run-body.sh.in": {
+      "bytes": 18586,
+      "sha256": "6ced0f1f67bc7f06ede68a51f1919a8d3d5de279a1d0e21cf3370ce4d7004537"
+    },
+    "procedures/fragments/negative-os-alias-declarations.sh": {
+      "bytes": 3056,
+      "sha256": "e046ade34af8f4df24b5f1f62686d45b4e4f431d43f46f473ced0d08e936f86f"
+    },
+    "procedures/fragments/negative-os-cache-initialize.sh": {
+      "bytes": 2415,
+      "sha256": "b05eafcbc050e95ac17b74a80cc1212285bd1839a66f08b6691debd0d5c19d30"
+    },
+    "procedures/fragments/normal-exit-preflight.sh.in": {
+      "bytes": 5657,
+      "sha256": "2e1c2ce090a6fbda4788cf6827ff98ee504a996644d75ce195e02146f23b6861"
+    },
+    "procedures/fragments/normal-exit-staging.sh": {
+      "bytes": 2619,
+      "sha256": "e7f8c2497c68782f2b7c2b6ed2a79d74f0dbae3be2c847ad15d7646b0b33dd56"
+    },
+    "procedures/fragments/observation-policy-staging.sh": {
+      "bytes": 1922,
+      "sha256": "6346ca88b5ae6db17ff72d8e3665ff7d062106c8b53ef3bff6c94d1afaa1eace"
+    },
+    "procedures/fragments/observation-request-preparation.sh": {
+      "bytes": 1956,
+      "sha256": "bfebf4e8e65c0f28241d6fd24797147d4b8798be71dae11043833c5f4a418460"
+    },
+    "procedures/fragments/ordinary-os-audit-definitions.sh": {
+      "bytes": 5660,
+      "sha256": "0a2933e5249abaa45b2651da305b112cca74631ea300df598df3d6b78b0c1552"
+    },
+    "procedures/fragments/ordinary-os-audit-input.sh": {
+      "bytes": 428,
+      "sha256": "5fcb028f519a28b94f3aa412929ac426e90b1419510599966a0a909ec9a4cb70"
+    },
+    "procedures/fragments/ordinary-os-batch-full-pass.sh": {
+      "bytes": 4938,
+      "sha256": "61ac09c3808666f3b1032ae29795903ea82c5865e0e6d12b75344fba988966d0"
+    },
+    "procedures/fragments/ordinary-os-batch-lookups.sh": {
+      "bytes": 992,
+      "sha256": "709b7489c9f62bc6b93d7204834a07c09d1f05c5c3d54b9ac7ed0f11b05799d5"
+    },
+    "procedures/fragments/ordinary-os-batch-parse-snapshot.sh": {
+      "bytes": 1717,
+      "sha256": "1a237993bce5efb2d0780a24fdc52835840111866be09c1b3684c897b9172a78"
+    },
+    "procedures/fragments/os-audit-schema.sh": {
+      "bytes": 2062,
+      "sha256": "d99c3cd5b871eea144f94f8b76fd419dd3eacbf1a2a5b6d0289bb6f840fb44fb"
+    },
+    "procedures/fragments/owned-process-groups.sh": {
+      "bytes": 1490,
+      "sha256": "b4432f2284c9ce3cbccb31a1324f0fb2d21765e3ad430318631e04c0bc167fb9"
+    },
+    "procedures/fragments/post-run-python-closure.sh.in": {
+      "bytes": 1461,
+      "sha256": "3de52ba65c3a89822f755036e7f77fa3d05e5d9072740e9dbde1ccc25cd42367"
+    },
+    "procedures/fragments/python-stdlib-initial-inventory.sh": {
+      "bytes": 1204,
+      "sha256": "893842a3f6238af91d20f9c049424e5a5b5d026f41b2af7b1e014cb48c418b1a"
+    },
+    "procedures/fragments/retainer-exit.sh": {
+      "bytes": 545,
+      "sha256": "9c84814395cb929a0db54e72a3090acf3975e44cdd6873ca3e13f96d8f723e32"
+    },
+    "procedures/fragments/retainer-prefix.sh": {
+      "bytes": 2097,
+      "sha256": "68ec2fd379cf700d1b2aa89344cb6997b2942365101c1824768a304d604f25d8"
+    },
+    "procedures/fragments/retainer-setup.sh": {
+      "bytes": 4251,
+      "sha256": "8b75f968068599d12ad3d0b3ae84ffc3ce9da60213375019d4281cb92ff84c0f"
+    },
+    "procedures/fragments/retainer-suffix.sh": {
+      "bytes": 3800,
+      "sha256": "2cad72048717214f21ab8859ea0ede25a25d6fc35ef8e759ef1c207ea0a3c68f"
+    },
+    "procedures/fragments/runtime-elf-closure.sh": {
+      "bytes": 1837,
+      "sha256": "82094a5bd47fa04c17a8e2cf7738757c3f13b4a5b988ebd899c2c4564c071ed9"
+    },
+    "procedures/fragments/sealed-input-pins.sh": {
+      "bytes": 662,
+      "sha256": "34a7706f516a1a4c990091dd94588b1fe3a6dfb1ae2c5be1be51cacc3d68d749"
+    },
+    "procedures/fragments/stage-copy-tree.sh": {
+      "bytes": 353,
+      "sha256": "55e430447222b4e4a940cc76d1b5990c7626a5da3222a2fda29923562c8d2bdc"
+    },
+    "procedures/fragments/validate-node-inventory.sh": {
+      "bytes": 1905,
+      "sha256": "9c78cf7027f7d833b9c3a346177c24015b3d770f23b8887616cd5a76e9fbfd30"
+    },
+    "procedures/fragments/verify-tree-unbatched.sh": {
+      "bytes": 5831,
+      "sha256": "fe19c77271dd5fb9400188aaaebd72617a7e01560f55b8d88fb031b591e95ff6"
+    },
+    "procedures/fragments/verify-tree.sh": {
+      "bytes": 6981,
+      "sha256": "243480603804437c917b20aa0f6c0cce75f0b127486bcac1ec95f58d1d84e285"
+    },
+    "procedures/parsers/check_cancellation_records.py": {
+      "bytes": 6469,
+      "sha256": "c45238cc3bd129a19af3d04dfa12bc83a82345b130e43f7296808ecee7e5cee6"
+    },
+    "procedures/parsers/check_kernel_record.py": {
+      "bytes": 7298,
+      "sha256": "90da0002db90ddb8b769bd3530551f10363ce772bc99327bdd27976be71cf3ab"
+    },
+    "procedures/parsers/check_n03_result.py": {
+      "bytes": 4966,
+      "sha256": "769e4fa60e61bd0592635e4cdef6e21d8fcb11bc8b39ed8564d7eb210d8e6a06"
+    },
+    "procedures/parsers/check_observation_failure.py": {
+      "bytes": 9659,
+      "sha256": "c22f1b89392c9cd2ffb4bd6d0c700b07cd51f5385243e6a5e28a789044b211a9"
+    },
+    "procedures/parsers/inspect_retained_archive.py": {
+      "bytes": 6212,
+      "sha256": "6b6d3ef754dfdc9de764fd8f80cae58a749654e35c480152e62438f165cd98f7"
+    },
+    "procedures/retainer_source.py": {
+      "bytes": 4705,
+      "sha256": "9c7d0647b79501a2ef9800825a56a7757b4a5f700533e7c9d15fb561259d395d"
+    }
+  },
+  "source44_followup": {
+    "fresh_linux_required": true,
+    "native_execution": false,
+    "scope": "case-sensitive Linux maps, explicit empty-helper modes, or failure-only terminal diagnostics as applicable",
+    "updated_paths": [
+      ".github/issue779-checkpoint1/procedures/slot/README.md",
+      ".github/issue779-checkpoint1/procedures/slot/bridge.py"
+    ]
+  },
+  "source48_failure_retention": {
+    "native_execution": false,
+    "original_retention_deadline_preserved": true,
+    "portable_controls": "../../test_failed_fixture_retention.py",
+    "scope": "failure-only unchanged actual archive retention before original exception rethrow",
+    "success_path_unchanged": true
+  },
+  "source49_initializer_correction": {
+    "baseline": "02ce79b4b15f4fa7de4574b8addfec6bcc5f9428",
+    "cases": [
+      "N04",
+      "N05",
+      "N06",
+      "N07",
+      "N08"
+    ],
+    "historical_patch_files_unchanged": true,
+    "incremental_five_shells_diff_sha256": "6746ffd160bdb02fe763f483ded4708b1a835a455f8e5a861d0d3cfcd1be4059",
+    "native_execution": false,
+    "portable_controls": "../../test_negative_source_binding.py",
+    "scope": "one readonly source snapshot after authenticated root-verify per file; original N03 guard unchanged"
+  },
+  "source49_metadata_sampling": {
+    "clocks_unchanged": true,
+    "files": [
+      "procedures/slot/checkpoint-none.sh",
+      "procedures/n12/checkpoint-n12-data-integration.sh"
+    ],
+    "native_execution": false,
+    "portable_control": "../../test_metadata_sample_batching.py",
+    "scope": "pin_file uses same physical full before tuple for size and nlink; ancestor combines UID/mode stat per component; physical hash/finaltuple/walks unchanged",
+    "time_gain_measured": false
+  },
+  "source50_record_framing": {
+    "cases": [
+      "N04",
+      "N05",
+      "N06",
+      "N08"
+    ],
+    "fresh_linux_required": true,
+    "native_execution": false,
+    "portable_tests": [
+      "../../test_n08_record_framing.py",
+      "../../test_n04_join_diagnostic.py"
+    ],
+    "scope": "N03 publisher emits terminal LF through jq -cS; strict parser unchanged. N04 adds closed numeric failure diagnostic only."
+  },
+  "source51_join_transition": {
+    "fresh_linux_required": true,
+    "native_causality_proven": false,
+    "native_execution": false,
+    "portable_test": "../../test_n04_join_race.py",
+    "scope": "On original-child identity-read failure require same-clock PID/proc/group absence before exact-child wait; preserve numeric status and fail closed on live mismatch, remaining group or expiry."
+  },
+  "source51_metadata_sampling": {
+    "clocks_unchanged": true,
+    "fresh_linux_required": true,
+    "native_execution": false,
+    "portable_control": "../../test_metadata_sample_batching.py",
+    "scope": "N06 pin_file and ancestor adopt complete typed sampling; None/N06/N12 ordinary alias components combine UID/mode query. All physical walks, symlink before/after checks, hashes and original clocks retained.",
+    "time_gain_measured": false
+  },
+  "source53_declaration_lookup": {
+    "native_execution": false,
+    "portable_control": "../../test_alias_declaration_lookup.py",
+    "scope": "None/N12 readonly bounded declaration-only alias row cache after original typed schema; all physical walks/hash/pins and clocks preserved",
+    "time_gain_measured": false
+  },
+  "source53_n05_sampling": {
+    "native_execution": false,
+    "portable_controls": [
+      "../../test_metadata_sample_batching.py",
+      "../../test_n05_stage_observation.py"
+    ],
+    "scope": "N05 adopts exact N06 pin_file/ancestor/alias_walk consolidated physical samples; existing six diagnostic stage observations unchanged",
+    "time_gain_measured": false
+  },
+  "source54_none_ordinary_os": {
+    "clocks_unchanged": true,
+    "fresh_linux_required": true,
+    "native_execution": false,
+    "portable_controls": [
+      "../../test_none_ordinary_os_batch.py",
+      "../../test_alias_declaration_lookup.py"
+    ],
+    "scope": "None initial/final ordinary OS audits use exact N06 full batch implementation with immutable declaration-only input cache; all physical file/ancestor/alias/hash comparisons remain mandatory; five closed timing observations use original fixture clock",
+    "time_gain_measured": false
+  },
+  "source55_batched_audit_fresh_clock": {
+    "clocks_unchanged": true,
+    "fresh_linux_required": true,
+    "measured_gain_claimed": false,
+    "native_execution": false,
+    "portable_controls": [
+      "../../test_fixture_clock_sampling.py",
+      "../../test_n12_ordinary_os_batch.py",
+      "../../test_alias_declaration_lookup.py"
+    ],
+    "scope": "N12 adopts exact None declaration-only cache and N06 complete physical batch audit. None/N12 left reads the same fresh uptime sample inline rather than through inner shell child; original comparisons/caps/native guard and suffix preserved."
+  },
+  "wrappers": [
+    {
+      "changes": [
+        "historical build/source boundary replaced by actual current root-verify",
+        "pinned current source capture replaces historical review file",
+        "current six-entry bootstrap environment",
+        "consolidated metadata fields from existing physical samples without removing checks"
+      ],
+      "historical_path": "N03/tooling/.github/issue779-csharp-native/checkpoint-n01-n02-v5.sh",
+      "historical_sha256": "7f1c4c71c30b9d9585daf1591dd71c4032d21c4c964656359faae9f2bc2a0a6a",
+      "materialized_path": "checkpoint-none.sh",
+      "materialized_sha256": "1eeb864f971a2f2aa583b2f74675e8a11c44e4429e7698ee40b92fac05d32543",
+      "native_execution": false,
+      "ported_sha256_at_handoff": "1eeb864f971a2f2aa583b2f74675e8a11c44e4429e7698ee40b92fac05d32543",
+      "selector": "None",
+      "source_inventory": "../inventory.json#/ports/None/procedures",
+      "source_renderer": "../fixture_source.py"
+    },
+    {
+      "changes": [
+        "historical build/source boundary replaced by actual current root-verify",
+        "pinned current source capture replaces historical review file",
+        "current six-entry bootstrap environment",
+        "readonly current authenticated source snapshot restores surviving N03 comparison guard"
+      ],
+      "historical_path": "N04/tooling/.github/issue779-csharp-native/checkpoint-n01-n02-v5.sh",
+      "historical_sha256": "5bca98a13e5a8a0360e579b15fed05b75d16c1fda4006aa8331e07035513d66d",
+      "materialized_path": "checkpoint-n04.sh",
+      "materialized_sha256": "f8c59d167135498cc068623644cdea9496e98fbd8b9a78f92a6e23c03d231138",
+      "native_execution": false,
+      "ported_sha256_at_handoff": "bd24236f17a06078606b5195809c155c32438d38c41155455c7e535cfab56df0",
+      "selector": "N04",
+      "source_inventory": "../inventory.json#/ports/N04/procedures",
+      "source_renderer": "../fixture_source.py"
+    },
+    {
+      "changes": [
+        "historical build/source boundary replaced by actual current root-verify",
+        "pinned current source capture replaces historical review file",
+        "current six-entry bootstrap environment",
+        "readonly current authenticated source snapshot restores surviving N03 comparison guard"
+      ],
+      "historical_path": "N05/tooling/.github/issue779-csharp-native/checkpoint-n01-n02-v5.sh",
+      "historical_sha256": "782a69fc2bce61df806dbb43ec63760aab6b77e5c604a2fa8fc3d33583b9e96e",
+      "materialized_path": "checkpoint-n05.sh",
+      "materialized_sha256": "d49aef3d880ca12789b9798762152180d794126e8fe307d7e581e3a595bac2b4",
+      "native_execution": false,
+      "ported_sha256_at_handoff": "a8450c625bd8eeeae70b2bc9856227b0d4c2d33f7b854888b7308045c7058e7b",
+      "selector": "N05",
+      "source_inventory": "../inventory.json#/ports/N05/procedures",
+      "source_renderer": "../fixture_source.py"
+    },
+    {
+      "changes": [
+        "historical build/source boundary replaced by actual current root-verify",
+        "pinned current source capture replaces historical review file",
+        "current six-entry bootstrap environment",
+        "readonly current authenticated source snapshot restores surviving N03 comparison guard"
+      ],
+      "historical_path": "N06/tooling/.github/issue779-csharp-native/checkpoint-n01-n02-v5.sh",
+      "historical_sha256": "377abed92192c4d948dc42ea0eedaec3ad8537e3d8f935deb90ae3057257c761",
+      "materialized_path": "checkpoint-n06.sh",
+      "materialized_sha256": "8731ae10d1bca1b7a7230950f56de33d715237fc040584febe2c6e538a082efe",
+      "native_execution": false,
+      "ported_sha256_at_handoff": "e6e77cbf96303e51dfa2b5e466b8290e54a0b49718f6759c246ba873154c57f6",
+      "selector": "N06",
+      "source_inventory": "../inventory.json#/ports/N06/procedures",
+      "source_renderer": "../fixture_source.py"
+    },
+    {
+      "changes": [
+        "historical build/source boundary replaced by actual current root-verify",
+        "pinned current source capture replaces historical review file",
+        "current six-entry bootstrap environment",
+        "readonly current authenticated source snapshot restores surviving N03 comparison guard"
+      ],
+      "historical_path": "N07/tooling/.github/issue779-csharp-native/checkpoint-n01-n02-v5.sh",
+      "historical_sha256": "718d6c357bcbb73010039d172ab76c3dd789b0bbf1089d9243aed4ddaab55678",
+      "materialized_path": "checkpoint-n07.sh",
+      "materialized_sha256": "29e48717f01f790b165f1c23b64b3116e84e33a435b93ba7741aed788b81eb4f",
+      "native_execution": false,
+      "ported_sha256_at_handoff": "29e48717f01f790b165f1c23b64b3116e84e33a435b93ba7741aed788b81eb4f",
+      "selector": "N07",
+      "source_inventory": "../inventory.json#/ports/N07/procedures",
+      "source_renderer": "../fixture_source.py"
+    },
+    {
+      "changes": [
+        "historical build/source boundary replaced by actual current root-verify",
+        "pinned current source capture replaces historical review file",
+        "current six-entry bootstrap environment",
+        "readonly current authenticated source snapshot restores surviving N03 comparison guard",
+        "bounded immutable OS-audit declaration lookup cache; physical per-file, ELF and full-membership checks plus original clocks remain unchanged"
+      ],
+      "historical_path": "N08/tooling/.github/issue779-csharp-native/checkpoint-n01-n02-v5.sh",
+      "historical_sha256": "f6f17cf58811c3093f07b2a39817b45eeebfc5052431c85d4c9cfb29604cc384",
+      "materialized_path": "checkpoint-n08.sh",
+      "materialized_sha256": "1079fdddf5cf875d6645eb36260254ecc85289f79cffbbcd94b645d1ba0c3743",
+      "native_execution": false,
+      "ported_sha256_at_handoff": "1079fdddf5cf875d6645eb36260254ecc85289f79cffbbcd94b645d1ba0c3743",
+      "selector": "N08",
+      "source_inventory": "../inventory.json#/ports/N08/procedures",
+      "source_renderer": "../fixture_source.py"
+    }
+  ]
+}

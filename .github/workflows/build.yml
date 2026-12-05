@@ -768,9 +768,16 @@ jobs:
       - name: Verify packed Durable consumers
         run: ./Durable/verify-packed-consumers.sh
 
+  observation-worker-qualification:
+    needs: coverage-evidence-plan
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.coverage-evidence-plan.outputs.requires_coverage == 'true') }}
+    uses: ./.github/workflows/issue779-checkpoint1-worker.yml
+    with:
+      measure-selectors: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+
   coverage-collection:
-    needs: [coverage-evidence-plan, coverage-cli-candidate]
-    if: ${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' && ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) }}
+    needs: [coverage-evidence-plan, coverage-cli-candidate, observation-worker-qualification]
+    if: ${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' && ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success' && needs.observation-worker-qualification.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) }}
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -932,6 +939,13 @@ jobs:
           GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: dotnet run --file .github/scripts/coverage-schedule-history.cs -- restore --output "$RUNNER_TEMP/coverage-schedule/timings.json"
 
+      - name: Download same-attempt Observation native coverage
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: observation-coverage-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/observation-coverage
+
       - name: Collect solution coverage
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         env:
@@ -941,7 +955,7 @@ jobs:
           validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
           dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
           dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
-          args=(--operation collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection")
+          args=(--operation collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection" --observation-coverage-directory "$RUNNER_TEMP/observation-coverage")
           if [[ -f "$RUNNER_TEMP/coverage-schedule/timings.json" ]]; then
             args+=(--coverage-schedule-timings "$RUNNER_TEMP/coverage-schedule/timings.json")
             echo "Collecting coverage with restored scheduling timings."
@@ -1270,6 +1284,46 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Show combined patch coverage
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
+        run: |
+          fanin="TestResults/coverage-evidence/coverage-fanin"
+          report="$fanin/accepted/composed-gate.md"
+          {
+            echo "## Combined patch coverage"
+            echo
+            if [[ -f "$report" && ! -L "$report" && "$(wc -c < "$report")" -le 4096 ]]; then
+              cat "$report"
+              counts="${report%.md}.json"
+              if [[ -f "$counts" && ! -L "$counts" && "$(wc -c < "$counts")" -le 65536 ]]; then
+                echo
+                jq -r '
+                  [["Line", .patchLine], ["Branch", .patchBranch]][] |
+                  select(.[1].outcome == "measured") |
+                  "- \(.[0]) points covered \(.[1].covered)/\(.[1].measurable)"
+                ' "$counts" || echo "Exact point counts are unavailable. See the coverage-gate-reports artifact."
+                # Generate the target report from the accepted inputs for display.
+                if [[ -x "${COVERAGE_CLI_PATH:-}" ]] && details="$(mktemp -d "$RUNNER_TEMP/combined-patch-targets.XXXXXXXX")" &&
+                  timeout 60s "$COVERAGE_CLI_PATH" coverage gate --coverage "$fanin/composed/coverage.cobertura.xml" \
+                    --diff-file "$fanin/accepted/diff.patch" --patch-line-mode codecov --output "$details" --no-github-summary >/dev/null; then
+                  jq -enr --slurpfile gate "$counts" --slurpfile queue "$details/coverage-patch-targets.json" '
+                    $gate[0].patchLine as $metric | $queue[0] as $targets |
+                    [$targets.targets[] | select(.gateDimensions | index("patchLine"))] as $missing |
+                    select($targets.patch.diffSource.sha256 == $gate[0].patchDiffSource.sha256
+                      and $targets.summary.measurable == $metric.measurable
+                      and ($missing | length) == ($metric.measurable - $metric.covered)) |
+                    [$missing[] | select(.lineCovered == false)] | length as $unhit |
+                    "- Patch coverage gaps include \($unhit) lines with zero hits and \(($missing | length) - $unhit) hit lines with incomplete conditions."
+                  ' || echo "The patch line breakdown could not be verified against the combined result."
+                else
+                  echo "The patch line breakdown is unavailable for this attempt."
+                fi
+              fi
+            else
+              echo "The combined patch result is unavailable for this attempt. Check the solution coverage step and the coverage-gate-reports artifact."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload coverage gate reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
@@ -1309,6 +1363,27 @@ jobs:
     needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Explain why combined patch coverage was unavailable
+        if: ${{ !cancelled() && needs.build.result == 'skipped' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
+        env:
+          COLLECTION: ${{ needs.coverage-collection.result }}
+          PLATFORM: ${{ needs.coverage-security-platform.result }}
+          CONSUMERS: ${{ needs.packed-durable-consumers.result }}
+        run: |
+          {
+            echo "## Combined patch coverage"
+            echo
+            echo "The Build job was skipped before combined patch coverage could be measured."
+            echo
+            printf -- '- Solution collection: %s\n' "$COLLECTION"
+            printf -- '- Native platform coverage: %s\n' "$PLATFORM"
+            printf -- '- Packed consumers: %s\n' "$CONSUMERS"
+            if [[ "$COLLECTION" == skipped ]]; then
+              echo
+              echo "Check the CLI candidate and Observation worker qualification jobs for the reason collection was skipped."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Fail unless planning, selected native evidence, and the build passed
         if: ${{ needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
         run: exit 1

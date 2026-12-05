@@ -59,6 +59,7 @@ internal static class Program
                 CI coverage collection: --operation collect-coverage --repository <checkout>
                 --output <fresh-directory> --dotnet <absolute-host> [--coverage-cli <absolute-installed-appsurface>]
                 [--coverage-schedule-timings <prior-timings.json>]
+                [--observation-coverage-directory <absolute-same-attempt-directory>]
                 Collection alone never closes coverage obligations.
                 verify: --manifest <proof/evidence-manifest.json> --artifact-root <proof/artifacts>
 
@@ -88,6 +89,8 @@ internal static class Program
         {
             var options = Parse(args);
             var operation = options.GetValueOrDefault("--operation");
+            if (options.ContainsKey("--observation-coverage-directory") && operation != "collect-coverage")
+                throw new ArgumentException("--observation-coverage-directory requires --operation collect-coverage.");
             if (options.ContainsKey("--feed") && operation != "reuse-package-proof")
                 throw new ArgumentException("--feed requires --operation reuse-package-proof.");
             if (options.ContainsKey("--no-restore") && operation != "pack-candidate-feed")
@@ -192,7 +195,7 @@ internal static class Program
 
     private static Dictionary<string, string> Parse(string[] args)
     {
-        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--no-restore"];
+        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--observation-coverage-directory", "--no-restore"];
         if (args.Length % 2 != 0) throw new ArgumentException("Options require values.");
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i += 2)
@@ -246,7 +249,7 @@ internal static class Program
     private static async Task<int> CollectCoverageAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken,
         Func<RepositoryCheckSettings, CancellationToken, Task>? collectCoverage)
     {
-        string[] allowed = ["--operation", "--repository", "--output", "--dotnet", "--coverage-cli", "--coverage-schedule-timings"];
+        string[] allowed = ["--operation", "--repository", "--output", "--dotnet", "--coverage-cli", "--coverage-schedule-timings", "--observation-coverage-directory"];
         if (options.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new ArgumentException("Unsupported coverage collection option.");
         string? coverageCli = null;
         if (options.TryGetValue("--coverage-cli", out var selectedCoverageCli))
@@ -255,11 +258,21 @@ internal static class Program
                 throw new ArgumentException("The selected coverage CLI must be an existing absolute executable.");
             coverageCli = Path.GetFullPath(selectedCoverageCli);
         }
+        string? observationCoverageDirectory = null;
+        if (options.TryGetValue("--observation-coverage-directory", out var selectedObservationCoverageDirectory))
+        {
+            if (!Path.IsPathFullyQualified(selectedObservationCoverageDirectory) || !Directory.Exists(selectedObservationCoverageDirectory))
+                throw new ArgumentException("The Observation coverage directory must be an existing absolute directory.");
+            if (coverageCli is null)
+                throw new ArgumentException("Observation coverage intake requires --coverage-cli with the installed candidate executable.");
+            observationCoverageDirectory = Path.GetFullPath(selectedObservationCoverageDirectory);
+        }
         var settings = new RepositoryCheckSettings(Path.GetFullPath(Required(options, "--repository")),
             Required(options, "--dotnet"), Path.GetFullPath(Required(options, "--output")))
         {
             CoverageCliPath = coverageCli,
             CoverageScheduleTimingsPath = options.TryGetValue("--coverage-schedule-timings", out var timings) ? Path.GetFullPath(timings) : null,
+            ObservationCoverageDirectory = observationCoverageDirectory,
         };
         if (collectCoverage is null) await new SolutionCoverageProducer(settings).CollectAsync(cancellationToken);
         else await collectCoverage(settings, cancellationToken);
