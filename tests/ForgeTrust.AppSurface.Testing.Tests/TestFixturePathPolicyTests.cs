@@ -447,53 +447,6 @@ public sealed class TestFixturePathPolicyTests
     }
 
     [Fact]
-    public void Allowlist_ShouldRequireReasonedEntries()
-    {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-            """));
-
-        Assert.Contains("reason", error.Message, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void Allowlist_ShouldRejectExpiredEntries()
-    {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: intentional platform behavior
-                expires: 2000-01-01
-            """));
-
-        Assert.Contains("expired", error.Message, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void Allowlist_ShouldRejectMalformedExpiresEntries()
-    {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: intentional platform behavior
-                expires: 2026-13-40
-            """));
-
-        Assert.Contains("expires", error.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("yyyy-MM-dd", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void Allowlist_ShouldReportStaleEntries()
     {
         var exceptions = PathPolicyExceptions.Parse(
@@ -508,84 +461,6 @@ public sealed class TestFixturePathPolicyTests
         Assert.Equal(
             [ValidExceptionKey],
             FindUnresolvedKeys(exceptions.Entries, []));
-    }
-
-    [Fact]
-    public void Exceptions_ShouldRejectDuplicateKeys()
-    {
-        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: first reason
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: second reason
-            """));
-
-        Assert.Contains("Duplicate", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Exceptions_ShouldRejectDuplicateAndUnknownFields()
-    {
-        var duplicateFieldError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: intentional platform behavior
-            """));
-        var unknownFieldError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: intentional platform behavior
-                expire: 2030-01-01
-            """));
-
-        Assert.Contains("Duplicate", duplicateFieldError.Message, StringComparison.Ordinal);
-        Assert.Contains("Unknown", unknownFieldError.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Exceptions_ShouldRejectMalformedKeysAndRepositoryPaths()
-    {
-        var malformedKeyError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            """
-            entries:
-              - key: path-policy-v1:short
-                category: DynamicUnderBasePath
-                path: Sample.cs
-                reason: intentional platform behavior
-            """));
-        var invalidPathError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: ../Sample.cs
-                reason: intentional platform behavior
-            """));
-        var driveRootedPathError = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(
-            $$"""
-            entries:
-              - key: {{ValidExceptionKey}}
-                category: DynamicUnderBasePath
-                path: C:/Sample.cs
-                reason: intentional platform behavior
-            """));
-
-        Assert.Contains("64 lowercase hexadecimal", malformedKeyError.Message, StringComparison.Ordinal);
-        Assert.Contains("repository-relative", invalidPathError.Message, StringComparison.Ordinal);
-        Assert.Contains("repository-relative", driveRootedPathError.Message, StringComparison.Ordinal);
     }
 
     private static string CreateExceptionKey(string source, string repositoryPath)

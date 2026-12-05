@@ -107,21 +107,25 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     public static TheoryData<string[], string> InvalidEntryMetadata => new()
     {
         { ["unstructured metadata"], "Invalid path-policy exception line" },
-        { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "owner: team"], "Unknown path-policy exception field" },
+        { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "expire: 2030-01-01"], "Unknown path-policy exception field" },
         { ["key: " + ValidKey, "key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "Duplicate path-policy exception field" },
         { ["category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "must include key" },
         { ["key: " + ValidKey, "path: src/Paths.cs", "reason: legacy"], "must include category" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "reason: legacy"], "must include path" },
+        { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs"], "must include reason" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: "], "must include reason" },
         { ["key: malformed", "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "must use a path-policy-v1:" },
+        { ["key: path-policy-v1:short", "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "64 lowercase hexadecimal" },
         { ["key: " + ValidKey[..^1] + "G", "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "must use a path-policy-v1:" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: /src/Paths.cs", "reason: legacy"], "normalized repository-relative path" },
+        { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: ../Sample.cs", "reason: legacy"], "normalized repository-relative path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: C:/src/Paths.cs", "reason: legacy"], "normalized repository-relative path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src\\Paths.cs", "reason: legacy"], "normalized repository-relative path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/../Paths.cs", "reason: legacy"], "normalized repository-relative path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src//Paths.cs", "reason: legacy"], "normalized repository-relative path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/./Paths.cs", "reason: legacy"], "normalized repository-relative path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "expires: 2026/12/31"], "malformed expires value" },
+        { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "expires: 2026-13-40"], "yyyy-MM-dd" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "expires: 2000-01-01"], "expired on 2000-01-01" },
     };
 

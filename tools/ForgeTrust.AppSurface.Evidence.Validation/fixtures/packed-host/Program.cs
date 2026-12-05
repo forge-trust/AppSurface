@@ -72,19 +72,8 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
         catch { await app.DisposeAsync(); throw; }
     });
     Console.WriteLine("packed-host: fresh RunAsync completed");
-    var freshHostPassed = first.ExecutionVerdict == EvidenceExecutionVerdict.Passed
-        && first.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Passed }];
-    if (!freshHostPassed
-        && first.ProducerResults is [var producerResult]
-        && prepared.Decisions is [var decision])
-    {
-        var verdictDiagnostic = $"packed-host: fresh verdict={first.ExecutionVerdict}, outcome={producerResult.Outcome}, " +
-            $"reuse={decision.Status}, reason={decision.Reason}. {decision.Diagnostic}";
-        Console.Error.WriteLine(verdictDiagnostic);
-        if (producerResult.Diagnostic is { Length: > 0 } diagnostic)
-            Console.Error.WriteLine($"packed-host: fresh execution diagnostic: {diagnostic}");
-    }
-    CheckPreparedRun(freshHostPassed, "fresh host passed", prepared, first);
+    CheckPreparedRun(first.ExecutionVerdict == EvidenceExecutionVerdict.Passed
+        && first.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Passed }], "fresh host passed", prepared, first);
 }
 Check(state.Cleaned == 1 && firstProducer.Runs == 1 && first.Metrics.CleanupCompleted, "fresh actual application cleanup");
 Console.WriteLine("packed-host: fresh prepared owner disposed");

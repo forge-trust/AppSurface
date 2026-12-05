@@ -42,14 +42,11 @@ public sealed class PathPolicyCompilerContextTests
 
         var absent = await Assert.ThrowsAsync<FileNotFoundException>(() => PathPolicyCompilation.LoadAsync(
             snapshot, ["Missing.cs"], dotnet, compilerScratch, CancellationToken.None));
-        var unowned = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyCompilation.LoadAsync(
-            snapshot, ["Unowned.cs"], dotnet, compilerScratch, CancellationToken.None));
-        var optional = await PathPolicyCompilation.LoadAsync(snapshot, ["Unowned.cs"], dotnet, compilerScratch,
-            CancellationToken.None, requireAllSources: false);
+        var unowned = await PathPolicyCompilation.LoadAsync(snapshot, ["Unowned.cs"], dotnet, compilerScratch,
+            CancellationToken.None);
 
         Assert.Contains("absent from this snapshot: 'Missing.cs'", absent.Message, StringComparison.Ordinal);
-        Assert.Contains("owns requested source 'Unowned.cs'", unowned.Message, StringComparison.Ordinal);
-        Assert.Empty(optional);
+        Assert.Empty(unowned);
     }
 
     [Fact]
@@ -403,6 +400,23 @@ public sealed class PathPolicyCompilerContextTests
             Assert.True(context.IsTest);
             Assert.Equal(fixture.Type, GetDeclaredTypeName(context));
         }
+    }
+
+    [Fact]
+    public async Task LoadAsync_RejectsAnExplicitFixtureWithAMissingCompilerProject()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string source = "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/ApiFixtures.cs";
+        WriteFile(snapshot, source, "public sealed class UnownedFixture { }");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyCompilation.LoadAsync(snapshot, [source], TestDotnetHost.ResolveExisting(),
+                compilerScratch, CancellationToken.None));
+
+        Assert.Contains("Path policy could not find the compiler project for explicit fixtures", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Web/ForgeTrust.AppSurface.Docs.Tests/ForgeTrust.AppSurface.Docs.Tests.csproj", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

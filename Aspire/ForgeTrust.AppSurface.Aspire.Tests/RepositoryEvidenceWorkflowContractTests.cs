@@ -372,6 +372,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var packedDiagnostics = FindStep(coverage, "Create packed reuse diagnostics directory");
         Assert.Equal("packed-reuse-diagnostics", packedDiagnostics["id"].AsScalar());
         Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", packedDiagnostics["run"].AsScalar(), StringComparison.Ordinal);
+        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"path=$root\"", packedDiagnostics["run"].AsScalar(), StringComparison.Ordinal);
         Assert.True(IndexOf(coverage, packedDiagnostics) < IndexOf(coverage, collector));
 
         var coverageUpload = FindStep(coverage, "Upload coverage security diagnostics");
@@ -389,10 +390,19 @@ public sealed class RepositoryEvidenceWorkflowContractTests
 
         var packedUpload = FindStep(coverage, "Upload packed reuse journey diagnostics");
         Assert.Equal("${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}", packedUpload["if"].AsScalar());
-        var packedPaths = packedUpload["with"].AsMapping()["path"].AsScalar()
+        var packedUploadWith = packedUpload["with"].AsMapping();
+        var packedPaths = packedUploadWith["path"].AsScalar()
             .Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        Assert.All(packedPaths, path => Assert.StartsWith(CoverageReuseDiagnostics + "/", path, StringComparison.Ordinal));
-        Assert.Equal(1, packedPaths.Count(path => path.EndsWith("/fixture-progress.jsonl", StringComparison.Ordinal)));
+        Assert.Equal(new[]
+        {
+            CoverageReuseDiagnostics + "/**/pack-*.log",
+            CoverageReuseDiagnostics + "/**/source.log",
+            CoverageReuseDiagnostics + "/**/proof/proof.json",
+            CoverageReuseDiagnostics + "/**/proof/*.log",
+            CoverageReuseDiagnostics + "/**/proof/packed-progress.jsonl",
+            CoverageReuseDiagnostics + "/**/fixture-progress.jsonl"
+        }, packedPaths);
+        Assert.Equal("7", packedUploadWith["retention-days"].AsScalar());
     }
 
     [Fact]

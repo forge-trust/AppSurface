@@ -560,7 +560,7 @@ internal sealed class RepositoryGitChanges
     private static async Task<string> GitText(string root, CancellationToken ct, params string[] args) => StrictUtf8.GetString(await GitBytes(root, ct, args)).Trim();
     private static Task<byte[]> GitBytes(string root, CancellationToken ct, params string[] args) =>
         RunGitAsync(root, args, ct, async (stream, command, captureToken) =>
-            new GitOutput(await ReadBoundedAsync(stream, MaximumOutputBytes, command, captureToken)));
+            new GitOutput(await ReadBoundedAsync(stream, MaximumOutputBytes, command.Cancel, captureToken)));
 
     private static async Task<byte[]> RunGitAsync(string root, string[] args, CancellationToken ct,
         Func<Stream, CancellationTokenSource, CancellationToken, Task<GitOutput>> readOutput,
@@ -574,7 +574,7 @@ internal sealed class RepositoryGitChanges
         timeout.CancelAfter(TimeSpan.FromSeconds(GitDeadlineSeconds));
         // Keep observing output until shutdown confirms closure, even after the command is canceled.
         var output = readOutput(process.StandardOutput.BaseStream, timeout, captureCancellation.Token);
-        var error = ReadBoundedAsync(process.StandardError.BaseStream, MaximumErrorBytes, timeout, captureCancellation.Token);
+        var error = ReadBoundedAsync(process.StandardError.BaseStream, MaximumErrorBytes, timeout.Cancel, captureCancellation.Token);
         var input = writeBatchRequests?.Invoke(process, timeout.Token) ?? Task.CompletedTask;
         var completion = Task.WhenAll(
             CancelOnPipeFailureAsync(output, timeout),
@@ -687,11 +687,11 @@ internal sealed class RepositoryGitChanges
     /// <summary>Captures bounded Git output, continuing to discard excess bytes until end-of-stream.</summary>
     /// <param name="stream">The redirected Git output stream.</param>
     /// <param name="maximumBytes">Maximum accepted payload size.</param>
-    /// <param name="commandLifetime">Command deadline canceled when reading fails.</param>
+    /// <param name="onOverflow">Signals the first overflow while capture continues draining the pipe.</param>
     /// <param name="captureCancellationToken">Independent capture cancellation after cleanup is checked.</param>
     /// <returns>The captured bytes, or null when the limit was exceeded and the pipe has closed.</returns>
     internal static async Task<byte[]?> ReadBoundedAsync(Stream stream, int maximumBytes,
-        CancellationTokenSource commandLifetime, CancellationToken captureCancellationToken)
+        Action onOverflow, CancellationToken captureCancellationToken)
     {
         using var bytes = new MemoryStream();
         var buffer = ArrayPool<byte>.Shared.Rent(8192);
@@ -707,16 +707,11 @@ internal sealed class RepositoryGitChanges
                 {
                     // Preserve the overflow failure while leaving the reader alive to observe closure.
                     limitExceeded = true;
-                    commandLifetime.Cancel();
+                    onOverflow();
                     continue;
                 }
                 bytes.Write(buffer, 0, read);
             }
-        }
-        catch when (!captureCancellationToken.IsCancellationRequested)
-        {
-            commandLifetime.Cancel();
-            throw;
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }

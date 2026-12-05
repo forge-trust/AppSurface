@@ -273,8 +273,7 @@ internal static partial class PathPolicyVerifier
     {
         // A new compiler owner can make an existing source relevant for the first time. Broad edits also
         // discover files that remain unowned. The explicitly changed sources and exceptions still need owners.
-        var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, scratch, cancellationToken, expandOwners,
-            requireAllSources: false);
+        var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, scratch, cancellationToken, expandOwners);
         var missing = requiredPaths.Except(contexts.Select(context => context.Path), StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
         if (missing is not null)
             throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");

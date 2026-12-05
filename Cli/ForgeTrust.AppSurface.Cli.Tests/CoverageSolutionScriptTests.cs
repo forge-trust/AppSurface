@@ -311,49 +311,6 @@ public sealed class CoverageSolutionScriptTests
         Assert.Contains("arguments.Add(\"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura\")", coverageDriver, StringComparison.Ordinal);
         Assert.Contains("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Exclude={request.ExcludeFilter}", coverageDriver, StringComparison.Ordinal);
 
-        var prepareDiagnostics = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Create packed reuse diagnostics directory");
-        Assert.True(steps.Children.IndexOf(prepareDiagnostics) < steps.Children.IndexOf(runCoverage));
-        Assert.Equal("packed-reuse-diagnostics", ((YamlScalarNode)prepareDiagnostics.Children[new YamlScalarNode("id")]).Value);
-        var prepareCommand = ((YamlScalarNode)prepareDiagnostics.Children[new YamlScalarNode("run")]).Value!;
-        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", prepareCommand, StringComparison.Ordinal);
-        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"path=$root\"", prepareCommand, StringComparison.Ordinal);
-        var collectorEnvironment = (YamlMappingNode)runCoverage.Children[new YamlScalarNode("env")];
-        const string diagnosticsPath = "${{ steps.packed-reuse-diagnostics.outputs.path }}";
-        Assert.Equal(diagnosticsPath,
-            ((YamlScalarNode)collectorEnvironment.Children[new YamlScalarNode("APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS")]).Value);
-
-        var uploadDiagnostics = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload coverage security diagnostics");
-        Assert.Equal("${{ always() && steps.native-coverage-paths.outcome == 'success' }}",
-            ((YamlScalarNode)uploadDiagnostics.Children[new YamlScalarNode("if")]).Value);
-        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", ((YamlScalarNode)uploadDiagnostics.Children[new YamlScalarNode("uses")]).Value);
-        var uploadWith = (YamlMappingNode)uploadDiagnostics.Children[new YamlScalarNode("with")];
-        Assert.Equal("coverage-security-diagnostics-${{ matrix.os }}", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("name")]).Value);
-        Assert.Equal(new[]
-        {
-            "${{ steps.native-coverage-paths.outputs.collection-root }}",
-            "${{ steps.native-coverage-paths.outputs.reuse-feed }}/pack-logs/pack-*.log"
-        }, ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("path")]).Value!
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries));
-        Assert.Equal("warn", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("if-no-files-found")]).Value);
-        Assert.Equal("7", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("retention-days")]).Value);
-        var uploadPacked = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload packed reuse journey diagnostics");
-        Assert.Equal("${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}",
-            ((YamlScalarNode)uploadPacked.Children[new YamlScalarNode("if")]).Value);
-        var packedWith = (YamlMappingNode)uploadPacked.Children[new YamlScalarNode("with")];
-        Assert.Equal(new[]
-        {
-            diagnosticsPath + "/**/pack-*.log",
-            diagnosticsPath + "/**/source.log",
-            diagnosticsPath + "/**/proof/proof.json",
-            diagnosticsPath + "/**/proof/*.log",
-            diagnosticsPath + "/**/proof/packed-progress.jsonl",
-            diagnosticsPath + "/**/fixture-progress.jsonl"
-        }, ((YamlScalarNode)packedWith.Children[new YamlScalarNode("path")]).Value!
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries));
-        Assert.Equal("7", ((YamlScalarNode)packedWith.Children[new YamlScalarNode("retention-days")]).Value);
         Assert.Contains(
             """
                   - name: Prepare generated docs stylesheet for coverage security tests

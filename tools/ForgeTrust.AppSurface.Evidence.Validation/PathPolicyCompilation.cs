@@ -24,16 +24,16 @@ internal static class PathPolicyCompilation
 
     /// <summary>Loads contexts for requested sources and every source owned by an explicitly expanded project or script.</summary>
     /// <param name="snapshotRoot">The root of an isolated Git tree.</param>
-    /// <param name="sourcePaths">Normalized repository-relative C# paths requiring semantic contexts.</param>
+    /// <param name="sourcePaths">Normalized repository-relative C# candidate paths.</param>
     /// <param name="dotnet">The pinned .NET SDK executable.</param>
     /// <param name="scratch">Run-owned scratch for compiler outputs and bounded process logs.</param>
     /// <param name="cancellationToken">Cancels evaluation, restore and compiler-context acquisition.</param>
     /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
-    /// <param name="requireAllSources">Whether every requested source must have an evaluated compiler context.</param>
-    /// <returns>One deterministic context for each requested or expanded source and compiler owner.</returns>
+    /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
+    /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? expandOwners = null, bool requireAllSources = true)
+        IReadOnlyCollection<string>? expandOwners = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -71,7 +71,7 @@ internal static class PathPolicyCompilation
             .Where(path => path.RelativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && File.Exists(path.FullPath))
             .Select(path => path.FullPath)
             .ToHashSet(PathComparer);
-        var projectSelections = SelectProjectContexts(inventories, requestedByFullPath, expandedProjectPaths, snapshotRoot);
+        var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, snapshotRoot);
 
         var expandedSourcePaths = expanded
             .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -118,17 +118,8 @@ internal static class PathPolicyCompilation
                     loaded.Compilation.GetSemanticModel(loaded.SyntaxTrees[fullPath]));
         }
 
-        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, dotnet, scratch, logs,
+        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, dotnet, scratch, logs,
             loadedProjects, result, cancellationToken).ConfigureAwait(false);
-
-        if (requireAllSources)
-        {
-            foreach (var source in requested)
-            {
-                if (!result.Keys.Any(key => PathComparer.Equals(key.Path, source.RelativePath)))
-                    throw new InvalidOperationException($"No evaluated SDK compiler context owns requested source '{source.RelativePath}'.");
-            }
-        }
 
         return result.Values
             .OrderBy(context => context.Path, StringComparer.Ordinal)
@@ -181,7 +172,7 @@ internal static class PathPolicyCompilation
     private static bool IsGeneratedDirectory(string name)
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
 
-    private static async Task<IReadOnlyList<ProjectInventory>> EvaluateProjectsAsync(string snapshotRoot,
+    private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(string snapshotRoot,
         IReadOnlyCollection<string> projectPaths, string dotnet, string logs, CancellationToken cancellationToken)
     {
         using var concurrency = new SemaphoreSlim(MaximumEvaluationConcurrency);
@@ -200,7 +191,8 @@ internal static class PathPolicyCompilation
             }
         })).ConfigureAwait(false);
 
-        return results.OrderBy(project => project.ProjectPath, PathComparer).ToArray();
+        return results.OrderBy(project => project.ProjectPath, PathComparer)
+            .ToDictionary(project => project.ProjectPath, PathComparer);
     }
 
     private static async Task<ProjectInventory> EvaluateProjectAsync(string snapshotRoot, string projectPath,
@@ -501,7 +493,8 @@ internal static class PathPolicyCompilation
     }
 
     private static async Task AddExplicitFixtureContextsAsync(string snapshotRoot,
-        IReadOnlyDictionary<string, string> requestedByFullPath, string dotnet, string scratch, string logs,
+        IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlyDictionary<string, ProjectInventory> inventories,
+        string dotnet, string scratch, string logs,
         IDictionary<(string Project, string Framework), LoadedProjectContext> loadedProjects,
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, CancellationToken cancellationToken)
     {
@@ -540,8 +533,9 @@ internal static class PathPolicyCompilation
             if (!fixtures.Any(item => requestedByFullPath.ContainsKey(item.Key)))
                 continue;
 
-            var inventory = await EvaluateProjectAsync(snapshotRoot, projectGroup.Key, dotnet, logs, cancellationToken)
-                .ConfigureAwait(false);
+            if (!inventories.TryGetValue(projectGroup.Key, out var inventory))
+                throw new InvalidOperationException(
+                    $"Path policy could not find the compiler project for explicit fixtures: '{RelativePath(snapshotRoot, projectGroup.Key)}'.");
             foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
             {
                 var key = (projectGroup.Key, context.TargetFramework);
@@ -574,7 +568,7 @@ internal static class PathPolicyCompilation
         }
     }
 
-    private static IReadOnlyList<ProjectSelection> SelectProjectContexts(IReadOnlyList<ProjectInventory> inventories,
+    private static IReadOnlyList<ProjectSelection> SelectProjectContexts(IEnumerable<ProjectInventory> inventories,
         IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlySet<string> expandedProjectPaths,
         string snapshotRoot)
     {
