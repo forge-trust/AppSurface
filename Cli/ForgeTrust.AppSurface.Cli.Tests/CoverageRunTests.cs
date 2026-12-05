@@ -771,6 +771,116 @@ public sealed class CoverageRunTests
         Assert.Single(runner.Commands);
     }
 
+    [Theory]
+    [InlineData("Alpha.Tests.csproj\n\nGamma.Tests.csproj")]
+    [InlineData("Alpha.Tests.csproj\r\n \r\nGamma.Tests.csproj\r\n")]
+    public async Task ExecuteAsync_ShouldApplyExclusiveProjectPolicyAndPreserveRepeatedSelectors(string policyContents)
+    {
+        var result = await RunExclusivePolicyCommandAsync(
+            Encoding.UTF8.GetBytes(policyContents),
+            repeatedExclusiveProjects: ["tests/Beta.Tests/Beta.Tests.csproj"]);
+
+        Assert.Null(result.Error);
+        Assert.Contains("include exclusive tests/Alpha.Tests/Alpha.Tests.csproj", result.Output, StringComparison.Ordinal);
+        Assert.Contains("include exclusive tests/Beta.Tests/Beta.Tests.csproj", result.Output, StringComparison.Ordinal);
+        Assert.Contains("include exclusive tests/Gamma.Tests/Gamma.Tests.csproj", result.Output, StringComparison.Ordinal);
+        Assert.Contains("include parallel  tests/Delta.Tests/Delta.Tests.csproj", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain(result.Commands, command => command == "test");
+    }
+
+    [Theory]
+    [InlineData("\uFEFFAlpha.Tests.csproj", "without a byte-order mark")]
+    [InlineData("Alpha.Tests.csproj\rBeta.Tests.csproj", "LF or CRLF line endings")]
+    [InlineData("\n \r\n", "contains no project basenames")]
+    [InlineData("Alpha.Tests.csproj\nalpha.tests.csproj", "contains duplicate basenames")]
+    [InlineData("tests/Alpha.Tests/Alpha.Tests.csproj", "must be project basenames")]
+    [InlineData("Missing.Tests.csproj", "match exactly one discovered solution test project")]
+    public async Task ExecuteAsync_ShouldRejectInvalidExclusiveProjectPolicyBeforeSuiteLaunch(
+        string policyContents,
+        string expectedDiagnostic)
+    {
+        var result = await RunExclusivePolicyCommandAsync(Encoding.UTF8.GetBytes(policyContents));
+
+        Assert.Contains("ASCOV101", result.Error!, StringComparison.Ordinal);
+        Assert.Contains(expectedDiagnostic, result.Error!, StringComparison.Ordinal);
+        Assert.Equal(["sln"], result.Commands);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldRejectInvalidUtf8ExclusiveProjectPolicyBeforeSuiteLaunch()
+    {
+        var result = await RunExclusivePolicyCommandAsync([0xC3, 0x28]);
+
+        Assert.Contains("ASCOV101", result.Error!, StringComparison.Ordinal);
+        Assert.Contains("must use valid UTF-8", result.Error!, StringComparison.Ordinal);
+        Assert.Equal(["sln"], result.Commands);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldRejectMissingExclusiveProjectPolicyBeforeSuiteLaunch()
+    {
+        var result = await RunExclusivePolicyCommandAsync(policyContents: null);
+
+        Assert.Contains("ASCOV101", result.Error!, StringComparison.Ordinal);
+        Assert.Contains("could not be read", result.Error!, StringComparison.Ordinal);
+        Assert.Equal(["sln"], result.Commands);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldRejectAmbiguousExclusiveProjectBasenameBeforeSuiteLaunch()
+    {
+        var result = await RunExclusivePolicyCommandAsync(
+            Encoding.UTF8.GetBytes("Alpha.Tests.csproj"),
+            solutionProjectList: "tests/one/Alpha.Tests.csproj\ntests/two/Alpha.Tests.csproj");
+
+        Assert.Contains("ASCOV101", result.Error!, StringComparison.Ordinal);
+        Assert.Contains("Matches: 2", result.Error!, StringComparison.Ordinal);
+        Assert.Equal(["sln"], result.Commands);
+    }
+
+    [Fact]
+    public async Task RunAsync_ShouldRejectExclusiveProjectPolicyWithExplicitTestProjectsBeforeDiscovery()
+    {
+        using var repo = TempDirectory.Create("appsurface-exclusive-policy-conflict-");
+        var project = repo.WriteFile("tests/Alpha.Tests/Alpha.Tests.csproj", "<Project />");
+        using var current = PushCurrentDirectory(repo.Path);
+        var runner = new RecordingCoverageRunProcessRunner();
+        var workflow = CreateWorkflow(runner, new RecordingReportGenerator());
+        using var console = new FakeInMemoryConsole();
+        var request = CreateRequest(TestProjects: [project]) with
+        {
+            ExclusiveTestProjectFilePath = TestPathUtils.PathUnder(
+                repo.Path,
+                "scripts",
+                "coverage-exclusive-projects.txt"),
+        };
+
+        var exception = await Assert.ThrowsAsync<CommandException>(
+            () => workflow.RunAsync(request, console, CancellationToken.None));
+
+        Assert.Contains("ASCOV101", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("cannot be combined with --test-project", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(runner.Commands);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldRejectEmptyExclusiveProjectPolicyPathBeforeDiscovery()
+    {
+        var runner = new RecordingCoverageRunProcessRunner();
+        var command = new CoverageRunCommand(CreateWorkflow(runner, new RecordingReportGenerator()))
+        {
+            ExclusiveTestProjectFilePath = "   ",
+        };
+        using var console = new FakeInMemoryConsole();
+
+        var exception = await Assert.ThrowsAsync<CliFx.CommandException>(
+            async () => await command.ExecuteAsync(console, CancellationToken.None));
+
+        Assert.Contains("ASCOV101", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("requires a path", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(runner.Commands);
+    }
+
     [Fact]
     public async Task RunAsync_ShouldRejectPrioritySelectorWhenEveryProjectIsExcluded()
     {
@@ -4582,6 +4692,47 @@ public sealed class CoverageRunTests
         ICoverageRunProcessRunner runner,
         ICoverageRunReportGenerator reportGenerator)
         => new(runner, reportGenerator, TimeProvider.System);
+
+    private static async Task<(string? Error, string Output, string[] Commands)> RunExclusivePolicyCommandAsync(
+        byte[]? policyContents,
+        string solutionProjectList = "tests/Alpha.Tests/Alpha.Tests.csproj\ntests/Beta.Tests/Beta.Tests.csproj\ntests/Gamma.Tests/Gamma.Tests.csproj\ntests/Delta.Tests/Delta.Tests.csproj",
+        IReadOnlyList<string>? repeatedExclusiveProjects = null)
+    {
+        using var repo = TempDirectory.Create("appsurface-exclusive-policy-");
+        var solution = repo.WriteFile("Sample.slnx", "<Solution />");
+        repo.WriteFile("tests/Alpha.Tests/Alpha.Tests.csproj", "<Project />");
+        repo.WriteFile("tests/Beta.Tests/Beta.Tests.csproj", "<Project />");
+        repo.WriteFile("tests/Gamma.Tests/Gamma.Tests.csproj", "<Project />");
+        repo.WriteFile("tests/Delta.Tests/Delta.Tests.csproj", "<Project />");
+        var policyPath = TestPathUtils.PathUnder(repo.Path, "scripts", "coverage-exclusive-projects.txt");
+        if (policyContents is not null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(policyPath)!);
+            File.WriteAllBytes(policyPath, policyContents);
+        }
+
+        var runner = new RecordingCoverageRunProcessRunner { SlnListOutput = solutionProjectList };
+        var command = new CoverageRunCommand(CreateWorkflow(runner, new RecordingReportGenerator()))
+        {
+            SolutionPath = solution,
+            OutputDirectory = TestPathUtils.PathUnder(repo.Path, "coverage"),
+            ExclusiveTestProjectFilePath = policyPath,
+            ExclusiveTestProjects = repeatedExclusiveProjects?.ToArray() ?? [],
+            NoDiscoverExclusive = true,
+            DryRun = true,
+        };
+        using var console = new FakeInMemoryConsole();
+
+        try
+        {
+            await command.ExecuteAsync(console, CancellationToken.None);
+            return (null, console.ReadOutputString(), runner.Commands.Select(process => process.Arguments[0]).ToArray());
+        }
+        catch (CliFx.CommandException exception)
+        {
+            return (exception.Message, console.ReadOutputString(), runner.Commands.Select(process => process.Arguments[0]).ToArray());
+        }
+    }
 
     private static CoverageProjectRunResult CreateProjectRunResult(string repoPath, string? junitPath)
         => CreateProjectRunResult(repoPath, junitPath is null ? [] : [junitPath]);

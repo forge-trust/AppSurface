@@ -21,16 +21,38 @@ another comparison or `--repository /absolute/checkout` from elsewhere. The defa
 `Local evidence output:`. Each invocation validates in fresh workspaces under `.scratch/` in that
 directory. Package discovery skips hidden directories, keeping generated consumer projects out of
 the repository's package inventory. Each run replaces only its own
-archive (`latest.zip`, `latest-failure.zip`, `latest-plan.zip`, or `latest-plan-failure.zip`), so a
-failure keeps the last success available. Runs using the managed output are serialized per worktree.
+archive. Executions use `latest.zip`, `latest-failure.zip`, and `latest-cancelled.zip`. Plans use
+the corresponding `latest-plan` names. An empty change inventory or an error before output exists
+leaves the previous archives intact. Managed planning and both execution modes share a per-worktree
+lock in the worktree's Git metadata directory, including when `--output` is supplied.
 The archives keep the source identity, plan, manifest and its files, validation logs and coverage
-diagnostics. Archive traversal skips scratch trees outside those retained paths. Extract an archive
-to verify it using the same relative layout. Scratch is removed
-after successful retention and known cleanup. If execution or archiving stops without confirmed
-cleanup, the scratch path is retained for diagnosis. When a failed run has a proof directory, an
-unreadable or oversized manifest also keeps scratch. Managed runs check the host cleanup outcome
-and observe command cleanup failures before producers format their diagnostics. The private
-`package-restore/` cache keeps the package-gate build warm and its worktree restore metadata usable
+diagnostics. Before replacing a successful archive, the validator verifies the original resolved
+policy, source identity record, changed-path inventory, plan, and any verified manifest and declared
+artifacts inside the staged ZIP. Replacing the archive commits the result. The validator then attempts
+to print its path and the gate result. A cancellation observed before replacement preserves the previous
+successful archive and retains the current run's cancellation diagnostics when output exists. If
+publication fails or is cancelled after manifest finalization, the diagnostic archive
+retains the plan and artifacts. Its evidence summary records the publication outcome and points to
+`run-status.txt` for details. The finalized manifest is omitted so the diagnostic archive cannot be
+replayed as a passing claim.
+Archive traversal skips scratch trees outside retained paths. Extract `local-policy.json`,
+`changed-paths.json`, `plan/evidence-plan.json`, `proof/evidence-manifest.json`, and `proof/artifacts/`
+to replay `verify` with the producing scope. Scratch is removed after successful retention and known
+cleanup. If scratch removal fails after publication, the validator reports the scratch path and preserves
+the published result. If execution or archiving stops without confirmed cleanup, the scratch path is
+retained for diagnosis. When a failed run has a proof directory, an
+unreadable or oversized manifest also keeps scratch. The validator tracks the host cleanup result
+and confirms subprocess exit and closure of both output pipes before declaring cleanup complete.
+Both `local` and `local-plan` record their output path in `appsurface-local-evidence/run.pending-cleanup`
+when there is no earlier marker. It lives beside `run.lock`, relative to `git rev-parse --absolute-git-dir`.
+If writing the new marker fails before validation starts, the validator tries to remove the partial marker
+and reports the original write error.
+A crash or unconfirmed cleanup leaves the marker in place and blocks execution even with an explicit
+`--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
+marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
+and keep any scratch needed for investigation. Run recovery
+planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis. The private
+`.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
 between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.
 
 Use `--output /absolute/fresh-output` when you need a complete, unpacked run for a specific investigation
@@ -86,8 +108,10 @@ The [C# Git collector](https://github.com/forge-trust/AppSurface/blob/main/tools
 `source-state.json` alongside `changed-paths.json`. Its `sourceDigest` is included in the derived
 `local-policy.json` policy ID, so the canonical plan and resulting manifest bind the exact local source
 state while preserving the checked-in rules and producer contracts. Local execution rechecks source and policy before the
-candidate build, after it, and after producer completion. Edits during execution fail the local gate; if
-producers already returned a manifest, its claim is downgraded to `ObservationOnly`. Keep output under
+candidate build, after it, and after producer completion. Eligible producer results are initially
+saved as `ObservationOnly`. The validator promotes the manifest atomically after cleanup, artifact,
+source and policy checks pass. A failed source check still preserves the original error if the
+summary cannot be written. Keep output under
 ignored `TestResults` or outside the checkout: writing output into an unignored source directory changes
 the inventory and correctly invalidates the run. A local pass covers only the current OS; CI still owns
 its selected native supplement. The recorded source digest describes dirty local inputs; package source metadata
@@ -224,7 +248,16 @@ entrypoints always use `SolutionCoverageProducer.CollectAsync`. Replacing that c
 not produce a collection receipt or acceptance evidence.
 
 Collection uses the CLI's [longest-first schedule](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run)
-for non-exclusive projects. Exclusive suites still run first in stable input order. Optional
+for non-exclusive projects. The validator and the [shell coverage wrapper](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh)
+forward [the repository exclusive project policy](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt) to
+`coverage run --exclusive-test-project-file`. The coverage run workflow parses the file as strict UTF-8
+without a byte-order mark and LF or CRLF line endings. Each nonblank line contains one unique project
+basename that must match exactly one discovered solution test project. Invalid files and project selections
+fail with `ASCOV101` before test suites launch. Repeated `--exclusive-test-project` options remain supported
+for external callers.
+Exclusive suites run first in stable solution input order. The CLI test project runs exclusively so
+its [isolated Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+has the runner to itself while it prepares and installs a candidate. Optional
 `--coverage-schedule-timings <timings.json>` forwards duration hints to `coverage run --schedule-timings`;
 both `run` and `collect-coverage` resolve relative hint paths against the caller's current directory before
 starting collection in the selected repository. Use an absolute path when invoking from automation.
@@ -530,9 +563,9 @@ keeps snapshots only for reports it parses. The CLI inventory retains its 128-fi
 
 The native [acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) runs this proof against its same-source candidate packages. The [packed journey test](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs) also supports the test-only `APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS` environment variable. When set, its value must be an existing absolute parent physically outside the checkout. The test creates a random child directly under that parent with Unix mode `0700`, or a protected Windows ACL granting the current user FullControl with file and directory inheritance. It does not move the directory from platform temporary storage, so the parent needs no same-filesystem relationship to the temp directory. When unset, the test keeps its existing BCL temporary-directory behavior. Successful journeys delete their scratch child; failed or interrupted journeys preserve it. The existing two-minute VSTest [per-test hang timeout](https://learn.microsoft.com/dotnet/core/tools/dotnet-test-vstest#options) is unchanged.
 
-The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) sets this parent to `runner.temp/packed-reuse-diagnostics`. The diagnostics upload collects staged feed logs from `runner.temp/packed-reuse-journey-feed/pack-logs/pack-*.log`. It also collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and the two progress journals from the test's diagnostics parent. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
+The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) creates this parent under `runner.temp` on Unix and on Windows runners with a fixed NTFS temp drive. When the Windows temp drive uses ReFS, the runner selects a fixed NTFS drive through the runner user's local application-data directory. The receipt store still checks the filesystem on the opened handle before publishing durable metadata. The coverage diagnostics artifact includes the staged feed logs from `runner.temp/packed-reuse-journey-feed/pack-logs/pack-*.log`. A separate packed reuse journey artifact collects `pack-*.log`, `source.log`, `proof/*.log`, `proof/proof.json`, and both progress journals from the selected diagnostics parent, so the upload uses one volume. Packing and source lookup use the same child-process logging rules as the proof. The outer `fixture-progress.jsonl` records entry to and return from the in-process validator, test-side proof checks, and fixture cleanup. The journal stays outside the payload being deleted, so an interruption during cleanup can still leave a marker.
 
-The [native EvidenceHost acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) retains the shared feed's `pack-logs/pack-*.log` and `packed-progress.jsonl` from its standalone reuse proof in the native evidence artifact.
+The [native EvidenceHost acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) uses the same volume selection for its standalone packed reuse proof. It retains the shared feed's `pack-logs/pack-*.log` in the native evidence artifact and uploads the proof and its `packed-progress.jsonl` in a separate packed reuse artifact.
 
 ## External consumer profile
 

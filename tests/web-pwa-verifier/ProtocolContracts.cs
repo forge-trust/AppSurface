@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ForgeTrust.AppSurface.Testing;
 
 internal static class ProtocolContracts
 {
@@ -76,14 +77,51 @@ internal static class ProtocolContracts
 
         await Rejects<PwaVerifier.VerificationFailure>(Encoding.UTF8.GetBytes(validSuccess), 1);
         await Rejects<PwaVerifier.VerificationFailure>(Encoding.UTF8.GetBytes(validFailure), 0);
+        foreach (var interruptedReport in new[] { validSuccess, "not-json" })
+        {
+            using var cancellation = new CancellationTokenSource();
+            await using var cancelledReport = new CancelAtEndOfReport(Encoding.UTF8.GetBytes(interruptedReport), cancellation);
+            try
+            {
+                await PwaVerifier.ValidateReportAsync(cancelledReport, exitCode: 1, cancellation.Token);
+                throw new InvalidOperationException("Expected cancellation when validation reads the end of an interrupted report.");
+            }
+            catch (OperationCanceledException exception)
+            {
+                TestHost.Check(exception.CancellationToken == cancellation.Token,
+                    "Report validation propagated cancellation from a different token.");
+            }
+        }
+
         var invalidUtf8 = Encoding.UTF8.GetBytes(validSuccess.Replace("\"diagnostics\": []", "\"extension\": \"X\", \"diagnostics\": []", StringComparison.Ordinal));
         invalidUtf8[Array.IndexOf(invalidUtf8, (byte)'X')] = 0xff;
         await Rejects<PwaVerifier.VerificationFailure>(invalidUtf8, 0);
 
-        await PublishesValidFailureAndRefusesMalformedOutput(validFailure);
+        using var checkout = new TempDirectory();
+        await CreateFixtureCheckout(checkout.Path);
+        var evidenceDirectory = TestPathUtils.PathUnder(checkout.Path, "evidence");
+        Directory.CreateDirectory(evidenceDirectory);
+
+        await PublishesValidFailureAndRefusesMalformedOutput(checkout.Path, evidenceDirectory, validFailure);
+        await ChildInterruptionPreservesPriorEvidenceAsync(checkout.Path, evidenceDirectory, validFailure);
     }
 
     private static async Task Accepts(string json, int exitCode) => await AcceptBytes(Encoding.UTF8.GetBytes(json), exitCode);
+
+    private sealed class CancelAtEndOfReport(byte[] content, CancellationTokenSource cancellation)
+        : MemoryStream(content, writable: false)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position == Length)
+            {
+                cancellation.Cancel();
+                return ValueTask.FromResult(0);
+            }
+
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
 
     private static async Task AcceptBytes(byte[] bytes, int exitCode)
     {
@@ -106,13 +144,30 @@ internal static class ProtocolContracts
         throw new InvalidOperationException($"Expected {typeof(TException).Name} for {Encoding.UTF8.GetString(bytes)}");
     }
 
-    private static async Task PublishesValidFailureAndRefusesMalformedOutput(string failedReport)
+    private static async Task ChildInterruptionPreservesPriorEvidenceAsync(
+        string fixtureRoot, string evidenceDirectory, string failedReport)
     {
-        using var checkout = new TempDirectory();
-        var fixtureRoot = checkout.Path;
-        await CreateFixtureCheckout(fixtureRoot);
-        var evidenceDirectory = Path.Combine(fixtureRoot, "evidence");
-        Directory.CreateDirectory(evidenceDirectory);
+        var evidence = TestPathUtils.PathUnder(evidenceDirectory, "interrupted-report.json");
+        const string previous = "previous-evidence-preserved";
+        await File.WriteAllTextAsync(evidence, previous);
+
+        // The child can observe a terminal interrupt before the verifier's cancellation handler.
+        foreach (var interruptedReport in new[] { "", failedReport })
+        {
+            var port = TestHost.FreePort();
+            var interrupted = await RunFixtureRunner(fixtureRoot, port, evidence, interruptedReport, 130);
+            TestHost.Check(interrupted.ExitCode == 130
+                && interrupted.StandardError.Contains("PWA-CANCELLED:", StringComparison.Ordinal)
+                && await File.ReadAllTextAsync(evidence) == previous,
+                $"An interrupted public CLI should leave prior evidence intact. {interrupted.StandardError}");
+            AssertNoTemporaryReports(evidenceDirectory);
+            AssertPortReusable(port);
+        }
+    }
+
+    private static async Task PublishesValidFailureAndRefusesMalformedOutput(
+        string fixtureRoot, string evidenceDirectory, string failedReport)
+    {
         var evidence = Path.Combine(evidenceDirectory, "report.json");
 
         var validPort = TestHost.FreePort();
@@ -143,6 +198,7 @@ internal static class ProtocolContracts
 
         var incomplete = JsonNode.Parse(failedReport)!.AsObject();
         incomplete.Remove("origin");
+
         foreach (var invalidReport in new[] { "not-json", incomplete.ToJsonString() })
         {
             var malformedPort = TestHost.FreePort();
@@ -178,34 +234,48 @@ internal static class ProtocolContracts
 
         const string previousIdentity = "prior-launch";
         var childDirectory = Path.Combine(fixtureRoot, "examples", "web-pwa-install");
-        var substitute = Path.Combine(childDirectory, "substitute-identity");
+        var changeIdentity = TestPathUtils.PathUnder(fixtureRoot, "change-identity");
+        var substitute = TestPathUtils.PathUnder(childDirectory, "substitute-identity");
         foreach (var replaceAfterReadiness in new[] { false, true })
         {
-            if (replaceAfterReadiness)
-                await File.WriteAllTextAsync(Path.Combine(fixtureRoot, "change-identity"), previousIdentity);
-            else
-                await File.WriteAllTextAsync(substitute, previousIdentity);
+            try
+            {
+                var marker = replaceAfterReadiness ? changeIdentity : substitute;
+                await File.WriteAllTextAsync(marker, previousIdentity);
 
-            var port = TestHost.FreePort();
-            var outcome = await RunFixtureRunner(fixtureRoot, port, evidence, failedReport, 7, startupSeconds: 3);
-            var ranCli = outcome.StandardError.Contains("running public CLI (PID", StringComparison.Ordinal);
-            var expectedPhase = replaceAfterReadiness ? "no longer owns the requested port" : "did not prove readiness";
-            if (outcome.ExitCode != 1 || ranCli != replaceAfterReadiness ||
-                !outcome.StandardError.Contains(expectedPhase, StringComparison.Ordinal) ||
-                await File.ReadAllTextAsync(evidence) != previous)
-                throw new InvalidOperationException($"Accepted stale instance identity or failed in the wrong phase. {outcome.StandardError}");
-            AssertNoTemporaryReports(evidenceDirectory);
-            AssertPortReusable(port);
-            File.Delete(substitute);
+                var port = TestHost.FreePort();
+                var outcome = await RunFixtureRunner(fixtureRoot, port, evidence, failedReport, 7, startupSeconds: 3);
+                var ranCli = outcome.StandardError.Contains("running public CLI (PID", StringComparison.Ordinal);
+                var expectedPhase = replaceAfterReadiness ? "no longer owns the requested port" : "did not prove readiness";
+                if (outcome.ExitCode != 1 || ranCli != replaceAfterReadiness ||
+                    !outcome.StandardError.Contains(expectedPhase, StringComparison.Ordinal) ||
+                    await File.ReadAllTextAsync(evidence) != previous)
+                    throw new InvalidOperationException($"Accepted stale instance identity or failed in the wrong phase. {outcome.StandardError}");
+                AssertNoTemporaryReports(evidenceDirectory);
+                AssertPortReusable(port);
+            }
+            finally
+            {
+                File.Delete(changeIdentity);
+                File.Delete(substitute);
+            }
         }
 
-        await File.WriteAllTextAsync(Path.Join(childDirectory, "BuildFailure.cs"), "#error private-fixture-value");
-        var buildFailure = await RunFixtureRunner(fixtureRoot, TestHost.FreePort(), evidence, failedReport, 7);
-        TestHost.Check(buildFailure.ExitCode == 1 && await File.ReadAllTextAsync(evidence) == previous
-            && buildFailure.StandardError.Contains("building the example", StringComparison.Ordinal)
-            && buildFailure.StandardError.Contains("Child stderr diagnostic: CS1029", StringComparison.Ordinal)
-            && !buildFailure.StandardError.Contains("private-fixture-value", StringComparison.Ordinal),
-            "The failed example build should retain prior evidence and print the compiler code without its message.");
+        var buildFailureSource = Path.Join(childDirectory, "BuildFailure.cs");
+        try
+        {
+            await File.WriteAllTextAsync(buildFailureSource, "#error private-fixture-value");
+            var buildFailure = await RunFixtureRunner(fixtureRoot, TestHost.FreePort(), evidence, failedReport, 7);
+            TestHost.Check(buildFailure.ExitCode == 1 && await File.ReadAllTextAsync(evidence) == previous
+                && buildFailure.StandardError.Contains("building the example", StringComparison.Ordinal)
+                && buildFailure.StandardError.Contains("Child stderr diagnostic: CS1029", StringComparison.Ordinal)
+                && !buildFailure.StandardError.Contains("private-fixture-value", StringComparison.Ordinal),
+                "The failed example build should retain prior evidence and print the compiler code without its message.");
+        }
+        finally
+        {
+            File.Delete(buildFailureSource);
+        }
     }
 
     private static async Task CreateFixtureCheckout(string root)
