@@ -9,7 +9,7 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class EvidenceObservationWorkerInputsTests
 {
     [Fact]
-    public async Task ResolveAsync_BindsPrivatePolicyAndDeclaredDiffIntoExpectedPlan()
+    public async Task OwnedResolutionBindsPrivatePolicyAndDeclaredDiffIntoExpectedPlan()
     {
         using var files = new PrivateWorkerInputs();
         var policy = Policy();
@@ -20,7 +20,17 @@ public sealed class EvidenceObservationWorkerInputsTests
         var descriptor = Descriptor(files, policyFile, policyBytes, diffFile, diffBytes,
             paths: ["docs/A.md"]);
 
-        var actual = await EvidenceObservationWorkerInputs.ResolveAsync(descriptor, CancellationToken.None);
+        var execution = CreateResolutionExecution();
+        EvidencePlan actual;
+        try
+        {
+            actual = await EvidenceObservationWorkerExecution.ResolveProtectedInputsAsync(
+                execution, descriptor, CancellationToken.None);
+        }
+        finally
+        {
+            await execution.StopAndDisposeAsync();
+        }
 
         var expectedPaths = new List<NormalizedDiffPath> { new("docs/A.md") };
         expectedPaths.AddRange(EvidenceUnifiedDiffReader.Read(Encoding.UTF8.GetString(diffBytes)));
@@ -33,7 +43,7 @@ public sealed class EvidenceObservationWorkerInputsTests
     }
 
     [Fact]
-    public async Task ResolveAsync_RejectsPolicyContentChangedAfterDigestBindingWith403()
+    public async Task OwnedResolutionRethrowsTheOriginalPolicyBindingFailure()
     {
         using var files = new PrivateWorkerInputs();
         var boundPolicyBytes = EvidenceCanonicalJson.Serialize(Policy());
@@ -44,10 +54,44 @@ public sealed class EvidenceObservationWorkerInputsTests
         Assert.Equal(boundPolicyBytes.Length, changedPolicyBytes.Length);
         await File.WriteAllBytesAsync(policyFile, changedPolicyBytes);
 
+        var execution = CreateResolutionExecution();
         var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(
-            () => EvidenceObservationWorkerInputs.ResolveAsync(descriptor, CancellationToken.None));
+            () => EvidenceObservationWorkerExecution.ResolveProtectedInputsAsync(execution, descriptor, CancellationToken.None));
 
         Assert.Equal("ASEVD403", error.Code);
+        Assert.Same(error, execution.TerminalException);
+        Assert.True(execution.OwnWorkStopped);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnedResolutionKeepsTheOriginalCauseAndReturnsAClosedError(bool cancelBeforeRead)
+    {
+        using var files = new PrivateWorkerInputs();
+        var policyPath = TestPathUtils.PathUnder(files.ToolRoot, "missing-policy.json");
+        var descriptor = Descriptor(files, policyPath, []);
+        var execution = CreateResolutionExecution();
+        using var caller = new CancellationTokenSource();
+        if (cancelBeforeRead) caller.Cancel();
+
+        var rejection = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceObservationWorkerExecution.ResolveProtectedInputsAsync(execution, descriptor, caller.Token));
+
+        Assert.StartsWith("ASEVD403: Protected input resolution failed.", rejection.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(policyPath, rejection.Message, StringComparison.Ordinal);
+        if (cancelBeforeRead)
+        {
+            var cancellation = Assert.IsType<OperationCanceledException>(execution.TerminalException);
+            Assert.Equal(caller.Token, cancellation.CancellationToken);
+            Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+        }
+        else
+        {
+            Assert.IsType<FileNotFoundException>(execution.TerminalException);
+            Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
+        }
+        Assert.True(execution.OwnWorkStopped);
     }
 
     [Theory]
@@ -144,7 +188,7 @@ public sealed class EvidenceObservationWorkerInputsTests
             ObservationProfileIds: ["empty"],
             ObservationProducerIds: [],
             Paths: paths ?? ["docs/A.md"],
-            AdmissionSeconds: 1,
+            AdmissionSeconds: 10,
             StartSeconds: 1,
             CollectionSeconds: 1,
             CleanupSeconds: 1,
@@ -160,6 +204,10 @@ public sealed class EvidenceObservationWorkerInputsTests
 
     private static byte[] Diff(string path) => Encoding.UTF8.GetBytes(
         $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n");
+
+    private static EvidenceWorkerExecution CreateResolutionExecution() => new(
+        new QualificationTestSupervisor(), TimeProvider.System, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20),
+        TimeSpan.FromSeconds(5), fatalTermination: static message => new InvalidOperationException(message));
 
     private sealed class PrivateWorkerInputs : IDisposable
     {

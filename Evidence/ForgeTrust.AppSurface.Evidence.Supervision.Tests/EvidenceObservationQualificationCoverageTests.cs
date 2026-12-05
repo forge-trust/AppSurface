@@ -714,15 +714,16 @@ public sealed class EvidenceObservationQualificationCoverageTests
         internal void Advance(TimeSpan elapsed) => _ticks += elapsed.Ticks;
     }
 
-    private sealed class QualificationTestSupervisor : IEvidenceExecutionSupervisor
-    {
-        public bool IsArmed => true;
-        public string RunId => "qualification-coverage-test";
+}
 
-        public void CloseAdmission() { }
+internal sealed class QualificationTestSupervisor : IEvidenceExecutionSupervisor
+{
+    public bool IsArmed => true;
+    public string RunId => "qualification-coverage-test";
 
-        public ValueTask RequestStopAsync(CancellationToken stoppingToken) => ValueTask.CompletedTask;
+    public void CloseAdmission() { }
 
-        public ValueTask WaitForOwnedExitAsync(CancellationToken stoppingToken) => ValueTask.CompletedTask;
-    }
+    public ValueTask RequestStopAsync(CancellationToken stoppingToken) => ValueTask.CompletedTask;
+
+    public ValueTask WaitForOwnedExitAsync(CancellationToken stoppingToken) => ValueTask.CompletedTask;
 }

@@ -52,16 +52,8 @@ internal static partial class EvidenceObservationWorkerExecution
                 throw new EvidenceAdmissionException("ASEVD410", "The fixed worker disposer could not be registered.");
 
             workerPhase = LinuxObservationWorkerPhase.Resolve;
-            var resolved = await execution.ExecuteAsync(EvidenceRunStage.Admission,
-                TimeSpan.FromSeconds(descriptor.AdmissionSeconds),
-                async token => fixedInputFactory is null
-                    ? await EvidenceObservationWorkerInputs.ResolveAsync(descriptor, token).ConfigureAwait(false)
-                    : await fixedInputFactory.StallBeforeReturningTask().ConfigureAwait(false),
-                callerCancellation).ConfigureAwait(false);
-            if (resolved.Outcome != EvidenceWorkerStageOutcome.Passed)
-                throw execution.TerminalException as EvidenceAdmissionException
-                    ?? new EvidenceAdmissionException("ASEVD403", "Protected input resolution failed.");
-            var plan = resolved.Value!;
+            var plan = await ResolveProtectedInputsAsync(execution, descriptor, callerCancellation, fixedInputFactory)
+                .ConfigureAwait(false);
             workerPhase = LinuxObservationWorkerPhase.Budget;
             var budget = CreateProtectedWorkBudget(descriptor, clock, jobStartedAt, originalAllowance);
 
@@ -167,6 +159,30 @@ internal static partial class EvidenceObservationWorkerExecution
         {
             await DisposeSettledWorkerOutputAsync(execution, root, privateError).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Re-resolves the launcher's bound inputs in the worker's original owned stage.</summary>
+    /// <param name="execution">The original worker lifecycle that owns the input-resolution callback.</param>
+    /// <param name="descriptor">The launcher's previously authenticated input description.</param>
+    /// <param name="callerCancellation">The original caller cancellation signal.</param>
+    /// <param name="fixedInputFactory">The private N11 input factory when selected by the compiled image.</param>
+    /// <returns>The resolved plan following completion of its original stage.</returns>
+    /// <remarks>The returned plan still requires a separate admission check before allocation.</remarks>
+    /// <exception cref="EvidenceAdmissionException">The owned stage rejected, failed or did not finish.</exception>
+    internal static async Task<EvidencePlan> ResolveProtectedInputsAsync(EvidenceWorkerExecution execution,
+        EvidenceLinuxWorkerDescriptor descriptor, CancellationToken callerCancellation,
+        EvidenceFixedSynchronousInputFactory? fixedInputFactory = null)
+    {
+        var resolved = await execution.ExecuteAsync(EvidenceRunStage.Admission,
+            TimeSpan.FromSeconds(descriptor.AdmissionSeconds),
+            async token => fixedInputFactory is null
+                ? await EvidenceObservationWorkerInputs.ResolveAsync(descriptor, token).ConfigureAwait(false)
+                : await fixedInputFactory.StallBeforeReturningTask().ConfigureAwait(false),
+            callerCancellation).ConfigureAwait(false);
+        if (resolved.Outcome != EvidenceWorkerStageOutcome.Passed)
+            throw execution.TerminalException as EvidenceAdmissionException
+                ?? new EvidenceAdmissionException("ASEVD403", "Protected input resolution failed.");
+        return resolved.Value!;
     }
 
     /// <summary>Fits the two remaining worker stages and cleanup and collection reserves into the original job.</summary>
