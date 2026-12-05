@@ -1,4 +1,6 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
+using Microsoft.Win32.SafeHandles;
 using Tmds.DBus.Protocol;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -35,6 +37,8 @@ public sealed class LinuxSystemdBackendTests
     [InlineData(":1")]
     [InlineData(":1.")]
     [InlineData(":.1")]
+    [InlineData(":123")]
+    [InlineData(":1..2")]
     [InlineData(":1.canary")]
     [InlineData(":1.2\n")]
     public void InvalidManagerNameHasNoWireValueOrInnerException(string name)
@@ -43,6 +47,60 @@ public sealed class LinuxSystemdBackendTests
         Assert.Equal("ASEVD410", error.Code);
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("canary", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UniqueManagerNameAcceptsTheMaximumLengthAndRejectsAnExtraCharacter()
+    {
+        var maximum = ":1." + new string('2', 252);
+        LinuxSystemdBackend.ValidateManagerName(maximum);
+        AssertClosed(() => LinuxSystemdBackend.ValidateManagerName(maximum + "2"));
+    }
+
+    [Theory]
+    [InlineData("unit", "job")]
+    [InlineData("job", "unit")]
+    public void ManagerRepliesRequireTheirSelectedPathPrefixAndSize(string kind, string otherKind)
+    {
+        var prefix = $"/org/freedesktop/systemd1/{kind}/";
+        LinuxSystemdBackend.ValidateManagerObjectPath(prefix + "owner", prefix);
+        LinuxSystemdBackend.ValidateManagerObjectPath(prefix + new string('a', 4096 - prefix.Length), prefix);
+
+        AssertClosed(() => LinuxSystemdBackend.ValidateManagerObjectPath($"/org/freedesktop/systemd1/{otherKind}/owner", prefix));
+        AssertClosed(() => LinuxSystemdBackend.ValidateManagerObjectPath(prefix + new string('a', 4097 - prefix.Length), prefix));
+        AssertClosed(() => LinuxSystemdBackend.ValidateManagerObjectPath(prefix + "canary\n", prefix));
+    }
+
+    [Fact]
+    public void PropertyNamesRespectBothWireBoundsBeforeADecodedValueIsNeeded()
+    {
+        LinuxSystemdBackend.ValidatePropertyName("P", 0);
+        LinuxSystemdBackend.ValidatePropertyName(new string('a', 128), 511);
+
+        AssertClosed(() => LinuxSystemdBackend.ValidatePropertyName("P", 512));
+        AssertClosed(() => LinuxSystemdBackend.ValidatePropertyName("", 0));
+        AssertClosed(() => LinuxSystemdBackend.ValidatePropertyName(new string('a', 129), 0));
+        AssertClosed(() => LinuxSystemdBackend.ValidatePropertyName("canary\n", 0));
+    }
+
+    [Fact]
+    public void OutputHandleGuardRequiresTwoOpenValidDescriptors()
+    {
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-systemd-output-{Guid.NewGuid():N}");
+        const FileShare share = FileShare.ReadWrite | FileShare.Delete;
+        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, share,
+            bufferSize: 4096, FileOptions.DeleteOnClose);
+        using var other = File.OpenHandle(path, FileMode.Open, FileAccess.Read, share);
+        using var invalid = new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+        var original = file.SafeFileHandle;
+
+        LinuxSystemdBackend.RequireOpenOutputHandles(original, other);
+        other.Dispose();
+        AssertClosed(() => LinuxSystemdBackend.RequireOpenOutputHandles(other, original));
+        AssertClosed(() => LinuxSystemdBackend.RequireOpenOutputHandles(original, other));
+        AssertClosed(() => LinuxSystemdBackend.RequireOpenOutputHandles(invalid, original));
+        AssertClosed(() => LinuxSystemdBackend.RequireOpenOutputHandles(original, invalid));
+        Assert.False(original.IsClosed);
     }
 
     [Fact]
@@ -205,6 +263,32 @@ public sealed class LinuxSystemdBackendTests
         foreach (var name in new[] { null, "", "private-canary", "org.freedesktop.DBus.Error.AccessDenied\n",
             "org.freedesktop.dbus.Error.AccessDenied", "org.freedesktop.systemd1.NewUnknownError" })
             Assert.Equal(LinuxSystemdStartError.Other, LinuxSystemdBackend.ClassifyStartError(name));
+    }
+
+    [Fact]
+    public void AnOriginalWireStartFailureSurvivesALaterCancellation()
+    {
+        LinuxSystemdStartFailure? failure = null;
+        var error = new DBusErrorReplyException("org.freedesktop.systemd1.UnitExists", "private-canary");
+
+        LinuxSystemdStartFailure.Capture(ref failure, error);
+        var first = Assert.IsType<LinuxSystemdStartFailure>(failure);
+        Assert.Equal(LinuxSystemdStartError.UnitExists, first.DBusCategory);
+
+        LinuxSystemdStartFailure.Capture(ref failure, new OperationCanceledException());
+        Assert.Same(first, failure);
+        Assert.DoesNotContain("canary", first.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AFirstCancellationRecordsItsFamilyWithoutABusErrorCategory()
+    {
+        LinuxSystemdStartFailure? failure = null;
+        LinuxSystemdStartFailure.Capture(ref failure, new OperationCanceledException());
+
+        var first = Assert.IsType<LinuxSystemdStartFailure>(failure);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, first.ErrorKind);
+        Assert.Null(first.DBusCategory);
     }
 
 }

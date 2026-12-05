@@ -29,7 +29,21 @@ internal enum LinuxSystemdStartError
 /// <param name="ErrorKind">Closed actual exception family; no exception object is retained.</param>
 /// <param name="DBusCategory">Closed category only for an actual D-Bus error reply, otherwise null.</param>
 internal sealed record LinuxSystemdStartFailure(EvidenceNativeObservationErrorKind ErrorKind,
-    LinuxSystemdStartError? DBusCategory);
+    LinuxSystemdStartError? DBusCategory)
+{
+    /// <summary>Attempts to retain the first closed diagnostic from the original start exception.</summary>
+    /// <remarks>Diagnostic capture leaves the original dispatch or cleanup exception with its caller.</remarks>
+    internal static void Capture(ref LinuxSystemdStartFailure? first, Exception error)
+    {
+        try
+        {
+            Interlocked.CompareExchange(ref first, new(
+                EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.AccountCreate, error).ErrorKind,
+                error is DBusErrorReplyException reply ? LinuxSystemdBackend.ClassifyStartError(reply.ErrorName) : null), null);
+        }
+        catch (Exception) { /* Data capture never replaces the existing dispatch/cleanup failure. */ }
+    }
+}
 
 internal sealed partial class LinuxSystemdBackend
 {
@@ -51,16 +65,6 @@ internal sealed partial class LinuxSystemdBackend
         _ => LinuxSystemdStartError.Other,
     };
 
-    private void CaptureStartFailure(Exception error)
-    {
-        try
-        {
-            Interlocked.CompareExchange(ref _firstStartFailure, new(
-                EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.AccountCreate, error).ErrorKind,
-                error is DBusErrorReplyException reply ? ClassifyStartError(reply.ErrorName) : null), null);
-        }
-        catch (Exception) { /* Data capture never replaces the existing dispatch/cleanup failure. */ }
-    }
     /// <summary>Serializes and requests one fixed transient worker unit; returns only its job object path.</summary>
     /// <param name="worker">Protected-owner-selected recipe; construction alone creates no authority.</param>
     /// <param name="token">Original run deadline/cancellation, not a renewed dispatch budget.</param>
@@ -144,21 +148,19 @@ internal sealed partial class LinuxSystemdBackend
             {
                 RequireReply(message, _manager, "o");
                 var path = message.GetBodyReader().ReadObjectPath().ToString();
-                if (!path.StartsWith(ManagerPath + "/job/", StringComparison.Ordinal)
-                    || path.Length > 4096 || path.Any(char.IsControl)) throw InvalidControl();
+                ValidateManagerObjectPath(path, ManagerPath + "/job/");
                 return path;
             }), Dispose, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException error) { CaptureStartFailure(error); throw; }
-        catch (Exception error) { CaptureStartFailure(error); Dispose(); throw InvalidControl(); }
+        catch (OperationCanceledException error) { LinuxSystemdStartFailure.Capture(ref _firstStartFailure, error); throw; }
+        catch (Exception error) { LinuxSystemdStartFailure.Capture(ref _firstStartFailure, error); Dispose(); throw InvalidControl(); }
     }
 
     private MessageBuffer OwnedStartRequest(LinuxUnitName unit, IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, VariantValue> unitProperties, System.Runtime.InteropServices.SafeHandle stdout,
         System.Runtime.InteropServices.SafeHandle stderr)
     {
-        if (stdout.IsClosed || stdout.IsInvalid
-            || stderr.IsClosed || stderr.IsInvalid) throw InvalidControl();
+        RequireOpenOutputHandles(stdout, stderr);
         using var writer = _connection.GetMessageWriter();
         writer.WriteMethodCallHeader(_manager, ManagerPath, ManagerInterface, "StartTransientUnit", "ssa(sv)a(sa(sv))");
         writer.WriteString(unit.Value);
@@ -192,5 +194,13 @@ internal sealed partial class LinuxSystemdBackend
         var auxiliary = writer.WriteArrayStart(DBusType.Struct);
         writer.WriteArrayEnd(auxiliary);
         return writer.CreateMessage();
+    }
+
+    /// <summary>Rejects closed or invalid borrowed output handles before constructing the systemd request.</summary>
+    /// <remarks>The native pipe owner validates identity and retains both handles through the actual call and join.</remarks>
+    internal static void RequireOpenOutputHandles(System.Runtime.InteropServices.SafeHandle stdout,
+        System.Runtime.InteropServices.SafeHandle stderr)
+    {
+        if (stdout.IsClosed || stdout.IsInvalid || stderr.IsClosed || stderr.IsInvalid) throw InvalidControl();
     }
 }

@@ -157,14 +157,6 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
         catch (Exception) { connection.Dispose(); throw InvalidControl(); }
     }
 
-    /// <summary>Reads the current process's service properties; callers must verify the owner bootstrap.</summary>
-    internal async Task<LinuxUnitProperties> ReadCurrentUnitAsync(CancellationToken token)
-    {
-        var path = await CallAsync(ManagerRequest("GetUnitByPID", "u", processId: (uint)Environment.ProcessId),
-            "o", static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
-        return await ReadPropertiesAsync(path, token).ConfigureAwait(false);
-    }
-
     /// <summary>Reads the exact generated unit without using a shell or reusing a collected cgroup path.</summary>
     internal async Task<LinuxUnitProperties> ReadUnitAsync(LinuxUnitName unit, CancellationToken token)
     {
@@ -184,14 +176,6 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
             static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
     }
 
-    /// <summary>Forces SIGKILL for all processes of a retained generated unit; kernel group join is still required.</summary>
-    internal async Task KillUnitAsync(LinuxUnitName unit, CancellationToken token)
-    {
-        ArgumentNullException.ThrowIfNull(unit);
-        _ = await CallAsync(ManagerRequest("KillUnit", "ssi", unit.Value, "all", signal: 9), string.Empty,
-            static _ => true, token).ConfigureAwait(false);
-    }
-
     /// <summary>Closes this connection irrevocably; a fresh independent stop connection can be authenticated separately.</summary>
     public void Dispose()
     {
@@ -200,8 +184,7 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
 
     private async Task<LinuxUnitProperties> ReadPropertiesAsync(string path, CancellationToken token)
     {
-        if (!path.StartsWith(ManagerPath + "/unit/", StringComparison.Ordinal)
-            || path.Length > 4096 || path.Any(char.IsControl)) throw InvalidControl();
+        ValidateManagerObjectPath(path, ManagerPath + "/unit/");
         var unit = await ReadInterfaceAsync(path, UnitInterface, token).ConfigureAwait(false);
         var service = await ReadInterfaceAsync(path, ServiceInterface, token).ConfigureAwait(false);
         return LinuxUnitProperties.Parse(unit, service);
@@ -220,8 +203,8 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
             while (reader.HasNext(end))
             {
                 var name = reader.ReadString();
-                if (properties.Count >= 512 || name.Length is < 1 or > 128 || name.Any(char.IsControl)
-                    || !properties.TryAdd(name, reader.ReadVariantValue())) throw InvalidControl();
+                ValidatePropertyName(name, properties.Count);
+                if (!properties.TryAdd(name, reader.ReadVariantValue())) throw InvalidControl();
             }
             return new ReadOnlyDictionary<string, VariantValue>(properties);
         }, token);
@@ -243,14 +226,13 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     }
 
     private MessageBuffer ManagerRequest(string member, string signature, string? first = null,
-        string? second = null, uint? processId = null, int? signal = null)
+        string? second = null, uint? processId = null)
     {
         using var writer = _connection.GetMessageWriter();
         writer.WriteMethodCallHeader(_manager, ManagerPath, ManagerInterface, member, signature);
         if (first is not null) writer.WriteString(first);
         if (second is not null) writer.WriteString(second);
         if (processId is { } pid) writer.WriteUInt32(pid);
-        if (signal is { } number) writer.WriteInt32(number);
         return writer.CreateMessage();
     }
 
@@ -271,10 +253,24 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     /// <summary>Checks a unique bus name as data; the caller must also authenticate its UID and PID.</summary>
     internal static void ValidateManagerName(string name)
     {
-        if (name.Length is < 4 or > 255 || name[0] != ':'
-            || name[1..].Split('.').Length < 2
-            || name[1..].Split('.').Any(static part => part.Length == 0 || part.Any(static c => c is < '0' or > '9')))
+        if (name.Length is < 4 or > 255 || name[0] != ':') throw InvalidControl();
+        var parts = name[1..].Split('.');
+        if (parts.Length < 2 || parts.Any(static part => part.Length == 0 || part.Any(static c => c is < '0' or > '9')))
             throw InvalidControl();
+    }
+
+    /// <summary>Checks a systemd object path beneath the caller's fixed unit or job prefix.</summary>
+    /// <remarks>The actual caller authenticates the sender and wire signature before passing its decoded object path.</remarks>
+    internal static void ValidateManagerObjectPath(string path, string expectedPrefix)
+    {
+        if (!path.StartsWith(expectedPrefix, StringComparison.Ordinal)
+            || path.Length > 4096 || path.Any(char.IsControl)) throw InvalidControl();
+    }
+
+    /// <summary>Checks a property name and the count of already retained properties before decoding its variant.</summary>
+    internal static void ValidatePropertyName(string name, int retainedCount)
+    {
+        if (retainedCount >= 512 || name.Length is < 1 or > 128 || name.Any(char.IsControl)) throw InvalidControl();
     }
 
     private static void RequireReply(Message message, string sender, string signature)
