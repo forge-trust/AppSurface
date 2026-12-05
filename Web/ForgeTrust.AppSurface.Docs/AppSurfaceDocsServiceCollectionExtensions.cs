@@ -7,6 +7,7 @@ using ForgeTrust.AppSurface.Theming;
 using ForgeTrust.AppSurface.Web;
 using ForgeTrust.RazorWire;
 using ForgeTrust.RazorWire.Streams;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -168,7 +169,30 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         TryAddPythonDocHarvester(services);
         services.TryAddSingleton<DocFeaturedPageResolver>();
         services.TryAddSingleton<AppSurfaceDocsHarvestProgressReporter>();
-        services.TryAddSingleton<DocAggregator>();
+        services.TryAddSingleton(sp =>
+        {
+            var lifetime = new AppSurfaceDocsHarvestLifetime(
+                sp.GetRequiredService<IMemo>(), sp.GetRequiredService<ILogger<DocAggregator>>());
+            if (sp.GetService<IOptions<HostOptions>>() is { } hostOptions)
+            {
+                lifetime.SetShutdownTimeout(hostOptions.Value.ShutdownTimeout);
+            }
+
+            return lifetime;
+        });
+        services.TryAddSingleton(sp =>
+        {
+            var lifetime = sp.GetRequiredService<AppSurfaceDocsHarvestLifetime>();
+            return new DocAggregator(
+                lifetime,
+                sp.GetServices<IDocHarvester>(),
+                sp.GetRequiredService<AppSurfaceDocsOptions>(),
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+                sp.GetRequiredService<DocsUrlBuilder>(),
+                sp.GetRequiredService<ILogger<DocAggregator>>(),
+                sp.GetService<AppSurfaceDocsHarvestProgressReporter>());
+        });
         services.TryAddSingleton<AppSurfaceDocsHarvestCoordinator>();
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IHostedService, AppSurfaceDocsHarvestFailurePreflightService>());
@@ -202,7 +226,20 @@ public static class AppSurfaceDocsServiceCollectionExtensions
     public static AppSurfaceDocsInstance AddAppSurfaceDocs(
         this IServiceCollection services,
         string name,
-        IConfigurationSection configurationSection)
+        IConfigurationSection configurationSection) =>
+        AddAppSurfaceDocs(services, name, configurationSection, harvestTestInputs: null);
+
+    /// <summary>Registers one named Docs runtime with optional controlled inputs for composition tests.</summary>
+    /// <param name="services">The host services to register the instance with.</param>
+    /// <param name="name">The instance name used for routing and lookup.</param>
+    /// <param name="configurationSection">Configuration for this instance.</param>
+    /// <param name="harvestTestInputs">Inputs scoped to this instance. A null value uses the regular factory inputs.</param>
+    /// <returns>A handle for mapping the instance before normal endpoint finalization.</returns>
+    internal static AppSurfaceDocsInstance AddAppSurfaceDocs(
+        this IServiceCollection services,
+        string name,
+        IConfigurationSection configurationSection,
+        AppSurfaceDocsInstanceDeclaration.HarvestTestInputs? harvestTestInputs)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configurationSection);
@@ -214,7 +251,7 @@ public static class AppSurfaceDocsServiceCollectionExtensions
                 + "or AppSurfaceDocsWebModule. Use either one legacy default Docs surface or named composition, never both.");
         }
 
-        var declaration = new AppSurfaceDocsInstanceDeclaration(name, configurationSection);
+        var declaration = new AppSurfaceDocsInstanceDeclaration(name, configurationSection, harvestTestInputs);
         if (services
             .Where(descriptor => descriptor.ServiceType == typeof(AppSurfaceDocsInstanceDeclaration))
             .Select(descriptor => descriptor.ImplementationInstance as AppSurfaceDocsInstanceDeclaration)

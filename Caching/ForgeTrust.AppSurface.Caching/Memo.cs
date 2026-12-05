@@ -12,16 +12,26 @@ namespace ForgeTrust.AppSurface.Caching;
 public sealed class Memo : IMemo, IDisposable
 {
     private readonly IMemoryCache _cache;
-    private readonly ConcurrentDictionary<object, SemaphoreSlim> _locks = new();
+    private readonly Dictionary<object, KeyLockEntry> _locks = new();
+    private readonly object _keyLockGate = new();
     private readonly ConcurrentDictionary<Task, byte> _backgroundRefreshes = new();
     private readonly TimeSpan _failureCacheDuration;
     private readonly Func<DateTimeOffset> _utcNow;
     private int _disposed;
 
     /// <summary>
-    /// Gets the number of per-key semaphores currently retained for in-flight or failure-cached work.
+    /// Gets the number of per-key lock entries retained for active holders or waiters.
     /// </summary>
-    internal int ActiveLockCount => _locks.Count;
+    internal int ActiveLockCount
+    {
+        get
+        {
+            lock (_keyLockGate)
+            {
+                return _locks.Count;
+            }
+        }
+    }
 
     private void ThrowIfDisposed()
     {
@@ -29,6 +39,73 @@ public sealed class Memo : IMemo, IDisposable
         {
             throw new ObjectDisposedException(nameof(Memo));
         }
+    }
+
+    private sealed class KeyLockEntry
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+
+        public int Users { get; set; }
+    }
+
+    /// <summary>Acquires a per-key permit and retains its entry until the local lease exits.</summary>
+    private async ValueTask<KeyLockLease> WaitForKeyLockAsync(object key, CancellationToken cancellationToken)
+    {
+        KeyLockEntry entry;
+        lock (_keyLockGate)
+        {
+            ThrowIfDisposed();
+            if (!_locks.TryGetValue(key, out entry!))
+            {
+                entry = new KeyLockEntry();
+                _locks.Add(key, entry);
+            }
+
+            entry.Users++;
+        }
+
+        try
+        {
+            await entry.Semaphore.WaitAsync(cancellationToken);
+            return new KeyLockLease(this, key, entry);
+        }
+        catch
+        {
+            ReleaseKeyLock(key, entry, releaseSemaphore: false);
+            throw;
+        }
+    }
+
+    private readonly struct KeyLockLease(Memo memo, object key, KeyLockEntry entry) : IDisposable
+    {
+        public void Dispose() => memo.ReleaseKeyLock(key, entry, releaseSemaphore: true);
+    }
+
+    private void ReleaseKeyLock(object key, KeyLockEntry entry, bool releaseSemaphore)
+    {
+        if (releaseSemaphore)
+        {
+            entry.Semaphore.Release();
+        }
+
+        lock (_keyLockGate)
+        {
+            entry.Users--;
+            if (entry.Users > 0)
+            {
+                return;
+            }
+
+            _locks.Remove(key);
+            entry.Semaphore.Dispose();
+        }
+    }
+
+    private enum StaleEntryFreshness
+    {
+        Fresh,
+        Stale,
+        Expired
     }
 
     /// <summary>
@@ -51,8 +128,14 @@ public sealed class Memo : IMemo, IDisposable
         }
     }
 
+    /// <summary>Wraps values written through the scoped API so a commit can verify its exact entry.</summary>
+    private sealed class ScopedCacheEntry(object? value)
+    {
+        public object? Value { get; } = value;
+    }
+
     /// <summary>
-    /// Mutable wrapper used for entries that can serve stale values while a background refresh runs.
+    /// Holds a fixed cached value and freshness window alongside its background refresh state.
     /// </summary>
     private sealed class StaleCacheEntry
     {
@@ -63,15 +146,29 @@ public sealed class Memo : IMemo, IDisposable
             StaleUntilUtc = staleUntilUtc;
         }
 
-        public object? Value { get; set; }
+        public object? Value { get; }
 
-        public DateTimeOffset FreshUntilUtc { get; set; }
+        public DateTimeOffset FreshUntilUtc { get; }
 
-        public DateTimeOffset StaleUntilUtc { get; set; }
+        public DateTimeOffset StaleUntilUtc { get; }
 
         public bool RefreshInProgress { get; set; }
 
+        public Task? ScopedCommitReceipt { get; set; }
+
         public object Gate { get; } = new();
+
+        public StaleEntryFreshness Classify(DateTimeOffset now)
+        {
+            if (now < FreshUntilUtc)
+            {
+                return StaleEntryFreshness.Fresh;
+            }
+
+            return now < StaleUntilUtc
+                ? StaleEntryFreshness.Stale
+                : StaleEntryFreshness.Expired;
+        }
     }
 
     /// <summary>
@@ -100,20 +197,34 @@ public sealed class Memo : IMemo, IDisposable
     {
     }
 
-    /// <summary>Initializes memoization with an explicit clock for absolute freshness and stale-window comparisons.</summary>
+    /// <summary>Initializes memoization with an explicit clock and failure-cache duration.</summary>
     /// <param name="cache">The borrowed cache; its expiration clock must use the same time source.</param>
     /// <param name="failureCacheDuration">The positive duration for caching a failed caller refresh.</param>
     /// <param name="timeProvider">The clock used when storing and reading stale-while-revalidate timestamps.</param>
     /// <exception cref="ArgumentNullException">The cache or clock is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The failure duration is not positive.</exception>
+    /// <remarks>Configure the backing cache to use the same clock for expiration.</remarks>
+    public Memo(IMemoryCache cache, TimeSpan failureCacheDuration, TimeProvider timeProvider)
+        : this(cache, (TimeSpan?)failureCacheDuration, timeProvider)
+    {
+    }
+
+    /// <summary>Initializes memoization with an explicit clock and an optional override of the failure-cache duration.</summary>
+    /// <param name="cache">The borrowed cache; its expiration clock must use the same time source.</param>
+    /// <param name="failureCacheDuration">
+    /// The positive duration for caching a failed caller refresh, or <see langword="null"/> for Memo's default.
+    /// </param>
+    /// <param name="timeProvider">The clock used when storing and reading stale-while-revalidate timestamps.</param>
+    /// <exception cref="ArgumentNullException">The cache or clock is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">An explicit failure duration is not positive.</exception>
     /// <remarks>
-    /// Existing constructors use <see cref="TimeProvider.System"/>. This overload does not replace the
+    /// Constructors without an explicit clock use <see cref="TimeProvider.System"/>. This overload does not replace the
     /// underlying cache's expiration clock, create timers, or change any cache policy or cancellation token.
     /// A custom clock must advance monotonically and be shared with the underlying cache. Use it for
     /// deterministic fresh/stale/expired transitions, rather than relying on wall-clock scheduling delays.
     /// </remarks>
-    public Memo(IMemoryCache cache, TimeSpan failureCacheDuration, TimeProvider timeProvider)
-        : this(cache, failureCacheDuration, GetUtcNow(cache, timeProvider), nameof(timeProvider))
+    public Memo(IMemoryCache cache, TimeSpan? failureCacheDuration, TimeProvider timeProvider)
+        : this(cache, failureCacheDuration ?? DefaultFailureCacheDuration, GetUtcNow(cache, timeProvider), nameof(timeProvider))
     {
     }
 
@@ -762,6 +873,63 @@ public sealed class Memo : IMemo, IDisposable
             cancellationToken);
     }
 
+    /// <summary>
+    /// Reads or computes a value within an explicit refresh scope and reports whether its producer's
+    /// cache write was validated.
+    /// </summary>
+    /// <typeparam name="TState">The key and factory state type.</typeparam>
+    /// <typeparam name="TResult">The cached value type.</typeparam>
+    /// <param name="scope">The owner group that separates cache identity and controls commits.</param>
+    /// <param name="key">The value included in the normal per-call cache identity.</param>
+    /// <param name="factory">The asynchronous value factory.</param>
+    /// <param name="policy">The cache expiration policy.</param>
+    /// <param name="cancellationToken">Cancels lock acquisition or a foreground factory invocation.</param>
+    /// <param name="callerFilePath">Compiler-injected caller file path. Do not supply manually.</param>
+    /// <param name="callerLineNumber">Compiler-injected caller line number. Do not supply manually.</param>
+    /// <returns>The cached or computed value and, when production was needed, its commit receipt.</returns>
+    /// <exception cref="ArgumentNullException">The scope, factory, or policy is null.</exception>
+    /// <exception cref="ObjectDisposedException">The memo is disposed, or a closed scope has no cached value.</exception>
+    /// <exception cref="OperationCanceledException">The caller cancels lock acquisition or the foreground factory.</exception>
+    /// <remarks>
+    /// Scope reference identity is part of the cache key. A stale hit returns immediately and shares its
+    /// replacement receipt with concurrent stale readers. Detached refreshes receive a non-cancelable token,
+    /// so capture an owner-controlled token in <paramref name="factory"/> when background work needs cancellation.
+    /// If a foreground factory observes caller cancellation, a later reader can produce the same key immediately.
+    /// </remarks>
+    public Task<MemoScopedRead<TResult>> GetScopedAsync<TState, TResult>(
+        MemoRefreshScope scope,
+        TState key,
+        Func<TState, CancellationToken, Task<TResult>> factory,
+        CachePolicy policy,
+        CancellationToken cancellationToken = default,
+        [CallerFilePath] string callerFilePath = "",
+        [CallerLineNumber] int callerLineNumber = 0)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(factory);
+        ArgumentNullException.ThrowIfNull(policy);
+
+        var context = new ScopedReadContext<TState, TResult>(scope, key, factory, policy, callerFilePath, callerLineNumber);
+        return GetOrCreateScopedCoreAsync(context, cancellationToken);
+    }
+
+    /// <summary>Keeps a scoped read's cache identity and factory inputs together across foreground and detached work.</summary>
+    private readonly struct ScopedReadContext<TState, TResult>(
+        MemoRefreshScope scope,
+        TState state,
+        Func<TState, CancellationToken, Task<TResult>> factory,
+        CachePolicy policy,
+        string callerFilePath,
+        int callerLineNumber)
+    {
+        public MemoRefreshScope Scope { get; } = scope;
+        public object CacheKey { get; } = (scope, callerFilePath, callerLineNumber, typeof(TResult), state);
+        public TState State { get; } = state;
+        public Func<TState, CancellationToken, Task<TResult>> Factory { get; } = factory;
+        public CachePolicy Policy { get; } = policy;
+    }
+
     // ── Core ────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -798,86 +966,313 @@ public sealed class Memo : IMemo, IDisposable
             return (TResult)cached!;
         }
 
-        // Slow path: acquire per-key lock to prevent thundering herd
-        var keyLock = _locks.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        // Slow path: acquire per-key lock to prevent thundering herd.
+        using var keyLock = await WaitForKeyLockAsync(key, cancellationToken);
+        ThrowIfDisposed();
 
+        // Double-check after acquiring lock.
+        if (_cache.TryGetValue(key, out cached))
+        {
+            if (cached is CachedFailure failure)
+            {
+                ExceptionDispatchInfo.Capture(failure.Exception).Throw();
+            }
+
+            return (TResult)cached!;
+        }
+
+        TResult result;
         try
         {
-            await keyLock.WaitAsync(cancellationToken);
+            result = await factory(state, cancellationToken);
+            ThrowIfDisposed();
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is not ObjectDisposedException)
         {
-            // If WaitAsync is canceled, try to remove the lock entry from _locks
-            // to prevent unbounded growth if this was the last waiter for this specific key.
-            // We only remove if it's still the same instance we were waiting on.
-            _locks.TryRemove(new KeyValuePair<object, SemaphoreSlim>(key, keyLock));
+            // Cache the failure with a short TTL so subsequent waiters short-circuit
+            // instead of re-invoking the factory (prevents serial thundering herd).
+            _cache.Set(key, new CachedFailure(ex), CreateFailureEntryOptions());
 
             throw;
         }
 
+        _cache.Set(key, result, CreateEntryOptions(policy));
+        return result;
+    }
+
+    private async Task<MemoScopedRead<TResult>> GetOrCreateScopedCoreAsync<TState, TResult>(
+        ScopedReadContext<TState, TResult> context,
+        CancellationToken cancellationToken)
+    {
         ThrowIfDisposed();
+        if (context.Policy.StaleWhileRevalidate.HasValue && !context.Policy.AbsoluteExpiration.HasValue)
+        {
+            throw new InvalidOperationException(
+                "Stale-while-revalidate requires an absolute-expiration cache policy.");
+        }
+
+        if (TryReadScopedCache(context, out var read))
+        {
+            return read;
+        }
+
+        using var keyLock = await WaitForKeyLockAsync(context.CacheKey, cancellationToken);
+        ThrowIfDisposed();
+        if (TryReadScopedCache(context, out read))
+        {
+            return read;
+        }
+
+        return await ProduceAndCommitScopedValueAsync(context, cancellationToken);
+    }
+
+    private bool TryReadScopedCache<TState, TResult>(
+        ScopedReadContext<TState, TResult> context,
+        out MemoScopedRead<TResult> read)
+    {
+        if (!_cache.TryGetValue(context.CacheKey, out object? cached))
+        {
+            read = default;
+            return false;
+        }
+
+        if (cached is CachedFailure failure)
+        {
+            ExceptionDispatchInfo.Capture(failure.Exception).Throw();
+        }
+
+        if (context.Policy.StaleWhileRevalidate.HasValue && cached is StaleCacheEntry staleEntry)
+        {
+            return TryReadScopedStaleValue(context, staleEntry, out read);
+        }
+
+        read = new MemoScopedRead<TResult>(ReadScopedValue<TResult>(cached), null);
+        return true;
+    }
+
+    private bool TryReadScopedStaleValue<TState, TResult>(
+        ScopedReadContext<TState, TResult> context,
+        StaleCacheEntry staleEntry,
+        out MemoScopedRead<TResult> read)
+    {
+        TResult value;
+        TaskCompletionSource<(bool Committed, TResult? Value)>? receiptToStart = null;
+        Task<(bool Committed, TResult? Value)>? receipt;
+        lock (staleEntry.Gate)
+        {
+            value = (TResult)staleEntry.Value!;
+            var freshness = staleEntry.Classify(_utcNow());
+            if (freshness == StaleEntryFreshness.Fresh)
+            {
+                read = new MemoScopedRead<TResult>(value, null);
+                return true;
+            }
+
+            if (freshness == StaleEntryFreshness.Expired)
+            {
+                read = default;
+                return false;
+            }
+
+            if (staleEntry.ScopedCommitReceipt is { } activeReceipt)
+            {
+                receipt = (Task<(bool Committed, TResult? Value)>)activeReceipt;
+            }
+            else
+            {
+                receiptToStart = new TaskCompletionSource<(bool Committed, TResult? Value)>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                staleEntry.ScopedCommitReceipt = receiptToStart.Task;
+                receipt = receiptToStart.Task;
+            }
+        }
+
+        if (receiptToStart is not null)
+        {
+            var refresh = Task.Run(() => RefreshScopedStaleEntryAsync(context, staleEntry, receiptToStart));
+            TrackBackgroundRefresh(refresh, context.Scope);
+        }
+
+        read = new MemoScopedRead<TResult>(value, receipt);
+        return true;
+    }
+
+    private async Task<MemoScopedRead<TResult>> ProduceAndCommitScopedValueAsync<TState, TResult>(
+        ScopedReadContext<TState, TResult> context,
+        CancellationToken cancellationToken)
+    {
+        if (!context.Scope.TryAdmitFactory())
+        {
+            throw new ObjectDisposedException(nameof(MemoRefreshScope), "The refresh scope is closed.");
+        }
+
+        TResult result;
         try
         {
-            // Double-check after acquiring lock
-            if (_cache.TryGetValue(key, out cached))
-            {
-                if (cached is CachedFailure failure)
-                {
-                    ExceptionDispatchInfo.Capture(failure.Exception).Throw();
-                }
+            result = await context.Factory(context.State, cancellationToken);
+            ThrowIfDisposed();
+        }
+        catch (Exception exception) when (exception is not ObjectDisposedException
+                                           && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+        {
+            TryStoreScopedFailure(context, exception);
+            throw;
+        }
 
-                return (TResult)cached!;
+        object entry;
+        MemoryCacheEntryOptions options;
+        if (context.Policy.StaleWhileRevalidate.HasValue)
+        {
+            entry = CreateStaleCacheEntry(result, context.Policy);
+            options = CreateStaleEntryOptions(context.Policy);
+        }
+        else
+        {
+            entry = new ScopedCacheEntry(result);
+            options = CreateEntryOptions(context.Policy);
+        }
+
+        var committed = TryCommitScopedEntry(context, entry, options);
+        var receipt = new TaskCompletionSource<(bool Committed, TResult? Value)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        receipt.SetResult((committed, committed ? result : default));
+        return new MemoScopedRead<TResult>(result, receipt.Task);
+    }
+
+    private async Task RefreshScopedStaleEntryAsync<TState, TResult>(
+        ScopedReadContext<TState, TResult> context,
+        StaleCacheEntry staleEntry,
+        TaskCompletionSource<(bool Committed, TResult? Value)> receipt)
+    {
+        KeyLockLease? keyLock = null;
+        try
+        {
+            keyLock = await WaitForKeyLockAsync(context.CacheKey, CancellationToken.None);
+            ThrowIfDisposed();
+
+            if (IsScopedStaleRefreshSuperseded(context.CacheKey, staleEntry))
+            {
+                return;
             }
 
-            TResult result;
-            try
+            if (!context.Scope.TryAdmitFactory())
             {
-                result = await factory(state, cancellationToken);
-                ThrowIfDisposed();
-            }
-            catch (Exception ex) when (ex is not ObjectDisposedException)
-            {
-                // Cache the failure with a short TTL so subsequent waiters short-circuit
-                // instead of re-invoking the factory (prevents serial thundering herd).
-                var failureOptions = CreateEntryOptions(keyLock);
-                failureOptions.AbsoluteExpirationRelativeToNow = _failureCacheDuration;
-                _cache.Set(key, new CachedFailure(ex), failureOptions);
-
-                throw;
+                return;
             }
 
-            var options = CreateEntryOptions(keyLock);
-
-            if (policy.AbsoluteExpiration.HasValue)
+            var result = await context.Factory(context.State, CancellationToken.None);
+            ThrowIfDisposed();
+            var replacement = CreateStaleCacheEntry(result, context.Policy);
+            var committed = TryCommitScopedEntry(
+                context,
+                replacement,
+                CreateStaleEntryOptions(context.Policy),
+                staleEntry);
+            if (committed)
             {
-                options.AbsoluteExpirationRelativeToNow = policy.AbsoluteExpiration.Value;
+                receipt.TrySetResult((true, result));
             }
-
-            if (policy.SlidingExpiration.HasValue)
-            {
-                options.SlidingExpiration = policy.SlidingExpiration.Value;
-            }
-
-            _cache.Set(key, result, options);
-
-            // Eagerly remove the semaphore now that the value is cached.
-            // Subsequent accesses hit the fast path and skip the lock entirely.
-            // The eviction callback remains as a safety net for the failure-cache path.
-            _locks.TryRemove(key, out _);
-
-            return result;
+        }
+        catch (Exception)
+        {
+            // A detached refresh preserves the stale value and settles its receipt without success.
         }
         finally
         {
-            try
+            lock (staleEntry.Gate)
             {
-                keyLock.Release();
+                staleEntry.ScopedCommitReceipt = null;
             }
-            catch (ObjectDisposedException)
-            {
-                // Ignore: the Memo instance or the lock was disposed concurrently.
-            }
+
+            receipt.TrySetResult((false, default));
+            keyLock?.Dispose();
         }
+    }
+
+    private bool TryCommitScopedEntry<TState, TResult>(
+        ScopedReadContext<TState, TResult> context,
+        object entry,
+        MemoryCacheEntryOptions options,
+        StaleCacheEntry? expectedStaleEntry = null)
+    {
+        return context.Scope.TryCommit(() =>
+        {
+            if (expectedStaleEntry is not null
+                && IsScopedStaleRefreshSuperseded(context.CacheKey, expectedStaleEntry))
+            {
+                return false;
+            }
+
+            _cache.Set(context.CacheKey, entry, options);
+            return _cache.TryGetValue(context.CacheKey, out var stored) && ReferenceEquals(stored, entry);
+        });
+    }
+
+    private bool IsScopedStaleRefreshSuperseded(object key, StaleCacheEntry expectedStaleEntry)
+    {
+        if (!_cache.TryGetValue(key, out var current)
+            || ReferenceEquals(current, expectedStaleEntry))
+        {
+            return false;
+        }
+
+        if (current is not StaleCacheEntry currentStaleEntry)
+        {
+            return true;
+        }
+
+        lock (currentStaleEntry.Gate)
+        {
+            return currentStaleEntry.Classify(_utcNow()) == StaleEntryFreshness.Fresh;
+        }
+    }
+
+    private bool TryStoreScopedFailure<TState, TResult>(ScopedReadContext<TState, TResult> context, Exception exception)
+    {
+        return TryCommitScopedEntry(context, new CachedFailure(exception), CreateFailureEntryOptions());
+    }
+
+    private MemoryCacheEntryOptions CreateFailureEntryOptions() =>
+        new() { AbsoluteExpirationRelativeToNow = _failureCacheDuration };
+
+    private static MemoryCacheEntryOptions CreateEntryOptions(CachePolicy policy)
+    {
+        var options = new MemoryCacheEntryOptions();
+        if (policy.AbsoluteExpiration.HasValue)
+        {
+            options.AbsoluteExpirationRelativeToNow = policy.AbsoluteExpiration.Value;
+        }
+
+        if (policy.SlidingExpiration.HasValue)
+        {
+            options.SlidingExpiration = policy.SlidingExpiration.Value;
+        }
+
+        return options;
+    }
+
+    private static MemoryCacheEntryOptions CreateStaleEntryOptions(CachePolicy policy) =>
+        new()
+        {
+            AbsoluteExpirationRelativeToNow = policy.AbsoluteExpiration!.Value.Add(policy.StaleWhileRevalidate!.Value)
+        };
+
+    private StaleCacheEntry CreateStaleCacheEntry<TResult>(TResult result, CachePolicy policy)
+    {
+        var freshDuration = policy.AbsoluteExpiration!.Value;
+        var staleDuration = policy.StaleWhileRevalidate!.Value;
+        var now = _utcNow();
+        return new StaleCacheEntry(result, now.Add(freshDuration), now.Add(freshDuration).Add(staleDuration));
+    }
+
+    private static TResult ReadScopedValue<TResult>(object? cached)
+    {
+        return cached switch
+        {
+            ScopedCacheEntry entry => (TResult)entry.Value!,
+            StaleCacheEntry entry => (TResult)entry.Value!,
+            _ => (TResult)cached!
+        };
     }
 
     private async Task<TResult> GetOrCreateStaleCoreAsync<TState, TResult>(
@@ -921,50 +1316,36 @@ public sealed class Memo : IMemo, IDisposable
             return true;
         }
 
-        if (!TryReadStaleEntry(staleEntry, out value, out var shouldRefresh, out var expired))
+        if (!TryReadStaleEntry(staleEntry, out value, out var shouldRefresh))
         {
             return false;
         }
 
         if (shouldRefresh)
         {
-            ObserveBackgroundRefresh(RefreshStaleEntryAsync(key, staleEntry, state, factory, policy));
+            TrackBackgroundRefresh(RefreshStaleEntryAsync(key, staleEntry, state, factory, policy));
         }
 
-        return !expired;
+        return true;
     }
 
     private bool TryReadStaleEntry<TResult>(
         StaleCacheEntry entry,
         out TResult value,
-        out bool shouldRefresh,
-        out bool expired)
+        out bool shouldRefresh)
     {
         lock (entry.Gate)
         {
             value = (TResult)entry.Value!;
-            shouldRefresh = false;
-            expired = false;
-
-            var now = _utcNow();
-            if (now < entry.FreshUntilUtc)
+            var freshness = entry.Classify(_utcNow());
+            var expired = freshness == StaleEntryFreshness.Expired;
+            shouldRefresh = freshness == StaleEntryFreshness.Stale && !entry.RefreshInProgress;
+            if (shouldRefresh)
             {
-                return true;
+                entry.RefreshInProgress = true;
             }
 
-            if (now < entry.StaleUntilUtc)
-            {
-                if (!entry.RefreshInProgress)
-                {
-                    entry.RefreshInProgress = true;
-                    shouldRefresh = true;
-                }
-
-                return true;
-            }
-
-            expired = true;
-            return true;
+            return !expired;
         }
     }
 
@@ -975,61 +1356,29 @@ public sealed class Memo : IMemo, IDisposable
         CachePolicy policy,
         CancellationToken cancellationToken)
     {
-        var keyLock = _locks.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        using var keyLock = await WaitForKeyLockAsync(key, cancellationToken);
+        ThrowIfDisposed();
+        if (_cache.TryGetValue(key, out object? cached)
+            && TryReturnCachedOrStale(key, cached, state, factory, policy, out TResult cachedValue))
+        {
+            return cachedValue;
+        }
 
+        TResult result;
         try
         {
-            await keyLock.WaitAsync(cancellationToken);
+            result = await factory(state, cancellationToken);
+            ThrowIfDisposed();
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is not ObjectDisposedException)
         {
-            if (keyLock.CurrentCount > 0)
-            {
-                _locks.TryRemove(new KeyValuePair<object, SemaphoreSlim>(key, keyLock));
-            }
+            _cache.Set(key, new CachedFailure(ex), CreateFailureEntryOptions());
 
             throw;
         }
 
-        ThrowIfDisposed();
-        try
-        {
-            if (_cache.TryGetValue(key, out object? cached)
-                && TryReturnCachedOrStale(key, cached, state, factory, policy, out TResult cachedValue))
-            {
-                return cachedValue;
-            }
-
-            TResult result;
-            try
-            {
-                result = await factory(state, cancellationToken);
-                ThrowIfDisposed();
-            }
-            catch (Exception ex) when (ex is not ObjectDisposedException)
-            {
-                var failureOptions = CreateEntryOptions(keyLock);
-                failureOptions.AbsoluteExpirationRelativeToNow = _failureCacheDuration;
-                _cache.Set(key, new CachedFailure(ex), failureOptions);
-
-                throw;
-            }
-
-            StoreStaleEntry(key, result, policy, keyLock);
-            _locks.TryRemove(key, out _);
-            return result;
-        }
-        finally
-        {
-            try
-            {
-                keyLock.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore: the Memo instance or the lock was disposed concurrently.
-            }
-        }
+        StoreStaleEntry(key, result, policy);
+        return result;
     }
 
     private async Task RefreshStaleEntryAsync<TState, TResult>(
@@ -1039,11 +1388,9 @@ public sealed class Memo : IMemo, IDisposable
         Func<TState, CancellationToken, Task<TResult>> factory,
         CachePolicy policy)
     {
-        var keyLock = _locks.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
-
         try
         {
-            await keyLock.WaitAsync(CancellationToken.None);
+            using var keyLock = await WaitForKeyLockAsync(key, CancellationToken.None);
             ThrowIfDisposed();
 
             if (_cache.TryGetValue(key, out object? cached)
@@ -1052,7 +1399,7 @@ public sealed class Memo : IMemo, IDisposable
             {
                 lock (currentEntry.Gate)
                 {
-                    if (_utcNow() < currentEntry.FreshUntilUtc)
+                    if (currentEntry.Classify(_utcNow()) == StaleEntryFreshness.Fresh)
                     {
                         return;
                     }
@@ -1061,7 +1408,7 @@ public sealed class Memo : IMemo, IDisposable
 
             var result = await factory(state, CancellationToken.None);
             ThrowIfDisposed();
-            StoreStaleEntry(key, result, policy, keyLock);
+            StoreStaleEntry(key, result, policy);
         }
         catch (ObjectDisposedException)
         {
@@ -1077,24 +1424,10 @@ public sealed class Memo : IMemo, IDisposable
             {
                 staleEntry.RefreshInProgress = false;
             }
-
-            try
-            {
-                keyLock.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore: the Memo instance or the lock was disposed concurrently.
-            }
-
-            if (keyLock.CurrentCount > 0)
-            {
-                _locks.TryRemove(new KeyValuePair<object, SemaphoreSlim>(key, keyLock));
-            }
         }
     }
 
-    /// <summary>Joins a snapshot of background refreshes already observed by completed stale reads.</summary>
+    /// <summary>Joins a snapshot of ungrouped and grouped background refreshes started by this memo.</summary>
     /// <param name="cancellationToken">Cancels only this wait, without cancelling or detaching an original refresh.</param>
     /// <returns>A task completing after every refresh in the snapshot has reached its original terminal state.</returns>
     /// <exception cref="ObjectDisposedException">The memo has already been disposed.</exception>
@@ -1103,28 +1436,48 @@ public sealed class Memo : IMemo, IDisposable
     /// A joined refresh may have failed; stale-refresh errors remain observed, and expired callers still
     /// receive their own factory failures. Stop new reads and await their accepted calls before using this
     /// method for shutdown, then dispose the memo/cache. Refreshes registered later are not in this snapshot.
+    /// This instance's grouped stale refreshes share this tracking snapshot with ungrouped refreshes.
     /// This method creates no timeout, changes no cache window and never supplies a successful cached value.
     /// </remarks>
     public Task DrainBackgroundRefreshesAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
-        var pending = _backgroundRefreshes.Keys.Select(static refresh => refresh.ContinueWith(
-            static completed => { _ = completed.Exception; },
-            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default)).ToArray();
-        return Task.WhenAll(pending).WaitAsync(cancellationToken);
+        return MemoRefreshScope.JoinBackgroundRefreshSnapshotAsync(_backgroundRefreshes.Keys, cancellationToken);
     }
 
-    private void ObserveBackgroundRefresh(Task refreshTask)
+    /// <summary>Joins a snapshot of background refreshes registered with the supplied scope across Memo instances.</summary>
+    /// <param name="scope">The scope whose currently registered background refreshes are joined.</param>
+    /// <param name="cancellationToken">Cancels only this wait, without cancelling an original refresh.</param>
+    /// <returns>A task completing after each refresh in the snapshot reaches a terminal state.</returns>
+    /// <exception cref="ArgumentNullException">The scope is null.</exception>
+    /// <exception cref="OperationCanceledException">The caller cancels its wait.</exception>
+    /// <remarks>
+    /// Stop new reads, close the scope, and join already accepted read calls before draining it.
+    /// Forwards to <see cref="MemoRefreshScope.DrainBackgroundRefreshesAsync"/>. The scope owns its registrations
+    /// across Memo instances, so the forwarding method works even after this Memo has been disposed.
+    /// </remarks>
+    public Task DrainScopedBackgroundRefreshesAsync(
+        MemoRefreshScope scope,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.DrainBackgroundRefreshesAsync(cancellationToken);
+    }
+
+    private void TrackBackgroundRefresh(Task refreshTask, MemoRefreshScope? scope = null)
     {
         _backgroundRefreshes.TryAdd(refreshTask, 0);
+        scope?.RegisterBackgroundRefresh(refreshTask);
         _ = refreshTask.ContinueWith(
             static (task, state) =>
             {
+                var (refreshes, refreshScope) = ((ConcurrentDictionary<Task, byte>, MemoRefreshScope?))state!;
                 _ = task.Exception;
-                ((ConcurrentDictionary<Task, byte>)state!).TryRemove(task, out _);
+                refreshes.TryRemove(task, out _);
+                refreshScope?.RemoveBackgroundRefresh(task);
             },
-            _backgroundRefreshes,
+            (_backgroundRefreshes, scope),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
@@ -1133,79 +1486,24 @@ public sealed class Memo : IMemo, IDisposable
     private void StoreStaleEntry<TResult>(
         object key,
         TResult result,
-        CachePolicy policy,
-        SemaphoreSlim keyLock)
+        CachePolicy policy)
     {
-        var freshDuration = policy.AbsoluteExpiration!.Value;
-        var staleDuration = policy.StaleWhileRevalidate!.Value;
-        var now = _utcNow();
-        var entry = new StaleCacheEntry(result, now.Add(freshDuration), now.Add(freshDuration).Add(staleDuration));
-        var options = CreateEntryOptions(keyLock);
-        options.AbsoluteExpirationRelativeToNow = freshDuration.Add(staleDuration);
-        _cache.Set(key, entry, options);
+        var entry = CreateStaleCacheEntry(result, policy);
+        _cache.Set(key, entry, CreateStaleEntryOptions(policy));
     }
 
-    /// <summary>
-    /// Creates <see cref="MemoryCacheEntryOptions"/> with a post-eviction callback
-    /// that removes the corresponding <see cref="SemaphoreSlim"/> from
-    /// <see cref="_locks"/> to prevent unbounded growth.
-    /// </summary>
-    /// <param name="keyLock">The specific semaphore instance to capture for reference-safe eviction cleanup.</param>
-    private MemoryCacheEntryOptions CreateEntryOptions(SemaphoreSlim keyLock)
-    {
-        var options = new MemoryCacheEntryOptions();
-        options.PostEvictionCallbacks.Add(
-            new PostEvictionCallbackRegistration
-            {
-                EvictionCallback = OnCacheEntryEvicted,
-                State = (_locks, keyLock)
-            });
-
-        return options;
-    }
-
-    /// <summary>
-    /// Post-eviction callback that cleans up the per-key semaphore from the locks dictionary.
-    /// Only removes the exact semaphore instance that was captured when the cache entry was created,
-    /// preserving any newer semaphore created by concurrent callers via <c>GetOrAdd</c>.
-    /// </summary>
-    private static void OnCacheEntryEvicted(
-        object key,
-        object? value,
-        EvictionReason reason,
-        object? state)
-    {
-        if (state is not (ConcurrentDictionary<object, SemaphoreSlim> locks, SemaphoreSlim captured))
-        {
-            return;
-        }
-
-        // Atomically remove only the exact (key, semaphore) pair that was captured
-        // when this cache entry was created. If a concurrent GetOrAdd has since
-        // replaced the semaphore, this is a no-op — the newer instance is preserved,
-        // maintaining the thundering-herd guarantee.
-        // We intentionally do not Dispose the semaphore because a concurrent
-        // WaitAsync caller may still hold a reference.
-        ((ICollection<KeyValuePair<object, SemaphoreSlim>>)locks)
-            .Remove(new KeyValuePair<object, SemaphoreSlim>(key, captured));
-    }
-
-    /// <summary>
-    /// Disposes the underlying locks.
-    /// </summary>
+    /// <summary>Closes this memo to new reads.</summary>
+    /// <remarks>
+    /// Admitted key-lock users retain their permit until their holder or waiter exits.
+    /// Disposal does not cancel or join factories. Grouped and ungrouped holders and waiters
+    /// observe the disposed state when they next check it.
+    /// </remarks>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        lock (_keyLockGate)
         {
-            return;
+            Volatile.Write(ref _disposed, 1);
         }
-
-        foreach (var keyLock in _locks.Values)
-        {
-            keyLock.Dispose();
-        }
-
-        _locks.Clear();
     }
 
     // Uses ValueTuple objects (e.g., (prefix, arg1, arg2)) as cache keys.
@@ -1213,7 +1511,7 @@ public sealed class Memo : IMemo, IDisposable
     // Note: ValueTuples used as 'object' in the dictionary will be boxed,
     // resulting in one allocation per key construction during a cache miss or sync-point acquisition.
     // Equality and HashCode are handled naturally by the tuple implementation,
-    // and collisions are resolved as per standard ConcurrentDictionary behavior.
+    // and collisions are resolved as per standard Dictionary behavior.
 
 
     internal static object BuildKey<TResult, TArg>(string path, int line, TArg arg) =>

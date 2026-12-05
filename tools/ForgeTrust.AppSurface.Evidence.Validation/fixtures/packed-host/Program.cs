@@ -72,15 +72,9 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
         catch { await app.DisposeAsync(); throw; }
     });
     Console.WriteLine("packed-host: fresh RunAsync completed");
-    var producerResult = first.ProducerResults.Single();
-    if (first.ExecutionVerdict != EvidenceExecutionVerdict.Passed || producerResult.Outcome != EvidenceProducerOutcome.Passed)
-    {
-        var decision = prepared.Decisions.Single();
-        Console.Error.WriteLine($"packed-host: fresh verdict={first.ExecutionVerdict}, outcome={producerResult.Outcome}, reuse={decision.Status}, reason={decision.Reason}. {decision.Diagnostic}");
-        if (producerResult.Diagnostic is { Length: > 0 } diagnostic)
-            Console.Error.WriteLine($"packed-host: fresh execution diagnostic: {diagnostic}");
-        throw new InvalidOperationException("fresh host passed");
-    }
+    CheckHostRun(first.ExecutionVerdict == EvidenceExecutionVerdict.Passed
+        && first.ProducerResults.Count == 1 && first.ProducerResults[0].Outcome == EvidenceProducerOutcome.Passed,
+        "fresh host passed", prepared, first);
 }
 Check(state.Cleaned == 1 && firstProducer.Runs == 1 && first.Metrics.CleanupCompleted, "fresh actual application cleanup");
 Console.WriteLine("packed-host: fresh prepared owner disposed");
@@ -98,9 +92,11 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
     Check(prepared.RequiredResourceIds.Count == 0, "all hit empty resource closure");
     second = await prepared.RunAsync((_, _) =>
     { secondFactoryCount++; throw new InvalidOperationException("All-hit factory must not start Kestrel"); });
-    Check(second.ExecutionVerdict == EvidenceExecutionVerdict.Passed && second.ClaimKind == EvidenceClaimKind.LocalReusedComplete
-        && second.Eligibility == EvidenceClaimEligibility.Informational && second.ProducerResults.Single().Outcome == EvidenceProducerOutcome.Reused,
-        "warm host informational reuse");
+    CheckHostRun(second.ExecutionVerdict == EvidenceExecutionVerdict.Passed
+        && second.ClaimKind == EvidenceClaimKind.LocalReusedComplete
+        && second.Eligibility == EvidenceClaimEligibility.Informational
+        && second.ProducerResults.Count == 1 && second.ProducerResults[0].Outcome == EvidenceProducerOutcome.Reused,
+        "warm host informational reuse", prepared, second);
     Check(EvidenceManifestBuilder.Verify(prepared.Plan, second) && !EvidenceManifestBuilder.VerifyForGate(prepared.Plan, second), "current claim verification");
     restored = Path.Join(prepared.ArtifactDirectories["http"], "reports", "result.txt");
     Check(await File.ReadAllTextAsync(restored) == "owned-http-evidence", "restored real HTTP artifact");
@@ -115,6 +111,19 @@ await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"), JsonSerializer.
     firstOutcome = first.ProducerResults.Single().Outcome.ToString(), secondOutcome = second.ProducerResults.Single().Outcome.ToString(),
     claim = second.ClaimKind.ToString(), eligibility = second.Eligibility.ToString(), restoredArtifact = restored, assemblies
 }, new JsonSerializerOptions { WriteIndented = true }));
+
+static void CheckHostRun(bool condition, string reason, EvidencePreparedRun prepared, EvidenceManifest manifest)
+{
+    if (condition) return;
+
+    Console.Error.WriteLine($"packed-host: assertion '{reason}' failed. verdict={manifest.ExecutionVerdict} claim={manifest.ClaimKind} eligibility={manifest.Eligibility}");
+    foreach (var decision in prepared.Decisions)
+        Console.Error.WriteLine($"packed-host: reuse {decision.ProducerId} {decision.Status} {decision.Reason}: {decision.Diagnostic}");
+    foreach (var result in manifest.ProducerResults)
+        Console.Error.WriteLine($"packed-host: producer {result.ProducerId} {result.Outcome}: {result.Diagnostic}");
+    throw new InvalidOperationException(reason);
+}
+
 static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }
 sealed class State { internal Uri? Endpoint; internal int Cleaned; }
 sealed class Producer(State state) : IEvidenceProducer

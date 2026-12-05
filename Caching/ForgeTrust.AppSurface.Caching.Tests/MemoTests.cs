@@ -1,7 +1,7 @@
-using System.Collections.Concurrent;
 using FakeItEasy;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Internal;
+using Microsoft.Extensions.Primitives;
 
 namespace ForgeTrust.AppSurface.Caching.Tests;
 
@@ -20,6 +20,29 @@ public class MemoTests : IDisposable
         foreach (var duration in new[] { TimeSpan.Zero, TimeSpan.FromTicks(-1) })
             Assert.Equal("failureCacheDuration", Assert.Throws<ArgumentOutOfRangeException>(() =>
                 new Memo(cache, duration, TimeProvider.System)).ParamName);
+    }
+
+    [Fact]
+    public async Task ExplicitClockWithoutFailureDurationUsesTheDefaultFailureWindow()
+    {
+        var defaultDuration = await GetStoredFailureDurationAsync(cache => new Memo(cache));
+        var explicitClockDuration = await GetStoredFailureDurationAsync(
+            cache => new Memo(cache, failureCacheDuration: null, timeProvider: new MemoClock()));
+
+        Assert.True(defaultDuration > TimeSpan.Zero);
+        Assert.Equal(defaultDuration, explicitClockDuration);
+
+        static async Task<TimeSpan?> GetStoredFailureDurationAsync(Func<IMemoryCache, Memo> createMemo)
+        {
+            var cache = A.Fake<IMemoryCache>();
+            var entry = A.Fake<ICacheEntry>();
+            A.CallTo(() => cache.CreateEntry(A<object>._)).Returns(entry);
+            using var memo = createMemo(cache);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => memo.GetAsync<int>(
+                () => Task.FromException<int>(new InvalidOperationException()),
+                CachePolicy.Absolute(TimeSpan.FromMinutes(1))));
+            return entry.AbsoluteExpirationRelativeToNow;
+        }
     }
 
     [Fact]
@@ -123,12 +146,1258 @@ public class MemoTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task GetScopedAsync_UsesScopeIdentityAndReturnsReceiptsOnlyForProducers()
+    {
+        using var memo = CreateMemo();
+        var firstScope = new MemoRefreshScope();
+        var secondScope = new MemoRefreshScope();
+        var calls = 0;
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+
+        Task<MemoScopedRead<int>> Read(MemoRefreshScope scope) => memo.GetScopedAsync(
+            scope,
+            5,
+            (key, _) => Task.FromResult(key + Interlocked.Increment(ref calls)),
+            policy,
+            callerFilePath: "scoped-scope-identity",
+            callerLineNumber: 1);
+
+        var first = await Read(firstScope);
+        Assert.Equal(6, first.Value);
+        Assert.NotNull(first.CommitReceipt);
+        Assert.Equal((true, 6), await first.CommitReceipt!);
+
+        var hit = await Read(firstScope);
+        Assert.Equal(6, hit.Value);
+        Assert.Null(hit.CommitReceipt);
+
+        var otherScope = await Read(secondScope);
+        Assert.Equal(7, otherScope.Value);
+        Assert.NotNull(otherScope.CommitReceipt);
+        Assert.Equal((true, 7), await otherScope.CommitReceipt!);
+
+        secondScope.Close();
+        Assert.True(secondScope.IsClosed);
+        var closedScopeHit = await Read(secondScope);
+        Assert.Equal(7, closedScopeHit.Value);
+        Assert.Null(closedScopeHit.CommitReceipt);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ReportsUncommittedWhenBackingCacheDoesNotRetainEntry()
+    {
+        using var cache = new TestMemoryCache(new MemoryCache(new MemoryCacheOptions()))
+        {
+            DiscardWrites = true
+        };
+        using var memo = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var calls = 0;
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            9,
+            (_, _) => Task.FromResult(Interlocked.Increment(ref calls)),
+            policy,
+            callerFilePath: "scoped-rejected-write",
+            callerLineNumber: 1);
+
+        var first = await Read();
+        Assert.Equal(1, first.Value);
+        Assert.NotNull(first.CommitReceipt);
+        Assert.Equal((false, 0), await first.CommitReceipt!);
+
+        var second = await Read();
+        Assert.Equal(2, second.Value);
+        Assert.NotNull(second.CommitReceipt);
+        Assert.Equal((false, 0), await second.CommitReceipt!);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ReportsUncommittedWhenStaleBackingCacheRejectsEntry()
+    {
+        using var cache = new TestMemoryCache(new MemoryCache(new MemoryCacheOptions()))
+        {
+            DiscardWrites = true
+        };
+        using var memo = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        var read = await memo.GetScopedAsync(
+            scope,
+            9,
+            (_, _) => Task.FromResult(19),
+            policy,
+            callerFilePath: "scoped-stale-rejected-write",
+            callerLineNumber: 1);
+
+        Assert.Equal(19, read.Value);
+        Assert.NotNull(read.CommitReceipt);
+        Assert.Equal((false, 0), await read.CommitReceipt!);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_CachesFactoryFailuresForConcurrentWaitersUntilExpiry()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var scope = new MemoRefreshScope();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFailure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new InvalidOperationException("The scoped factory failed.");
+        var calls = 0;
+        var policy = CachePolicy.SlidingWithAbsolute(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            "shared-failure",
+            async (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    factoryStarted.TrySetResult();
+                    await releaseFailure.Task;
+                    throw failure;
+                }
+
+                return 42;
+            },
+            policy,
+            callerFilePath: "scoped-failure-cache",
+            callerLineNumber: 1);
+
+        var producer = Read();
+        await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var waiter = Read();
+        Assert.False(waiter.IsCompleted);
+
+        releaseFailure.SetResult();
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => producer));
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => waiter));
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => Read()));
+        Assert.Equal(1, calls);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1100));
+        var retried = await Read();
+        Assert.Equal(42, retried.Value);
+        Assert.NotNull(retried.CommitReceipt);
+        Assert.Equal((true, 42), await retried.CommitReceipt!);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ConcurrentDemandSharesTheProducerAndReleasesLockUsers()
+    {
+        using var memo = CreateMemo();
+        var scope = new MemoRefreshScope();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            "shared-demand",
+            async (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                factoryStarted.TrySetResult();
+                return await releaseFactory.Task;
+            },
+            CachePolicy.Absolute(TimeSpan.FromMinutes(1)),
+            callerFilePath: "scoped-shared-demand",
+            callerLineNumber: 1);
+
+        try
+        {
+            var producer = Read();
+            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var waiter = Read();
+            Assert.False(waiter.IsCompleted);
+
+            releaseFactory.SetResult(42);
+            var produced = await producer;
+            var shared = await waiter;
+
+            Assert.Equal(42, produced.Value);
+            Assert.NotNull(produced.CommitReceipt);
+            Assert.Equal((true, 42), await produced.CommitReceipt!);
+            Assert.Equal(42, shared.Value);
+            Assert.Null(shared.CommitReceipt);
+            Assert.Equal(1, calls);
+            Assert.Equal(0, memo.ActiveLockCount);
+        }
+        finally
+        {
+            releaseFactory.TrySetResult(42);
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ConcurrentStaleDemandReusesFreshEntryAfterWaitingForProducer()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var scope = new MemoRefreshScope();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            "shared-stale-demand",
+            async (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                factoryStarted.TrySetResult();
+                return await releaseFactory.Task;
+            },
+            policy,
+            callerFilePath: "scoped-shared-stale-demand",
+            callerLineNumber: 1);
+
+        try
+        {
+            var producer = Read();
+            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var waiter = Read();
+            Assert.False(waiter.IsCompleted);
+
+            releaseFactory.SetResult(42);
+            var produced = await producer;
+            var shared = await waiter;
+
+            Assert.Equal(42, produced.Value);
+            Assert.NotNull(produced.CommitReceipt);
+            Assert.Equal((true, 42), await produced.CommitReceipt!);
+            Assert.Equal(42, shared.Value);
+            Assert.Null(shared.CommitReceipt);
+            Assert.Equal(1, calls);
+        }
+        finally
+        {
+            releaseFactory.TrySetResult(42);
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_CancelledLockWaitsReleaseTheirReferencesForBothPolicies()
+    {
+        using var memo = CreateMemo();
+        var scope = new MemoRefreshScope();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var calls = 0;
+        var stalePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read(int key, CachePolicy policy) => memo.GetScopedAsync(
+            scope,
+            key,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(key);
+            },
+            policy,
+            cancellation.Token,
+            callerFilePath: "scoped-cancelled-lock-wait",
+            callerLineNumber: 1);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Read(1, CachePolicy.Absolute(TimeSpan.FromMinutes(1))));
+        Assert.Equal(0, memo.ActiveLockCount);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Read(2, stalePolicy));
+        Assert.Equal(0, memo.ActiveLockCount);
+        Assert.Equal(0, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetScopedAsync_CancelledForegroundFactoryAllowsAnotherCallerToCommit(bool useStalePolicy)
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
+        var scope = new MemoRefreshScope();
+        using var firstCaller = new CancellationTokenSource();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var freshFor = TimeSpan.FromMinutes(1);
+        var policy = useStalePolicy
+            ? CachePolicy.AbsoluteWithStaleWhileRevalidate(freshFor, freshFor)
+            : CachePolicy.Absolute(freshFor);
+        var timeout = TimeSpan.FromSeconds(5);
+
+        async Task<int> ProduceAsync(int key, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                factoryStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
+            return key;
+        }
+
+        Task<MemoScopedRead<int>> Read(CancellationToken cancellationToken) =>
+            memo.GetScopedAsync(scope, 42, ProduceAsync, policy, cancellationToken);
+
+        var firstRead = Read(firstCaller.Token);
+        try
+        {
+            await factoryStarted.Task.WaitAsync(timeout);
+            firstCaller.Cancel();
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => firstRead.WaitAsync(timeout));
+            Assert.Equal(firstCaller.Token, canceled.CancellationToken);
+
+            var secondRead = await Read(CancellationToken.None).WaitAsync(timeout);
+            Assert.Equal(42, secondRead.Value);
+            Assert.NotNull(secondRead.CommitReceipt);
+            Assert.Equal((true, 42), await secondRead.CommitReceipt.WaitAsync(timeout));
+            Assert.Equal(2, calls);
+        }
+        finally
+        {
+            firstCaller.Cancel();
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_FactoryCancellationWithLiveCallerTokenUsesFailureCache()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
+        var scope = new MemoRefreshScope();
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+        var failure = new OperationCanceledException("The factory canceled independently of the reader.");
+        var calls = 0;
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(scope, 42, (int _, CancellationToken _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromException<int>(failure);
+        }, policy);
+
+        Assert.Same(failure, await Assert.ThrowsAnyAsync<OperationCanceledException>(Read));
+        Assert.Same(failure, await Assert.ThrowsAnyAsync<OperationCanceledException>(Read));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_DisposeDuringFactorySettlesReceiptAndReleasesRetainedSemaphore()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var pending = memo.GetScopedAsync(
+            scope,
+            7,
+            async (_, _) =>
+            {
+                factoryStarted.TrySetResult();
+                return await releaseFactory.Task;
+            },
+            CachePolicy.Absolute(TimeSpan.FromMinutes(1)),
+            callerFilePath: "scoped-dispose-during-factory",
+            callerLineNumber: 1);
+
+        try
+        {
+            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            memo.Dispose();
+            Assert.Equal(1, memo.ActiveLockCount);
+            releaseFactory.SetResult(7);
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => pending);
+            Assert.Equal(0, memo.ActiveLockCount);
+        }
+        finally
+        {
+            releaseFactory.TrySetResult(7);
+        }
+    }
+
+    [Fact]
+    public async Task Dispose_DoesNotStrandQueuedScopedReaders()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var memo = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            "dispose-with-waiter",
+            async (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    factoryStarted.TrySetResult();
+                    return await releaseFactory.Task;
+                }
+
+                return 8;
+            },
+            CachePolicy.Absolute(TimeSpan.FromMinutes(1)),
+            callerFilePath: "scoped-dispose-with-waiter",
+            callerLineNumber: 1);
+
+        Task<MemoScopedRead<int>>? holder = null;
+        Task<MemoScopedRead<int>>? waiter = null;
+        try
+        {
+            using var ownedMemo = memo;
+            holder = Read();
+            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            waiter = Read();
+            Assert.False(waiter.IsCompleted);
+
+            memo.Dispose();
+            Assert.Equal(1, memo.ActiveLockCount);
+            releaseFactory.SetResult(7);
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => holder.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, calls);
+            Assert.Equal(0, memo.ActiveLockCount);
+        }
+        finally
+        {
+            releaseFactory.TrySetResult(7);
+            await ObserveTeardownTasksAsync(holder, waiter);
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ClosedScopeRejectsColdMissesForBothPolicies()
+    {
+        using var memo = CreateMemo();
+        var scope = new MemoRefreshScope();
+        var calls = 0;
+        var stalePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read(int key, CachePolicy policy) => memo.GetScopedAsync(
+            scope,
+            key,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(key);
+            },
+            policy,
+            callerFilePath: "scoped-closed-cold-miss",
+            callerLineNumber: 1);
+
+        scope.Close();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            Read(1, CachePolicy.Absolute(TimeSpan.FromMinutes(1))));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => Read(2, stalePolicy));
+
+        Assert.Equal(0, calls);
+        Assert.Equal(0, memo.ActiveLockCount);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_InvalidStalePolicyFailsBeforeCallingFactory()
+    {
+        using var memo = CreateMemo();
+        var scope = new MemoRefreshScope();
+        var calls = 0;
+        var invalidPolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1)) with
+        { AbsoluteExpiration = null };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => memo.GetScopedAsync(
+            scope,
+            1,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(1);
+            },
+            invalidPolicy,
+            callerFilePath: "scoped-invalid-stale-policy",
+            callerLineNumber: 1));
+
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ExpiredStaleWindowCachesForegroundFailureAndRetriesAfterExpiry()
+    {
+        var cacheClock = new MemoClock();
+        var memoNow = cacheClock.GetUtcNow();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = cacheClock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), () => memoNow);
+        var scope = new MemoRefreshScope();
+        var calls = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            1,
+            (_, _) => Interlocked.Increment(ref calls) == 2
+                ? Task.FromException<int>(new InvalidOperationException("Refresh failed."))
+                : Task.FromResult(calls),
+            policy,
+            callerFilePath: "scoped-expired-stale-window",
+            callerLineNumber: 1);
+
+        var initial = await Read();
+        Assert.NotNull(initial.CommitReceipt);
+        Assert.Equal((true, 1), await initial.CommitReceipt!);
+
+        memoNow += TimeSpan.FromMilliseconds(2100);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Read());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Read());
+        Assert.Equal(2, calls);
+
+        cacheClock.Advance(TimeSpan.FromMilliseconds(1100));
+        memoNow += TimeSpan.FromMilliseconds(1100);
+        var retried = await Read();
+        Assert.Equal(3, retried.Value);
+        Assert.NotNull(retried.CommitReceipt);
+        Assert.Equal((true, 3), await retried.CommitReceipt!);
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_UsesCompatibleScopedAndStaleCacheEntries()
+    {
+        using var cache = new TestMemoryCache(new MemoryCache(new MemoryCacheOptions()));
+        using var memo = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var ordinaryPolicy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+        var stalePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read(int key, CachePolicy policy) => memo.GetScopedAsync(
+            scope,
+            key,
+            (_, _) => Task.FromResult(key * 10),
+            policy,
+            callerFilePath: "scoped-cache-entry-shapes",
+            callerLineNumber: 1);
+
+        var ordinary = await Read(1, ordinaryPolicy);
+        Assert.Equal(10, ordinary.Value);
+        Assert.Equal(10, (await Read(1, stalePolicy)).Value);
+
+        var stale = await Read(2, stalePolicy);
+        Assert.Equal(20, stale.Value);
+        Assert.Equal(20, (await Read(2, ordinaryPolicy)).Value);
+
+        var rawKey = cache.LastCreatedKey!;
+        cache.StoreRaw(rawKey, 99);
+        var raw = await Read(2, ordinaryPolicy);
+        Assert.Equal(99, raw.Value);
+        Assert.Null(raw.CommitReceipt);
+
+        var sliding = await Read(3, CachePolicy.Sliding(TimeSpan.FromMinutes(1)));
+        Assert.Equal(30, sliding.Value);
+    }
+
+    [Theory]
+    [InlineData("scoped")]
+    [InlineData("failure")]
+    [InlineData("raw")]
+    [InlineData("fresh-stale")]
+    [InlineData("expired-stale")]
+    [InlineData("closed")]
+    public async Task GetScopedAsync_DetachedRefreshHonorsConcurrentCacheSupersession(string replacement)
+    {
+        var clock = new MemoClock();
+        using var innerCache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRead = new ManualResetEventSlim();
+        var readCount = 0;
+        using var cache = new TestMemoryCache(
+            innerCache,
+            beforeRead: () =>
+            {
+                if (Interlocked.Increment(ref readCount) == 5)
+                {
+                    readStarted.TrySetResult();
+                    if (!releaseRead.Wait(TimeSpan.FromSeconds(5)))
+                    {
+                        throw new TimeoutException("The test did not release the detached cache read.");
+                    }
+                }
+            });
+        using var memoA = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        using var memoB = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var scope = new MemoRefreshScope();
+        var stalePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+        var ordinaryPolicy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+        var ownerCalls = 0;
+
+        Task<MemoScopedRead<int>> Read(Memo memo, CachePolicy policy, Func<Task<int>> factory) => memo.GetScopedAsync(
+            scope,
+            "superseded",
+            (_, _) => factory(),
+            policy,
+            callerFilePath: "scoped-detached-supersession",
+            callerLineNumber: 1);
+
+        Task<int> OwnerFactory() => Task.FromResult(Interlocked.Increment(ref ownerCalls));
+
+        try
+        {
+            var initial = await Read(memoA, stalePolicy, OwnerFactory);
+            Assert.Equal(1, initial.Value);
+            Assert.NotNull(initial.CommitReceipt);
+            Assert.Equal((true, 1), await initial.CommitReceipt!);
+
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+            var stale = await Read(memoA, stalePolicy, OwnerFactory);
+            Assert.Equal(1, stale.Value);
+            Assert.NotNull(stale.CommitReceipt);
+            await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            if (replacement == "closed")
+            {
+                scope.Close();
+            }
+            else
+            {
+                cache.Remove(cache.LastCreatedKey!);
+                switch (replacement)
+                {
+                    case "scoped":
+                        var replaced = await Read(memoB, ordinaryPolicy, () => Task.FromResult(90));
+                        Assert.Equal(90, replaced.Value);
+                        Assert.Equal((true, 90), await replaced.CommitReceipt!);
+                        break;
+                    case "failure":
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => Read(
+                            memoB,
+                            ordinaryPolicy,
+                            () => Task.FromException<int>(new InvalidOperationException("Replacement failed."))));
+                        break;
+                    case "raw":
+                        cache.StoreRaw(cache.LastCreatedKey!, 90);
+                        break;
+                    case "fresh-stale":
+                        var freshReplacement = await Read(memoB, stalePolicy, () => Task.FromResult(90));
+                        Assert.Equal(90, freshReplacement.Value);
+                        Assert.Equal((true, 90), await freshReplacement.CommitReceipt!);
+                        break;
+                    case "expired-stale":
+                        var expiredReplacement = await Read(memoB, stalePolicy, () => Task.FromResult(90));
+                        Assert.Equal(90, expiredReplacement.Value);
+                        Assert.Equal((true, 90), await expiredReplacement.CommitReceipt!);
+                        clock.Advance(TimeSpan.FromMilliseconds(1100));
+                        break;
+                }
+            }
+
+            releaseRead.Set();
+            var receipt = await stale.CommitReceipt!.WaitAsync(TimeSpan.FromSeconds(5));
+            if (replacement == "expired-stale")
+            {
+                Assert.Equal((true, 2), receipt);
+                Assert.Equal(2, ownerCalls);
+            }
+            else
+            {
+                Assert.Equal((false, 0), receipt);
+                Assert.Equal(1, ownerCalls);
+            }
+
+            await memoA.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            releaseRead.Set();
+            await memoA.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task MemoRefreshScopeCloseDoesNotWaitForAnInFlightCacheWrite()
+    {
+        using var writeRelease = new ManualResetEventSlim();
+        var writeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cache = new TestMemoryCache(
+            new MemoryCache(new MemoryCacheOptions()),
+            beforeStore: () =>
+            {
+                writeStarted.TrySetResult();
+                if (!writeRelease.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    throw new TimeoutException("The test did not release the backing cache write.");
+                }
+            });
+        using var memo = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var calls = 0;
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+
+        Task<MemoScopedRead<int>> Read(string key) => memo.GetScopedAsync(
+            scope,
+            key,
+            (_, _) => Task.FromResult(Interlocked.Increment(ref calls)),
+            policy,
+            callerFilePath: "scoped-close-cutoff",
+            callerLineNumber: 1);
+
+        var acceptedRead = Task.Run(() => Read("accepted"));
+        try
+        {
+            await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var close = Task.Run(scope.Close);
+            await close.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(scope.IsClosed);
+            Assert.False(acceptedRead.IsCompleted);
+
+            writeRelease.Set();
+            var accepted = await acceptedRead.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, accepted.Value);
+            Assert.NotNull(accepted.CommitReceipt);
+            Assert.Equal((true, 1), await accepted.CommitReceipt!);
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => Read("rejected"));
+            Assert.Equal(1, calls);
+        }
+        finally
+        {
+            writeRelease.Set();
+            if (!acceptedRead.IsCompleted)
+            {
+                await acceptedRead.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_DetachedRefreshPreservesReplacementCommittedByAnotherMemoDuringFactory()
+    {
+        var clock = new MemoClock();
+        using var innerCache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var cache = new TestMemoryCache(innerCache);
+        using var memoA = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        using var memoB = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var scope = new MemoRefreshScope();
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ownerCalls = 0;
+        var stalePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+        var ordinaryPolicy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+
+        Task<MemoScopedRead<int>> Read(Memo memo, CachePolicy policy, Func<Task<int>> factory) => memo.GetScopedAsync(
+            scope,
+            "replacement-during-refresh",
+            (_, _) => factory(),
+            policy,
+            callerFilePath: "scoped-replacement-during-refresh",
+            callerLineNumber: 1);
+
+        async Task<int> OwnerFactory()
+        {
+            if (Interlocked.Increment(ref ownerCalls) == 1)
+            {
+                return 1;
+            }
+
+            refreshStarted.TrySetResult();
+            return await releaseRefresh.Task;
+        }
+
+        try
+        {
+            var initial = await Read(memoA, stalePolicy, OwnerFactory);
+            Assert.Equal(1, initial.Value);
+            Assert.Equal((true, 1), await initial.CommitReceipt!);
+            var backingKey = cache.LastCreatedKey!;
+
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+            var stale = await Read(memoA, stalePolicy, OwnerFactory);
+            Assert.Equal(1, stale.Value);
+            Assert.NotNull(stale.CommitReceipt);
+            await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            cache.Remove(backingKey);
+            var replacement = await Read(memoB, ordinaryPolicy, () => Task.FromResult(90));
+            Assert.Equal(90, replacement.Value);
+            Assert.Equal((true, 90), await replacement.CommitReceipt!);
+
+            releaseRefresh.SetResult(2);
+            Assert.Equal((false, 0), await stale.CommitReceipt!.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var current = await Read(memoB, ordinaryPolicy, () => Task.FromResult(-1));
+            Assert.Equal(90, current.Value);
+            Assert.Null(current.CommitReceipt);
+            Assert.Equal(2, ownerCalls);
+        }
+        finally
+        {
+            releaseRefresh.TrySetResult(2);
+            await memoA.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_ClosedScopeRejectsAnAlreadyAdmittedBackgroundCommit()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var scope = new MemoRefreshScope();
+        var backgroundStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backgroundRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            1,
+            async (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    return 1;
+                }
+
+                backgroundStarted.TrySetResult();
+                return await backgroundRelease.Task;
+            },
+            policy,
+            callerFilePath: "scoped-close-background-commit",
+            callerLineNumber: 1);
+
+        try
+        {
+            Assert.Equal(1, (await Read()).Value);
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+            var stale = await Read();
+            Assert.Equal(1, stale.Value);
+            Assert.NotNull(stale.CommitReceipt);
+            await backgroundStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            scope.Close();
+            backgroundRelease.SetResult(2);
+            Assert.Equal((false, 0), await stale.CommitReceipt!);
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(2, calls);
+        }
+        finally
+        {
+            backgroundRelease.TrySetResult(2);
+            await memo.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_DetachedRefreshUsesCapturedOwnerCancellationAndSettlesReceipt()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        using var ownerCancellation = new CancellationTokenSource();
+        var scope = new MemoRefreshScope();
+        var backgroundStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var faultedRefreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ownerCancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factoryTokenCanCancel = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
+            scope,
+            1,
+            async (_, memoToken) =>
+            {
+                var call = Interlocked.Increment(ref calls);
+                if (call == 1)
+                {
+                    return 1;
+                }
+
+                if (call > 2)
+                {
+                    faultedRefreshStarted.TrySetResult();
+                    throw new InvalidOperationException("The detached refresh failed.");
+                }
+
+                factoryTokenCanCancel.TrySetResult(memoToken.CanBeCanceled);
+                backgroundStarted.TrySetResult();
+                using var registration = ownerCancellation.Token.Register(
+                    () => ownerCancellationObserved.TrySetResult());
+                await ownerCancellationObserved.Task;
+                ownerCancellation.Token.ThrowIfCancellationRequested();
+                return 2;
+            },
+            policy,
+            callerFilePath: "scoped-captured-cancellation",
+            callerLineNumber: 1);
+
+        try
+        {
+            Assert.Equal(1, (await Read()).Value);
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+            var stale = await Read();
+            Assert.Equal(1, stale.Value);
+            Assert.NotNull(stale.CommitReceipt);
+            await backgroundStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(await factoryTokenCanCancel.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var staleReader = await Read();
+            Assert.Same(stale.CommitReceipt, staleReader.CommitReceipt);
+            ownerCancellation.Cancel();
+            Assert.Equal((false, 0), await stale.CommitReceipt!);
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+            var faulted = await Read();
+            Assert.Equal(1, faulted.Value);
+            Assert.NotNull(faulted.CommitReceipt);
+            await faultedRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal((false, 0), await faulted.CommitReceipt!);
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(3, calls);
+        }
+        finally
+        {
+            ownerCancellation.Cancel();
+            await memo.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_StaleBackingEntriesExpireAndScopedWritersRefreshTheirTtl()
+    {
+        var clock = new MemoClock();
+        using var cache = new TestMemoryCache(new MemoryCache(new MemoryCacheOptions { Clock = clock }));
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var scope = new MemoRefreshScope();
+        var backgroundStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backgroundRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new int[3];
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> Read(int key) => memo.GetScopedAsync(
+            scope,
+            key,
+            async (current, _) =>
+            {
+                var call = Interlocked.Increment(ref calls[current]);
+                if (call == 1)
+                {
+                    return current * 10;
+                }
+
+                if (current == 1)
+                {
+                    backgroundStarted.TrySetResult();
+                    return await backgroundRelease.Task;
+                }
+
+                return current * 10 + call;
+            },
+            policy,
+            callerFilePath: "scoped-stale-cache-expiration",
+            callerLineNumber: 1);
+
+        var first = await Read(1);
+        var firstBackingKey = cache.LastCreatedKey!;
+        var fresh = await Read(1);
+        var second = await Read(2);
+        var secondBackingKey = cache.LastCreatedKey!;
+        Assert.Equal(10, first.Value);
+        Assert.Equal(10, fresh.Value);
+        Assert.Null(fresh.CommitReceipt);
+        Assert.Equal(20, second.Value);
+
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            var stale = await Read(1).WaitAsync(timeout);
+            Assert.Equal(10, stale.Value);
+            Assert.NotNull(stale.CommitReceipt);
+            await backgroundStarted.Task.WaitAsync(timeout);
+
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.False(cache.TryGetValue(secondBackingKey, out _));
+
+            backgroundRelease.SetResult(11);
+            Assert.Equal((true, 11), await stale.CommitReceipt.WaitAsync(timeout));
+            Assert.True(cache.TryGetValue(firstBackingKey, out _));
+
+            var expiredDemand = await Read(2).WaitAsync(timeout);
+            Assert.Equal(22, expiredDemand.Value);
+            Assert.NotNull(expiredDemand.CommitReceipt);
+            Assert.Equal((true, 22), await expiredDemand.CommitReceipt.WaitAsync(timeout));
+            Assert.True(cache.TryGetValue(secondBackingKey, out _));
+        }
+        finally
+        {
+            backgroundRelease.TrySetResult(11);
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(timeout);
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.False(cache.TryGetValue(firstBackingKey, out _));
+        Assert.False(cache.TryGetValue(secondBackingKey, out _));
+        await memo.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ScopeDrainJoinsRefreshesAcrossMemosAndCancelsOnlyItsWait()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memoA = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        using var memoB = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        using var drainReceiver = new Memo(cache);
+        var scope = new MemoRefreshScope();
+        var releaseA = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseB = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callsA = 0;
+        var callsB = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+
+        Task<MemoScopedRead<int>> ReadA(int key) => memoA.GetScopedAsync(
+            scope,
+            key,
+            async (current, _) =>
+            {
+                if (Interlocked.Increment(ref callsA) == 1)
+                {
+                    return 10 + current;
+                }
+
+                startedA.TrySetResult();
+                return await releaseA.Task;
+            },
+            policy,
+            callerFilePath: "shared-scope-memo-a",
+            callerLineNumber: 1);
+
+        Task<MemoScopedRead<int>> ReadB(int key) => memoB.GetScopedAsync(
+            scope,
+            key,
+            async (current, _) =>
+            {
+                if (Interlocked.Increment(ref callsB) == 1)
+                {
+                    return 20 + current;
+                }
+
+                startedB.TrySetResult();
+                return await releaseB.Task;
+            },
+            policy,
+            callerFilePath: "shared-scope-memo-b",
+            callerLineNumber: 1);
+
+        Task? memoDrain = null;
+        Task? scopeDrain = null;
+        try
+        {
+            Assert.Equal(11, (await ReadA(1)).Value);
+            Assert.Equal(22, (await ReadB(2)).Value);
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+
+            var staleA = await ReadA(1);
+            var staleB = await ReadB(2);
+            Assert.Equal(11, staleA.Value);
+            Assert.Equal(22, staleB.Value);
+            Assert.NotNull(staleA.CommitReceipt);
+            Assert.NotNull(staleB.CommitReceipt);
+            var staleAAgain = await ReadA(1);
+            var staleBAgain = await ReadB(2);
+            Assert.Same(staleA.CommitReceipt, staleAAgain.CommitReceipt);
+            Assert.Same(staleB.CommitReceipt, staleBAgain.CommitReceipt);
+            await Task.WhenAll(startedA.Task, startedB.Task).WaitAsync(TimeSpan.FromSeconds(5));
+
+            using var waitCancellation = new CancellationTokenSource();
+            var cancelledScopeWait = scope.DrainBackgroundRefreshesAsync(waitCancellation.Token);
+            Assert.False(cancelledScopeWait.IsCompleted);
+            waitCancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledScopeWait);
+            Assert.Throws<OperationCanceledException>(
+                () => { _ = scope.DrainBackgroundRefreshesAsync(waitCancellation.Token); });
+            Assert.False(staleA.CommitReceipt.IsCompleted);
+            Assert.False(staleB.CommitReceipt.IsCompleted);
+
+            memoDrain = memoA.DrainBackgroundRefreshesAsync();
+            drainReceiver.Dispose();
+            var forwardedScopeDrain = drainReceiver.DrainScopedBackgroundRefreshesAsync(scope);
+            scopeDrain = scope.DrainBackgroundRefreshesAsync();
+            Assert.False(memoDrain.IsCompleted);
+            Assert.False(forwardedScopeDrain.IsCompleted);
+            Assert.False(scopeDrain.IsCompleted);
+
+            releaseA.SetResult(12);
+            Assert.Equal((true, 12), await staleA.CommitReceipt!);
+            await memoDrain.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(forwardedScopeDrain.IsCompleted);
+            Assert.False(scopeDrain.IsCompleted);
+
+            releaseB.SetResult(23);
+            Assert.Equal((true, 23), await staleB.CommitReceipt!);
+            await Task.WhenAll(scopeDrain, forwardedScopeDrain).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(2, callsA);
+            Assert.Equal(2, callsB);
+        }
+        finally
+        {
+            releaseA.TrySetResult(12);
+            releaseB.TrySetResult(23);
+            await memoA.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            await memoB.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            if (scopeDrain is not null)
+            {
+                await scopeDrain.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
     private sealed class MemoClock : TimeProvider, Microsoft.Extensions.Internal.ISystemClock
     {
         private long _ticks = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero).Ticks;
         public DateTimeOffset UtcNow => GetUtcNow();
         public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
         internal void Advance(TimeSpan elapsed) => Interlocked.Add(ref _ticks, elapsed.Ticks);
+    }
+
+    private sealed class TestMemoryCache : IMemoryCache
+    {
+        private readonly IMemoryCache _inner;
+        private readonly Action? _beforeStore;
+        private readonly Action? _beforeRead;
+        private int _discardWrites;
+        private object? _lastCreatedKey;
+
+        public TestMemoryCache(IMemoryCache inner, Action? beforeStore = null, Action? beforeRead = null)
+        {
+            _inner = inner;
+            _beforeStore = beforeStore;
+            _beforeRead = beforeRead;
+        }
+
+        public bool DiscardWrites
+        {
+            get => Volatile.Read(ref _discardWrites) != 0;
+            set => Volatile.Write(ref _discardWrites, value ? 1 : 0);
+        }
+
+        public object? LastCreatedKey => Volatile.Read(ref _lastCreatedKey);
+
+        public bool TryGetValue(object key, out object? value)
+        {
+            _beforeRead?.Invoke();
+            return _inner.TryGetValue(key, out value);
+        }
+
+        public void StoreRaw(object key, object? value)
+        {
+            using var entry = _inner.CreateEntry(key);
+            entry.Value = value;
+        }
+
+        public ICacheEntry CreateEntry(object key)
+        {
+            Volatile.Write(ref _lastCreatedKey, key);
+            return new TestCacheEntry(this, _inner.CreateEntry(key));
+        }
+
+        public void Remove(object key) => _inner.Remove(key);
+
+        public void Dispose() => _inner.Dispose();
+
+        private void Store(ICacheEntry entry)
+        {
+            _beforeStore?.Invoke();
+            entry.Dispose();
+            if (DiscardWrites)
+            {
+                _inner.Remove(entry.Key);
+            }
+        }
+
+        private sealed class TestCacheEntry(TestMemoryCache owner, ICacheEntry inner) : ICacheEntry
+        {
+            public object Key => inner.Key;
+
+            public object? Value
+            {
+                get => inner.Value;
+                set => inner.Value = value;
+            }
+
+            public DateTimeOffset? AbsoluteExpiration
+            {
+                get => inner.AbsoluteExpiration;
+                set => inner.AbsoluteExpiration = value;
+            }
+
+            public TimeSpan? AbsoluteExpirationRelativeToNow
+            {
+                get => inner.AbsoluteExpirationRelativeToNow;
+                set => inner.AbsoluteExpirationRelativeToNow = value;
+            }
+
+            public TimeSpan? SlidingExpiration
+            {
+                get => inner.SlidingExpiration;
+                set => inner.SlidingExpiration = value;
+            }
+
+            public long? Size
+            {
+                get => inner.Size;
+                set => inner.Size = value;
+            }
+
+            public CacheItemPriority Priority
+            {
+                get => inner.Priority;
+                set => inner.Priority = value;
+            }
+
+            public IList<IChangeToken> ExpirationTokens => inner.ExpirationTokens;
+
+            public IList<PostEvictionCallbackRegistration> PostEvictionCallbacks => inner.PostEvictionCallbacks;
+
+            public void Dispose() => owner.Store(inner);
+        }
     }
 
     // MemoryCache reads this clock for expiration; wall-clock scheduling cannot advance it.
@@ -725,28 +1994,6 @@ public class MemoTests : IDisposable
     }
 
     [Fact]
-    public void OnCacheEntryEvicted_InvalidState_DoesNotThrow()
-    {
-        // Accessing private static method via reflection to test edge cases
-        var method = typeof(Memo)
-            .GetMethod(
-                "OnCacheEntryEvicted",
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-
-        Assert.NotNull(method);
-
-        // State is not a tuple (OnCacheEntryEvicted expects ValueTuple<ConcurrentDictionary<object, SemaphoreSlim>, SemaphoreSlim>)
-        method.Invoke(null, ["key", "value", EvictionReason.Removed, new object()]);
-
-        // Key-type mismatch and logic-guard exercise:
-        // Even if we provide a non-string key (e.g., 123), it should not throw.
-        // We use a dictionary with 'object' keys to match the expected pattern in Memo.cs.
-        var locks = new ConcurrentDictionary<object, SemaphoreSlim>();
-        var sem = new SemaphoreSlim(1);
-        method.Invoke(null, [123, "value", EvictionReason.Removed, (locks, sem)]);
-    }
-
-    [Fact]
     public async Task GetAsync_AbsoluteExpiration_Evicts()
     {
         var clock = new CacheClock();
@@ -775,10 +2022,45 @@ public class MemoTests : IDisposable
     }
 
     [Fact]
+    public async Task GetAsync_StaleWhileRevalidate_UsesExactFreshAndExpiryBoundaries()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var calls = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<int> Factory()
+        {
+            var call = Interlocked.Increment(ref calls);
+            return call == 2
+                ? Task.FromException<int>(new InvalidOperationException("The background refresh failed."))
+                : Task.FromResult(call);
+        }
+
+        Task<int> Read() => memo.GetAsync(Factory, policy);
+
+        Assert.Equal(1, await Read());
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(1, await Read());
+        await memo.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, calls);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(3, await Read());
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
     public async Task GetAsync_StaleWhileRevalidate_ReturnsStaleAndRefreshesInBackground()
     {
-        var memo = CreateMemoWithOptions(
-            new MemoryCacheOptions { ExpirationScanFrequency = TimeSpan.FromMilliseconds(10) });
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var timeout = TimeSpan.FromSeconds(5);
         var callCount = 0;
         var revalidationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revalidationRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -800,24 +2082,18 @@ public class MemoTests : IDisposable
             TimeSpan.FromSeconds(1));
         async Task<int> GetValue() => await memo.GetAsync(Factory, policy);
 
-        Assert.Equal(1, await GetValue());
-        await Task.Delay(90);
-
-        var stale = await GetValue();
-
-        Assert.Equal(1, stale);
-        await revalidationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.Equal(2, Volatile.Read(ref callCount));
-
-        revalidationRelease.SetResult(2);
-        for (var attempt = 0; attempt < 20; attempt++)
+        try
         {
-            if (await GetValue() == 2)
-            {
-                return;
-            }
-
-            await Task.Delay(25);
+            Assert.Equal(1, await GetValue());
+            clock.Advance(TimeSpan.FromMilliseconds(90));
+            Assert.Equal(1, await GetValue().WaitAsync(timeout));
+            await revalidationStarted.Task.WaitAsync(timeout);
+            Assert.Equal(2, Volatile.Read(ref callCount));
+        }
+        finally
+        {
+            revalidationRelease.TrySetResult(2);
+            await memo.DrainBackgroundRefreshesAsync().WaitAsync(timeout);
         }
 
         Assert.Equal(2, await GetValue());
@@ -863,8 +2139,10 @@ public class MemoTests : IDisposable
     [Fact]
     public async Task GetAsync_StaleWhileRevalidate_WhenExpiredWaiterIsCanceled_DoesNotStartDuplicateRefresh()
     {
-        var memo = CreateMemoWithOptions(
-            new MemoryCacheOptions { ExpirationScanFrequency = TimeSpan.FromMilliseconds(10) });
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var timeout = TimeSpan.FromSeconds(5);
         var callCount = 0;
         var revalidationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revalidationRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -887,27 +2165,31 @@ public class MemoTests : IDisposable
         async Task<int> GetValue(CancellationToken cancellationToken = default) =>
             await memo.GetAsync(Factory, policy, cancellationToken);
 
-        Assert.Equal(1, await GetValue());
-        await Task.Delay(50);
+        try
+        {
+            Assert.Equal(1, await GetValue());
+            clock.Advance(TimeSpan.FromMilliseconds(50));
+            Assert.Equal(1, await GetValue().WaitAsync(timeout));
+            await revalidationStarted.Task.WaitAsync(timeout);
+            Assert.Equal(2, Volatile.Read(ref callCount));
 
-        Assert.Equal(1, await GetValue());
-        await revalidationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.Equal(2, Volatile.Read(ref callCount));
+            clock.Advance(TimeSpan.FromMilliseconds(120));
+            var canceled = new CancellationToken(canceled: true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GetValue(canceled).WaitAsync(timeout));
 
-        await Task.Delay(120);
-        using var canceled = new CancellationTokenSource();
-        await canceled.CancelAsync();
+            var waiter = GetValue();
+            Assert.False(waiter.IsCompleted);
+            Assert.Equal(2, Volatile.Read(ref callCount));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GetValue(canceled.Token));
-
-        var waiter = GetValue();
-        await Task.Delay(50);
-
-        Assert.False(waiter.IsCompleted);
-        Assert.Equal(2, Volatile.Read(ref callCount));
-
-        revalidationRelease.SetResult(2);
-        Assert.Equal(2, await waiter.WaitAsync(TimeSpan.FromSeconds(3)));
+            revalidationRelease.SetResult(2);
+            Assert.Equal(2, await waiter.WaitAsync(timeout));
+            Assert.Equal(2, Volatile.Read(ref callCount));
+        }
+        finally
+        {
+            revalidationRelease.TrySetResult(2);
+            await memo.DrainBackgroundRefreshesAsync().WaitAsync(timeout);
+        }
     }
 
     [Fact]
@@ -983,6 +2265,113 @@ public class MemoTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GetValue(canceled.Token));
         Assert.Equal(0, memo.ActiveLockCount);
         Assert.Equal(1, Volatile.Read(ref callCount));
+    }
+
+    [Fact]
+    public async Task GetAsync_CanceledLockWaitKeepsProducerEntryForLaterCallers()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+
+        Task<int> Read(CancellationToken cancellationToken = default) => memo.GetAsync(
+            async _ =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    factoryStarted.TrySetResult();
+                    return await releaseFactory.Task;
+                }
+
+                return 8;
+            },
+            policy,
+            cancellationToken);
+
+        try
+        {
+            var holder = Read();
+            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            using var canceled = new CancellationTokenSource();
+            var canceledWaiter = Read(canceled.Token);
+            Assert.False(canceledWaiter.IsCompleted);
+            await canceled.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledWaiter);
+
+            var laterCaller = Read();
+            Assert.False(laterCaller.IsCompleted);
+            Assert.Equal(1, calls);
+
+            releaseFactory.SetResult(7);
+            Assert.Equal(7, await holder.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(7, await laterCaller.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, calls);
+            Assert.Equal(0, memo.ActiveLockCount);
+        }
+        finally
+        {
+            releaseFactory.TrySetResult(7);
+        }
+    }
+
+    [Fact]
+    public async Task Dispose_DoesNotStrandExpiredUngroupedReadersBehindStaleRefresh()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+
+        Task<int> Factory()
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                return Task.FromResult(1);
+            }
+
+            refreshStarted.TrySetResult();
+            return releaseRefresh.Task;
+        }
+
+        Task<int> Read() => memo.GetAsync(Factory, policy);
+
+        Task? refresh = null;
+        Task<int>? waiter = null;
+        try
+        {
+            using var ownedMemo = memo;
+            Assert.Equal(1, await Read());
+            clock.Advance(TimeSpan.FromMilliseconds(1100));
+            var staleValue = await Read();
+            refresh = memo.DrainBackgroundRefreshesAsync();
+            Assert.Equal(1, staleValue);
+            await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            clock.Advance(TimeSpan.FromMilliseconds(1000));
+            waiter = Read();
+            Assert.False(waiter.IsCompleted);
+            memo.Dispose();
+            Assert.Equal(1, memo.ActiveLockCount);
+
+            releaseRefresh.SetResult(2);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(2, calls);
+            Assert.Equal(0, memo.ActiveLockCount);
+        }
+        finally
+        {
+            releaseRefresh.TrySetResult(2);
+            await ObserveTeardownTasksAsync(refresh, waiter);
+        }
     }
 
     [Fact]
@@ -1728,27 +3117,61 @@ public class MemoTests : IDisposable
     }
 
     [Fact]
-    public async Task Dispose_DisposesSemaphoresAndClearsLocks()
+    public async Task Dispose_DoesNotStrandQueuedUngroupedReaders()
     {
-        var memo = CreateMemo();
-        var tcs = new TaskCompletionSource<int>();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var memo = new Memo(cache);
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
 
-        // Start a call that will wait, keeping the lock in the dictionary
-        var task = memo.GetAsync(() => tcs.Task, CachePolicy.Absolute(TimeSpan.FromMinutes(1)));
+        Task<int> Read() => memo.GetAsync(
+            async () =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    factoryStarted.TrySetResult();
+                    return await releaseFactory.Task;
+                }
 
-        // Access internal locks via reflection to verify state
-        var locksField = typeof(Memo).GetField(
-            "_locks",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        var locks = (ConcurrentDictionary<object, SemaphoreSlim>)locksField!.GetValue(memo)!;
+                return 8;
+            },
+            policy);
 
-        Assert.NotEmpty(locks);
+        Task<int>? holder = null;
+        Task<int>? waiter = null;
+        try
+        {
+            using var ownedMemo = memo;
+            holder = Read();
+            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            waiter = Read();
+            Assert.False(waiter.IsCompleted);
 
-        memo.Dispose();
+            memo.Dispose();
+            Assert.Equal(1, memo.ActiveLockCount);
+            releaseFactory.SetResult(7);
 
-        Assert.Empty(locks);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => holder.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, calls);
+            Assert.Equal(0, memo.ActiveLockCount);
+        }
+        finally
+        {
+            releaseFactory.TrySetResult(7);
+            await ObserveTeardownTasksAsync(holder, waiter);
+        }
+    }
 
-        tcs.SetResult(42);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => task);
+    // Keep the test body's failure even if teardown times out or one of the tasks faults.
+    private static async Task ObserveTeardownTasksAsync(params Task?[] tasks)
+    {
+        var observed = ObserveFaultsAsync(Task.WhenAll(tasks.OfType<Task>()));
+        await observed.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        static async Task ObserveFaultsAsync(Task pending) =>
+            await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 }

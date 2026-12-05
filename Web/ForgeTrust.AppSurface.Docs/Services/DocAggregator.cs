@@ -314,7 +314,12 @@ internal sealed record MarkdownDownloadSource(byte[] Bytes, string CanonicalPath
 /// <summary>
 /// Service responsible for aggregating documentation from multiple harvesters and caching the results.
 /// </summary>
-public class DocAggregator
+/// <remarks>
+/// A directly constructed aggregator owns its harvest lifetime. Dispose it to stop and join its work, including
+/// when a host resolves a custom aggregator before startup. Standard legacy and named registrations supply a
+/// lifetime already owned by the host. The memo remains owned by its caller.
+/// </remarks>
+public class DocAggregator : IDisposable, IAsyncDisposable
 {
     // Bound per-document heading volume so search-index size stays predictable for large docs sets.
     private const int MaxHeadingsPerDocument = 24;
@@ -324,7 +329,6 @@ public class DocAggregator
 
     private readonly IDocHarvester[] _harvesters;
     private readonly string _repositoryRoot;
-    private readonly IMemo _memo;
     private readonly IAppSurfaceDocsHtmlSanitizer _sanitizer;
     private readonly DocsUrlBuilder _docsUrlBuilder;
     private readonly ILogger<DocAggregator> _logger;
@@ -344,7 +348,14 @@ public class DocAggregator
     private readonly Guid _cacheScope = Guid.NewGuid();
     private readonly object _markdownDownloadSourcesGate = new();
     private long _cacheGeneration;
+    private long _nextSnapshotSequence;
+    private long _lastPublishedSnapshotSequence;
     private MarkdownDownloadSourceSnapshot? _activeMarkdownDownloadSources;
+
+    internal AppSurfaceDocsHarvestLifetime HarvestLifetime { get; }
+
+    /// <summary>Whether the aggregator owns disposal of a privately created harvest lifetime.</summary>
+    internal bool OwnsHarvestLifetime { get; }
 
     /// <summary>
     /// Gets the configured absolute lifetime for the shared docs snapshot cache.
@@ -417,7 +428,94 @@ public class DocAggregator
         DocHarvestHealthSnapshot HarvestHealth,
         MarkdownDownloadSourceSnapshot MarkdownDownloadSources,
         IReadOnlyDictionary<string, DocWayfindingSnapshot> Wayfinding,
-        DocRecommendationPolicyResult Recommendations);
+        DocRecommendationPolicyResult Recommendations,
+        string HarvestRunId,
+        long Sequence)
+    {
+        private readonly TaskCompletionSource<bool> _downloadSourcePublication =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<bool> DownloadSourcePublication => _downloadSourcePublication.Task;
+
+        public bool HasPublishedDownloadSources =>
+            DownloadSourcePublication.IsCompletedSuccessfully && DownloadSourcePublication.Result;
+
+        public void CompleteDownloadSourcePublication(bool published) => _downloadSourcePublication.TrySetResult(published);
+    }
+
+    /// <summary>Connects the snapshot produced by a scoped read to the commit outcome returned by Memo.</summary>
+    private sealed class ScopedSnapshotPublication(DocAggregator aggregator, long generation)
+    {
+        private TaskCompletionSource<Task<(bool Committed, CachedDocsSnapshot? Value)>?>? _receipt;
+        private CachedDocsSnapshot? _produced;
+        private Task? _publication;
+
+        private TaskCompletionSource<Task<(bool Committed, CachedDocsSnapshot? Value)>?> Receipt =>
+            LazyInitializer.EnsureInitialized(
+                ref _receipt, static () => new(TaskCreationOptions.RunContinuationsAsynchronously));
+
+        public async Task<CachedDocsSnapshot> BuildAsync(Func<Task<CachedDocsSnapshot>> build)
+        {
+            var snapshot = await build();
+            _produced = snapshot;
+            if (aggregator.HarvestLifetime.TryRun(() => ObserveCommitAsync(snapshot), out var publication))
+            {
+                _publication = publication;
+            }
+            else
+            {
+                snapshot.CompleteDownloadSourcePublication(false);
+            }
+
+            return snapshot;
+        }
+
+        public Task ReadCompletedAsync(MemoScopedRead<CachedDocsSnapshot> read)
+        {
+            if (read.CommitReceipt is { } receipt)
+            {
+                Receipt.TrySetResult(receipt);
+            }
+
+            // A read that triggered a detached refresh returns the earlier snapshot immediately.
+            return ReferenceEquals(read.Value, _produced) ? _publication ?? Task.CompletedTask : Task.CompletedTask;
+        }
+
+        public Task ReadFailedAsync()
+        {
+            // A foreground write can throw after the factory finishes but before Memo returns a receipt.
+            Volatile.Read(ref _receipt)?.TrySetResult(null);
+            return _publication ?? Task.CompletedTask;
+        }
+
+        private async Task<CachedDocsSnapshot> ObserveCommitAsync(CachedDocsSnapshot snapshot)
+        {
+            try
+            {
+                var receipt = await Receipt.Task.ConfigureAwait(false);
+                if (receipt is not null
+                    && await receipt.ConfigureAwait(false) is { Committed: true } commit
+                    && ReferenceEquals(commit.Value, snapshot))
+                {
+                    await aggregator.PublishSnapshotAsync(generation, snapshot).ConfigureAwait(false);
+                }
+                else
+                {
+                    await aggregator.ReportSnapshotCommitFailureAsync(snapshot).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (!IsFatalException(ex))
+            {
+                aggregator.LogSnapshotCommitReportingFailure(ex);
+            }
+            finally
+            {
+                snapshot.CompleteDownloadSourcePublication(false);
+            }
+
+            return snapshot;
+        }
+    }
 
     private sealed record HarvesterRunResult(
         string HarvesterType,
@@ -560,8 +658,40 @@ public class DocAggregator
     {
     }
 
+    /// <summary>Initializes an aggregator for a harvest lifetime that the host already owns.</summary>
+    /// <param name="harvestLifetime">The host-owned lifetime and its bound snapshot cache.</param>
+    /// <param name="harvesters">The harvesters that populate the docs snapshot.</param>
+    /// <param name="options">The resolved Docs options for this runtime.</param>
+    /// <param name="environment">The host environment used for repository root discovery.</param>
+    /// <param name="sanitizer">The sanitizer applied to rendered documentation.</param>
+    /// <param name="docsUrlBuilder">The URL builder for this runtime.</param>
+    /// <param name="logger">The logger for harvest and contributor-freshness diagnostics.</param>
+    /// <param name="harvestProgress">The optional live progress reporter for this runtime.</param>
+    internal DocAggregator(
+        AppSurfaceDocsHarvestLifetime harvestLifetime,
+        IEnumerable<IDocHarvester> harvesters,
+        AppSurfaceDocsOptions options,
+        IWebHostEnvironment environment,
+        IAppSurfaceDocsHtmlSanitizer sanitizer,
+        DocsUrlBuilder docsUrlBuilder,
+        ILogger<DocAggregator> logger,
+        AppSurfaceDocsHarvestProgressReporter? harvestProgress)
+        : this(
+            harvesters,
+            options,
+            environment,
+            harvestLifetime,
+            sanitizer,
+            docsUrlBuilder,
+            logger,
+            ownsHarvestLifetime: false,
+            resolveGitLastUpdatedUtcAsync: null,
+            harvestProgress: harvestProgress)
+    {
+    }
+
     /// <summary>
-    /// Initializes a new <see cref="DocAggregator"/> with optional contributor-freshness test seams.
+    /// Initializes an aggregator that owns its harvest lifetime, with optional contributor-freshness test seams.
     /// </summary>
     /// <param name="harvesters">The documentation harvesters that populate the docs snapshot.</param>
     /// <param name="options">The resolved AppSurface Docs options, including source and contributor settings.</param>
@@ -627,17 +757,51 @@ public class DocAggregator
         AppSurfaceDocsHarvestProgressReporter? harvestProgress = null,
         Func<TimeSpan, CancellationToken, Task>? testingPreHarvesterDelayAsync = null,
         Func<TimeSpan, CancellationToken, Task>? testingPerHarvesterDelayAsync = null)
+        : this(
+            harvesters,
+            options,
+            environment,
+            new AppSurfaceDocsHarvestLifetime(memo ?? throw new ArgumentNullException(nameof(memo)), logger),
+            sanitizer,
+            docsUrlBuilder,
+            logger,
+            ownsHarvestLifetime: true,
+            resolveGitLastUpdatedUtcAsync,
+            harvesterTimeout,
+            contributorFreshnessTimeout,
+            utcNow,
+            harvestProgress,
+            testingPreHarvesterDelayAsync,
+            testingPerHarvesterDelayAsync)
+    {
+    }
+
+    private DocAggregator(
+        IEnumerable<IDocHarvester> harvesters,
+        AppSurfaceDocsOptions options,
+        IWebHostEnvironment environment,
+        AppSurfaceDocsHarvestLifetime harvestLifetime,
+        IAppSurfaceDocsHtmlSanitizer sanitizer,
+        DocsUrlBuilder docsUrlBuilder,
+        ILogger<DocAggregator> logger,
+        bool ownsHarvestLifetime,
+        Func<string, CancellationToken, Task<DateTimeOffset?>>? resolveGitLastUpdatedUtcAsync,
+        TimeSpan? harvesterTimeout = null,
+        TimeSpan? contributorFreshnessTimeout = null,
+        Func<DateTimeOffset>? utcNow = null,
+        AppSurfaceDocsHarvestProgressReporter? harvestProgress = null,
+        Func<TimeSpan, CancellationToken, Task>? testingPreHarvesterDelayAsync = null,
+        Func<TimeSpan, CancellationToken, Task>? testingPerHarvesterDelayAsync = null)
     {
         ArgumentNullException.ThrowIfNull(harvesters);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(environment);
-        ArgumentNullException.ThrowIfNull(memo);
+        ArgumentNullException.ThrowIfNull(harvestLifetime);
         ArgumentNullException.ThrowIfNull(sanitizer);
         ArgumentNullException.ThrowIfNull(docsUrlBuilder);
         ArgumentNullException.ThrowIfNull(logger);
 
         _harvesters = harvesters.ToArray();
-        _memo = memo;
         _sanitizer = sanitizer;
         _docsUrlBuilder = docsUrlBuilder;
         _logger = logger;
@@ -648,9 +812,6 @@ public class DocAggregator
         _localizationOptions = options.Localization ?? throw new ArgumentNullException(nameof(options.Localization));
         _pathPolicySnapshotFactory = new AppSurfaceDocsHarvestPathPolicySnapshotFactory(options, logger);
         SnapshotCacheDuration = ResolveSnapshotCacheDuration(options);
-        _docsCachePolicy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
-            SnapshotCacheDuration,
-            SnapshotCacheDuration);
         _harvesterTimeout = ResolveHarvesterTimeout(harvesterTimeout);
         _contributorFreshnessTimeout = contributorFreshnessTimeout ?? ContributorFreshnessTimeout;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
@@ -667,12 +828,29 @@ public class DocAggregator
             _ => throw new NotSupportedException($"Unsupported AppSurface Docs mode '{options.Mode}'.")
         };
         _resolveGitLastUpdatedUtcAsync = resolveGitLastUpdatedUtcAsync ?? DefaultResolveGitLastUpdatedUtcAsync;
+        OwnsHarvestLifetime = ownsHarvestLifetime;
+        HarvestLifetime = harvestLifetime;
+        _docsCachePolicy = HarvestLifetime.ScopedMemo is not null
+            ? CachePolicy.AbsoluteWithStaleWhileRevalidate(SnapshotCacheDuration, SnapshotCacheDuration)
+            : CachePolicy.Absolute(SnapshotCacheDuration);
+        harvestProgress?.BindLifetime(HarvestLifetime);
 
         Task<DateTimeOffset?> DefaultResolveGitLastUpdatedUtcAsync(string sourcePath, CancellationToken cancellationToken)
         {
             return ResolveGitLastUpdatedUtcAsync(_repositoryRoot, sourcePath, _logger, cancellationToken);
         }
     }
+
+    void IDisposable.Dispose()
+    {
+        if (OwnsHarvestLifetime)
+        {
+            HarvestLifetime.Dispose();
+        }
+    }
+
+    ValueTask IAsyncDisposable.DisposeAsync() =>
+        OwnsHarvestLifetime ? HarvestLifetime.DisposeAsync() : ValueTask.CompletedTask;
 
     private static TimeSpan ResolveSnapshotCacheDuration(AppSurfaceDocsOptions options)
     {
@@ -817,6 +995,7 @@ public class DocAggregator
     /// Raw source stays private to the snapshot and is returned only for built-in Markdown documents that explicitly
     /// opted in during harvest. Aliases, source-shaped paths, generated documents, the root landing page, and missing
     /// source entries return <see langword="null"/> rather than exposing repository identity.
+    /// A fresh cached snapshot can serve raw source once its producer has confirmed publication.
     /// </remarks>
     internal async Task<MarkdownDownloadSource?> GetMarkdownDownloadSourceAsync(
         string path,
@@ -827,7 +1006,12 @@ public class DocAggregator
             return null;
         }
 
-        var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        var snapshot = await GetCachedDocsSnapshotAsync(waitForFreshDownloadSources: true).WaitAsync(cancellationToken);
+        if (!snapshot.HasPublishedDownloadSources)
+        {
+            return null;
+        }
+
         var resolution = snapshot.RouteIdentityCatalog.ResolvePublicRoute(path);
         if (resolution.Kind != DocRouteResolutionKind.Canonical
             || string.IsNullOrWhiteSpace(resolution.SourcePath)
@@ -1049,262 +1233,408 @@ public class DocAggregator
     /// <see cref="AppSurfaceDocsOptions.CacheExpirationMinutes"/>.
     /// </remarks>
     /// <returns>A cached snapshot containing both docs and search-index payload.</returns>
-    private async Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync()
+    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshDownloadSources = false) =>
+        HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshDownloadSources));
+
+    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForFreshDownloadSources)
     {
         var generation = Interlocked.Read(ref _cacheGeneration);
-        var harvesters = _harvesters.Where(IsHarvesterActive).ToArray();
-        var repositoryRoot = _repositoryRoot;
-        var sanitizer = _sanitizer;
-        var logger = _logger;
-        var harvesterTimeout = _harvesterTimeout;
-        var snapshotCacheDuration = SnapshotCacheDuration;
-        var docsCachePolicy = _docsCachePolicy;
-        var utcNow = _utcNow;
-        var localizationOptions = _localizationOptions;
-        var harvestProgress = _harvestProgress;
-        var testingPreHarvesterDelayAsync = _testingPreHarvesterDelayAsync;
-        var testingPerHarvesterDelayAsync = _testingPerHarvesterDelayAsync;
-        var testingPreHarvestDelayMilliseconds = Math.Max(
-            0,
-            _harvestOptions.TestingPreHarvestDelayMilliseconds);
-        var testingDelayPerHarvesterMilliseconds = Math.Max(
-            0,
-            _harvestOptions.TestingDelayPerHarvesterMilliseconds);
-        var testingDelayPerDocumentMilliseconds = Math.Max(
-            0,
-            _harvestOptions.TestingDelayPerDocumentMilliseconds);
+        var inputs = new SnapshotHarvestInputs(
+            _harvesters.Where(IsHarvesterActive).ToArray(),
+            Math.Max(0, _harvestOptions.TestingPreHarvestDelayMilliseconds),
+            Math.Max(0, _harvestOptions.TestingDelayPerHarvesterMilliseconds),
+            Math.Max(0, _harvestOptions.TestingDelayPerDocumentMilliseconds));
 
-        return await _memo.GetAsync(
-                   _cacheScope,
-                   generation,
-                   async (_, _, _) =>
-                   {
-                       var harvesterRegistrations = CreateHarvesterRegistrations(harvesters);
-                       var runId = harvestProgress is null
-                           ? string.Empty
-                           : await harvestProgress.BeginRunAsync(harvesterRegistrations);
-                       var sw = System.Diagnostics.Stopwatch.StartNew();
-                       var harvestPathPolicy = _pathPolicySnapshotFactory.Create(repositoryRoot);
-                       var harvestContext = new DocHarvestContext(repositoryRoot, harvestPathPolicy);
-                       if (testingPreHarvestDelayMilliseconds > 0)
-                       {
-                           if (harvestProgress is not null)
-                           {
-                               await harvestProgress.ActivityAsync(
-                                   runId,
-                                   $"Waiting {testingPreHarvestDelayMilliseconds} ms before harvesters start.");
-                           }
+        Task<CachedDocsSnapshot> BuildSnapshotAsync() =>
+            HarvestLifetime.RunAsync(() => BuildDocsSnapshotAsync(inputs, HarvestLifetime.Token));
 
-                           await testingPreHarvesterDelayAsync(
-                               TimeSpan.FromMilliseconds(testingPreHarvestDelayMilliseconds),
-                               CancellationToken.None);
-                       }
-
-                       try
-                       {
-                           var harvesterResults = await RunHarvestersAsync(
-                               harvesters,
-                               harvestContext,
-                               harvesterTimeout,
-                               logger,
-                               testingPerHarvesterDelayAsync,
-                               harvestProgress,
-                               runId,
-                               harvesterRegistrations,
-                               testingDelayPerHarvesterMilliseconds,
-                               testingDelayPerDocumentMilliseconds);
-                           var allNodes = new List<DocNode>();
-                           var markdownSourceOwnerIndexes = new HashSet<int>();
-                           foreach (var harvesterResult in harvesterResults)
-                           {
-                               foreach (var node in harvesterResult.Docs)
-                               {
-                                   if (harvesterResult.MarkdownDownloadSourcesByPath?.ContainsKey(node.Path) == true)
-                                   {
-                                       markdownSourceOwnerIndexes.Add(allNodes.Count);
-                                   }
-
-                                   allNodes.Add(node);
-                               }
-                           }
-
-                           var nodesWithSymbolSourceLinks = allNodes
-                               .Select(
-                                   node => node.CSharpNamespaceDocument is null
-                                       ? node with { Content = ReplaceSymbolSourcePlaceholders(node) }
-                                       : node with { CSharpNamespaceDocument = ResolveTypedNamespaceSourceHrefs(node) })
-                               .ToList();
-
-                           var polyglotLinkedNodes = DocPolyglotOwnershipLinker.Link(
-                               nodesWithSymbolSourceLinks,
-                               _docsUrlBuilder.CurrentDocsRootPath);
-
-                           var sanitizedNodes = polyglotLinkedNodes
-                               .Select(
-                                   n =>
-                                   {
-                                       var sanitizedContent = string.IsNullOrEmpty(n.Content)
-                                           ? string.Empty
-                                           : sanitizer.Sanitize(n.Content) ?? string.Empty;
-
-                                       return n with { Content = sanitizedContent, CanonicalPath = null };
-                                   })
-                               .ToList();
-
-                           var targetNodes = sanitizedNodes.ToList();
-                           MergeNamespaceReadmes(targetNodes, repositoryRoot, renderEntryPointPanel: false, logger);
-                           var routeIdentityCatalog = DocRouteIdentityCatalog.Create(targetNodes, _docsUrlBuilder);
-                           // Rewrite before the real namespace merge so README-relative links keep their source path
-                           // context, while the manifest still reflects only final published docs targets.
-                           var markdownSourceOwnerNodes = new HashSet<DocNode>(ReferenceEqualityComparer.Instance);
-                           var rewrittenNodes = sanitizedNodes
-                               .Select(
-                                   (n, index) =>
-                                   {
-                                       var rewrittenNode = n with
-                                       {
-                                           Content = DocContentLinkRewriter.RewriteInternalDocLinks(
-                                               n.Path,
-                                               n.Content,
-                                               _docsUrlBuilder.CurrentDocsRootPath,
-                                               routeIdentityCatalog),
-                                           CanonicalPath = routeIdentityCatalog.TryGetPublicRoutePath(n.Path, out var publicRoutePath)
-                                               ? publicRoutePath
-                                               : null
-                                       };
-                                       if (markdownSourceOwnerIndexes.Contains(index))
-                                       {
-                                           markdownSourceOwnerNodes.Add(rewrittenNode);
-                                       }
-
-                                       return rewrittenNode;
-                                   })
-                               .ToList();
-
-                           var namespaceReadmeDiagnostics = MergeNamespaceReadmes(
-                               rewrittenNodes,
-                               repositoryRoot,
-                               renderEntryPointPanel: true,
-                               logger);
-
-                           var docsByPath = rewrittenNodes
-                           .GroupBy(n => n.Path)
-                           .Select(g =>
-                               {
-                                   var first = g.First();
-                                   if (g.Skip(1).Any())
-                                   {
-                                       logger.LogWarning(
-                                           "Duplicate doc path detected: {Path}. Keeping first occurrence.",
-                                           g.Key);
-                                   }
-
-                                   return first;
-                               })
-                               .ToDictionary(n => n.Path, n => n);
-                           var markdownDownloadSourceOwnerPaths = docsByPath.Values
-                               .Where(markdownSourceOwnerNodes.Contains)
-                               .Select(node => node.Path)
-                               .ToHashSet(StringComparer.Ordinal);
-                           var finalRouteIdentityCatalog = DocRouteIdentityCatalog.Create(docsByPath.Values, _docsUrlBuilder);
-                           docsByPath = docsByPath.ToDictionary(pair => pair.Key,
-                               pair => pair.Value with
-                               {
-                                   CanonicalPath = finalRouteIdentityCatalog.TryGetPublicRoutePathForSource(pair.Key, out var route)
-                                       ? route : null
-                               }, StringComparer.Ordinal);
-                           docsByPath = ResolveTypedNamespaceEntryPointHrefs(docsByPath, finalRouteIdentityCatalog);
-                           var (markdownDownloadSources, markdownDownloadDiagnostic) = BuildMarkdownDownloadSources(
-                               harvesterResults,
-                               docsByPath,
-                               markdownDownloadSourceOwnerPaths,
-                               _markdownDownloadOptions);
-                           var pathResolver = DocPathResolver.Create(docsByPath.Values);
-                           var localizedGraph = new LocalizedDocsGraphBuilder(localizationOptions).Build(
-                               docsByPath.Values,
-                               finalRouteIdentityCatalog);
-
-                           var publicSections = BuildPublicSections(docsByPath.Values, logger);
-                           var (wayfinding, recommendations) = BuildWayfindingSnapshot(
-                               docsByPath.Values.ToArray(), pathResolver, publicSections);
-                           var contributorProvenanceByPath = await BuildContributorProvenanceByPathAsync(
-                               docsByPath.Values,
-                               CancellationToken.None);
-                           var (searchIndexPayload, searchRecordCount) = BuildSearchIndexPayload(
-                               docsByPath.Values,
-                               publicSections,
-                               finalRouteIdentityCatalog,
-                               recommendations);
-                           var searchIndexProjections = new DocsSearchIndexProjectionCache(searchIndexPayload, localizedGraph);
-                           var routeManifest = finalRouteIdentityCatalog.BuildRouteManifest();
-                           var harvestHealth = BuildHarvestHealthSnapshot(
-                               harvesterResults,
-                               routeManifest.Diagnostics
-                                   .Concat(localizedGraph.Diagnostics)
-                                   .Concat(namespaceReadmeDiagnostics)
-                                   .Concat(markdownDownloadDiagnostic is null ? [] : [markdownDownloadDiagnostic])
-                                   .ToArray(),
-                               docsByPath.Count,
-                               repositoryRoot,
-                               utcNow(),
-                               harvestPathPolicy.CreateVcsIgnoreHealthDiagnostics(),
-                               logger);
-                           if (harvestProgress is not null)
-                           {
-                               await harvestProgress.CompleteRunAsync(runId, harvestHealth);
-                           }
-
-                           sw.Stop();
-                           logger.LogInformation(
-                               "Generated docs snapshot in {ElapsedMs} ms with {DocCount} docs and {SearchRecordCount} search records. Cache TTL: {CacheMinutes} minutes.",
-                               sw.ElapsedMilliseconds,
-                               docsByPath.Count,
-                               searchRecordCount,
-                               snapshotCacheDuration.TotalMinutes);
-
-                           var markdownDownloadSourceSnapshot = new MarkdownDownloadSourceSnapshot(markdownDownloadSources);
-                           var snapshot = new CachedDocsSnapshot(
-                               docsByPath,
-                               pathResolver,
-                               finalRouteIdentityCatalog,
-                               routeManifest,
-                               localizedGraph,
-                               publicSections,
-                               searchIndexProjections,
-                               contributorProvenanceByPath,
-                               harvestHealth,
-                               markdownDownloadSourceSnapshot,
-                               wayfinding,
-                               recommendations);
-                           PublishMarkdownDownloadSources(generation, markdownDownloadSourceSnapshot);
-                           return snapshot;
-                       }
-                       catch (Exception ex) when (harvestProgress is not null && !IsFatalException(ex))
-                       {
-                           await harvestProgress.FailRunAsync(runId);
-                           throw;
-                       }
-                   },
-                   docsCachePolicy,
-                   cancellationToken: CancellationToken.None);
+        return HarvestLifetime.ScopedMemo is { } memo
+            ? ReadScopedSnapshotAsync(memo, generation, BuildSnapshotAsync, waitForFreshDownloadSources)
+            : ReadCustomMemoSnapshotAsync(generation, BuildSnapshotAsync);
     }
 
-    private void PublishMarkdownDownloadSources(
+    private readonly record struct SnapshotHarvestInputs(
+        IReadOnlyList<IDocHarvester> Harvesters,
+        int PreHarvestDelayMilliseconds,
+        int PerHarvesterDelayMilliseconds,
+        int PerDocumentDelayMilliseconds);
+
+    private async Task<CachedDocsSnapshot> BuildDocsSnapshotAsync(
+        SnapshotHarvestInputs inputs,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var sequence = Interlocked.Increment(ref _nextSnapshotSequence);
+        var registeredHarvesters = RegisterHarvesters(inputs.Harvesters);
+        var runId = _harvestProgress is null
+            ? string.Empty
+            : await _harvestProgress.BeginRunAsync(
+                registeredHarvesters.Select(static harvester => harvester.Registration).ToArray());
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var harvestPathPolicy = _pathPolicySnapshotFactory.Create(_repositoryRoot);
+        var harvestContext = new DocHarvestContext(_repositoryRoot, harvestPathPolicy);
+        if (inputs.PreHarvestDelayMilliseconds > 0)
+        {
+            if (_harvestProgress is not null)
+            {
+                await _harvestProgress.ActivityAsync(
+                    runId,
+                    $"Waiting {inputs.PreHarvestDelayMilliseconds} ms before harvesters start.");
+            }
+
+            await _testingPreHarvesterDelayAsync(
+                TimeSpan.FromMilliseconds(inputs.PreHarvestDelayMilliseconds),
+                cancellationToken);
+        }
+
+        try
+        {
+            var harvesterResults = await RunHarvestersAsync(
+                registeredHarvesters,
+                harvestContext,
+                runId,
+                inputs.PerHarvesterDelayMilliseconds,
+                inputs.PerDocumentDelayMilliseconds);
+            var (docsByPath, finalRouteIdentityCatalog, markdownDownloadSourceOwnerPaths, namespaceReadmeDiagnostics) =
+                BuildPublishedDocRoutes(harvesterResults, cancellationToken);
+            var (markdownDownloadSources, markdownDownloadDiagnostic) = BuildMarkdownDownloadSources(
+                harvesterResults,
+                docsByPath,
+                markdownDownloadSourceOwnerPaths,
+                _markdownDownloadOptions);
+            var pathResolver = DocPathResolver.Create(docsByPath.Values);
+            var localizedGraph = new LocalizedDocsGraphBuilder(_localizationOptions).Build(
+                docsByPath.Values,
+                finalRouteIdentityCatalog);
+
+            var publicSections = BuildPublicSections(docsByPath.Values, _logger);
+            var (wayfinding, recommendations) = BuildWayfindingSnapshot(
+                docsByPath.Values.ToArray(), pathResolver, publicSections);
+            var contributorProvenanceByPath = await BuildContributorProvenanceByPathAsync(
+                docsByPath.Values,
+                cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var (searchIndexPayload, searchRecordCount) = BuildSearchIndexPayload(
+                docsByPath.Values,
+                publicSections,
+                finalRouteIdentityCatalog,
+                recommendations);
+            var searchIndexProjections = new DocsSearchIndexProjectionCache(searchIndexPayload, localizedGraph);
+            var routeManifest = finalRouteIdentityCatalog.BuildRouteManifest();
+            var harvestHealth = BuildHarvestHealthSnapshot(
+                harvesterResults,
+                routeManifest.Diagnostics
+                    .Concat(localizedGraph.Diagnostics)
+                    .Concat(namespaceReadmeDiagnostics)
+                    .Concat(markdownDownloadDiagnostic is null ? [] : [markdownDownloadDiagnostic])
+                    .ToArray(),
+                docsByPath.Count,
+                _repositoryRoot,
+                _utcNow(),
+                harvestPathPolicy.CreateVcsIgnoreHealthDiagnostics(),
+                _logger);
+            sw.Stop();
+            _logger.LogInformation(
+                "Generated docs snapshot in {ElapsedMs} ms with {DocCount} docs and {SearchRecordCount} search records. Cache TTL: {CacheMinutes} minutes.",
+                sw.ElapsedMilliseconds,
+                docsByPath.Count,
+                searchRecordCount,
+                SnapshotCacheDuration.TotalMinutes);
+
+            var markdownDownloadSourceSnapshot = new MarkdownDownloadSourceSnapshot(markdownDownloadSources);
+            return new CachedDocsSnapshot(
+                docsByPath,
+                pathResolver,
+                finalRouteIdentityCatalog,
+                routeManifest,
+                localizedGraph,
+                publicSections,
+                searchIndexProjections,
+                contributorProvenanceByPath,
+                harvestHealth,
+                markdownDownloadSourceSnapshot,
+                wayfinding,
+                recommendations,
+                runId,
+                sequence);
+        }
+        catch (Exception ex) when (_harvestProgress is not null && !HarvestLifetime.IsStopping && !IsFatalException(ex))
+        {
+            try
+            {
+                await _harvestProgress.FailRunAsync(runId, cacheCommitFailed: false);
+            }
+            catch (Exception reportingException) when (!IsFatalException(reportingException))
+            {
+                AppSurfaceDocsHarvestLifetime.LogSafely(() =>
+                    _logger.LogWarning(reportingException, "AppSurface Docs could not report the snapshot assembly failure."));
+            }
+
+            throw;
+        }
+    }
+
+    private readonly record struct PublishedDocRoutes(
+        Dictionary<string, DocNode> DocsByPath,
+        DocRouteIdentityCatalog RouteIdentityCatalog,
+        HashSet<string> MarkdownDownloadSourceOwnerPaths,
+        IReadOnlyList<DocHarvestDiagnostic> NamespaceReadmeDiagnostics);
+
+    /// <summary>Transforms harvested nodes into the final published route set and tracks their Markdown sources.</summary>
+    private PublishedDocRoutes BuildPublishedDocRoutes(
+        IReadOnlyList<HarvesterRunResult> harvesterResults,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var allNodes = new List<DocNode>();
+        var markdownSourceOwnerIndexes = new HashSet<int>();
+        foreach (var harvesterResult in harvesterResults)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var node in harvesterResult.Docs)
+            {
+                if (harvesterResult.MarkdownDownloadSourcesByPath?.ContainsKey(node.Path) == true)
+                {
+                    markdownSourceOwnerIndexes.Add(allNodes.Count);
+                }
+
+                allNodes.Add(node);
+            }
+        }
+
+        var nodesWithSymbolSourceLinks = allNodes
+            .Select(
+                node => node.CSharpNamespaceDocument is null
+                    ? node with { Content = ReplaceSymbolSourcePlaceholders(node) }
+                    : node with { CSharpNamespaceDocument = ResolveTypedNamespaceSourceHrefs(node) })
+            .ToList();
+
+        var polyglotLinkedNodes = DocPolyglotOwnershipLinker.Link(
+            nodesWithSymbolSourceLinks,
+            _docsUrlBuilder.CurrentDocsRootPath);
+
+        var sanitizedNodes = polyglotLinkedNodes
+            .Select(
+                n =>
+                {
+                    var sanitizedContent = string.IsNullOrEmpty(n.Content)
+                        ? string.Empty
+                        : _sanitizer.Sanitize(n.Content) ?? string.Empty;
+
+                    return n with { Content = sanitizedContent, CanonicalPath = null };
+                })
+            .ToList();
+
+        var targetNodes = sanitizedNodes.ToList();
+        MergeNamespaceReadmes(targetNodes, _repositoryRoot, renderEntryPointPanel: false, _logger);
+        var routeIdentityCatalog = DocRouteIdentityCatalog.Create(targetNodes, _docsUrlBuilder);
+        // Rewrite before the real namespace merge so README-relative links keep their source path
+        // context, while the manifest still reflects only final published docs targets.
+        var markdownSourceOwnerNodes = new HashSet<DocNode>(ReferenceEqualityComparer.Instance);
+        var rewrittenNodes = sanitizedNodes
+            .Select(
+                (n, index) =>
+                {
+                    var rewrittenNode = n with
+                    {
+                        Content = DocContentLinkRewriter.RewriteInternalDocLinks(
+                            n.Path,
+                            n.Content,
+                            _docsUrlBuilder.CurrentDocsRootPath,
+                            routeIdentityCatalog),
+                        CanonicalPath = routeIdentityCatalog.TryGetPublicRoutePath(n.Path, out var publicRoutePath)
+                            ? publicRoutePath
+                            : null
+                    };
+                    if (markdownSourceOwnerIndexes.Contains(index))
+                    {
+                        markdownSourceOwnerNodes.Add(rewrittenNode);
+                    }
+
+                    return rewrittenNode;
+                })
+            .ToList();
+
+        var namespaceReadmeDiagnostics = MergeNamespaceReadmes(
+            rewrittenNodes,
+            _repositoryRoot,
+            renderEntryPointPanel: true,
+            _logger);
+
+        var docsByPath = rewrittenNodes
+            .GroupBy(n => n.Path)
+            .Select(g =>
+            {
+                var first = g.First();
+                if (g.Skip(1).Any())
+                {
+                    _logger.LogWarning(
+                        "Duplicate doc path detected: {Path}. Keeping first occurrence.",
+                        g.Key);
+                }
+
+                return first;
+            })
+            .ToDictionary(n => n.Path, n => n);
+        var markdownDownloadSourceOwnerPaths = docsByPath.Values
+            .Where(markdownSourceOwnerNodes.Contains)
+            .Select(node => node.Path)
+            .ToHashSet(StringComparer.Ordinal);
+        var finalRouteIdentityCatalog = DocRouteIdentityCatalog.Create(docsByPath.Values, _docsUrlBuilder);
+        docsByPath = docsByPath.ToDictionary(pair => pair.Key,
+            pair => pair.Value with
+            {
+                CanonicalPath = finalRouteIdentityCatalog.TryGetPublicRoutePathForSource(pair.Key, out var route)
+                    ? route : null
+            }, StringComparer.Ordinal);
+        docsByPath = ResolveTypedNamespaceEntryPointHrefs(docsByPath, finalRouteIdentityCatalog);
+
+        return new PublishedDocRoutes(
+            docsByPath, finalRouteIdentityCatalog, markdownDownloadSourceOwnerPaths, namespaceReadmeDiagnostics);
+    }
+
+    private async Task<CachedDocsSnapshot> ReadCustomMemoSnapshotAsync(
         long generation,
-        MarkdownDownloadSourceSnapshot markdownDownloadSources)
+        Func<Task<CachedDocsSnapshot>> build)
+    {
+        CachedDocsSnapshot? produced = null;
+        async Task<CachedDocsSnapshot> BuildForegroundSnapshotAsync()
+        {
+            produced = await build();
+            return produced;
+        }
+
+        // An IMemo replacement is read in the foreground because the interface returns only a value.
+        CachedDocsSnapshot snapshot;
+        try
+        {
+            snapshot = await HarvestLifetime.SnapshotMemo.GetAsync(
+                _cacheScope, generation, (_, _, _) => BuildForegroundSnapshotAsync(), _docsCachePolicy, HarvestLifetime.Token);
+        }
+        catch (Exception ex) when (produced is not null && !IsFatalException(ex))
+        {
+            await ReportSnapshotCommitFailureAsync(produced);
+            throw;
+        }
+
+        await PublishSnapshotAsync(generation, snapshot);
+        return snapshot;
+    }
+
+    private async Task<CachedDocsSnapshot> ReadScopedSnapshotAsync(
+        Memo memo,
+        long generation,
+        Func<Task<CachedDocsSnapshot>> build,
+        bool waitForFreshDownloadSources)
+    {
+        var publication = new ScopedSnapshotPublication(this, generation);
+        MemoScopedRead<CachedDocsSnapshot> read;
+        try
+        {
+            read = await memo.GetScopedAsync(
+                HarvestLifetime.MemoScope,
+                generation,
+                (_, _) => publication.BuildAsync(build),
+                _docsCachePolicy,
+                HarvestLifetime.Token);
+        }
+        catch (Exception ex)
+        {
+            var stoppedDuringRead = ex is ObjectDisposedException && HarvestLifetime.IsStopping;
+            await publication.ReadFailedAsync();
+            if (stoppedDuringRead)
+            {
+                throw new OperationCanceledException("The Docs runtime is stopping.", ex, HarvestLifetime.Token);
+            }
+
+            throw;
+        }
+
+        await publication.ReadCompletedAsync(read);
+        if (waitForFreshDownloadSources && read.CommitReceipt is null)
+        {
+            // A fresh hit can see the cache entry before its producer has confirmed the write.
+            // Stale reads carry a refresh receipt and keep serving the previous download sources immediately.
+            await read.Value.DownloadSourcePublication;
+        }
+
+        return read.Value;
+    }
+
+    private ValueTask ReportSnapshotCommitFailureAsync(CachedDocsSnapshot snapshot)
+    {
+        snapshot.CompleteDownloadSourcePublication(false);
+        return ReportSnapshotCommitProgressAsync(snapshot, committed: false);
+    }
+
+    private async ValueTask PublishSnapshotAsync(long generation, CachedDocsSnapshot snapshot)
+    {
+        if (snapshot.HasPublishedDownloadSources)
+        {
+            return;
+        }
+
+        var published = HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot));
+        if (!published)
+        {
+            snapshot.CompleteDownloadSourcePublication(false);
+        }
+        else
+        {
+            await ReportSnapshotCommitProgressAsync(snapshot, committed: true);
+        }
+    }
+
+    private async ValueTask ReportSnapshotCommitProgressAsync(CachedDocsSnapshot snapshot, bool committed)
+    {
+        if (_harvestProgress is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (committed)
+            {
+                await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
+            }
+            else
+            {
+                await _harvestProgress.FailRunAsync(snapshot.HarvestRunId, cacheCommitFailed: true);
+            }
+        }
+        catch (Exception ex) when (!IsFatalException(ex))
+        {
+            LogSnapshotCommitReportingFailure(ex);
+        }
+    }
+
+    private void LogSnapshotCommitReportingFailure(Exception exception) =>
+        AppSurfaceDocsHarvestLifetime.LogSafely(() =>
+            _logger.LogWarning(exception, "AppSurface Docs could not report the snapshot commit outcome."));
+
+    private bool PublishMarkdownDownloadSources(long generation, CachedDocsSnapshot snapshot)
     {
         lock (_markdownDownloadSourcesGate)
         {
-            if (Interlocked.Read(ref _cacheGeneration) != generation)
+            if (snapshot.HasPublishedDownloadSources)
             {
-                markdownDownloadSources.Release();
-                return;
+                return false;
+            }
+
+            if (Interlocked.Read(ref _cacheGeneration) != generation || snapshot.Sequence < _lastPublishedSnapshotSequence)
+            {
+                snapshot.MarkdownDownloadSources.Release();
+                return false;
             }
 
             // Same-generation stale-while-revalidate requests may still hold the previous snapshot. Let that source map
             // remain reachable through its snapshot until the memo cache replaces it; explicit invalidation releases the
             // active map before moving to a new generation.
-            _activeMarkdownDownloadSources = markdownDownloadSources;
+            _activeMarkdownDownloadSources = snapshot.MarkdownDownloadSources;
+            _lastPublishedSnapshotSequence = snapshot.Sequence;
+            snapshot.CompleteDownloadSourcePublication(true);
+            return true;
         }
     }
 
@@ -1368,17 +1698,12 @@ public class DocAggregator
             "Reduce the number or size of opted-in Markdown files, or raise AppSurfaceDocs:MarkdownDownload:MaxSnapshotBytes within its supported limit.");
     }
 
-    private static async Task<IReadOnlyList<HarvesterRunResult>> RunHarvestersAsync(
-        IReadOnlyList<IDocHarvester> harvesters,
+    private async Task<IReadOnlyList<HarvesterRunResult>> RunHarvestersAsync(
+        IReadOnlyList<RegisteredHarvester> harvesters,
         DocHarvestContext context,
-        TimeSpan harvesterTimeout,
-        ILogger logger,
-        Func<TimeSpan, CancellationToken, Task> testingPerHarvesterDelayAsync,
-        AppSurfaceDocsHarvestProgressReporter? harvestProgress = null,
-        string runId = "",
-        IReadOnlyList<AppSurfaceDocsHarvesterRegistration>? harvesterRegistrations = null,
-        int testingDelayPerHarvesterMilliseconds = 0,
-        int testingDelayPerDocumentMilliseconds = 0)
+        string runId,
+        int testingDelayPerHarvesterMilliseconds,
+        int testingDelayPerDocumentMilliseconds)
     {
         if (harvesters.Count == 0)
         {
@@ -1386,15 +1711,10 @@ public class DocAggregator
         }
 
         var tasks = harvesters.Select(
-            (harvester, index) => RunHarvesterAsync(
+            harvester => RunHarvesterAsync(
                 harvester,
                 context,
-                harvesterTimeout,
-                logger,
-                testingPerHarvesterDelayAsync,
-                harvestProgress,
                 runId,
-                harvesterRegistrations?[index].ProgressId ?? harvester.GetType().Name,
                 testingDelayPerHarvesterMilliseconds,
                 testingDelayPerDocumentMilliseconds));
         return await Task.WhenAll(tasks);
@@ -1405,56 +1725,57 @@ public class DocAggregator
         return harvester is not IDocHarvesterActivation activation || activation.IsEnabled;
     }
 
-    private static IReadOnlyList<AppSurfaceDocsHarvesterRegistration> CreateHarvesterRegistrations(
+    private readonly record struct RegisteredHarvester(
+        IDocHarvester Harvester,
+        AppSurfaceDocsHarvesterRegistration Registration);
+
+    private static IReadOnlyList<RegisteredHarvester> RegisterHarvesters(
         IReadOnlyList<IDocHarvester> harvesters)
     {
         var registrations = AppSurfaceDocsHarvesterRegistration.Create(
             harvesters.Select(harvester => harvester.GetType().Name).ToArray());
-        return registrations
+        return harvesters
             .Select(
-                (registration, index) => registration with
-                {
-                    IsBuiltInProgressHarvester = IsBuiltInProgressHarvester(harvesters[index])
-                })
+                (harvester, index) => new RegisteredHarvester(
+                    harvester,
+                    registrations[index] with { IsBuiltInProgressHarvester = IsBuiltInProgressHarvester(harvester) }))
             .ToArray();
     }
 
-    private static async Task<HarvesterRunResult> RunHarvesterAsync(
-        IDocHarvester harvester,
+    private async Task<HarvesterRunResult> RunHarvesterAsync(
+        RegisteredHarvester registeredHarvester,
         DocHarvestContext context,
-        TimeSpan harvesterTimeout,
-        ILogger logger,
-        Func<TimeSpan, CancellationToken, Task> testingPerHarvesterDelayAsync,
-        AppSurfaceDocsHarvestProgressReporter? harvestProgress = null,
-        string runId = "",
-        string progressId = "",
-        int testingDelayPerHarvesterMilliseconds = 0,
-        int testingDelayPerDocumentMilliseconds = 0)
+        string runId,
+        int testingDelayPerHarvesterMilliseconds,
+        int testingDelayPerDocumentMilliseconds)
     {
-        var harvesterType = harvester.GetType().Name;
-        using var timeoutCts = new CancellationTokenSource();
-        timeoutCts.CancelAfter(harvesterTimeout);
+        var (harvester, registration) = registeredHarvester;
+        var harvesterType = registration.HarvesterType;
+        var progressId = registration.ProgressId;
+        var lifetimeToken = HarvestLifetime.Token;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+        timeoutCts.CancelAfter(_harvesterTimeout);
         try
         {
-            if (harvestProgress is not null)
+            if (_harvestProgress is not null)
             {
-                await harvestProgress.HarvesterStartedAsync(runId, progressId);
+                await _harvestProgress.HarvesterStartedAsync(runId, progressId);
             }
 
             if (testingDelayPerHarvesterMilliseconds > 0)
             {
-                await testingPerHarvesterDelayAsync(
+                await _testingPerHarvesterDelayAsync(
                     TimeSpan.FromMilliseconds(testingDelayPerHarvesterMilliseconds),
                     timeoutCts.Token);
             }
 
             IReadOnlyList<DocNode> docs;
             var harvesterContext = context;
-            if (harvestProgress is not null && IsBuiltInProgressHarvester(harvester))
+            if (_harvestProgress is not null && registration.IsBuiltInProgressHarvester)
             {
                 harvesterContext = context with
                 {
-                    Progress = harvestProgress.CreateSession(
+                    Progress = _harvestProgress.CreateSession(
                         runId,
                         progressId,
                         testingDelayPerDocumentMilliseconds,
@@ -1467,7 +1788,7 @@ public class DocAggregator
             if (harvester is MarkdownHarvester markdownHarvester)
             {
                 var markdownResult = await AwaitHarvesterResultOrTimeoutAsync(
-                    markdownHarvester.HarvestWithSourceAsync(harvesterContext, timeoutCts.Token),
+                    HarvestLifetime.RunAsync(() => markdownHarvester.HarvestWithSourceAsync(harvesterContext, timeoutCts.Token)),
                     timeoutCts.Token);
                 docs = markdownResult.Nodes ?? [];
                 markdownDownloadSources = markdownResult.SourceByPath;
@@ -1476,11 +1797,12 @@ public class DocAggregator
             }
             else
             {
-                var harvestTask = HarvestWithContextAsync(harvester, harvesterContext, timeoutCts.Token);
+                var harvestTask = HarvestLifetime.RunAsync(
+                    () => HarvestWithContextAsync(harvester, harvesterContext, timeoutCts.Token));
                 docs = await AwaitHarvesterResultOrTimeoutAsync(harvestTask, timeoutCts.Token) ?? [];
             }
 
-            var additionalDiagnostics = CollectHarvestDiagnostics(harvester, harvesterType, logger);
+            var additionalDiagnostics = CollectHarvestDiagnostics(harvester, harvesterType, _logger);
             var blockingDiagnostic = FindStrictBlockingDiagnostic(harvester, additionalDiagnostics);
             var supplementalDiagnostics = blockingDiagnostic is null
                 ? additionalDiagnostics
@@ -1492,12 +1814,7 @@ public class DocAggregator
                     : DocHarvesterHealthStatus.Succeeded;
             var participatesInStrictHealth = ParticipatesInStrictHealth(harvester)
                                              || blockingDiagnostic?.Code == DocHarvestDiagnosticCodes.JavaScriptIncompletePublicEventDoclet;
-            if (harvestProgress is not null)
-            {
-                await harvestProgress.HarvesterCompletedAsync(runId, progressId, status, docs.Count);
-            }
-
-            return new HarvesterRunResult(
+            var result = new HarvesterRunResult(
                 harvesterType,
                 status,
                 docs,
@@ -1507,45 +1824,33 @@ public class DocAggregator
                 MarkdownDownloadSourcesByPath: markdownDownloadSources,
                 MarkdownDownloadEligibleSourceBytes: markdownDownloadEligibleSourceBytes,
                 MarkdownDownloadSourceCaptureExceededBudget: markdownDownloadSourceCaptureExceededBudget);
+            return await PublishTerminalProgressAsync(result);
         }
-        catch (TimeoutException ex)
+        catch (OperationCanceledException) when (HarvestLifetime.IsStopping)
         {
-            timeoutCts.Cancel();
-            logger.LogWarning(
+            throw;
+        }
+        catch (Exception ex) when (ex is TimeoutException
+                                   || (ex is OperationCanceledException && timeoutCts.IsCancellationRequested))
+        {
+            if (ex is TimeoutException)
+            {
+                timeoutCts.Cancel();
+            }
+
+            _logger.LogWarning(
                 ex,
                 "Harvester {HarvesterType} timed out after {TimeoutSeconds}s at {RepositoryRoot}. Skipping its docs.",
                 harvesterType,
-                harvesterTimeout.TotalSeconds,
+                _harvesterTimeout.TotalSeconds,
                 context.RepositoryRoot);
 
             var result = CreateTimedOutHarvesterRunResult(harvesterType, ParticipatesInStrictHealth(harvester));
-            if (harvestProgress is not null)
-            {
-                await harvestProgress.HarvesterCompletedAsync(runId, progressId, result.Status, result.Docs.Count);
-            }
-
-            return result;
-        }
-        catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
-        {
-            logger.LogWarning(
-                ex,
-                "Harvester {HarvesterType} timed out after {TimeoutSeconds}s at {RepositoryRoot}. Skipping its docs.",
-                harvesterType,
-                harvesterTimeout.TotalSeconds,
-                context.RepositoryRoot);
-
-            var result = CreateTimedOutHarvesterRunResult(harvesterType, ParticipatesInStrictHealth(harvester));
-            if (harvestProgress is not null)
-            {
-                await harvestProgress.HarvesterCompletedAsync(runId, progressId, result.Status, result.Docs.Count);
-            }
-
-            return result;
+            return await PublishTerminalProgressAsync(result);
         }
         catch (OperationCanceledException ex)
         {
-            logger.LogWarning(
+            _logger.LogWarning(
                 ex,
                 "Harvester {HarvesterType} canceled at {RepositoryRoot}. Skipping its docs.",
                 harvesterType,
@@ -1563,16 +1868,11 @@ public class DocAggregator
                     "The harvester observed cancellation outside AppSurface Docs' timeout budget, so AppSurface Docs skipped its docs for this snapshot.",
                     "Check whether the harvester is observing an external cancellation token or canceling its own work."),
                 ParticipatesInStrictHealth: ParticipatesInStrictHealth(harvester));
-            if (harvestProgress is not null)
-            {
-                await harvestProgress.HarvesterCompletedAsync(runId, progressId, result.Status, result.Docs.Count);
-            }
-
-            return result;
+            return await PublishTerminalProgressAsync(result);
         }
         catch (Exception ex) when (!IsFatalException(ex))
         {
-            logger.LogError(
+            _logger.LogError(
                 ex,
                 "Harvester {HarvesterType} failed at {RepositoryRoot}",
                 harvesterType,
@@ -1590,9 +1890,14 @@ public class DocAggregator
                     "The harvester threw while scanning the docs repository, so AppSurface Docs skipped its docs for this snapshot.",
                     "Inspect the host logs for exception details, then fix the harvester configuration, repository root, or source content."),
                 ParticipatesInStrictHealth: ParticipatesInStrictHealth(harvester));
-            if (harvestProgress is not null)
+            return await PublishTerminalProgressAsync(result);
+        }
+
+        async ValueTask<HarvesterRunResult> PublishTerminalProgressAsync(HarvesterRunResult result)
+        {
+            if (_harvestProgress is not null)
             {
-                await harvestProgress.HarvesterCompletedAsync(runId, progressId, result.Status, result.Docs.Count);
+                await _harvestProgress.HarvesterCompletedAsync(runId, progressId, result.Status, result.Docs.Count);
             }
 
             return result;
@@ -1623,6 +1928,11 @@ public class DocAggregator
             return await harvesterTask;
         }
 
+        _ = harvesterTask.ContinueWith(
+            static task => { _ = task.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
         throw new OperationCanceledException(timeoutToken);
     }
 
@@ -1736,10 +2046,8 @@ public class DocAggregator
 
     private static bool IsFatalException(Exception exception)
     {
-        return exception is OutOfMemoryException
-            or StackOverflowException
-            or AccessViolationException
-            or AppDomainUnloadedException
+        return AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception)
+            || exception is AppDomainUnloadedException
             or BadImageFormatException
             or CannotUnloadAppDomainException
             or InvalidProgramException;
@@ -1892,6 +2200,7 @@ public class DocAggregator
 
         foreach (var doc in docs)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var contributorProvenance = await ResolveContributorProvenanceAsync(
                 doc,
                 gitFreshnessBySourcePath,
@@ -2213,7 +2522,8 @@ public class DocAggregator
                 if (!gitFreshnessBySourcePath.TryGetValue(sourcePath, out lastUpdatedUtc))
                 {
                     lastUpdatedUtc = NormalizeContributorLastUpdatedUtc(
-                        await _resolveGitLastUpdatedUtcAsync(sourcePath, freshnessTimeoutCts.Token));
+                        await HarvestLifetime.RunAsync(
+                            () => _resolveGitLastUpdatedUtcAsync(sourcePath, freshnessTimeoutCts.Token)));
                     gitFreshnessBySourcePath[sourcePath] = lastUpdatedUtc;
                 }
             }

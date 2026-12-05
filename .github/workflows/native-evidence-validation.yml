@@ -18,8 +18,8 @@ jobs:
   native-evidence:
     name: Native evidence (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Windows completed 760 Aspire cases before CLI execution; keep both suites within one bounded lane.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 25 }}
+    # macOS took 15 minutes for Aspire alone. Give both native suites time after the package proofs.
+    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 45 || 25 }}
     strategy:
       fail-fast: false
       matrix:

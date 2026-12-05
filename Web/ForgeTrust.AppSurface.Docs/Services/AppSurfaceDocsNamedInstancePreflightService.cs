@@ -76,17 +76,15 @@ internal sealed class AppSurfaceDocsNamedInstancePreflightService : IHostedLifec
                         _loggerFactory.CreateLogger<AppSurfaceDocsOperatorReadPolicyWarningService>(),
                         AppSurfaceDocsStreamAuthorization.GetHarvestProgressChannel(runtime.Name))
                     .StartAsync(cancellationToken);
-                await new AppSurfaceDocsHarvestFailurePreflightService(
-                        runtime.Options,
-                        runtime.Aggregator,
-                        _loggerFactory.CreateLogger<AppSurfaceDocsHarvestFailurePreflightService>(),
-                        runtime.HarvestCoordinator)
-                    .StartAsync(cancellationToken);
+                await AppSurfaceDocsHarvestFailurePreflightService.RunStartupAsync(
+                    runtime.Options,
+                    runtime.Aggregator,
+                    _loggerFactory.CreateLogger<AppSurfaceDocsHarvestFailurePreflightService>(),
+                    runtime.HarvestCoordinator,
+                    cancellationToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException
-                                              and not OutOfMemoryException
-                                              and not StackOverflowException
-                                              and not AccessViolationException)
+                                              && !AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception))
             {
                 throw new InvalidOperationException(
                     $"AppSurface Docs instance '{runtime.Name}' failed startup preflight. {exception.Message}",
@@ -95,19 +93,15 @@ internal sealed class AppSurfaceDocsNamedInstancePreflightService : IHostedLifec
         }
     }
 
-    /// <summary>
-    /// Completes the pre-stop lifecycle phase.
-    /// </summary>
-    /// <param name="cancellationToken">Unused cancellation token supplied by the host.</param>
-    /// <returns>A completed task because per-instance preflights own no shutdown work.</returns>
-    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <inheritdoc />
+    public Task StoppingAsync(CancellationToken cancellationToken)
+    {
+        _registry.BeginStop();
+        return Task.CompletedTask;
+    }
 
-    /// <summary>
-    /// Stops the preflight service.
-    /// </summary>
-    /// <param name="cancellationToken">Unused cancellation token supplied by the host.</param>
-    /// <returns>A completed task because per-instance preflights own no shutdown work.</returns>
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <inheritdoc />
+    public Task StopAsync(CancellationToken cancellationToken) => _registry.StopAsync(cancellationToken);
 
     /// <summary>
     /// Completes the post-stop lifecycle phase.
