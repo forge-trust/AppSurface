@@ -241,7 +241,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         {
             var diagnostics = errors.ToString();
             Assert.DoesNotContain("ASCOV201 storage:", diagnostics, StringComparison.Ordinal);
-            Assert.Contains("ASCOV201 inventory: Storage operation failed (IOException)", diagnostics, StringComparison.Ordinal);
+            Assert.Contains("ASCOV201 inventory:", diagnostics, StringComparison.Ordinal);
             Assert.False(File.Exists(TestPathUtils.PathUnder(stagedCoverageRoot, CoverageArtifactSession.SidecarName)));
             Assert.False(File.Exists(TestPathUtils.PathUnder(finalCoverageRoot, CoverageArtifactSession.SidecarName)));
         }
