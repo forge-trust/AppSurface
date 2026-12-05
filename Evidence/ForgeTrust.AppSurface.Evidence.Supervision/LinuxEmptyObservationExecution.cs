@@ -269,34 +269,20 @@ internal static partial class LinuxEmptyObservationExecution
                 }
                 catch (Exception error) when (Recoverable(error)) { } // Detached diagnostics never change the first fault or cleanup result.
 #endif
-            // Private N11 failure-only data comes from the original joined holders before custody
-            // and account closure. Capture failure never clears or replaces the execution failure.
-            if (EvidenceNativeQualification.WorkerStallEnabled && (failed || cleanupFailed)
-                && input is not null && owner is not null && accounts is not null
+            // N11 and N04 are mutually exclusive. Both report from the original joined
+            // holders before custody and account closure, retaining their distinct record limits.
+            var recordStalledWorker = EvidenceNativeQualification.WorkerStallEnabled;
+            if ((recordStalledWorker || EvidenceNativeQualification.PeerReplacementEnabled)
+                && (failed || cleanupFailed) && input is not null && owner is not null && accounts is not null
                 && workspace is not null && worker is not null && server is not null && serverTask is not null)
                 try
                 {
-                    var observation = worker.CaptureFailedSettlementObservation(input, owner, accounts,
-                        workspace, server, cleanupToken);
-                    var bytes = observation.Bytes;
-                    if (bytes.Length is 0 or > LinuxFailedSettlementObservation.MaximumJsonBytes) throw Rejected();
-                    cleanupToken.ThrowIfCancellationRequested();
-                    using (var stderr = Console.OpenStandardError())
-                        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, bytes, cleanupToken)
-                            .ConfigureAwait(false);
-                    cleanupToken.ThrowIfCancellationRequested();
-                    owner.RequireControlIdentity(cleanupToken);
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            // Fixed private N04 image: copy facts only from the original joined holders, before
-            // substituted-path custody can reject. This record cannot turn the failed run positive.
-            if (EvidenceNativeQualification.PeerReplacementEnabled && (failed || cleanupFailed) && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null && serverTask is not null)
-                try
-                {
-                    var observation = worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken);
-                    var bytes = observation.Bytes;
-                    if (bytes.Length is 0 or > LinuxNegativeKernelObservation.MaximumJsonBytes) throw Rejected();
+                    var (bytes, maximumBytes) = recordStalledWorker
+                        ? (worker.CaptureFailedSettlementObservation(input, owner, accounts, workspace, server, cleanupToken)
+                            .Bytes, LinuxFailedSettlementObservation.MaximumJsonBytes)
+                        : (worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken)
+                            .Bytes, LinuxNegativeKernelObservation.MaximumJsonBytes);
+                    if (bytes.Length == 0 || bytes.Length > maximumBytes) throw Rejected();
                     cleanupToken.ThrowIfCancellationRequested();
                     using (var stderr = Console.OpenStandardError())
                         await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, bytes, cleanupToken)
