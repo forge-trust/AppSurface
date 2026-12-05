@@ -73,7 +73,9 @@ Volatile shell bookkeeping and the per-invocation Codex tool call ID are exclude
 Plans with producers also bind the selected .NET host and SDK, inherited build configuration, and
 recognized ignored inputs outside the normal generated output directories. The bounded reuse inventory
 includes files and in-worktree link targets in ignored `.gstack/` and `node_modules/` trees. Each resolved file
-counts once toward the byte limit, and each link path and target still contributes to the identity. On Unix,
+counts once toward the byte limit, and each link path and target still contributes to the identity. When a package
+manager links to a source workspace, its Git-ignored build directories stay excluded through that link.
+Installed dependency files, including executables, still count as inputs. On Unix,
 an execute-permission change also invalidates a retained pass. In the managed output directory, the
 reuse scan excludes the validator's retained archives and `.scratch/` tree and includes other
 ignored files. If an ignored or inherited input is a named pipe or another non-regular file, an

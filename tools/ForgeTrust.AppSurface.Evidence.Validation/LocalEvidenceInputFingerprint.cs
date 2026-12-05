@@ -126,7 +126,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 8,
+                schema = 9,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -185,7 +185,7 @@ internal static class LocalEvidenceInputFingerprint
         WalkDirectory(repository, new(repository, repository, IsDirectory: true),
             new(MaximumPackageDirectoryEntries, MaximumPackageDirectoryDepth),
             includeEntry: static entry => entry is not DirectoryInfo && RepositoryPackageProjectPaths.IsProjectFile(entry.Name),
-            descendInto: path => !RepositoryPackageProjectPaths.ShouldSkipDirectory(Path.GetRelativePath(repository, path)),
+            skipDirectory: (_, path) => RepositoryPackageProjectPaths.ShouldSkipDirectory(Path.GetRelativePath(repository, path)),
             token);
 
     private static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files, CancellationToken token)
@@ -198,6 +198,13 @@ internal static class LocalEvidenceInputFingerprint
     private static IEnumerable<InputEntry> EnumerateIgnoredInputs(string repository, IReadOnlyList<string> paths, CancellationToken token)
     {
         var budget = new DirectoryWalkBudget(MaximumIgnoredInputEntries, MaximumIgnoredInputDepth);
+        // pnpm workspace links can expose build directories a second time. Use Git's ignored directory
+        // inventory so a registry package's own bin directory still contributes to the fingerprint.
+        var generatedDirectories = paths.Where(path => path.EndsWith('/'))
+            .Select(path => path.TrimEnd('/'))
+            .Where(RepositoryPackageProjectPaths.ShouldSkipDirectory)
+            .Select(path => PathUtils.PathUnder(repository, path))
+            .ToHashSet(StringComparer.FromComparison(PathComparison));
         foreach (var root in EnumerateIgnoredRoots(repository, paths))
         {
             token.ThrowIfCancellationRequested();
@@ -206,7 +213,8 @@ internal static class LocalEvidenceInputFingerprint
             if (!root.IsDirectory)
                 continue;
 
-            foreach (var entry in WalkDirectory(repository, root, budget, includeEntry: static _ => true, descendInto: static _ => true, token))
+            foreach (var entry in WalkDirectory(repository, root, budget, includeEntry: static _ => true,
+                         skipDirectory: (directory, _) => generatedDirectories.Contains(directory.FullName), token))
                 yield return entry;
         }
     }
@@ -283,7 +291,7 @@ internal static class LocalEvidenceInputFingerprint
     }
 
     private static IEnumerable<InputEntry> WalkDirectory(string repository, InputEntry root, DirectoryWalkBudget budget,
-        Func<FileSystemInfo, bool> includeEntry, Func<string, bool> descendInto, CancellationToken token)
+        Func<FileSystemInfo, bool> includeEntry, Func<DirectoryInfo, string, bool> skipDirectory, CancellationToken token)
     {
         var directories = new Stack<(DirectoryInfo Directory, string LogicalPath, int Depth)>();
         directories.Push((new DirectoryInfo(root.PhysicalPath), root.LogicalPath, 0));
@@ -302,14 +310,13 @@ internal static class LocalEvidenceInputFingerprint
                     continue;
 
                 var logicalPath = PathUtils.PathUnder(pending.LogicalPath, entry.Name);
-                var descend = isDirectory && descendInto(logicalPath);
-                if (!include && !descend)
+                if (entry is DirectoryInfo directory && skipDirectory(directory, logicalPath))
                     continue;
 
                 var physicalPath = ResolveInputPath(repository, logicalPath, entry);
                 if (include)
                     yield return new(logicalPath, physicalPath, isDirectory);
-                if (descend)
+                if (isDirectory)
                     directories.Push((new DirectoryInfo(physicalPath), logicalPath, pending.Depth + 1));
             }
         }

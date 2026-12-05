@@ -642,6 +642,36 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task ManagedOutput_IgnoresBuildOutputReachedThroughDependencyAlias()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        var project = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "src", "web")).FullName;
+        var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
+        await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nnode_modules/\n");
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "workspace-package"), project);
+
+        var dependencyBin = Directory.CreateDirectory(TestPathUtils.PathUnder(modules, "registry-package", "bin")).FullName;
+        var dependency = TestPathUtils.PathUnder(dependencyBin, "verify.js");
+        await File.WriteAllTextAsync(dependency, "console.log('before');");
+        var options = Options(fixture, "local", "coverage");
+        options.Remove("--output");
+        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+
+        await ChangeAsync(fixture, "src/web/bin/compiled.dll", "generated build output");
+        await ChangeAsync(fixture, "src/web/obj/generated.nuspec", "generated package output");
+        await AssertReusedRunAsync(workflow, options);
+
+        await File.WriteAllTextAsync(dependency, "console.log('after');");
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        await AssertReusedRunAsync(workflow, options);
+    }
+
+    [Fact]
     public async Task ManagedOutput_UnsupportedIgnoredDirectoryRunsFreshAndReportsRepositoryRelativePath()
     {
         var fixture = await CreateFixtureAsync();
