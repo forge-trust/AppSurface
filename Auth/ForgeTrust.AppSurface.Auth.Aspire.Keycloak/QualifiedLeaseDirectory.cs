@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Core;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Auth.Keycloak.DarwinArm64FileInterop;
 

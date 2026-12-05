@@ -51,7 +51,7 @@ adapter graph or qualify real Keycloak reconciliation with the new anchor.
 The [preparation tool](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/prepare-worker-anchor.py) generates a project outside
 the checkout with one reference to the extracted pure DLL, cleared package feeds and fresh private caches. It
 preserves every relative path in the adapter's recursive worker closure and rejects a different pure DLL or any
-fixture output that would replace candidate bytes. Preparation and execution use the same [worker archive reader](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/worker_payload.py), which rejects invalid and duplicate worker paths. Keep it and the shared [memory fixture module](../tests/keycloak-identity-feasibility/memory_fixture.py) alongside the Python drivers when copying them. The [runtime driver](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/run-sealed-memory.py)
+fixture output that would replace candidate bytes. Preparation and execution use the same [worker archive reader](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/worker_payload.py), which rejects invalid and duplicate worker paths. Keep it and the shared [memory fixture module](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/memory_fixture.py) alongside the Python drivers when copying them. The [runtime driver](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/run-sealed-memory.py)
 uses read-only copied payloads, disabled networking and an empty read-only NuGet cache. In `--worker-anchor` mode,
 pass the successful preparation receipt with `--preparation` and its recorded root with `--prepared-root`. The
 driver checks the copied runtime inventory and hashes, the probe source, and both archive digests before launch.
@@ -75,8 +75,8 @@ the exact observer-failure receipt and its retention checks, validates the priva
 and requires fresh independent stopped observation before removing the containers and input. It never starts or
 stops a workload and leaves the failed marker and original receipt unchanged. The retention record hashes the exact
 receipt bytes the tool validated. Copy the cleanup driver with
-[memory_fixture.py](../tests/keycloak-identity-feasibility/memory_fixture.py) and
-[replay_environment.py](../tests/keycloak-identity-feasibility/replay_environment.py). The observer runs
+[memory_fixture.py](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/memory_fixture.py) and
+[replay_environment.py](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/replay_environment.py). The observer runs
 `memory_fixture.py` as a separate process under the original cleanup deadline. The cleanup receipt hashes all
 three files.
 

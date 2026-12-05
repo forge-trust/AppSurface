@@ -464,24 +464,32 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     }
 
     [Fact]
-    public void PayloadCopyPreservesNestedClosureWithoutChangingSource()
+    public void PayloadCopyPreservesNestedClosureOnTheQualifiedHost()
     {
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source"); var destination = TestPathUtils.PathUnder(folder.Path, "destination");
         Directory.CreateDirectory(TestPathUtils.PathUnder(source, "nested")); Directory.CreateDirectory(destination);
-        File.WriteAllBytes(TestPathUtils.PathUnder(source, "nested", "data.bin"), [0, 10, 255]);
+        var original = TestPathUtils.PathUnder(source, "nested", "data.bin");
+        File.WriteAllBytes(original, [0, 10, 255]);
+
+        if (!IsQualifiedPayloadCopyHost)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+            Assert.Empty(Directory.EnumerateFiles(destination, "*", SearchOption.AllDirectories));
+            Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(original));
+            return;
+        }
 
         SupervisedKeycloakRunStager.CopyPayload(source, destination);
 
         Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(TestPathUtils.PathUnder(destination, "nested", "data.bin")));
-        Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(TestPathUtils.PathUnder(source, "nested", "data.bin")));
+        Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(original));
     }
 
     [Fact]
     public void PayloadCopyRejectsFifoWithoutWaitingForAWriter()
     {
-        if (!OperatingSystem.IsMacOS() || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
-            return;
+        if (!IsQualifiedPayloadCopyHost) return;
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source");
         var destination = TestPathUtils.PathUnder(folder.Path, "destination");
@@ -494,6 +502,9 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
     }
 
+    private static bool IsQualifiedPayloadCopyHost =>
+        OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+
     [DllImport("libSystem.B.dylib", EntryPoint = "mkfifo", SetLastError = true)]
     private static extern int mkfifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
@@ -502,7 +513,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     [InlineData(@"\data.bin")]
     public void PayloadCopyPreservesNativeUnixNames(string fileName)
     {
-        if (OperatingSystem.IsWindows()) return;
+        if (!IsQualifiedPayloadCopyHost) return;
 
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source");
