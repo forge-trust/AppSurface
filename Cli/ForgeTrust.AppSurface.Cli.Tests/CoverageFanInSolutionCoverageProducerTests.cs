@@ -271,7 +271,14 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     [InlineData("report is a directory", "missing its canonical raw coverage report")]
     [InlineData("empty report", "missing its canonical raw coverage report")]
     [InlineData("empty observation inventory", "exactly the 14 current selector directories")]
-    public async Task CollectAsync_RequiresCanonicalShardsAndObservationInventory(string defect, string diagnostic)
+    public Task CollectAsync_RequiresCanonicalShardsAndObservationInventory(string defect, string diagnostic)
+        => AssertCanonicalShardCollectionRejectedAsync(defect, diagnostic);
+
+    [CoverageUnixFact]
+    public Task CollectAsync_RejectsLinkedCanonicalRawReport()
+        => AssertCanonicalShardCollectionRejectedAsync("linked report", "Coverage timing reports cannot be linked or reparse points.");
+
+    private static async Task AssertCanonicalShardCollectionRejectedAsync(string defect, string diagnostic)
     {
         using var fixture = new Fixture();
         await WithWorkflowAsync(async () =>
@@ -310,6 +317,14 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
                     else
                         await File.WriteAllTextAsync(shard, index == 1 && defect == "empty report" ? "" : "<coverage />");
                 }
+                if (defect == "linked report")
+                {
+                    var target = TestPathUtils.PathUnder(fixture.Root, "external-coverage.cobertura.xml");
+                    await File.WriteAllTextAsync(target, "<coverage />");
+                    var betaReport = TestPathUtils.PathUnder(coverage, "projects", "beta", "coverage.cobertura.xml");
+                    File.Delete(betaReport);
+                    File.CreateSymbolicLink(betaReport, target);
+                }
                 var secondProject = projects[1]!.AsObject();
                 switch (defect)
                 {
@@ -327,7 +342,10 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
 
             var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
 
-            Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+            if (defect == "linked report")
+                Assert.Equal(diagnostic, error.Message);
+            else
+                Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
             Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
             Assert.Empty(fixture.Writer.WrittenArtifacts);
         }, fixture.Root);

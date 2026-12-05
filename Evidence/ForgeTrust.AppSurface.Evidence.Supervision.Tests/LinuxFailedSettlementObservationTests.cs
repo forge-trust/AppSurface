@@ -32,8 +32,9 @@ public sealed class LinuxFailedSettlementObservationTests
             new(stdout, stderr, prefix.Length, 8192, SupervisionOutputFailure.None, false, false));
     }
 
-    private static LinuxFailedSettlementObservation Encode(Data value, CancellationToken token = default) =>
-        LinuxFailedSettlementObservation.CreateDetached(value.Generation, value.Identity, Digest, value.State,
+    private static LinuxFailedSettlementObservation Encode(Data value, CancellationToken token = default,
+        string descriptorSha256 = Digest) =>
+        LinuxFailedSettlementObservation.CreateDetached(value.Generation, value.Identity, descriptorSha256, value.State,
             value.Pending, value.Terminal, value.Group, value.Output, token);
 
     private static LinuxFailedSettlementObservation EncodeParentReplacement(Data value,
@@ -374,12 +375,33 @@ public sealed class LinuxFailedSettlementObservationTests
         Assert.Equal(ids.GetProperty("worker_gid").GetUInt32(), ids.GetProperty("subject_uid").GetUInt32());
     }
 
-    private static void Reject(Data data)
+    private static void Reject(Data data, string descriptorSha256 = Digest)
     {
-        var error = Assert.Throws<InvalidOperationException>(() => Encode(data));
+        var error = Assert.Throws<InvalidOperationException>(() => Encode(data, descriptorSha256: descriptorSha256));
         Assert.Equal("ASEVD410: Original failed-settlement observation data rejected.", error.Message);
         Assert.Null(error.InnerException);
     }
+
+    [Theory]
+    [InlineData('0')]
+    [InlineData('9')]
+    [InlineData('f')]
+    public void SettlementRetainsTheCanonicalReadyDigest(char digit)
+    {
+        var digest = new string(digit, 64);
+        using var json = JsonDocument.Parse(Encode(Valid(), descriptorSha256: digest).Bytes);
+
+        Assert.Equal(digest, json.RootElement.GetProperty("ready").GetProperty("descriptor_sha256").GetString());
+    }
+
+    [Theory]
+    [InlineData('a', 63)]
+    [InlineData('a', 65)]
+    [InlineData('/', 64)]
+    [InlineData('A', 64)]
+    [InlineData('g', 64)]
+    public void InvalidReadyDigestCannotBeRetainedAsSettlementData(char digit, int length) =>
+        Reject(Valid(), new string(digit, length));
 
     /// <summary>Preserves sticky failure, false settlement and actual signal terminal data without acceptance.</summary>
     [Fact]
@@ -646,6 +668,41 @@ public sealed class LinuxFailedSettlementObservationTests
             _ => throw new ArgumentOutOfRangeException(nameof(condition)),
         };
 
+        Reject(data with { Output = output });
+    }
+
+    [Theory]
+    [InlineData("missing receipt")]
+    [InlineData("missing retained prefix")]
+    [InlineData("prefix longer than the received count")]
+    [InlineData("prefix above the retained limit")]
+    [InlineData("unknown pump failure")]
+    public void MalformedPumpMetadataCannotBecomeAnObservation(string condition)
+    {
+        var data = Valid();
+        var stderr = data.Output.Stderr;
+        var excessivePrefixCount = EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream + 1;
+        var invalidStream = condition switch
+        {
+            "missing receipt" => null!,
+            "missing retained prefix" => stderr with { Prefix = default },
+            "prefix longer than the received count" => stderr with { ReceivedBytes = stderr.ReceivedBytes - 1 },
+            "prefix above the retained limit" => stderr with
+            {
+                Prefix = ImmutableArray.CreateRange(new byte[excessivePrefixCount]),
+                ReceivedBytes = excessivePrefixCount,
+            },
+            "unknown pump failure" => stderr with { Failure = (SupervisionOutputFailure)999 },
+            _ => throw new ArgumentOutOfRangeException(nameof(condition)),
+        };
+
+        var received = data.Output.Stdout.ReceivedBytes + (invalidStream?.ReceivedBytes ?? stderr.ReceivedBytes);
+        var output = data.Output with
+        {
+            Stderr = invalidStream!,
+            ReceivedBytes = received,
+            ReceivedByteLimit = Math.Max(data.Output.ReceivedByteLimit, received),
+        };
         Reject(data with { Output = output });
     }
 

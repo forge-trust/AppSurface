@@ -654,6 +654,28 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
+    [InlineData(false, "duplicate property")]
+    [InlineData(true, "duplicate case property")]
+    public async Task ComposeAsync_RejectsDuplicateReplayFieldsEvenWhenTheValuesAgree(
+        bool duplicateCaseProperty, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.InputFile("N04", ObservationCoverageSupplement.ResultFileName);
+        var result = await File.ReadAllTextAsync(path);
+        using var parsed = JsonDocument.Parse(result);
+        var section = duplicateCaseProperty
+            ? parsed.RootElement.GetProperty("cases")[0]
+            : parsed.RootElement;
+        var rawSection = section.GetRawText();
+        var duplicate = duplicateCaseProperty ? ",\"passed\":true" : ",\"exit\":0";
+        var changedSection = rawSection.Insert(rawSection.Length - 1, duplicate);
+        await File.WriteAllTextAsync(path, result.Replace(rawSection, changedSection, StringComparison.Ordinal));
+        fixture.WriteReceipt("N04");
+
+        await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
     [InlineData("case", "\"N05\"")]
     [InlineData("case", "null")]
     [InlineData("passed", "false")]
@@ -1188,35 +1210,69 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ComposeAsync_RejectsReplayResultChangedDuringMergeAndPreservesOriginalReport(bool mutateRetained)
+    [InlineData("input replay")]
+    [InlineData("retained replay")]
+    [InlineData("raw project shard")]
+    public async Task ComposeAsync_RejectsInputBytesChangedDuringMergeAndPreservesOriginalReport(string changedArtifact)
     {
         using var fixture = new Fixture();
         var originalReport = await File.ReadAllBytesAsync(fixture.PrimaryReport);
-        var replayResult = mutateRetained
-            ? fixture.RetainedFile("N04", ObservationCoverageSupplement.ResultFileName)
-            : fixture.InputFile("N04", ObservationCoverageSupplement.ResultFileName);
+        var artifact = changedArtifact switch
+        {
+            "input replay" => fixture.InputFile("N04", ObservationCoverageSupplement.ResultFileName),
+            "retained replay" => fixture.RetainedFile("N04", ObservationCoverageSupplement.ResultFileName),
+            "raw project shard" => fixture.RawReports[0],
+            _ => throw new ArgumentOutOfRangeException(nameof(changedArtifact)),
+        };
         var merge = fixture.MergeCallback(fixture.ReportGeneratorOutput());
 
-        async Task MutateReplayResultDuringMerge(string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+        async Task MutateInputDuringMerge(string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
         {
             await merge(executable, arguments, cancellationToken);
-            var bytes = await File.ReadAllBytesAsync(replayResult, cancellationToken);
-            var changedBytes = new byte[bytes.Length + 1];
-            Buffer.BlockCopy(bytes, 0, changedBytes, 0, bytes.Length);
-            changedBytes[^1] = (byte)' ';
-            await File.WriteAllBytesAsync(replayResult, changedBytes, cancellationToken);
+            await File.AppendAllTextAsync(artifact, " ", cancellationToken);
         }
 
         var exception = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            fixture.ComposeAsync(MutateReplayResultDuringMerge));
+            fixture.ComposeAsync(MutateInputDuringMerge));
 
         Assert.Equal("Observation coverage staging bytes changed during merge.", exception.Message);
         Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.PrimaryReport));
         Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.OriginalReport));
         Assert.NotNull(fixture.ScratchRoot);
         Assert.False(Directory.Exists(fixture.ScratchRoot));
+    }
+
+    [UnixDirectoryLinkFact]
+    public async Task ComposeAsync_RejectsReplacedScratchDirectoryAndPreservesTheMergeInputs()
+    {
+        using var fixture = new Fixture();
+        var movedScratch = TestPathUtils.PathUnder(fixture.Root, "moved-scratch");
+        var stagedReport = TestPathUtils.PathUnder(movedScratch, "input", "project-000",
+            ObservationCoverageSupplement.ReportFileName);
+        var merge = fixture.MergeCallback(fixture.ReportGeneratorOutput());
+        FileSystemInfo? scratchLink = null;
+
+        async Task ReplaceScratchAfterMerge(string executable, IReadOnlyList<string> arguments, CancellationToken token)
+        {
+            await merge(executable, arguments, token);
+            var scratch = Assert.IsType<string>(fixture.ScratchRoot);
+            Directory.Move(scratch, movedScratch);
+            scratchLink = Directory.CreateSymbolicLink(scratch, movedScratch);
+        }
+
+        try
+        {
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(ReplaceScratchAfterMerge));
+
+            Assert.Equal("Observation merge scratch changed into a symbolic link or reparse point.", error.Message);
+            Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+            Assert.True(File.Exists(stagedReport));
+        }
+        finally
+        {
+            if (scratchLink?.LinkTarget is not null)
+                scratchLink.Delete();
+        }
     }
 
     [Theory]

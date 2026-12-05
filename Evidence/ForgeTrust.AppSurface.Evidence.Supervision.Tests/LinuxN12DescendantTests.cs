@@ -157,8 +157,15 @@ public sealed class LinuxN12DescendantTests
     }
 
     [Theory]
+    [InlineData("missing-terminal")]
+    [InlineData("missing-child")]
+    [InlineData("missing-group")]
+    [InlineData("missing-unit")]
+    [InlineData("zero-leader")]
+    [InlineData("leader-outside-pid-range")]
     [InlineData("running")]
     [InlineData("wrong-leader")]
+    [InlineData("wrong-unit")]
     [InlineData("signalled")]
     [InlineData("failed")]
     [InlineData("same-pid")]
@@ -169,6 +176,8 @@ public sealed class LinuxN12DescendantTests
     [InlineData("absent-group")]
     [InlineData("empty-group")]
     [InlineData("frozen-group")]
+    [InlineData("missing-group-inode")]
+    [InlineData("zero-group-inode")]
     [InlineData("joined-output")]
     public void BeforeStopKernelDataRequiresDistinctLiveChildAndUnfinishedOutput(string changed)
     {
@@ -176,11 +185,19 @@ public sealed class LinuxN12DescendantTests
         var terminal = Terminal(unit);
         var child = Child(unit);
         var group = Populated();
-        LinuxN12LeaderExitObservation.RequireBeforeStop(terminal, 4001, child, 65010, 65011, unit, group, false);
+        uint leaderPid = 4001;
+        LinuxN12LeaderExitObservation.RequireBeforeStop(terminal, leaderPid, child, 65010, 65011, unit, group, false);
         switch (changed)
         {
+            case "missing-terminal": terminal = null!; break;
+            case "missing-child": child = null!; break;
+            case "missing-group": group = null!; break;
+            case "missing-unit": unit = null!; break;
+            case "zero-leader": leaderPid = 0; break;
+            case "leader-outside-pid-range": leaderPid = (uint)int.MaxValue + 1; break;
             case "running": terminal = terminal with { MainPid = 4001 }; break;
             case "wrong-leader": terminal = terminal with { ExecMainPid = 4002 }; break;
+            case "wrong-unit": terminal = terminal with { Id = "wrong-worker.service" }; break;
             case "signalled": terminal = terminal with { ExecMainCode = 2 }; break;
             case "failed": terminal = terminal with { ExecMainStatus = 1 }; break;
             case "same-pid": child = child with { Stat = child.Stat with { Pid = 4001 } }; break;
@@ -191,9 +208,11 @@ public sealed class LinuxN12DescendantTests
             case "absent-group": group = new(false, null, null, null, null, null); break;
             case "empty-group": group = group with { Populated = false }; break;
             case "frozen-group": group = group with { Frozen = true }; break;
+            case "missing-group-inode": group = group with { KernelInode = null }; break;
+            case "zero-group-inode": group = group with { KernelInode = 0 }; break;
         }
         var error = Assert.Throws<EvidenceAdmissionException>(() => LinuxN12LeaderExitObservation.RequireBeforeStop(
-            terminal, 4001, child, 65010, 65011, unit, group, changed == "joined-output"));
+            terminal, leaderPid, child, 65010, 65011, unit, group, changed == "joined-output"));
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("canary", error.Message, StringComparison.Ordinal);
     }

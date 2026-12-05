@@ -207,6 +207,15 @@ public sealed class LinuxProcessIdentityTests
         Reject(() => LinuxProcessData.RequireSelection(123, 65010, 65011, Worker, (LinuxProcessSamplingRole)42));
     }
 
+    [Fact]
+    public void SelectionRejectsPidOutsideLinuxPidRangeAndMissingUnit()
+    {
+        Reject(() => LinuxProcessData.RequireSelection((uint)int.MaxValue + 1, 65010, 65011,
+            Worker, LinuxProcessSamplingRole.Worker));
+        Reject(() => LinuxProcessData.RequireSelection(123, 65010, 65011,
+            null!, LinuxProcessSamplingRole.Worker));
+    }
+
     [Theory]
     [InlineData('Z')]
     [InlineData('X')]

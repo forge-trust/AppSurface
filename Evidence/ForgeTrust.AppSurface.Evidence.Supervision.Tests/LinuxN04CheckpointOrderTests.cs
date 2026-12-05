@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -18,6 +19,28 @@ public sealed class LinuxN04CheckpointOrderTests
         Assert.False(next.IsCompleted);
         exit.SetResult();
         await Assert.ThrowsAnyAsync<Exception>(() => next.WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BeforeNextAcceptRejectsAnAlreadyClosedOrFailedOrderWithoutWaitingForWorkerExit(bool closeOrder)
+    {
+        var order = new LinuxN04CheckpointOrder();
+        if (closeOrder)
+            order.Close();
+        else
+            order.MarkFailed();
+
+        var workerExit = Signal();
+        var attempt = order.BeforeNextAcceptAsync(workerExit.Task, default);
+
+        Assert.True(attempt.IsCompleted);
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => attempt);
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.Equal(!closeOrder, order.Failed);
+        if (closeOrder)
+            await order.JoinAsync();
     }
 
     [Fact]

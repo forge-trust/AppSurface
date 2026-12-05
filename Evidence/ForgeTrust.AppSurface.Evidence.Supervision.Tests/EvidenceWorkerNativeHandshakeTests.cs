@@ -1,6 +1,8 @@
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Observation.Qualification;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -35,6 +37,24 @@ public sealed class EvidenceWorkerNativeHandshakeTests
             () => EvidenceLinuxWorkerSupervisor.ConnectAsync(socket.Path, caller.Token));
 
         Assert.True(cancellation.CancellationToken.IsCancellationRequested);
+        Assert.False(socket.Listener.Poll(0, SelectMode.SelectRead));
+    }
+
+    [LinuxUnprivilegedSocketFact]
+    public async Task WorkerCommandReportsCallerCancellationBeforeOpeningTheProtectedChannel()
+    {
+        using var socket = new LocalListener();
+        using var console = new FakeInMemoryConsole();
+        _ = console.RegisterCancellationHandler();
+        console.RequestCancellation();
+
+        var exit = await EvidenceProcessEntryPoint.RunAsync(["evidence", "worker", "--control", socket.Path], console)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, exit);
+        Assert.Equal("ASEVD402: Protected process execution was cancelled." + Environment.NewLine,
+            console.ReadErrorString());
+        Assert.Empty(console.ReadOutputString());
         Assert.False(socket.Listener.Poll(0, SelectMode.SelectRead));
     }
 
