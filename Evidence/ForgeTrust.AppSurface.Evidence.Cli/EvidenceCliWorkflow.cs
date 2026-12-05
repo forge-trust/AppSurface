@@ -26,7 +26,7 @@ internal sealed class EvidenceCliWorkflow
     /// <summary>
     /// Initializes the workflow with the planner and the file opener used for Evidence inputs.
     /// </summary>
-    /// <param name="planner">The nonnull planner that resolves normalized paths against the selected policy.</param>
+    /// <param name="planner">The nonnull planner that resolves a named profile or normalized paths against the selected policy.</param>
     /// <param name="inputFileAccess">
     /// Optional opener for policy, plan, manifest, and explicit diff files. The workflow owns each returned
     /// stream and counts its bytes as they arrive. The default opens files on the physical file system.
@@ -141,8 +141,9 @@ internal sealed class EvidenceCliWorkflow
     /// Resolves an Evidence plan and retains the bounded diff snapshot used for planning.
     /// </summary>
     /// <remarks>
-    /// Only <c>evidence run</c> retains the snapshot through producer execution. Explain and doctor resolve the same
-    /// inputs through this method but discard it after planning because they never evaluate a patch gate.
+    /// For a supplied diff, <c>evidence run</c> retains the snapshot through producer execution and
+    /// <c>evidence explain --reuse</c> uses it to compute receipt identities. Plain explain and doctor return only
+    /// the plan. Named and path-only selections have no diff snapshot.
     /// </remarks>
     internal async Task<EvidencePlanningResolution> ResolveAsync(EvidencePlanningRequest request, CancellationToken cancellationToken)
     {
@@ -903,21 +904,21 @@ internal sealed record EvidencePlanningRequest(string PolicyPath, EvidencePlanni
 }
 
 /// <summary>
-/// Binds a resolved plan to the immutable diff bytes used to derive its changed paths.
+/// Holds a resolved plan and any immutable diff bytes used to derive its changed paths.
 /// </summary>
 /// <remarks>
-/// Keep this pair together from planning through coverage execution. Reopening the source path can observe a replaced
-/// diff and break the plan-to-gate integrity boundary; consumers must reuse <see cref="DiffSnapshot"/> when present.
+/// Use the captured <see cref="DiffSnapshot"/> for coverage execution and receipt inspection. Reopening the source
+/// path can observe a replacement and break the plan's binding to the original diff.
 /// </remarks>
 internal sealed record EvidencePlanningResolution
 {
     /// <summary>
     /// Initializes the resolved planning inputs.
     /// </summary>
-    /// <param name="plan">The nonnull plan derived from explicit paths and, when supplied, the captured diff bytes.</param>
+    /// <param name="plan">The nonnull plan resolved from a named profile or changed-path inputs.</param>
     /// <param name="diffSnapshot">
-    /// The optional bounded snapshot that supplied diff-derived paths. It is null only when planning used explicit
-    /// paths without <c>--diff-file</c>.
+    /// The bounded snapshot that supplied diff-derived paths. It is null for named selection and for explicit
+    /// paths supplied without <c>--diff-file</c>.
     /// </param>
     public EvidencePlanningResolution(EvidencePlan plan, EvidenceDiffSnapshot? diffSnapshot)
     {
@@ -934,8 +935,7 @@ internal sealed record EvidencePlanningResolution
     /// Gets the optional immutable diff snapshot from which the plan's diff-derived paths were read.
     /// </summary>
     /// <remarks>
-    /// Pass this same value to the coverage producer for patch gates. Do not reopen a source path to obtain a newer
-    /// diff, because that would no longer be the diff on which <see cref="Plan"/> was evaluated.
+    /// Pass this snapshot to patch gates and receipt identity preparation so they use the same diff as <see cref="Plan"/>.
     /// </remarks>
     public EvidenceDiffSnapshot? DiffSnapshot { get; }
 }
