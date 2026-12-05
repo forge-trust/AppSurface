@@ -18,6 +18,9 @@ public sealed partial class CoverageEvidenceProducerTests
     private const string ScopedProducerId = "alpha-patch";
     private const string ScopedProject = "tests/Alpha.Tests/Alpha.Tests.csproj";
 
+    /// <summary>A report in which both declared assemblies are reported and each has one covered line.</summary>
+    private static readonly string BothAssembliesCovered = Cobertura(("Alpha", "src/Alpha/Feature.cs", 1, 1), ("Beta", "src/Beta/Other.cs", 1, 1));
+
     [Fact]
     public async Task Scoped_ShouldPassRunOnlyTheDeclaredProjectAndWriteTheReceipt()
     {
@@ -74,7 +77,7 @@ public sealed partial class CoverageEvidenceProducerTests
     [Fact]
     public async Task Scoped_ShouldFailWhenNothingChangedInScope()
     {
-        using var fixture = await ScopedFixture.CreateAsync(Cobertura(("Alpha", "src/Alpha/Feature.cs", 1, 1), ("Beta", "src/Beta/Other.cs", 1, 1)));
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
 
         var result = await fixture.RunAsync(Diff("docs/readme.md", 1));
 
@@ -116,7 +119,7 @@ public sealed partial class CoverageEvidenceProducerTests
     [Fact]
     public async Task Scoped_ShouldReportAMalformedDiffAsRunFailed()
     {
-        using var fixture = await ScopedFixture.CreateAsync(Cobertura(("Alpha", "src/Alpha/Feature.cs", 1, 1), ("Beta", "src/Beta/Other.cs", 1, 1)));
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
         var bytes = Encoding.UTF8.GetBytes("@@ -0,0 +1 @@\n+no file header\n");
 
         var result = await fixture.RunAsync(new EvidenceDiffSnapshot(bytes, "bad.diff", Convert.ToHexString(SHA256.HashData(bytes))));
@@ -166,6 +169,52 @@ public sealed partial class CoverageEvidenceProducerTests
     }
 
     [Fact]
+    public async Task Scoped_ShouldReadTheReportWhileTheRunStillHoldsTheOutputLease()
+    {
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
+        var coverageDirectory = TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ScopedProducerId);
+        var observed = false;
+
+        var result = await fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), afterReportRead: () =>
+        {
+            // A compatible run or storage operation needs this lease to replace or remove the report.
+            Assert.Throws<CoverageExecutionException>(() => CoverageArtifactOperationLease.Acquire(coverageDirectory, exclusive: false));
+            observed = true;
+        });
+
+        Assert.True(observed);
+        Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+        using var released = CoverageArtifactOperationLease.Acquire(coverageDirectory, exclusive: true);
+    }
+
+    [Fact]
+    public async Task Scoped_ShouldWriteADeadlineExceededReceiptWhenTheDeadlineExpiresDuringClassification()
+    {
+        var clock = new DeadlineTimeProvider(TimeSpan.FromSeconds(60));
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered, clock: clock);
+
+        // Nothing after the read takes a token, so only an explicit check stops this passing run from publishing.
+        var result = await fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), afterReportRead: clock.Expire);
+
+        Assert.Equal(EvidenceProducerOutcome.TimedOut, result.Outcome);
+        Assert.Empty(result.SatisfiedAssertionIds);
+        using var receipt = fixture.ReadReceipt();
+        Assert.Equal("DeadlineExceeded", receipt.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task Scoped_ShouldPropagateCallerCancellationThatArrivesDuringClassification()
+    {
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
+        using var cancellation = new CancellationTokenSource();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), cancellationToken: cancellation.Token, afterReportRead: cancellation.Cancel));
+
+        Assert.False(File.Exists(fixture.ReceiptPath));
+    }
+
+    [Fact]
     public async Task Scoped_ShouldPropagateCallerCancellationWithoutAReceipt()
     {
         using var fixture = await ScopedFixture.CreateAsync(Cobertura(), runner: new ThrowingCoverageRunProcessRunner(new OperationCanceledException("core cancellation")));
@@ -180,7 +229,7 @@ public sealed partial class CoverageEvidenceProducerTests
     [Fact]
     public async Task Scoped_ShouldWithholdTheAssertionWhenTheReceiptCannotBeWritten()
     {
-        using var fixture = await ScopedFixture.CreateAsync(Cobertura(("Alpha", "src/Alpha/Feature.cs", 1, 1), ("Beta", "src/Beta/Other.cs", 1, 1)));
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
         Directory.CreateDirectory(fixture.ArtifactRoot);
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(fixture.ArtifactRoot, EvidenceScopedCoverageContract.ReceiptRelativeRoot), "a file where the receipt directory belongs");
 
@@ -195,7 +244,7 @@ public sealed partial class CoverageEvidenceProducerTests
     [Fact]
     public async Task Scoped_ShouldReturnNoArtifactsWhenNoWriterIsSupplied()
     {
-        using var fixture = await ScopedFixture.CreateAsync(Cobertura(("Alpha", "src/Alpha/Feature.cs", 1, 1), ("Beta", "src/Beta/Other.cs", 1, 1)));
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
 
         var execution = await fixture.Producer.RunWithInventoryAsync(
             new(
@@ -323,7 +372,8 @@ public sealed partial class CoverageEvidenceProducerTests
         public async Task<EvidenceProducerResult> RunAsync(
             EvidenceDiffSnapshot? diff,
             string? solution = "",
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action? afterReportRead = null)
         {
             var execution = await Producer.RunWithInventoryAsync(
                 new(
@@ -333,7 +383,8 @@ public sealed partial class CoverageEvidenceProducerTests
                     DiffSnapshot: diff,
                     Writers: CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null),
                     ArtifactWriter: new EvidenceArtifactWriter(Declaration, ArtifactRoot),
-                    RepositoryRoot: Root),
+                    RepositoryRoot: Root,
+                    AfterScopedReportReadForTests: afterReportRead),
                 cancellationToken);
             return execution.Result;
         }

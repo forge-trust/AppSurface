@@ -197,7 +197,9 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
     /// Returning does not mean cleanup finished. When no host was created, for example because the factory threw, was
     /// cancelled or returned after disposal won, producer and resource disposal happens only in background cleanup that
     /// this method starts but does not await. Await <see cref="DisposeAsync()"/> before relying on producer or resource
-    /// disposal, or on a cleanup failure being reported.
+    /// disposal having finished. Disposal rethrows a fatal cleanup failure and a failure of the factory cancellation
+    /// callback, but not a nonfatal producer or resource disposal failure: that failure leaves reuse authority
+    /// unsettled, and the manifest this method already returned does not reflect it.
     /// </para>
     /// </remarks>
     public async Task<EvidenceManifest> RunAsync(

@@ -28,6 +28,14 @@ public sealed class EvidenceRunScopedCoverageTests
         Assert.Equal(EvidenceClaimKind.TargetedComplete, verified.ClaimKind);
         Assert.Equal(["config-patch"], verified.ClosedObligationIds);
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ProducerId, "coverage.cobertura.xml")));
+        // The run rewrites the summary from the manifest; the scoped declaration must survive that rewrite.
+        using var summary = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Output, "evidence-summary.json")));
+        Assert.Equal("manifest", summary.RootElement.GetProperty("kind").GetString());
+        var producer = summary.RootElement.GetProperty("scopedCoverageProducers")[0];
+        Assert.Equal(ProducerId, producer.GetProperty("id").GetString());
+        Assert.Equal(ProjectPath, producer.GetProperty("projects")[0].GetString());
+        Assert.Equal("Alpha", producer.GetProperty("sources")[0].GetProperty("assembly").GetString());
+        Assert.False(producer.GetProperty("overallGateEvaluated").GetBoolean());
     }
 
     [Fact]

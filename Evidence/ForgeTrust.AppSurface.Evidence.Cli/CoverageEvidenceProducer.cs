@@ -18,6 +18,10 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// Repository root that a scoped producer's declared project paths and the patch paths are relative to. Null resolves
 /// the Git repository containing the current directory. Only a scoped producer reads it.
 /// </param>
+/// <param name="AfterScopedReportReadForTests">
+/// Optional seam a scoped producer invokes after reading the merged report and before classification, while the run
+/// still holds the exclusive output lease. Tests use it to observe the lease or expire the deadline at that point.
+/// </param>
 internal sealed record CoverageEvidenceProducerRequest(
     EvidenceProducerDeclaration Producer,
     string? SolutionPath,
@@ -28,7 +32,8 @@ internal sealed record CoverageEvidenceProducerRequest(
     EvidenceChildLifetimeSession? ChildLifetime = null,
     string? FinalReportRoot = null,
     Action? BeforeCustodyForTests = null,
-    string? RepositoryRoot = null);
+    string? RepositoryRoot = null,
+    Action? AfterScopedReportReadForTests = null);
 
 /// <summary>
 /// Runs the private AppSurface coverage engine for the first-party Evidence workflow.
@@ -353,10 +358,13 @@ internal sealed class CoverageEvidenceProducer
     /// <c>coverage-scoped/&lt;producer id&gt;</c>, so two scoped producers never share report files and none can
     /// collide with the reserved children of the repository-wide producer's <c>coverage</c> directory. The run is followed by the
     /// existing gate with zero overall thresholds and no patch thresholds: its verdict is ignored, and it runs only so
-    /// <c>coverage-patch-targets.json</c> and <c>.md</c> hold per-line detail beside the merged report. The merged report
-    /// is then read by package and classified by <see cref="ScopedPatchClassifier"/>. Expiry of
-    /// <c>timeoutSeconds</c> writes a <see cref="ScopedCoverageReason.DeadlineExceeded"/> receipt from the timeout
-    /// handler; caller cancellation propagates and writes nothing.
+    /// <c>coverage-patch-targets.json</c> and <c>.md</c> hold per-line detail beside the merged report. That detail is
+    /// the repository-wide evaluator's: it includes out-of-scope files and merges hits from every package, so for a file
+    /// compiled into two assemblies it can show a line as covered that the scoped score counts uncovered. The merged report
+    /// is read by package while the run still holds the exclusive output lease, so a compatible run cannot replace it
+    /// between the gate and the read, and is then classified by <see cref="ScopedPatchClassifier"/>. Expiry of
+    /// <c>timeoutSeconds</c>, including during classification, writes a <see cref="ScopedCoverageReason.DeadlineExceeded"/>
+    /// receipt from the timeout handler; caller cancellation propagates and writes nothing.
     /// </remarks>
     /// <param name="request">The execution request; this branch reads its producer, solution, execution root, diff,
     /// writers, artifact writer and repository root.</param>
@@ -413,18 +421,28 @@ internal sealed class CoverageEvidenceProducer
                 EvidencePatchLineMode.Parse(scope.PatchLineMode));
             var coveragePath = Path.Join(coverageDirectory, "coverage.cobertura.xml");
             var gateRequest = new CoverageGateRequest(coveragePath, coverageDirectory, 0, 0, patchRequest, scope.TolerancePercent);
-            var execution = await _executionWorkflow.RunAndGateAsync(runRequest, gateRequest, request.Writers, executionCancellation.Token).ConfigureAwait(false);
+            CoberturaPackageCoverage? report = null;
+            var execution = await _executionWorkflow.RunAndGateAsync(runRequest, gateRequest, request.Writers, executionCancellation.Token,
+                readWhileOwned: async token =>
+                {
+                    // Read before the workflow disposes its session: after that, a compatible run can replace the report.
+                    report = await PatchCoverageEvaluator.ReadPackageCoverageAsync(coveragePath, root, token).ConfigureAwait(false);
+                    request.AfterScopedReportReadForTests?.Invoke();
+                }).ConfigureAwait(false);
             if (!execution.Run.Success)
             {
                 return await FinishUnclassifiedAsync(ScopedCoverageReason.RunFailed,
                     "The coverage run of the declared projects reported a failed test, merge, or artifact step.").ConfigureAwait(false);
             }
 
-            var report = await PatchCoverageEvaluator.ReadPackageCoverageAsync(coveragePath, root, executionCancellation.Token).ConfigureAwait(false);
             var diffText = diffSnapshot.Text;
             var changedFiles = string.IsNullOrWhiteSpace(diffText) ? [] : EvidenceUnifiedDiffReader.Read(diffText);
             var changedLines = PatchCoverageEvaluator.ParseChangedLines(diffText);
-            var classification = ScopedPatchClassifier.Classify(scope, changedFiles, changedLines, report);
+            // A successful run always invoked the read above.
+            var classification = ScopedPatchClassifier.Classify(scope, changedFiles, changedLines, report!);
+            // Parsing and classification take no token, so observe a deadline or caller cancellation that arrived
+            // during them before publishing a verdict.
+            executionCancellation.Token.ThrowIfCancellationRequested();
             var detail = execution.Gate?.PatchTargetsJsonPath is { } targets ? $"Per-line detail: {targets}." : null;
             return await FinishScopedAsync(producer, scope, classification, detail, request.ArtifactWriter).ConfigureAwait(false);
         }

@@ -142,6 +142,49 @@ public sealed class ScopedPatchClassifierTests
     }
 
     [Fact]
+    public void Classify_ShouldFailARenameOnlyChangeWhoseFileHasRowsOnlyUnderAnotherAssembly()
+    {
+        // A pure rename adds no lines, so only the per-file ownership check can see the wrong declared assembly.
+        var report = Report([Alpha, Beta], (Alpha, "src/Alpha/Other.cs", 1, Row(true)), (Beta, AlphaFile, 1, Row(true)));
+        IReadOnlyList<NormalizedDiffPath> renamed = [new(AlphaFile, "renamed", "src/Alpha/Old.cs")];
+
+        var result = ScopedPatchClassifier.Classify(Scope, renamed, Lines(), report);
+
+        Assert.Equal(ScopedCoverageReason.AssemblyMismatch, result.Reason);
+        Assert.Equal(new[] { AlphaFile }, result.UnknownFiles);
+        Assert.Equal(0, result.Line.ChangedLines);
+    }
+
+    [Fact]
+    public void Classify_ShouldNotCheckOwnershipOfADeletedFileOrARenamesPreviousPath()
+    {
+        // Both stale paths have rows only under Beta, but neither is compiled any more, so neither is a mismatch.
+        var report = Report([Alpha, Beta], (Beta, AlphaFile, 1, Row(true)), (Beta, "src/Alpha/Old.cs", 1, Row(true)));
+        IReadOnlyList<NormalizedDiffPath> files =
+        [
+            new(AlphaFile, "deleted"),
+            new("docs/Moved.cs", "renamed", "src/Alpha/Old.cs"),
+        ];
+
+        var result = ScopedPatchClassifier.Classify(Scope, files, Lines(), report);
+
+        Assert.Equal(ScopedCoverageReason.Complete, result.Reason);
+        Assert.Equal(2, result.InScopeFiles);
+        Assert.Empty(result.UnknownFiles);
+    }
+
+    [Fact]
+    public void Classify_ShouldReportAMismatchedFileOnceWhenItAlsoHasAddedLines()
+    {
+        var report = Report([Alpha, Beta], (Alpha, "src/Alpha/Other.cs", 1, Row(true)), (Beta, AlphaFile, 1, Row(true)), (Beta, AlphaFile, 2, Row(true)));
+
+        var result = ScopedPatchClassifier.Classify(Scope, Files(AlphaFile), Lines((AlphaFile, [1, 2])), report);
+
+        Assert.Equal(ScopedCoverageReason.AssemblyMismatch, result.Reason);
+        Assert.Equal(new[] { AlphaFile }, result.UnknownFiles);
+    }
+
+    [Fact]
     public void Classify_ShouldReportAssemblyMissingBeforeAMismatch()
     {
         var report = Report([Alpha], (Beta, AlphaFile, 1, Row(true)));

@@ -140,7 +140,9 @@ internal sealed record ScopedPatchClassification(
 /// </code>
 /// <para>
 /// "Changed file" means a file record in the patch, its new and previous path both considered, so deletion-only and
-/// rename-only changes count. Added lines are keyed by their new path.
+/// rename-only changes count. Added lines are keyed by their new path. The mismatch check is per file, not per added
+/// line: it covers every changed file whose current path is under a source pattern, including one with no added lines,
+/// and skips deleted files and a rename's previous path, which no assembly compiles any more.
 /// </para>
 /// </remarks>
 internal static class ScopedPatchClassifier
@@ -174,6 +176,7 @@ internal static class ScopedPatchClassifier
 
         var inScopeFiles = 0;
         var outOfScopeFiles = 0;
+        var mismatched = false;
         var unknownFiles = new List<string>();
         var unknownTruncated = false;
         void AddUnknown(string path)
@@ -204,12 +207,22 @@ internal static class ScopedPatchClassifier
             if (source is { AssemblyReported: false })
             {
                 AddUnknown(file.Path);
+                continue;
+            }
+
+            // Ownership is a property of the file, not of its added lines, so a rename-only change, or any change
+            // with no added lines, is still checked. Only the current path is checked, with the source it matches: a
+            // deleted file and a rename's old path no longer exist to be compiled into any assembly.
+            if (file.Kind != "deleted" && FindSource(sources, file.Path) is { AssemblyReported: true } current
+                && IsMismatched(report, current.Assembly, file.Path))
+            {
+                mismatched = true;
+                AddUnknown(file.Path);
             }
         }
 
         var lineMode = EvidencePatchLineMode.Parse(scope.PatchLineMode);
         int changed = 0, measurableLines = 0, coveredLines = 0, measurableBranches = 0, coveredBranches = 0;
-        var mismatched = false;
         foreach (var (path, lines) in changedLines.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
         {
             if (FindSource(sources, path) is not { } source)
@@ -226,14 +239,7 @@ internal static class ScopedPatchClassifier
 
             if (!report.Rows.TryGetValue(source.Assembly, out var files) || !files.TryGetValue(path, out var rows))
             {
-                // No row from the declared assembly. Rows under another package mean the declaration names the wrong
-                // assembly for this file, so its lines cannot be called not applicable.
-                if (report.Rows.Any(package => package.Key != source.Assembly && package.Value.ContainsKey(path)))
-                {
-                    mismatched = true;
-                    AddUnknown(path);
-                }
-
+                // No row from the declared assembly: not applicable, or a mismatch the file loop already recorded.
                 continue;
             }
 
@@ -273,6 +279,14 @@ internal static class ScopedPatchClassifier
     /// <summary>Returns the first source whose pattern matches the path; the planner rejects overlapping sources with different assemblies.</summary>
     private static ScopedSourceStatus? FindSource(IReadOnlyList<ScopedSourceStatus> sources, string path) =>
         sources.FirstOrDefault(source => EvidenceProducerInputPattern.MatchesPath(source.Pattern, path, CancellationToken.None));
+
+    /// <summary>
+    /// Returns whether the declared assembly has no row for the file while another reported package does, which means
+    /// the declaration names the wrong assembly for it and its lines cannot be called not applicable.
+    /// </summary>
+    private static bool IsMismatched(CoberturaPackageCoverage report, string assembly, string path) =>
+        !(report.Rows.TryGetValue(assembly, out var files) && files.ContainsKey(path))
+        && report.Rows.Any(package => package.Key != assembly && package.Value.ContainsKey(path));
 
     private static bool IsUnder(string path, string directory) =>
         directory.Length > 0 && path.StartsWith(directory, StringComparison.Ordinal);

@@ -517,7 +517,7 @@ Receipt keeps up to 200 in-scope files with up to 50 uncovered line numbers each
 State: approved
 Actual answer: A) Totals only (recommended). Owner selected it at D4 on 2026-11-23.
 Accepted scope: The receipt holds declared projects, sources with `assemblyReported`, thresholds and mode, both metrics, in-scope and out-of-scope file counts, `unknownFiles` (up to 50, each path capped at 512 characters, with a `truncated` flag), `overallGateEvaluated: false` and the reason. No per-file uncovered-line lists. Per-line detail stays in `coverage-patch-targets.json` and `.md`, which the diagnostic names. The planner derives the minimum slot `maximumBytes` from the declaration and rejects a smaller slot, as `ASEVD147` does for the test producer. The design list item "up to 200 in-scope files" is superseded; office-hours concern R2-5 is closed by this. R3, R4, R5 stay pending.
-History: none
+History: 2026-12-05, PR review: the patch-targets files merge hits from every package, so for a file compiled into two assemblies they can show a line as covered that the scoped score counts uncovered. The owner kept this decision; the producer README and remarks now state that the files are a guide and the receipt's metrics are the scoped result.
 
 ### R3: Base and ordering relative to PR 922 (#917)
 Finding: Architecture, CRITICAL, confidence 7/10, `Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceContracts.cs:205`, reviewer: plan-eng-review

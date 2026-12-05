@@ -341,7 +341,7 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
                 manifest = EvidenceManifestBuilder.Build(plan, results, ObservationOnly);
             }
 
-            await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions);
+            await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions, plan);
             await console.Output.WriteLineAsync(reuseDecisions is null
                 ? EvidenceCliWorkflow.FormatSummary(manifest)
                 : EvidenceCliWorkflow.FormatSummary(manifest, reuseDecisions));
