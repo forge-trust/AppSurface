@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
@@ -38,7 +40,12 @@ public static class AppSurfaceKeycloakRealmGenerator
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
+        return GenerateValidated(options);
+    }
 
+    private static string GenerateValidated(AppSurfaceKeycloakOptions options)
+    {
+        EnsurePublicClient(options);
         var realm = new JsonObject
         {
             ["realm"] = options.Realm,
@@ -63,13 +70,21 @@ public static class AppSurfaceKeycloakRealmGenerator
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
+        return WriteValidatedRealmImport(options);
+    }
 
+    /// <summary>Writes the realm import from the previously validated registration options.</summary>
+    internal static string WriteRealmImport(AppSurfaceKeycloakRegistrationSnapshot registration) => WriteValidatedRealmImport(registration.Options);
+
+    private static string WriteValidatedRealmImport(AppSurfaceKeycloakOptions options)
+    {
+        EnsurePublicClient(options);
         var path = AppSurfaceKeycloakRealmImportPaths.GetRealmImportFilePath(options.RealmImportDirectory, options.Realm);
-        var temporaryPath = Path.Join(options.RealmImportDirectory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        var temporaryPath = PathUtils.PathUnder(options.RealmImportDirectory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
         try
         {
             Directory.CreateDirectory(options.RealmImportDirectory);
-            File.WriteAllText(temporaryPath, Generate(options));
+            File.WriteAllText(temporaryPath, GenerateValidated(options));
             BeforeMoveForTesting?.Invoke(path);
             File.Move(temporaryPath, path, overwrite: true);
         }
@@ -95,6 +110,14 @@ public static class AppSurfaceKeycloakRealmGenerator
         return path;
     }
 
+    private static void EnsurePublicClient(AppSurfaceKeycloakOptions options)
+    {
+        if (options.ClientMode != global::ForgeTrust.AppSurface.Auth.Keycloak.KeycloakClientMode.Public)
+            throw new AppSurfaceKeycloakException(
+                AppSurfaceKeycloakDiagnosticCodes.InvalidOptions,
+                $"Problem: the legacy realm generator supports public clients only. Cause: confidential-client credentials are not part of a realm import. Fix: use the typed supervised registration flow. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings. Code: {AppSurfaceKeycloakDiagnosticCodes.InvalidOptions}.");
+    }
+
     private static JsonObject CreateClient(AppSurfaceKeycloakOptions options) =>
         new()
         {
@@ -104,10 +127,13 @@ public static class AppSurfaceKeycloakRealmGenerator
             ["publicClient"] = true,
             ["protocol"] = "openid-connect",
             ["redirectUris"] = new JsonArray(options.RedirectUris.Select(uri => JsonValue.Create(uri.ToString())).ToArray<JsonNode?>()),
-            ["webOrigins"] = new JsonArray(JsonValue.Create("+")),
+            ["webOrigins"] = options.WebOrigins.Count == 0
+                ? new JsonArray(JsonValue.Create("+"))
+                : new JsonArray(options.WebOrigins.Select(uri => JsonValue.Create(uri.GetLeftPart(UriPartial.Authority))).ToArray<JsonNode?>()),
             ["attributes"] = new JsonObject
             {
-                ["post.logout.redirect.uris"] = string.Join("##", options.PostLogoutRedirectUris.Select(uri => uri.ToString())),
+                [KeycloakPostLogoutRedirectUris.AttributeName] =
+                    KeycloakPostLogoutRedirectUris.Format(options.PostLogoutRedirectUris.Select(uri => uri.ToString())),
             },
             ["protocolMappers"] = new JsonArray(CreateRoleMapper()),
         };

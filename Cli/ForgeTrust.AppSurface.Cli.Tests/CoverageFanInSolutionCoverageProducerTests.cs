@@ -1,7 +1,10 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 
@@ -143,6 +146,218 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     }
 
     [Fact]
+    public async Task CollectAsync_BindsExactKeycloakCompilerSymbolsToSameRunReceipt()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            await fixture.CreateKeycloakCompilerInputsAsync();
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
+            { IncludeKeycloakNativeCoverage = true };
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                await fixture.CompleteCommandAsync(request);
+                return Success();
+            });
+
+            await collector.CollectAsync(CancellationToken.None);
+
+            var symbolsDirectory = TestPathUtils.PathUnder(collection, "coverage", "compiler-symbols");
+            string[] expectedSymbols =
+            [
+                "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker.dll",
+                "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker.pdb",
+                "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll",
+                "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.pdb",
+                "ForgeTrust.AppSurface.Auth.Keycloak.dll",
+                "ForgeTrust.AppSurface.Auth.Keycloak.pdb",
+            ];
+            Assert.Equal(expectedSymbols,
+                Directory.EnumerateFileSystemEntries(symbolsDirectory).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+            using var receipt = JsonDocument.Parse(await File.ReadAllBytesAsync(
+                TestPathUtils.PathUnder(collection, "coverage", "collection-receipt.json")));
+            Assert.Equal(2, receipt.RootElement.GetProperty("SchemaVersion").GetInt32());
+            var hashes = receipt.RootElement.GetProperty("CompilerSymbols");
+            Assert.Equal(6, hashes.EnumerateObject().Count());
+            foreach (var source in Directory.EnumerateFiles(symbolsDirectory))
+            {
+                var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(source)));
+                Assert.Equal(digest, hashes.GetProperty(Path.GetFileName(source)).GetString());
+            }
+
+            var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
+                .ToDictionary(key => key, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
+            await SolutionCoverageHandoff.ImportAsync(collection, TestPathUtils.PathUnder(fixture.Root, "imported", "coverage"),
+                new(Fixture.Commit, new string('b', 40), "10.0.100"), run, CancellationToken.None,
+                requireKeycloakNativeCoverage: true);
+            Assert.Equal(6, Directory.EnumerateFileSystemEntries(
+                TestPathUtils.PathUnder(fixture.Root, "imported", "coverage", "compiler-symbols")).Count());
+
+            await File.AppendAllTextAsync(TestPathUtils.PathUnder(symbolsDirectory, expectedSymbols[0]), "changed");
+            await Assert.ThrowsAsync<InvalidDataException>(() => SolutionCoverageHandoff.ImportAsync(collection,
+                TestPathUtils.PathUnder(fixture.Root, "tampered", "coverage"),
+                new(Fixture.Commit, new string('b', 40), "10.0.100"), run, CancellationToken.None,
+                requireKeycloakNativeCoverage: true));
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FreshKeycloakCollection_RejectsSourceDriftAroundCompilerSymbolStaging(
+        bool collectionOnly, bool afterStaging)
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            await fixture.CreateKeycloakCompilerInputsAsync();
+            var settings = collectionOnly
+                ? new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, TestPathUtils.PathUnder(fixture.Root, "collection"))
+                : fixture.NativeSettings(NativeV3DiffBase) with { NativeCoverageContractVersion = 3 };
+            settings = settings with { IncludeKeycloakNativeCoverage = true };
+
+            fixture.GitStatusResponses.Enqueue(string.Empty);
+            if (afterStaging) fixture.GitStatusResponses.Enqueue(string.Empty);
+            fixture.GitStatusResponses.Enqueue(" M src/Changed.cs\n");
+
+            var producer = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                Assert.Contains("--solution", request.Arguments);
+                await fixture.CompleteCommandAsync(request);
+                return Success();
+            });
+
+            if (collectionOnly)
+                await Assert.ThrowsAsync<InvalidDataException>(() => producer.CollectAsync(CancellationToken.None));
+            else
+                await AssertFailedWithoutClaimsAsync(fixture, await producer.ProduceAsync(fixture.Context, CancellationToken.None), "collection");
+
+            var coverage = TestPathUtils.PathUnder(settings.OutputDirectory, "coverage");
+            Assert.Equal(afterStaging, Directory.Exists(TestPathUtils.PathUnder(coverage, "compiler-symbols")));
+            Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
+        });
+    }
+
+    [Theory]
+    [InlineData(".dll", 1024 * 1024, true)]
+    [InlineData(".dll", 1024 * 1024 + 1, false)]
+    [InlineData(".pdb", 1024 * 1024, true)]
+    [InlineData(".pdb", 1024 * 1024 + 1, false)]
+    public async Task CompilerSymbolHandoffAndCaptureAgreeAtTheFileLimit(string extension, int size, bool admitted)
+    {
+        using var fixture = new Fixture();
+        await fixture.CreateKeycloakCompilerInputsAsync();
+        var source = global::KeycloakCoverageCompilerInputs.TestOutput(fixture.Root, "Release");
+        var assembly = global::KeycloakCoverageCompilerInputs.AssemblyPaths(source)[0];
+        var symbol = Path.ChangeExtension(assembly, extension);
+        using (var stream = File.Create(symbol))
+            stream.SetLength(size);
+
+        var coverage = TestPathUtils.PathUnder(fixture.Root, "coverage");
+        var limits = global::KeycloakCoverageCompilerInputs.ApplyFileByteLimit(new(JsonBytes: 2 * 1024 * 1024));
+        var expected = new CoverageFanInExpected(JsonSerializer.SerializeToElement(new { limits }, JsonSerializerOptions.Web), "fixture");
+        using var captureIo = new CoverageFanInIO(expected.Bounds, CancellationToken.None);
+
+        if (admitted)
+        {
+            await SolutionCoverageHandoff.StageCompilerSymbolsAsync(fixture.Root, coverage, "Release", CancellationToken.None);
+            var stagedDirectory = SolutionCoverageHandoff.ResolveCompilerSymbolsDirectory(coverage);
+            captureIo.Acquire([(stagedDirectory, false)], requireCoordination: false);
+            Assert.Equal(size, captureIo.Read(TestPathUtils.PathUnder(stagedDirectory, Path.GetFileName(symbol))).Length);
+            captureIo.VerifyBindings();
+        }
+        else
+        {
+            var handoffError = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                SolutionCoverageHandoff.StageCompilerSymbolsAsync(fixture.Root, coverage, "Release", CancellationToken.None));
+            Assert.Contains("exceeds the per-file byte budget", handoffError.Message, StringComparison.Ordinal);
+
+            captureIo.Acquire([(source, false)], requireCoordination: false);
+            var captureError = Assert.Throws<InvalidDataException>(() => captureIo.Read(symbol));
+            Assert.Contains("exceeds byte budget", captureError.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("missing-entry")]
+    [InlineData("extra-entry")]
+    [InlineData("linked-file")]
+    [InlineData("oversized-file")]
+    [InlineData("legacy-v1")]
+    [InlineData("missing-hashes")]
+    [InlineData("unbound-legacy-symbols")]
+    public async Task ImportAsync_RejectsInvalidCompilerSymbolHandoff(string defect)
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            await fixture.CreateKeycloakCompilerInputsAsync();
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var coverage = TestPathUtils.PathUnder(collection, "coverage");
+            Directory.CreateDirectory(coverage);
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(coverage, "coverage.cobertura.xml"), "<coverage />");
+            await fixture.WriteCoverageAsync(TestPathUtils.PathUnder(coverage, "timings.json"));
+            await SolutionCoverageHandoff.StageCompilerSymbolsAsync(fixture.Root, coverage, "Release", CancellationToken.None);
+            var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
+                .ToDictionary(key => key, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
+            await SolutionCoverageHandoff.WriteAsync(coverage,
+                new(Fixture.Commit, new string('b', 40), "10.0.100"), run, CancellationToken.None,
+                includeKeycloakNativeCoverage: true);
+
+            var symbols = TestPathUtils.PathUnder(coverage, "compiler-symbols");
+            var first = Directory.EnumerateFiles(symbols).First();
+            switch (defect)
+            {
+                case "missing-entry": File.Delete(first); break;
+                case "extra-entry": await File.WriteAllTextAsync(TestPathUtils.PathUnder(symbols, "extra.dll"), "extra"); break;
+                case "linked-file":
+                    File.Delete(first);
+                    File.CreateSymbolicLink(first, TestPathUtils.PathUnder(fixture.Root, "linked-target"));
+                    await File.WriteAllTextAsync(TestPathUtils.PathUnder(fixture.Root, "linked-target"), "linked");
+                    break;
+                case "oversized-file": await File.WriteAllBytesAsync(first, new byte[1024 * 1024 + 1]); break;
+                case "legacy-v1":
+                case "missing-hashes":
+                case "unbound-legacy-symbols":
+                    var receiptPath = TestPathUtils.PathUnder(coverage, "collection-receipt.json");
+                    var receipt = JsonNode.Parse(await File.ReadAllTextAsync(receiptPath))!.AsObject();
+                    if (defect != "missing-hashes") receipt["SchemaVersion"] = 1;
+                    if (defect != "legacy-v1") receipt.Remove("CompilerSymbols");
+                    await File.WriteAllTextAsync(receiptPath, receipt.ToJsonString());
+                    break;
+            }
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => SolutionCoverageHandoff.ImportAsync(collection,
+                TestPathUtils.PathUnder(fixture.Root, "imported", "coverage"),
+                new(Fixture.Commit, new string('b', 40), "10.0.100"), run, CancellationToken.None,
+                requireKeycloakNativeCoverage: defect != "unbound-legacy-symbols"));
+            if (defect == "oversized-file")
+                Assert.Contains("exceeds the per-file byte budget", error.Message, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public async Task StageCompilerSymbolsAsync_LeavesAnExistingSymbolDirectoryUntouched()
+    {
+        using var fixture = new Fixture();
+        await fixture.CreateKeycloakCompilerInputsAsync();
+        var coverage = TestPathUtils.PathUnder(fixture.Root, "coverage");
+        var symbols = TestPathUtils.PathUnder(coverage, "compiler-symbols");
+        Directory.CreateDirectory(symbols);
+        var sentinel = TestPathUtils.PathUnder(symbols, "retained.txt");
+        await File.WriteAllTextAsync(sentinel, "caller owned");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            SolutionCoverageHandoff.StageCompilerSymbolsAsync(fixture.Root, coverage, "Release", CancellationToken.None));
+
+        Assert.Equal(sentinel, Assert.Single(Directory.EnumerateFileSystemEntries(symbols)));
+        Assert.Equal("caller owned", await File.ReadAllTextAsync(sentinel));
+    }
+
+    [Fact]
     public async Task CollectAsync_UsesInstalledCliWithoutNativeInputsWhenProvided()
     {
         using var fixture = new Fixture();
@@ -188,8 +403,10 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         await Assert.ThrowsAsync<ArgumentException>(() => collector.CollectAsync(CancellationToken.None));
     }
 
-    [Fact]
-    public async Task ProduceAsync_RejectsInvalidImportedInventoryEvenWithMatchingReceipt()
+    [Theory]
+    [InlineData("missing-project")]
+    [InlineData("failed-project")]
+    public async Task ProduceAsync_RejectsInvalidImportedTimingsEvenWithMatchingReceipt(string defect)
     {
         using var fixture = new Fixture();
         await WithWorkflowAsync(async () =>
@@ -197,8 +414,9 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             var collection = Path.Join(fixture.Root, "collection");
             var coverage = Path.Join(collection, "coverage");
             Directory.CreateDirectory(coverage);
-            await File.WriteAllTextAsync(Path.Join(coverage, "coverage.cobertura.xml"), "<coverage />");
-            await fixture.WriteCoverageAsync(Path.Join(coverage, "timings.json"), omitProject: true);
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(coverage, "coverage.cobertura.xml"), "<coverage />");
+            await fixture.WriteCoverageAsync(TestPathUtils.PathUnder(coverage, "timings.json"),
+                omitProject: defect == "missing-project", defect: defect == "failed-project" ? defect : null);
             var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
                 .ToDictionary(key => key, Environment.GetEnvironmentVariable);
             await SolutionCoverageHandoff.WriteAsync(coverage, new(Fixture.Commit, new string('b', 40), "10.0.100"), run, CancellationToken.None);
@@ -212,8 +430,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
 
             var result = await producer.ProduceAsync(fixture.Context, CancellationToken.None);
 
-            Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
-            Assert.Empty(result.SatisfiedAssertionIds);
+            await AssertFailedWithoutClaimsAsync(fixture, result, "collection");
             Assert.DoesNotContain(commands, command => command.Arguments.Contains("gate"));
         });
     }
@@ -258,6 +475,31 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             Assert.Equal(defect is "failed-command" or "incomplete" ? 1 : 0, collectionCommands);
             Assert.False(File.Exists(Path.Join(output, "coverage", "collection-receipt.json")));
             Assert.Empty(fixture.Writer.WrittenArtifacts);
+        });
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsTimingsMatchingOnlyTheLaterSolutionInventory()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            var output = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var solutionPath = TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, output);
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                await fixture.CompleteCommandAsync(request);
+                var solution = XDocument.Load(solutionPath);
+                solution.Descendants("Project").Last().Remove();
+                solution.Save(solutionPath);
+                await fixture.WriteCoverageAsync(TestPathUtils.PathUnder(output, "coverage", "timings.json"), omitProject: true);
+                return Success();
+            });
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+            Assert.Equal("Coverage timings do not prove a successful Release collector run.", error.Message);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(output, "coverage", "collection-receipt.json")));
         });
     }
 
@@ -871,6 +1113,31 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_RejectsBaselineOnlyCapturesWhenKeycloakIsSelected()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            await fixture.CreateKeycloakCompilerInputsAsync();
+            var settings = fixture.NativeSettings(NativeV3DiffBase) with { NativeCoverageContractVersion = 3 };
+            fixture.CreateNativeCaptureDirectories(settings);
+            var commands = new List<EvidenceCommandRequest>();
+            var producer = fixture.CreateWithSettings(settings with { IncludeKeycloakNativeCoverage = true }, async (request, _) =>
+            {
+                commands.Add(request);
+                await fixture.CompleteCommandAsync(request);
+                return Success();
+            });
+
+            var result = await producer.ProduceAsync(fixture.Context, CancellationToken.None);
+
+            await AssertFailedWithoutClaimsAsync(fixture, result, "native-fan-in");
+            Assert.Single(commands, command => command.Arguments.Contains("gate"));
+            Assert.DoesNotContain(commands, command => command.Arguments.Contains("fanin"));
+        });
+    }
+
+    [Fact]
     public async Task ProduceAsync_RejectsIncompleteNativeWorkflowProvenanceBeforeCapture()
     {
         using var fixture = new Fixture();
@@ -991,18 +1258,24 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     }
 
     [Theory]
-    [InlineData("measured")]
-    [InlineData("both-not-applicable")]
-    [InlineData("mixed")]
-    [InlineData("exact-thresholds")]
-    [InlineData("repeating-ratio")]
-    [InlineData("primary-below-threshold")]
-    public async Task ProduceAsync_AcceptsVerifiedNativeV3ApplicabilityAndComposedThresholds(string scenario)
+    [InlineData("measured", false)]
+    [InlineData("measured", true)]
+    [InlineData("both-not-applicable", false)]
+    [InlineData("mixed", false)]
+    [InlineData("exact-thresholds", false)]
+    [InlineData("repeating-ratio", false)]
+    [InlineData("primary-below-threshold", false)]
+    public async Task ProduceAsync_AcceptsVerifiedNativeV3ApplicabilityAndComposedThresholds(string scenario, bool includeKeycloak)
     {
         using var fixture = new Fixture();
         await WithWorkflowAsync(async () =>
         {
-            var settings = fixture.NativeSettings(NativeV3DiffBase) with { NativeCoverageContractVersion = 3 };
+            var settings = fixture.NativeSettings(NativeV3DiffBase) with
+            {
+                NativeCoverageContractVersion = 3,
+                IncludeKeycloakNativeCoverage = includeKeycloak,
+            };
+            if (includeKeycloak) await fixture.CreateKeycloakCompilerInputsAsync();
             fixture.CreateNativeCaptureDirectories(settings);
             var commands = new List<EvidenceCommandRequest>();
             var producer = fixture.CreateWithSettings(settings, async (request, _) =>
@@ -1016,7 +1289,10 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
                     Assert.Equal(settings.NativeCoverageDirectory, ValueAfter(request.Arguments, "--native-inputs"));
                     Assert.Equal("3", ValueAfter(request.Arguments, "--contract-version"));
                     Assert.Equal("appsurface-visual-baseline-png-v1", ValueAfter(request.Arguments, "--diff-policy-id"));
-                    await fixture.WriteNativeV3ProofAsync(ValueAfter(request.Arguments, "--output"), scenario);
+                    await fixture.WriteNativeV3ProofAsync(ValueAfter(request.Arguments, "--output"), scenario,
+                        includeKeycloak
+                            ? CoverageFanInReportProfiles.CoverletCoberturaAsync
+                            : CoverageFanInReportProfiles.CoverletCobertura);
                 }
                 else await fixture.CompleteCommandAsync(request);
                 return Success();
@@ -1026,19 +1302,26 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
 
             Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
             Assert.Equal(["coverage/solution-complete@1", "coverage/thresholds@1"], result.SatisfiedAssertionIds);
-            Assert.Equal(3, Directory.GetDirectories(settings.NativeCoverageDirectory!).Length);
+            Assert.Equal(includeKeycloak ? 5 : 3, Directory.GetDirectories(settings.NativeCoverageDirectory!).Length);
             Assert.Single(commands, command => command.Arguments.Contains("--solution"));
             var fanIn = Assert.Single(commands, command => command.Arguments.Contains("fanin"));
             Assert.Equal("3", ValueAfter(fanIn.Arguments, "--contract-version"));
             Assert.Equal(NativeV3DiffBase, ValueAfter(fanIn.Arguments, "--diff-base"));
             Assert.Equal("appsurface-visual-baseline-png-v1", ValueAfter(fanIn.Arguments, "--diff-policy-id"));
+            if (includeKeycloak)
+                Assert.Equal("true", ValueAfter(fanIn.Arguments, "--include-keycloak-native"));
+            else
+                Assert.DoesNotContain("--include-keycloak-native", fanIn.Arguments);
 
             var fanInOutput = Path.Join(fixture.Output, "coverage-fanin");
             using var applicability = JsonDocument.Parse(await File.ReadAllBytesAsync(
                 Path.Join(fanInOutput, "accepted", "patch-applicability.json")));
             var claim = applicability.RootElement;
             Assert.Equal(3, claim.GetProperty("schemaVersion").GetInt32());
-            Assert.Equal("coverlet-collector-cobertura-v1", claim.GetProperty("reportProfileId").GetString());
+            Assert.Equal(includeKeycloak
+                    ? CoverageFanInReportProfiles.CoverletCoberturaAsync
+                    : CoverageFanInReportProfiles.CoverletCobertura,
+                claim.GetProperty("reportProfileId").GetString());
             using (var metadata = JsonDocument.Parse(await File.ReadAllBytesAsync(
                 Path.Join(fanInOutput, "accepted", "diff-metadata.json"))))
                 Assert.Equal("appsurface-visual-baseline-png-v1", metadata.RootElement.GetProperty("diffPolicyId").GetString());
@@ -1274,6 +1557,67 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProduceAsync_PassesVerifiedKeycloakCompilerSymbolsAndRequiresAsyncReportProfile(bool importCollection)
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            await fixture.CreateKeycloakCompilerInputsAsync();
+            string? collection = null;
+            if (importCollection)
+            {
+                collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+                var collectionCoverage = TestPathUtils.PathUnder(collection, "coverage");
+                Directory.CreateDirectory(collectionCoverage);
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(collectionCoverage, "coverage.cobertura.xml"), "<coverage />");
+                await fixture.WriteCoverageAsync(TestPathUtils.PathUnder(collectionCoverage, "timings.json"));
+                await SolutionCoverageHandoff.StageCompilerSymbolsAsync(fixture.Root, collectionCoverage, "Release", CancellationToken.None);
+                var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
+                    .ToDictionary(key => key, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
+                await SolutionCoverageHandoff.WriteAsync(collectionCoverage,
+                    new(Fixture.Commit, new string('b', 40), "10.0.100"), run, CancellationToken.None,
+                    includeKeycloakNativeCoverage: true);
+            }
+
+            var settings = fixture.NativeSettings(NativeV3DiffBase) with
+            {
+                NativeCoverageContractVersion = 3,
+                IncludeKeycloakNativeCoverage = true,
+                CoverageCollectionDirectory = collection,
+            };
+            fixture.CreateNativeCaptureDirectories(settings);
+            var commands = new List<EvidenceCommandRequest>();
+            var producer = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                commands.Add(request);
+                if (request.Arguments.Contains("fanin"))
+                {
+                    Assert.Equal("true", ValueAfter(request.Arguments, "--include-keycloak-native"));
+                    var symbols = ValueAfter(request.Arguments, "--primary-compiler-symbols");
+                    Assert.Equal(TestPathUtils.PathUnder(fixture.Output, "coverage", "compiler-symbols"), symbols);
+                    Assert.Equal(6, Directory.EnumerateFileSystemEntries(symbols).Count());
+                    await fixture.WriteNativeV3ProofAsync(ValueAfter(request.Arguments, "--output"), "success",
+                        CoverageFanInReportProfiles.CoverletCoberturaAsync);
+                }
+                else await fixture.CompleteCommandAsync(request);
+                return Success();
+            });
+
+            var result = await producer.ProduceAsync(fixture.Context, CancellationToken.None);
+
+            Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+            var fanIn = Assert.Single(commands, command => command.Arguments.Contains("fanin"));
+            Assert.Equal("3", ValueAfter(fanIn.Arguments, "--contract-version"));
+            using var applicability = JsonDocument.Parse(await File.ReadAllBytesAsync(
+                TestPathUtils.PathUnder(fixture.Output, "coverage-fanin", "accepted", "patch-applicability.json")));
+            Assert.Equal(CoverageFanInReportProfiles.CoverletCoberturaAsync,
+                applicability.RootElement.GetProperty("reportProfileId").GetString());
+        });
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("relative-cli")]
     [InlineData("missing-cli")]
@@ -1382,13 +1726,28 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         public RepositoryCheckSettings NativeSettings(string? diffBase, string? diffFile = null) =>
             new(_root, _dotnet, _output, diffBase, TestPathUtils.PathUnder(_root, "native-captures"), diffFile, _dotnet);
 
-        public void CreateNativeCaptureDirectories(RepositoryCheckSettings settings)
+        public async Task CreateKeycloakCompilerInputsAsync()
         {
-            foreach (var platform in new[] { "linux", "windows", "darwin" })
-                Directory.CreateDirectory(TestPathUtils.PathUnder(settings.NativeCoverageDirectory!, platform));
+            var testOutput = global::KeycloakCoverageCompilerInputs.TestOutput(_root, "Release");
+            Directory.CreateDirectory(testOutput);
+            foreach (var assembly in global::KeycloakCoverageCompilerInputs.AssemblyPaths(testOutput))
+            {
+                await File.WriteAllBytesAsync(assembly, [1, 2, 3, 4]);
+                await File.WriteAllBytesAsync(Path.ChangeExtension(assembly, ".pdb"), [5, 6, 7, 8]);
+            }
         }
 
-        public async Task WriteNativeV3ProofAsync(string output, string scenario)
+        public void CreateNativeCaptureDirectories(RepositoryCheckSettings settings)
+        {
+            string[] producers = settings.IncludeKeycloakNativeCoverage
+                ? ["linux", "windows", "darwin", "darwin-arm64-keycloak", "linux-arm64-keycloak"]
+                : ["linux", "windows", "darwin"];
+            foreach (var producer in producers)
+                Directory.CreateDirectory(TestPathUtils.PathUnder(settings.NativeCoverageDirectory!, producer));
+        }
+
+        public async Task WriteNativeV3ProofAsync(string output, string scenario,
+            string reportProfileId = "coverlet-collector-cobertura-v1")
         {
             // This command-orchestration fixture supplies the installed adapter's retained v3 receipt shape.
             var accepted = Path.Join(output, "accepted");
@@ -1528,7 +1887,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             var applicabilityBytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 schemaVersion = scenario == "applicability-schema-version" ? 2 : 3,
-                reportProfileId = scenario == "applicability-report-profile" ? "another-profile" : "coverlet-collector-cobertura-v1",
+                reportProfileId = scenario == "applicability-report-profile" ? "another-profile" : reportProfileId,
                 policyDigest = scenario == "applicability-policy-digest" ? "another-policy" : "policy",
                 source = claimSource,
                 run = claimRun,

@@ -1,5 +1,6 @@
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
@@ -56,6 +57,36 @@ public static class AppSurfaceKeycloakHostingExtensions
         return AddCore(builder, name, adminUsername, adminPassword, configure);
     }
 
+    /// <summary>Adds a configured supervised local Keycloak run with separately typed execution credentials.</summary>
+    /// <param name="builder">The local Run builder.</param>
+    /// <param name="name">The resource name.</param>
+    /// <param name="adminUsername">Same-builder administrator username parameter.</param>
+    /// <param name="adminPassword">Same-builder secret administrator password parameter.</param>
+    /// <param name="credentials">Client and enabled-provider typed secret bindings.</param>
+    /// <param name="configure">Identity options and explicit supervised execution profile.</param>
+    /// <returns>The normal wrapper with its supervised lifetime helper.</returns>
+    /// <remarks>No parameter is resolved and no directory, import, container or volume is created during registration.</remarks>
+    public static AppSurfaceKeycloakResource AddAppSurfaceKeycloak(this IDistributedApplicationBuilder builder, string name,
+        IResourceBuilder<ParameterResource> adminUsername, IResourceBuilder<ParameterResource> adminPassword,
+        AppSurfaceKeycloakCredentialBindings credentials, Action<AppSurfaceKeycloakOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(credentials);
+        ArgumentNullException.ThrowIfNull(configure);
+        var options = new AppSurfaceKeycloakOptions();
+        configure(options);
+        var registration = options.CreateRegistrationSnapshot();
+        var snapshot = registration.Options;
+        if (snapshot.SupervisedExecution is null)
+            throw AppSurfaceKeycloakSupervisedOptions.InvalidRegistration(
+                "This overload requires SupervisedExecution.",
+                "Set SupervisedExecution to a configured AppSurfaceKeycloakSupervisedOptions instance.");
+        AppSurfaceKeycloakLocalSeedPolicy.EnsureRunOperation(builder);
+        AppSurfaceKeycloakLocalSeedPolicy.EnsureAllowedEnvironment(builder, new[] { "Development", "Test", "Testing" }.Concat(snapshot.AdditionalLocalEnvironmentNames));
+        var binding = credentials.CreateSnapshot(builder, registration.Desired, adminUsername, adminPassword);
+        return AppSurfaceKeycloakSupervisedRun.Register(builder, name, registration, binding);
+    }
+
     private static AppSurfaceKeycloakResource AddCore(
         IDistributedApplicationBuilder builder,
         string name,
@@ -70,13 +101,39 @@ public static class AppSurfaceKeycloakHostingExtensions
             RealmImportDirectory = AppSurfaceKeycloakRealmImportPaths.ResolveImportDirectory(AppContext.BaseDirectory, name),
         };
         configure?.Invoke(options);
-        var snapshot = options.CreateValidatedSnapshot();
-        var themeRegistration = snapshot.CreateThemeRegistration(AppContext.BaseDirectory);
+        var registration = options.CreateRegistrationSnapshot();
+        var snapshot = registration.Options;
+        AppSurfaceKeycloakLocalSeedPolicy.EnsureRunOperation(builder);
+        AppSurfaceKeycloakLocalSeedPolicy.EnsureAllowedEnvironment(
+            builder,
+            new[] { "Development", "Test", "Testing" }.Concat(snapshot.AdditionalLocalEnvironmentNames));
+        if (snapshot.RemovedMapperNames.Count != 0 || snapshot.RemovedIdentityProviderAliases.Count != 0)
+            throw LegacyOptionRequiresSupervisedExecution("RemovedMapperNames/RemovedIdentityProviderAliases", "removal reconciliation is available only in supervised execution");
+        if (!KeycloakWorkerProtocol.IsSupportedLoopbackHost(registration.Desired.Authority.Host)
+            || snapshot.RedirectUris.Any(uri => !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host))
+            || snapshot.PostLogoutRedirectUris.Any(uri => !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host)))
+            throw new AppSurfaceKeycloakException(
+                AppSurfaceKeycloakDiagnosticCodes.InvalidOptions,
+                $"Problem: the legacy realm-ready worker accepts only localhost and 127.0.0.1 authorities and callbacks. Cause: the configured identity uses an unsupported host. Fix: keep authority and callback URIs on those loopback hosts; remote identity endpoints are outside this worker contract. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#ordered-local-seed-projects. Code: {AppSurfaceKeycloakDiagnosticCodes.InvalidOptions}.");
+        var supervisedOption = snapshot switch
+        {
+            { SupervisedExecution: not null } => nameof(snapshot.SupervisedExecution),
+            { PersistentVolumeName: not null } => nameof(snapshot.PersistentVolumeName),
+            { ClientMode: not KeycloakClientMode.Public } => nameof(snapshot.ClientMode),
+            { Mappers.Count: > 0 } => nameof(snapshot.Mappers),
+            { IdentityProviders.Count: > 0 } => nameof(snapshot.IdentityProviders),
+            { RequireIdentitySeed: true } => nameof(snapshot.RequireIdentitySeed),
+            _ => null
+        };
+        if (supervisedOption is not null)
+            throw LegacyOptionRequiresSupervisedExecution(supervisedOption, "the legacy realm import and readiness worker cannot apply this setting",
+                AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding);
+        var themeRegistration = registration.Theme;
 
         AppSurfaceKeycloakPortPreflight.ThrowIfOccupied(snapshot.KeycloakPort, nameof(snapshot.KeycloakPort));
         AppSurfaceKeycloakPortPreflight.ThrowIfOccupied(snapshot.WebProofPort, nameof(snapshot.WebProofPort));
 
-        var realmFile = AppSurfaceKeycloakRealmGenerator.WriteRealmImport(snapshot);
+        var realmFile = AppSurfaceKeycloakRealmGenerator.WriteRealmImport(registration);
         var keycloak = builder.AddKeycloak(name, snapshot.KeycloakPort, adminUsername, adminPassword)
             .WithRealmImport(snapshot.RealmImportDirectory);
         if (themeRegistration is not null)
@@ -85,7 +142,7 @@ public static class AppSurfaceKeycloakHostingExtensions
                 .WithImage(themeRegistration.BaseImage.Image, themeRegistration.BaseImage.Tag)
                 .WithImageRegistry(themeRegistration.BaseImage.Registry)
                 .WithImageSHA256(themeRegistration.BaseImage.Sha256)
-                .WithBindMount(themeRegistration.SourceDirectory, $"/opt/keycloak/themes/{themeRegistration.Registration.Name}", isReadOnly: true)
+                .WithBindMount(themeRegistration.SourceDirectory, themeRegistration.ContainerDirectory, isReadOnly: true)
                 .WithEnvironment("KC_SPI_THEME_CACHE_THEMES", "false")
                 .WithEnvironment("KC_SPI_THEME_CACHE_TEMPLATES", "false");
         }
@@ -94,13 +151,18 @@ public static class AppSurfaceKeycloakHostingExtensions
             keycloak = keycloak.WithDataVolume();
         }
 
-        var projection = snapshot.CreateConfigurationProjection();
         return new AppSurfaceKeycloakResource(
             keycloak,
-            projection,
-            new AppSurfaceKeycloakReadinessProbe(snapshot),
+            registration.Projection,
+            new AppSurfaceKeycloakReadinessProbe(registration),
             realmFile,
             themeRegistration?.Registration,
-            new AppSurfaceKeycloakRealmReadyConfiguration(snapshot, realmFile, themeRegistration?.Registration));
+            new AppSurfaceKeycloakRealmReadyConfiguration(registration, realmFile));
     }
+
+    private static AppSurfaceKeycloakException LegacyOptionRequiresSupervisedExecution(
+        string option, string reason, string code = AppSurfaceKeycloakDiagnosticCodes.InvalidOptions) =>
+        new(
+            code,
+            $"Problem: {option} is not supported by legacy Keycloak registration. Cause: {reason}. Fix: use the supervised registration overload for this identity policy. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings. Code: {code}.");
 }

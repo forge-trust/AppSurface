@@ -179,7 +179,7 @@ public sealed class AppSurfaceKeycloakThemeBuildContract
     public string CreateContainerfile() =>
         $"""
         FROM {Registration.BaseImage}
-        COPY --chown=keycloak:keycloak themes/{Registration.Name}/ /opt/keycloak/themes/{Registration.Name}/
+        COPY --chown=keycloak:keycloak themes/{Registration.Name}/ {AppSurfaceKeycloakThemeRegistrationState.GetContainerDirectory(Registration.Name)}/
         LABEL org.appsurface.keycloak.theme.name="{Registration.Name}"
         LABEL org.appsurface.keycloak.theme.source-manifest-digest="{Manifest.Digest}"
         LABEL org.appsurface.keycloak.theme.manifest-digest="{PackagedManifest.Digest}"

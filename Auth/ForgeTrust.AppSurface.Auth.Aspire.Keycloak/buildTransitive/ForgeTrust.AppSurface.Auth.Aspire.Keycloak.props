@@ -1,0 +1,7 @@
+<Project TreatAsLocalProperty="AppSurfaceKeycloakRealmReadyWorkerAssemblyName;AppSurfaceKeycloakRealmReadyWorkerOutputDirectory;AppSurfaceKeycloakRealmReadyWorkerPackageDirectory">
+  <PropertyGroup>
+    <AppSurfaceKeycloakRealmReadyWorkerAssemblyName>ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker</AppSurfaceKeycloakRealmReadyWorkerAssemblyName>
+    <AppSurfaceKeycloakRealmReadyWorkerOutputDirectory>appsurface-keycloak-realm-ready</AppSurfaceKeycloakRealmReadyWorkerOutputDirectory>
+    <AppSurfaceKeycloakRealmReadyWorkerPackageDirectory>tools/net10.0/any/realm-ready</AppSurfaceKeycloakRealmReadyWorkerPackageDirectory>
+  </PropertyGroup>
+</Project>
