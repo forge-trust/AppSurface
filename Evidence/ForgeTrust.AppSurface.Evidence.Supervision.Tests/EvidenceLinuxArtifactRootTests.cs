@@ -399,6 +399,62 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
+    public async Task VerificationChecksParentRootAndFileModesIndependently()
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        const string fileName = "result.bin";
+        byte[] contents = [1, 2, 3];
+        var digest = Digest(contents);
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+
+        var rootPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts");
+        var filePath = TestPathUtils.PathUnder(rootPath, fileName);
+        var checks = new[]
+        {
+            (Path: parent.ParentPath, Permission: UnixFileMode.GroupExecute, Message: "Protected parent owner or mode changed."),
+            (Path: rootPath, Permission: UnixFileMode.GroupExecute, Message: "Artifact root identity or policy changed."),
+            (Path: filePath, Permission: UnixFileMode.GroupRead, Message: "Retained artifact identity, link count, owner, mode or size changed."),
+        };
+        foreach (var check in checks)
+        {
+            var original = GetUnixFileMode(check.Path);
+            File.SetUnixFileMode(check.Path, original | check.Permission);
+            try
+            {
+                var error = await Assert.ThrowsAsync<IOException>(async () =>
+                    await root.VerifyAsync(fileName, contents.Length, digest, CancellationToken.None));
+                Assert.Equal(check.Message, error.Message);
+            }
+            finally { File.SetUnixFileMode(check.Path, original); }
+
+            await root.VerifyAsync(fileName, contents.Length, digest, CancellationToken.None);
+        }
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task OversizedUtf8SubdirectoryReturnsTheKernelErrorAndLeavesItsParentUsable()
+    {
+        const int nameTooLong = 36;
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [1, 2, 3];
+        var oversizedName = new string('\u00e9', 128);
+        await root.WriteAsync("run/before.bin", contents, CancellationToken.None);
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.WriteAsync($"run/{oversizedName}/result.bin", contents, CancellationToken.None));
+
+        Assert.Equal("Could not create an artifact subdirectory.", error.Message);
+        Assert.Equal(nameTooLong, Assert.IsType<Win32Exception>(error.InnerException).NativeErrorCode);
+        var directory = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run");
+        Assert.Equal(TestPathUtils.PathUnder(directory, "before.bin"), Assert.Single(Directory.EnumerateFileSystemEntries(directory)));
+        await root.WriteAsync("run/after.bin", contents, CancellationToken.None);
+        await root.VerifyAsync("run/after.bin", contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
     public async Task InvalidPathsPreCanceledWritesAndDisposedRootsFailClosed()
     {
         using var parent = new ParentDirectory();
