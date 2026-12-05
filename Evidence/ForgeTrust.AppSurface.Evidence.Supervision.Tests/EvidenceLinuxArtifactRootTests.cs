@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Testing;
+using Microsoft.Win32.SafeHandles;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -186,6 +188,73 @@ public sealed class EvidenceLinuxArtifactRootTests
             await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None));
 
         Assert.Equal("Retained artifact identity, link count, owner, mode or size changed.", error.Message);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task VerificationRejectsAnIdenticalCopyAtTheRetainedArtifactName()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        const string fileName = "result.bin";
+        byte[] contents = [1, 2, 3];
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+        var path = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", fileName);
+        var original = TestPathUtils.PathUnder(parent.ParentPath, "original.bin");
+        File.Move(path, original);
+        File.Copy(original, path);
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None));
+
+        Assert.Equal("Artifact name no longer identifies its retained file.", error.Message);
+        Assert.Equal(contents, await File.ReadAllBytesAsync(original));
+        Assert.Equal(contents, await File.ReadAllBytesAsync(path));
+        File.Move(original, path, overwrite: true);
+        await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
+    public void DirectoryInventoryFollowsTheRetainedDirectoryInsteadOfItsOldName()
+    {
+        const int currentWorkingDirectory = -100;
+        const ulong directoryAndCloseOnExec = 0x10000 | 0x80000;
+        const ulong noSymlinks = 0x04;
+        using var parent = new ParentDirectory();
+        var path = TestPathUtils.PathUnder(parent.ParentPath, "observed");
+        var original = TestPathUtils.PathUnder(parent.ParentPath, "original");
+        Directory.CreateDirectory(path);
+        File.WriteAllText(TestPathUtils.PathUnder(path, "retained.bin"), "");
+        using var descriptor = EvidenceLinuxFileSystem.OpenAt2(
+            currentWorkingDirectory, path, directoryAndCloseOnExec, 0, noSymlinks);
+        Directory.Move(path, original);
+        Directory.CreateDirectory(path);
+        File.WriteAllText(TestPathUtils.PathUnder(path, "replacement.bin"), "");
+        var buffer = new byte[4096];
+
+        var count = EvidenceLinuxFileSystem.ReadDirectory(descriptor, buffer);
+
+        Assert.Equal("retained.bin", Assert.Single(LinuxDirectoryData.Parse(buffer.AsSpan(0, count))));
+        Assert.Equal(0, EvidenceLinuxFileSystem.ReadDirectory(descriptor, buffer));
+    }
+
+    [LinuxX64ArtifactFact]
+    public void DescriptorFailuresRetainTheKernelErrorAndLeaveTheValidFileUsable()
+    {
+        const int badFileDescriptor = 9;
+        const int notADirectory = 20;
+        using var parent = new ParentDirectory();
+        var path = TestPathUtils.PathUnder(parent.ParentPath, "retained.bin");
+        File.WriteAllBytes(path, [42]);
+        using var invalid = new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+        using var descriptor = File.OpenHandle(path);
+
+        var statFailure = Assert.Throws<IOException>(() => EvidenceLinuxFileSystem.StatFd(invalid));
+        var enumerationFailure = Assert.Throws<IOException>(() =>
+            EvidenceLinuxFileSystem.ReadDirectory(descriptor, new byte[4096]));
+
+        Assert.Equal(badFileDescriptor, Assert.IsType<Win32Exception>(statFailure.InnerException).NativeErrorCode);
+        Assert.Equal(notADirectory, Assert.IsType<Win32Exception>(enumerationFailure.InnerException).NativeErrorCode);
+        Assert.Equal(1UL, EvidenceLinuxFileSystem.StatFd(descriptor).Size);
     }
 
     [LinuxX64ArtifactFact]
