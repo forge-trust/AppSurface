@@ -214,6 +214,28 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
+    public async Task VerificationRejectsAnAdditionalHardLinkUntilItIsRemoved()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        const string fileName = "result.bin";
+        byte[] contents = [4, 7, 2];
+        var digest = Digest(contents);
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+        var path = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", fileName);
+        var link = TestPathUtils.PathUnder(parent.ParentPath, "second-name.bin");
+        if (CreateHardLink(path, link) != 0)
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync(fileName, contents.Length, digest, CancellationToken.None));
+
+        Assert.Equal("Retained artifact identity, link count, owner, mode or size changed.", error.Message);
+        File.Delete(link);
+        await root.VerifyAsync(fileName, contents.Length, digest, CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
     public void DirectoryInventoryFollowsTheRetainedDirectoryInsteadOfItsOldName()
     {
         const int currentWorkingDirectory = -100;
@@ -364,6 +386,11 @@ public sealed class EvidenceLinuxArtifactRootTests
         await Assert.ThrowsAsync<ObjectDisposedException>(async () => await root.VerifyAsync(
             "after-dispose.bin", contents.Length, Digest(contents), CancellationToken.None));
     }
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int CreateHardLink(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string existingPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
 
     private static string Digest(byte[] contents) => Convert.ToHexString(SHA256.HashData(contents));
 
