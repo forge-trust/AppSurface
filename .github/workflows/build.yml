@@ -1287,7 +1287,8 @@ jobs:
       - name: Show combined patch coverage
         if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
         run: |
-          report="TestResults/coverage-evidence/coverage-fanin/accepted/composed-gate.md"
+          fanin="TestResults/coverage-evidence/coverage-fanin"
+          report="$fanin/accepted/composed-gate.md"
           {
             echo "## Combined patch coverage"
             echo
@@ -1301,6 +1302,22 @@ jobs:
                   select(.[1].outcome == "measured") |
                   "- \(.[0]) points covered \(.[1].covered)/\(.[1].measurable)"
                 ' "$counts" || echo "Exact point counts are unavailable. See the coverage-gate-reports artifact."
+                # Generate the target report from the accepted inputs for display.
+                if [[ -x "${COVERAGE_CLI_PATH:-}" ]] && details="$(mktemp -d "$RUNNER_TEMP/combined-patch-targets.XXXXXXXX")" &&
+                  timeout 60s "$COVERAGE_CLI_PATH" coverage gate --coverage "$fanin/composed/coverage.cobertura.xml" \
+                    --diff-file "$fanin/accepted/diff.patch" --patch-line-mode codecov --output "$details" --no-github-summary >/dev/null; then
+                  jq -enr --slurpfile gate "$counts" --slurpfile queue "$details/coverage-patch-targets.json" '
+                    $gate[0].patchLine as $metric | $queue[0] as $targets |
+                    [$targets.targets[] | select(.gateDimensions | index("patchLine"))] as $missing |
+                    select($targets.patch.diffSource.sha256 == $gate[0].patchDiffSource.sha256
+                      and $targets.summary.measurable == $metric.measurable
+                      and ($missing | length) == ($metric.measurable - $metric.covered)) |
+                    [$missing[] | select(.lineCovered == false)] | length as $unhit |
+                    "- Patch coverage gaps include \($unhit) lines with zero hits and \(($missing | length) - $unhit) hit lines with incomplete conditions."
+                  ' || echo "The patch line breakdown could not be verified against the combined result."
+                else
+                  echo "The patch line breakdown is unavailable for this attempt."
+                fi
               fi
             else
               echo "The combined patch result is unavailable for this attempt. Check the solution coverage step and the coverage-gate-reports artifact."
