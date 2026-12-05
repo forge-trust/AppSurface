@@ -63,16 +63,10 @@ internal static partial class EvidenceObservationWorkerExecution
                     ?? new EvidenceAdmissionException("ASEVD403", "Protected input resolution failed.");
             var plan = resolved.Value!;
             workerPhase = LinuxObservationWorkerPhase.Budget;
-            var admissionLimit = TimeSpan.FromSeconds(descriptor.AdmissionSeconds);
-            var stageDeadline = new EvidenceRunStageDeadline(EvidenceRunStage.Admission, admissionLimit);
-            if (!EvidenceRunTimeBudget.TryCreateFromAllowance(clock, originalAllowance, jobStartedAt,
-                [stageDeadline, stageDeadline], collection: collectionLimit,
-                cleanup: TimeSpan.FromSeconds(descriptor.CleanupSeconds),
-                stopping: TimeSpan.FromSeconds(descriptor.StoppingSeconds), out var budget))
-                throw new EvidenceAdmissionException("ASEVD421", "Declared work and collection/cleanup reserves exceed the protected job budget.");
+            var budget = CreateProtectedWorkBudget(descriptor, clock, jobStartedAt, originalAllowance);
 
             workerPhase = LinuxObservationWorkerPhase.Admit;
-            if (!budget!.TryBeginNextStage(callerCancellation, out var stage))
+            if (!budget.TryBeginNextStage(callerCancellation, out var stage))
                 throw new EvidenceAdmissionException("ASEVD421", "The protected admission deadline reserve is exhausted.");
             var admitted = await execution.ExecuteAsync(EvidenceRunStage.Admission, budget.CurrentStageRemaining,
                 token => ValueTask.FromResult(EvidenceAdmissionResult.AdmitObservation(plan, worker, token)),
@@ -191,6 +185,27 @@ internal static partial class EvidenceObservationWorkerExecution
             if (root is not null && execution.OwnWorkStopped) await root.DisposeAsync().ConfigureAwait(false);
             if (execution.OwnWorkStopped) privateError?.Dispose(); // Never close a writer while its original callback remains live.
         }
+    }
+
+    /// <summary>Fits the two remaining worker stages and cleanup and collection reserves into the original job.</summary>
+    /// <param name="descriptor">The already parsed worker descriptor with the declared stage limits.</param>
+    /// <param name="clock">The monotonic clock that sampled the launcher allowance.</param>
+    /// <param name="jobStartedAt">The launcher allowance's original timestamp, before protected input resolution.</param>
+    /// <param name="originalAllowance">The job allowance at that original timestamp.</param>
+    /// <returns>The serial budget for admission, allocation, cleanup and collection.</returns>
+    /// <remarks>This is clock and deadline accounting. Authentication and admission are checked by the caller.</remarks>
+    /// <exception cref="EvidenceAdmissionException">The original job allowance cannot fit the remaining stages and reserves.</exception>
+    internal static EvidenceRunTimeBudget CreateProtectedWorkBudget(EvidenceLinuxWorkerDescriptor descriptor,
+        TimeProvider clock, long jobStartedAt, TimeSpan originalAllowance)
+    {
+        var stageDeadline = new EvidenceRunStageDeadline(EvidenceRunStage.Admission,
+            TimeSpan.FromSeconds(descriptor.AdmissionSeconds));
+        if (!EvidenceRunTimeBudget.TryCreateFromAllowance(clock, originalAllowance, jobStartedAt,
+            [stageDeadline, stageDeadline], collection: TimeSpan.FromSeconds(descriptor.CollectionSeconds),
+            cleanup: TimeSpan.FromSeconds(descriptor.CleanupSeconds),
+            stopping: TimeSpan.FromSeconds(descriptor.StoppingSeconds), out var budget))
+            throw new EvidenceAdmissionException("ASEVD421", "Declared work and collection/cleanup reserves exceed the protected job budget.");
+        return budget!;
     }
 
     /// <summary>Reports the first closed worker failure marker only after the original work has joined.</summary>

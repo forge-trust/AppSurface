@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Observation.Qualification;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -76,6 +77,47 @@ public sealed class EvidenceWorkerDescriptorDataTests
         var cancellation = Assert.Throws<OperationCanceledException>(
             () => EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(caller.Token, original, original));
         Assert.Equal(caller.Token, cancellation.CancellationToken);
+    }
+
+    [Fact]
+    public void ProtectedWorkerBudgetPreservesBothStagesAndTheCleanupAndCollectionReserves()
+    {
+        var descriptor = ParseDescriptor(MakeDescriptorFields());
+        var clock = new BudgetClock { Seconds = 111 };
+        var budget = EvidenceObservationWorkerExecution.CreateProtectedWorkBudget(descriptor, clock,
+            jobStartedAt: 100, originalAllowance: TimeSpan.FromSeconds(731));
+        Assert.Equal(TimeSpan.FromSeconds(720), budget.JobRemaining);
+
+        Assert.True(budget.TryBeginNextStage(default, out var admission));
+        Assert.Equal(TimeSpan.FromSeconds(30), budget.CurrentStageRemaining);
+        clock.Seconds += 30;
+        Assert.True(budget.CompleteCurrentStage(admission));
+        Assert.True(budget.TryBeginNextStage(default, out var allocation));
+        Assert.Equal(TimeSpan.FromSeconds(30), budget.CurrentStageRemaining);
+        clock.Seconds += 30;
+        Assert.True(budget.CompleteCurrentStage(allocation));
+        Assert.False(budget.TryBeginNextStage(default, out _));
+
+        Assert.True(budget.TryAbandonStagesAndBeginCleanup(stageClosed: true));
+        Assert.Equal(TimeSpan.FromSeconds(600), budget.CleanupRemaining);
+        Assert.Equal(TimeSpan.FromSeconds(30), budget.StoppingAllowance);
+        clock.Seconds += 599;
+        Assert.True(budget.CompleteCleanup());
+        Assert.True(budget.TryBeginCollection());
+        Assert.Equal(TimeSpan.FromSeconds(60), budget.CollectionRemaining);
+    }
+
+    [Fact]
+    public void ProtectedWorkerBudgetChargesInputResolutionTimeAgainstTheOriginalAllowance()
+    {
+        var descriptor = ParseDescriptor(MakeDescriptorFields());
+        var clock = new BudgetClock { Seconds = 112 };
+
+        var rejection = Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceObservationWorkerExecution.CreateProtectedWorkBudget(descriptor, clock,
+                jobStartedAt: 100, originalAllowance: TimeSpan.FromSeconds(731)));
+
+        Assert.Equal("ASEVD421", rejection.Code);
     }
 
     [Fact]
@@ -689,5 +731,12 @@ public sealed class EvidenceWorkerDescriptorDataTests
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("private-canary", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("/run/", error.Message, StringComparison.Ordinal);
+    }
+
+    private sealed class BudgetClock : TimeProvider
+    {
+        public long Seconds { get; set; }
+        public override long TimestampFrequency => 1;
+        public override long GetTimestamp() => Seconds;
     }
 }
