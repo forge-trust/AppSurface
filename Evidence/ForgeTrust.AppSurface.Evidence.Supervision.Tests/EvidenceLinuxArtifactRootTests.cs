@@ -29,6 +29,20 @@ public sealed class EvidenceLinuxArtifactRootTests
         Assert.Equal(EvidenceLinuxArtifactAllocationOperation.ValidateArguments, operation);
     }
 
+    [UnsupportedArtifactPlatformFact]
+    public void UnsupportedPlatformRejectsValidPathsBeforeOpeningNativeHandles()
+    {
+        var directory = Path.GetTempPath();
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+
+        Assert.Throws<PlatformNotSupportedException>(() =>
+            EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(directory));
+        Assert.Throws<PlatformNotSupportedException>(() => EvidenceLinuxArtifactRoot.Allocate(
+            directory, default, "artifacts", 0, 0, out operation));
+
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CheckPlatform, operation);
+    }
+
     [LinuxX64ArtifactFact]
     public async Task WritesAndVerifiesIndependentNestedArtifacts()
     {
@@ -296,5 +310,14 @@ public sealed class EvidenceLinuxArtifactRootTests
 
         [DllImport("libc", EntryPoint = "geteuid")]
         private static extern uint GetEffectiveUid();
+    }
+
+    private sealed class UnsupportedArtifactPlatformFactAttribute : FactAttribute
+    {
+        public UnsupportedArtifactPlatformFactAttribute()
+        {
+            if (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64)
+                Skip = "Requires a platform without Linux x64 artifact storage.";
+        }
     }
 }

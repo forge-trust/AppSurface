@@ -24,9 +24,9 @@ public sealed class LinuxN07FailureSettlementTests
             new(true, false, false, 0, 14, 32),
             new(stdout, stderr, bytes.Length, 8192, SupervisionOutputFailure.None, false, false));
     }
-    private static LinuxN07FailureSettlement Encode(Data data, TaskStatus monitor = TaskStatus.Faulted,
-        bool pipesClosed = true) => LinuxN07FailureSettlement.CreateDetached(data.Generation, data.Identity,
-            data.Terminal, data.Group, data.Output, monitor, true, true, true, true, pipesClosed);
+    private static LinuxN07FailureSettlement Encode(Data data, TaskStatus monitor = TaskStatus.Faulted) =>
+        LinuxN07FailureSettlement.CreateDetached(data.Generation, data.Identity, data.Terminal, data.Group,
+            data.Output, monitor, true, true, true, true, true);
 
     [Theory]
     [InlineData(1, 1)]
@@ -86,10 +86,23 @@ public sealed class LinuxN07FailureSettlementTests
             LinuxN07FailureSettlement.RequireFailedServerCapture(TaskStatus.Faulted, null));
 
     [Fact]
-    public void IncompleteMonitorOrPipeJoinCannotPublish()
-    {
+    public void IncompleteMonitorCannotPublish() =>
         Assert.Throws<InvalidOperationException>(() => Encode(Valid(), TaskStatus.WaitingForActivation));
-        Assert.Throws<InvalidOperationException>(() => Encode(Valid(), pipesClosed: false));
+
+    [Theory]
+    [InlineData("startup")]
+    [InlineData("pending stop")]
+    [InlineData("unit")]
+    [InlineData("group")]
+    [InlineData("pipes")]
+    public void EachOriginalLifecycleJoinIsRequired(string missing)
+    {
+        var data = Valid();
+
+        Assert.Throws<InvalidOperationException>(() => LinuxN07FailureSettlement.CreateDetached(
+            data.Generation, data.Identity, data.Terminal, data.Group, data.Output, TaskStatus.Faulted,
+            startupJoined: missing != "startup", pendingStopJoined: missing != "pending stop",
+            unitJoined: missing != "unit", groupJoined: missing != "group", pipesClosed: missing != "pipes"));
     }
 
     [Fact]
@@ -109,6 +122,41 @@ public sealed class LinuxN07FailureSettlementTests
     public void AmbiguousOrInvalidTerminalRejects(int code, int status) =>
         Assert.Throws<InvalidOperationException>(() => Encode(Valid(code, status)));
 
+    [Theory]
+    [InlineData(nameof(LinuxUnitProperties.Id))]
+    [InlineData(nameof(LinuxUnitProperties.LoadState))]
+    [InlineData(nameof(LinuxUnitProperties.MainPid))]
+    [InlineData(nameof(LinuxUnitProperties.ExecMainPid))]
+    [InlineData(nameof(LinuxUnitProperties.Type))]
+    [InlineData(nameof(LinuxUnitProperties.KillMode))]
+    [InlineData(nameof(LinuxUnitProperties.RemainAfterExit))]
+    [InlineData(nameof(LinuxUnitProperties.User))]
+    [InlineData(nameof(LinuxUnitProperties.Group))]
+    [InlineData(nameof(LinuxUnitProperties.ControlGroup))]
+    [InlineData(nameof(LinuxUnitProperties.SubState))]
+    public void InconsistentFinalUnitSampleCannotBeProjected(string field)
+    {
+        var data = Valid();
+        var terminal = data.Terminal;
+        terminal = field switch
+        {
+            nameof(LinuxUnitProperties.Id) => terminal with { Id = "other.service" },
+            nameof(LinuxUnitProperties.LoadState) => terminal with { LoadState = "unloaded" },
+            nameof(LinuxUnitProperties.MainPid) => terminal with { MainPid = terminal.ExecMainPid },
+            nameof(LinuxUnitProperties.ExecMainPid) => terminal with { ExecMainPid = terminal.ExecMainPid + 1 },
+            nameof(LinuxUnitProperties.Type) => terminal with { Type = "oneshot" },
+            nameof(LinuxUnitProperties.KillMode) => terminal with { KillMode = "process" },
+            nameof(LinuxUnitProperties.RemainAfterExit) => terminal with { RemainAfterExit = false },
+            nameof(LinuxUnitProperties.User) => terminal with { User = terminal.Group },
+            nameof(LinuxUnitProperties.Group) => terminal with { Group = terminal.User },
+            nameof(LinuxUnitProperties.ControlGroup) => terminal with { ControlGroup = "/system.slice/other.service" },
+            nameof(LinuxUnitProperties.SubState) => terminal with { SubState = "dead" },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
+        };
+
+        Assert.Throws<InvalidOperationException>(() => Encode(data with { Terminal = terminal }));
+    }
+
     [Fact]
     public void HashesFullBytesWithoutEchoAndReturnsCopies()
     {
@@ -123,7 +171,13 @@ public sealed class LinuxN07FailureSettlementTests
     [Fact]
     public void PrunedSelectedGroupHasNoInventedInode()
     {
-        using var json = JsonDocument.Parse(Encode(Valid() with { Group = new(false, null, null, null, null, null) }).Bytes);
+        var data = Valid();
+        using var json = JsonDocument.Parse(Encode(data with
+        {
+            Terminal = data.Terminal with { ActiveState = "inactive", SubState = "dead", ControlGroup = "" },
+            Group = new(false, null, null, null, null, null),
+        }).Bytes);
+        Assert.Equal("inactive", json.RootElement.GetProperty("terminal").GetProperty("active_state").GetString());
         Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("cgroup").GetProperty("inode").ValueKind);
     }
 

@@ -66,12 +66,26 @@ public sealed class SupervisionN07OwnedCheckpointTests
     [Fact]
     public async Task CallerReadyAndPreparedDoNotReleaseNextAccept()
     {
-        var order = new LinuxN07CheckpointOrder(); var exit = Source(); var stderr = Bytes(); order.Reserve();
+        var order = new LinuxN07CheckpointOrder();
+        var exit = Source();
+        var stderr = Bytes();
+
+        Assert.False(order.Reserved);
+        await order.BeforeNextAcceptAsync(exit.Task, stderr.Task, default).WaitAsync(Bound);
+        order.Reserve();
+        Assert.True(order.Reserved);
         var wait = order.BeforeNextAcceptAsync(exit.Task, stderr.Task, default);
-        order.Retain(wait); Prepared(order); Assert.False(wait.IsCompleted);
-        Committed(order); Assert.False(wait.IsCompleted);
-        stderr.SetResult(Encoding.UTF8.GetBytes(Frame)); await wait.WaitAsync(Bound);
-        order.Close(); await order.JoinAsync().WaitAsync(Bound);
+        order.Retain(wait);
+        Prepared(order);
+        Assert.False(wait.IsCompleted);
+        Committed(order);
+        Assert.False(wait.IsCompleted);
+
+        stderr.SetResult(Encoding.UTF8.GetBytes(Frame));
+        await wait.WaitAsync(Bound);
+        await order.BeforeNextAcceptAsync(exit.Task, Bytes().Task, default).WaitAsync(Bound);
+        order.Close();
+        await order.JoinAsync().WaitAsync(Bound);
     }
 
     [Fact]
@@ -83,12 +97,43 @@ public sealed class SupervisionN07OwnedCheckpointTests
         Assert.False(wait.IsCompleted); Committed(order); await wait.WaitAsync(Bound);
     }
 
-    [Fact]
-    public async Task OriginalWorkerTerminationCannotStandInForFaultFrame()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OriginalWorkerTerminationCannotOpenTheNextAccept(bool readyCommitted)
     {
-        var order = new LinuxN07CheckpointOrder(); order.Reserve(); Prepared(order); Committed(order);
-        var exit = Source(); var stderr = Bytes(); var wait = order.BeforeNextAcceptAsync(exit.Task, stderr.Task, default);
-        exit.SetResult(); await Assert.ThrowsAsync<EvidenceAdmissionException>(() => wait.WaitAsync(Bound));
+        var order = new LinuxN07CheckpointOrder();
+        order.Reserve();
+        Prepared(order);
+        if (readyCommitted)
+            Committed(order);
+        var exit = Source();
+        var wait = order.BeforeNextAcceptAsync(exit.Task, Bytes().Task, default);
+
+        Assert.False(wait.IsCompleted);
+        exit.SetResult();
+
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => wait.WaitAsync(Bound));
+    }
+
+    [Fact]
+    public async Task ClosureWhileWaitingForTheOriginalFramePreventsRelease()
+    {
+        var order = new LinuxN07CheckpointOrder();
+        order.Reserve();
+        Prepared(order);
+        Committed(order);
+        var stderr = Bytes();
+        var wait = order.BeforeNextAcceptAsync(Source().Task, stderr.Task, default);
+        order.Retain(wait);
+
+        Assert.False(wait.IsCompleted);
+        order.Close();
+        stderr.SetResult(Encoding.UTF8.GetBytes(Frame));
+
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => wait.WaitAsync(Bound));
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => order.JoinAsync().WaitAsync(Bound));
+        Assert.True(order.Failed);
     }
 
     [Fact]

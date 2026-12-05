@@ -11,6 +11,14 @@ public sealed class LinuxN09AllocationObservationTests
     private static readonly LinuxN09DirectoryIdentity Slot = new(8, 1, 101, 65010, 65011, 0x41c0);
 
     [Fact]
+    public void DirectoryIdentityCopiesOnlyTheDeviceInodeOwnerAndMode()
+    {
+        var metadata = new LinuxProtectedMetadata(8, 1, 100, 65010, 65011, 0x41c0, 2, 512, 1000, 27, 2000, 41);
+
+        Assert.Equal(Parent, LinuxN09DirectoryIdentity.From(metadata));
+    }
+
+    [Fact]
     public void DetachedEncodingIsBoundedAndNeverClaimsAuthority()
     {
         var bytes = LinuxN09AllocationObservation.EncodeDetached(Generation, Parent, Parent, Slot, Slot,
@@ -63,5 +71,42 @@ public sealed class LinuxN09AllocationObservationTests
             Parent, Parent, wrongMode, wrongMode, true, true, true, true));
         Assert.Throws<EvidenceAdmissionException>(() => LinuxN09AllocationObservation.EncodeDetached(Generation,
             Parent, Parent, Slot, changedSlot, true, true, true, true));
+    }
+
+    [Theory]
+    [InlineData("parent inode missing")]
+    [InlineData("slot inode missing")]
+    [InlineData("parent and slot share inode")]
+    [InlineData("parent uid missing")]
+    [InlineData("parent gid missing")]
+    [InlineData("slot gid mismatch")]
+    [InlineData("device minor mismatch")]
+    [InlineData("parent mode mismatch")]
+    public void DetachedEncodingRejectsInconsistentDirectoryIdentity(string defect)
+    {
+        var (parent, slot) = defect switch
+        {
+            "parent inode missing" => (Parent with { Inode = 0 }, Slot),
+            "slot inode missing" => (Parent, Slot with { Inode = 0 }),
+            "parent and slot share inode" => (Parent, Slot with { Inode = Parent.Inode }),
+            "parent uid missing" => (Parent with { Uid = 0 }, Slot with { Uid = 0 }),
+            "parent gid missing" => (Parent with { Gid = 0 }, Slot with { Gid = 0 }),
+            "slot gid mismatch" => (Parent, Slot with { Gid = Slot.Gid + 1 }),
+            "device minor mismatch" => (Parent, Slot with { DeviceMinor = Slot.DeviceMinor + 1 }),
+            "parent mode mismatch" => (Parent with { Mode = 0x41e0 }, Slot),
+            _ => throw new ArgumentOutOfRangeException(nameof(defect)),
+        };
+
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxN09AllocationObservation.EncodeDetached(
+            Generation, parent, parent, slot, slot, true, true, true, true));
+    }
+
+    [Fact]
+    public void DetachedEncodingRequiresAGenerationAndTheOriginalParent()
+    {
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxN09AllocationObservation.EncodeDetached(
+            Guid.Empty, Parent, Parent, Slot, Slot, true, true, true, true));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxN09AllocationObservation.EncodeDetached(
+            Generation, Parent, Parent with { Inode = 102 }, Slot, Slot, true, true, true, true));
     }
 }

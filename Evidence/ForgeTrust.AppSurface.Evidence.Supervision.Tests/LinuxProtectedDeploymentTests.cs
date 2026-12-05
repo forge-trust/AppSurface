@@ -27,7 +27,10 @@ public sealed class LinuxProtectedDeploymentTests
         (Directory() with { Mode = 0x41c0 }).RequireAncestor(false);
         Assert.Throws<EvidenceAdmissionException>(() => (Directory() with { Mode = 0x41c0 }).RequireAncestor(true));
         Assert.Throws<EvidenceAdmissionException>(() => (searchOnly with { Uid = 1 }).RequireAncestor(true));
+        Assert.Throws<EvidenceAdmissionException>(() => (searchOnly with { Inode = 0 }).RequireAncestor(true));
+        Assert.Throws<EvidenceAdmissionException>(() => (searchOnly with { Mode = 0x81c9 }).RequireAncestor(true));
         Assert.Throws<EvidenceAdmissionException>(() => (searchOnly with { Mode = 0x41db }).RequireAncestor(true));
+        Assert.Throws<EvidenceAdmissionException>(() => (searchOnly with { Mode = 0x4189 }).RequireAncestor(true));
         var churn = searchOnly with { Length = 8192, LinkCount = 3, ChangeSeconds = 2, ModifySeconds = 2 };
         churn.RequireAncestor(true);
         Assert.True(churn.SameAncestorAs(searchOnly));
@@ -44,6 +47,8 @@ public sealed class LinuxProtectedDeploymentTests
         Assert.Throws<EvidenceAdmissionException>(() => new LinuxInputDeadline(now, TimeSpan.Zero).Check(default));
         Assert.Throws<EvidenceAdmissionException>(() => new LinuxInputDeadline(now, TimeSpan.FromHours(1) + TimeSpan.FromTicks(1)).Check(default));
         Assert.Throws<EvidenceAdmissionException>(() => new LinuxInputDeadline(0, TimeSpan.FromTicks(1)).Check(default));
+        var future = now + 60 * TimeProvider.System.TimestampFrequency;
+        Assert.Throws<EvidenceAdmissionException>(() => new LinuxInputDeadline(future, TimeSpan.FromSeconds(30)).Check(default));
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         Assert.Throws<OperationCanceledException>(() => new LinuxInputDeadline(now, TimeSpan.FromSeconds(30)).Check(cancelled.Token));

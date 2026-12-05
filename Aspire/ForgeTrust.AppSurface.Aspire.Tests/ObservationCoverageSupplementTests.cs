@@ -287,6 +287,57 @@ public sealed class ObservationCoverageSupplementTests
         Assert.False(File.Exists(fixture.OriginalReport));
     }
 
+    [Theory]
+    [InlineData("relative checkout", "must be absolute")]
+    [InlineData("missing workspace", "must be absolute")]
+    [InlineData("relative workspace", "must be absolute")]
+    [InlineData("relative input", "must be absolute")]
+    [InlineData("relative output", "must be absolute")]
+    [InlineData("relative CLI", "must be absolute")]
+    [InlineData("missing CLI", "must be absolute")]
+    [InlineData("same directory", "must be disjoint")]
+    [InlineData("output inside input", "must be disjoint")]
+    [InlineData("input inside output", "must be disjoint")]
+    public async Task ComposeAsync_RejectsInvalidPathsBeforeCreatingStaging(string defect, string diagnostic)
+    {
+        using var fixture = new Fixture();
+        var repository = fixture.RepositoryRoot;
+        string? workspace = repository;
+        var input = fixture.InputDirectory;
+        var output = fixture.CoverageDirectory;
+        var cli = fixture.CandidateCli;
+        switch (defect)
+        {
+            case "relative checkout": repository = "checkout"; break;
+            case "missing workspace": workspace = null; break;
+            case "relative workspace": workspace = "checkout"; break;
+            case "relative input": input = "inputs"; break;
+            case "relative output": output = "coverage"; break;
+            case "relative CLI": cli = "appsurface"; break;
+            case "missing CLI": cli = TestPathUtils.PathUnder(fixture.Root, "missing-appsurface"); break;
+            case "same directory": output = input; break;
+            case "output inside input": output = TestPathUtils.PathUnder(input, "coverage"); break;
+            case "input inside output": output = fixture.Root; break;
+            default: throw new ArgumentOutOfRangeException(nameof(defect));
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => ObservationCoverageSupplement.ComposeAsync(
+            input, repository, output, fixture.RawReports, fixture.Identity, fixture.Run, workspace,
+            runnerOs: "Linux", githubActions: "true", coverageCliPath: cli,
+            merge: (_, _, _) => throw new Xunit.Sdk.XunitException("Invalid paths must reject before merge."),
+            cancellationToken: CancellationToken.None));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.False(File.Exists(fixture.OriginalReport));
+        Assert.False(Directory.Exists(fixture.RetainedSupplement));
+        if (Path.IsPathFullyQualified(output) && output != fixture.CoverageDirectory)
+        {
+            Assert.False(File.Exists(TestPathUtils.PathUnder(output, "coverage-original.cobertura.xml")));
+            Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "observation-coverage-supplement")));
+        }
+    }
+
     [Fact]
     public async Task ComposeAsync_RejectsMissingInputDirectory()
     {
@@ -373,6 +424,20 @@ public sealed class ObservationCoverageSupplementTests
             Directory.CreateDirectory(fixture.SelectorDirectory("N99"));
 
         await fixture.AssertInputRejectedAsync("exactly the 14 current selector directories");
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsAFileWithTheExactSelectorDirectoryName()
+    {
+        using var fixture = new Fixture();
+        var selector = fixture.SelectorDirectory("N04");
+        Directory.Move(selector, TestPathUtils.PathUnder(fixture.Root, "moved-selector"));
+        await File.WriteAllTextAsync(selector, "regular file with the expected selector name");
+
+        await fixture.AssertInputRejectedAsync("selector input must be an unlinked directory");
+
+        Assert.False(File.Exists(fixture.OriginalReport));
+        Assert.False(Directory.Exists(fixture.RetainedSupplement));
     }
 
     [Theory]
@@ -1008,6 +1073,8 @@ public sealed class ObservationCoverageSupplementTests
 
     [Theory]
     [InlineData("empty", "exact timings-attested project reports")]
+    [InlineData("empty report", "Canonical raw coverage report is empty")]
+    [InlineData("projects path is a file", "Canonical solution coverage project shards are missing")]
     [InlineData("relative", "must be absolute after resolution")]
     [InlineData("extra artifact", "does not contain exactly the timings-attested raw reports")]
     [InlineData("unsafe project slug", "unique canonical project shards")]
@@ -1017,6 +1084,13 @@ public sealed class ObservationCoverageSupplementTests
         IReadOnlyList<string> reports = fixture.RawReports;
         if (defect == "empty")
             reports = Array.Empty<string>();
+        else if (defect == "empty report")
+            await File.WriteAllBytesAsync(fixture.RawReports[0], []);
+        else if (defect == "projects path is a file")
+        {
+            Directory.Move(fixture.ProjectRoot, TestPathUtils.PathUnder(fixture.Root, "moved-projects"));
+            await File.WriteAllTextAsync(fixture.ProjectRoot, "regular file at the shard directory path");
+        }
         else if (defect == "relative")
             reports = ["relative/coverage.cobertura.xml"];
         else if (defect == "extra artifact")

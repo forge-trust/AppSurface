@@ -78,7 +78,7 @@ public sealed class LinuxProcessIdentityTests
     [Fact]
     public void StatUsesFinalClosingParenthesisAndAcceptsSignedUnrelatedFields()
     {
-        var bytes = Stat(comm: "private-canary ) name ( nested )\nline", signedOther: true);
+        var bytes = Stat(comm: "private-canary ) name ( nested )\nline", childUserTicks: "-1");
         var parsed = LinuxProcessData.ParseStat(bytes);
         Array.Fill(bytes, (byte)0);
         Assert.Equal(new LinuxProcessStat(123, 987654, 'S'), parsed);
@@ -101,6 +101,37 @@ public sealed class LinuxProcessIdentityTests
     public void StatRejectsWrongStartTime(string start) =>
         Reject(() => LinuxProcessData.ParseStat(Stat(start: start)));
 
+    [Theory]
+    [InlineData("123\n")]
+    [InlineData("123 (worker\n")]
+    [InlineData("123 (worker)\n")]
+    [InlineData("123 (worker)\tS 0\n")]
+    public void StatRequiresAnExplicitCommandBoundary(string text) =>
+        Reject(() => LinuxProcessData.ParseStat(Bytes(text)));
+
+    [Theory]
+    [InlineData("?")]
+    [InlineData("SS")]
+    public void StatRequiresASingleKnownProcessState(string state) =>
+        Reject(() => LinuxProcessData.ParseStat(Stat(state: state)));
+
+    [Theory]
+    [InlineData("-", "0")]
+    [InlineData("-9223372036854775809", "0")]
+    [InlineData("0", "18446744073709551616")]
+    public void StatRejectsInvalidOrOverflowingUnrelatedFields(string childUserTicks, string rssLimit) =>
+        Reject(() => LinuxProcessData.ParseStat(Stat(childUserTicks: childUserTicks, rssLimit: rssLimit)));
+
+    [Theory]
+    [InlineData("-9223372036854775808", "0")]
+    [InlineData("0", "18446744073709551615")]
+    public void StatAcceptsNumericBoundariesInOpaqueFields(string childUserTicks, string rssLimit)
+    {
+        var sample = LinuxProcessData.ParseStat(Stat(childUserTicks: childUserTicks, rssLimit: rssLimit));
+
+        Assert.Equal(new LinuxProcessStat(123, 987654, 'S'), sample);
+    }
+
     [Fact]
     public void StatRejectsIncompleteRecordAndMalformedTailWithoutEchoingComm()
     {
@@ -108,7 +139,6 @@ public sealed class LinuxProcessIdentityTests
         Reject(() => LinuxProcessData.ParseStat(Bytes(complete[..^1])));
         Reject(() => LinuxProcessData.ParseStat(Bytes(complete[..complete.LastIndexOf(' ')] + "\n")));
         Reject(() => LinuxProcessData.ParseStat(Bytes(complete.Replace("(private-canary)", "private-canary)"))));
-        Reject(() => LinuxProcessData.ParseStat(Bytes(complete.Replace(") S ", ") ? "))));
         Reject(() => LinuxProcessData.ParseStat(Bytes(complete.Replace(") S ", ") S  "))));
         Reject(() => LinuxProcessData.ParseStat(Bytes(complete.Replace(" 0 ", " not-numeric "))));
         Reject(() => LinuxProcessData.ParseStat(new byte[LinuxProcessData.MaximumStatBytes + 1]));
@@ -126,6 +156,7 @@ public sealed class LinuxProcessIdentityTests
     [InlineData("0::/system.slice/./worker.service\n")]
     [InlineData("0::/system.slice/canary:worker.service\n")]
     [InlineData("0::/system.slice/canary\\worker.service\n")]
+    [InlineData("0::/system.slice/worker\t.service\n")]
     [InlineData("0::/system.slice/worker.service\r\n")]
     public void UnifiedCgroupRequiresOneCompleteCanonicalRow(string text) =>
         Reject(() => LinuxProcessData.ParseCgroup(Bytes(text)));
@@ -163,10 +194,13 @@ public sealed class LinuxProcessIdentityTests
         LinuxProcessData.RequireExpected(owner, 123, 0, 0, Owner, LinuxProcessSamplingRole.Owner);
         Reject(() => LinuxProcessData.RequireExpected(owner, 123, 0, 0, Owner, LinuxProcessSamplingRole.Worker));
         Reject(() => LinuxProcessData.RequireExpected(owner, 123, 65010, 65011, Owner, LinuxProcessSamplingRole.Owner));
+        Reject(() => LinuxProcessData.RequireSelection(123, 0, 65011, Owner, LinuxProcessSamplingRole.Owner));
         Reject(() => LinuxProcessData.RequireSelection(123, 0, 65011, Worker, LinuxProcessSamplingRole.Worker));
         Reject(() => LinuxProcessData.RequireSelection(123, 65010, 0, Worker, LinuxProcessSamplingRole.Worker));
         Reject(() => LinuxProcessData.RequireSelection(0, 65010, 65011, Worker, LinuxProcessSamplingRole.Worker));
         Reject(() => LinuxProcessData.RequireSelection(123, uint.MaxValue, 65011,
+            Worker, LinuxProcessSamplingRole.Worker));
+        Reject(() => LinuxProcessData.RequireSelection(123, 65010, uint.MaxValue,
             Worker, LinuxProcessSamplingRole.Worker));
         Reject(() => LinuxProcessData.RequireSelection(123, 65010, 65011,
             LinuxUnitName.Create(LinuxUnitRole.Producer, RunId), LinuxProcessSamplingRole.Worker));
@@ -210,11 +244,14 @@ public sealed class LinuxProcessIdentityTests
     private static byte[] Status(string uids = "65010 65010 65010 65010", string gids = "65011 65011 65011 65011") =>
         Bytes("Name:\tdotnet\nState:\tS (sleeping)\nUid:\t" + uids + "\nGid:\t" + gids + "\nGroups:\t\n");
 
-    private static byte[] Stat(string comm = "dotnet", string start = "987654", bool signedOther = false)
+    private static byte[] Stat(string comm = "dotnet", string start = "987654", string state = "S",
+        string childUserTicks = "0", string rssLimit = "0")
     {
         var fields = Enumerable.Repeat("0", 50).ToArray();
-        fields[0] = "S"; fields[19] = start;
-        if (signedOther) fields[5] = "-1";
+        fields[0] = state;
+        fields[13] = childUserTicks; // Field 16, cutime (%ld).
+        fields[19] = start;
+        fields[22] = rssLimit; // Field 25, rsslim (%lu).
         return Bytes(123u.ToString(CultureInfo.InvariantCulture)
             + " (" + comm + ") " + string.Join(' ', fields) + "\n");
     }

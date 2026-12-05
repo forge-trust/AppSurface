@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -548,6 +549,104 @@ public sealed class LinuxFailedSettlementObservationTests
             Terminal = data.Terminal! with { ActiveState = "running", SubState = "running", ExecMainCode = 0 },
         }).Bytes);
         Assert.Equal(0, observed.RootElement.GetProperty("terminal").GetProperty("exec_main_code").GetInt32());
+    }
+
+    [Fact]
+    public void ObservedGroupRetainsItsStateWithoutClaimingSettlement()
+    {
+        var data = Valid() with { Group = new(true, true, true, 0, 14, 32) };
+
+        using var json = JsonDocument.Parse(Encode(data).Bytes);
+        var group = json.RootElement.GetProperty("cgroup");
+
+        Assert.True(group.GetProperty("exists").GetBoolean());
+        Assert.True(group.GetProperty("populated").GetBoolean());
+        Assert.True(group.GetProperty("frozen").GetBoolean());
+        Assert.True(group.GetProperty("after_pumps").GetBoolean());
+        Assert.Equal(32UL, group.GetProperty("inode").GetUInt64());
+        Assert.False(json.RootElement.GetProperty("lifetime").GetProperty("physically_settled").GetBoolean());
+        Assert.False(json.RootElement.GetProperty("native_acceptance").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(true, nameof(LinuxCgroupSample.Populated))]
+    [InlineData(true, nameof(LinuxCgroupSample.Frozen))]
+    [InlineData(true, nameof(LinuxCgroupSample.DeviceMajor))]
+    [InlineData(true, nameof(LinuxCgroupSample.DeviceMinor))]
+    [InlineData(true, nameof(LinuxCgroupSample.KernelInode))]
+    [InlineData(false, nameof(LinuxCgroupSample.Populated))]
+    [InlineData(false, nameof(LinuxCgroupSample.Frozen))]
+    [InlineData(false, nameof(LinuxCgroupSample.DeviceMajor))]
+    [InlineData(false, nameof(LinuxCgroupSample.DeviceMinor))]
+    [InlineData(false, nameof(LinuxCgroupSample.KernelInode))]
+    public void FinalGroupFieldsMustAgreeWithTheExistenceFlag(bool exists, string field)
+    {
+        var data = Valid();
+        var group = exists ? new LinuxCgroupSample(true, false, false, 0, 14, 32) : data.Group!;
+        group = field switch
+        {
+            nameof(LinuxCgroupSample.Populated) => group with { Populated = exists ? null : false },
+            nameof(LinuxCgroupSample.Frozen) => group with { Frozen = exists ? null : false },
+            nameof(LinuxCgroupSample.DeviceMajor) => group with { DeviceMajor = exists ? null : 0 },
+            nameof(LinuxCgroupSample.DeviceMinor) => group with { DeviceMinor = exists ? null : 14 },
+            nameof(LinuxCgroupSample.KernelInode) => group with { KernelInode = exists ? null : 32 },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
+        };
+
+        Reject(data with { Group = group });
+    }
+
+    [Fact]
+    public void MissingGroupCannotClaimAPostPumpSample() =>
+        Reject(Valid() with { Group = null });
+
+    [Theory]
+    [InlineData("unit")]
+    [InlineData("pid")]
+    [InlineData("code below range")]
+    [InlineData("code above range")]
+    [InlineData("status below range")]
+    [InlineData("status above range")]
+    public void InvalidFinalUnitSampleCannotBecomeAnObservation(string field)
+    {
+        var data = Valid();
+        var terminal = data.Terminal!;
+        terminal = field switch
+        {
+            "unit" => terminal with { Id = "other.service" },
+            "pid" => terminal with { ExecMainPid = terminal.ExecMainPid + 1 },
+            "code below range" => terminal with { ExecMainCode = -1 },
+            "code above range" => terminal with { ExecMainCode = 7 },
+            "status below range" => terminal with { ExecMainStatus = -1 },
+            "status above range" => terminal with { ExecMainStatus = 256 },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
+        };
+
+        Reject(data with { Terminal = terminal });
+    }
+
+    [Theory]
+    [InlineData("negative total")]
+    [InlineData("total differs from pumps")]
+    [InlineData("zero limit")]
+    [InlineData("limit above protected bound")]
+    public void InconsistentOutputAccountingCannotBecomeAnObservation(string condition)
+    {
+        var data = Valid();
+        var output = data.Output;
+        output = condition switch
+        {
+            "negative total" => output with { ReceivedBytes = -1 },
+            "total differs from pumps" => output with { ReceivedBytes = output.ReceivedBytes + 1 },
+            "zero limit" => output with { ReceivedByteLimit = 0 },
+            "limit above protected bound" => output with
+            {
+                ReceivedByteLimit = EvidenceRunBudgetLimits.MaximumProcessOutputBytes + 1,
+            },
+            _ => throw new ArgumentOutOfRangeException(nameof(condition)),
+        };
+
+        Reject(data with { Output = output });
     }
 
     /// <summary>The raw export bound suppresses bytes and hashes without relaxing the collector's own quota.</summary>
