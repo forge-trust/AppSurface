@@ -216,6 +216,12 @@ public sealed class EvidenceWorkerDescriptorDataTests
     [InlineData("subject_uid", "65010")]
     [InlineData("subject_gid", "65011")]
     [InlineData("worker_uid", "-1")]
+    [InlineData("worker_uid", "\"65010\"")]
+    [InlineData("job_deadline_utc", "123")]
+    [InlineData("observation_profile_ids", "{}")]
+    [InlineData("base_revision", "\" \"")]
+    [InlineData("paths", "[\"src/./Item.cs\"]")]
+    [InlineData("paths", "[\"src//Item.cs\"]")]
     [InlineData("worker_pid", "0")]
     [InlineData("worker_pid", "1.5")]
     [InlineData("admission_seconds", "31")]
@@ -234,6 +240,13 @@ public sealed class EvidenceWorkerDescriptorDataTests
         RejectDescriptor(facts);
     }
 
+    [Theory]
+    [InlineData("\"83\"")]
+    [InlineData("-1")]
+    [InlineData("18446744073709551616")]
+    public void WorkerDescriptorParserRequiresAnUnsignedParentInode(string json) =>
+        RejectMutatedDescriptor(facts => facts["output_parent_identity"]!.AsObject()["inode"] = JsonNode.Parse(json));
+
     [Fact]
     public void WorkerDescriptorParserRejectsArrayBoundsDuplicatesAndOversizedUtf8Items()
     {
@@ -246,6 +259,7 @@ public sealed class EvidenceWorkerDescriptorDataTests
         RejectMutatedDescriptor(facts => facts["paths"] = JsonSerializer.SerializeToNode(
             Enumerable.Repeat("src/Item.cs", 4097).ToArray()));
         RejectMutatedDescriptor(facts => facts["tool_root"] = "/" + new string('值', 1400));
+        RejectMutatedDescriptor(facts => facts["base_revision"] = new string('a', 257));
     }
 
     [Fact]
@@ -264,7 +278,7 @@ public sealed class EvidenceWorkerDescriptorDataTests
             facts["policy_file"] = outputParent + "/tool/policy.json";
         });
         RejectMutatedDescriptor(facts => facts["subject_root"] = facts["output_parent"]!.DeepClone());
-        RejectMutatedDescriptor(facts => facts["solution"] = "/outside/App.sln");
+        RejectMutatedDescriptor(facts => facts["solution"] = "/work/subject/App.sln");
         RejectMutatedDescriptor(facts =>
         {
             var controlRoot = facts["descriptor_path"]!.GetValue<string>();
@@ -303,6 +317,11 @@ public sealed class EvidenceWorkerDescriptorDataTests
         RejectDescriptor(fields);
 
         fields = MakeDescriptorFields();
+        fields["diff_file"] = "/opt/tool-other/changes.diff";
+        fields["diff_sha256"] = new string('c', 64);
+        RejectDescriptor(fields);
+
+        fields = MakeDescriptorFields();
         fields["socket_path"] = "/run/other/broker/control.sock";
         RejectDescriptor(fields);
 
@@ -318,11 +337,13 @@ public sealed class EvidenceWorkerDescriptorDataTests
         fields["diff_file"] = "/opt/tool/changes.diff";
         fields["diff_sha256"] = new string('c', 64);
         fields["paths"] = new JsonArray("src/Item.cs", "docs/Readme.md");
+        fields["observation_profile_ids"] = new JsonArray("profile._-1");
         var descriptor = ParseDescriptor(fields);
 
         Assert.Equal("/opt/tool/changes.diff", descriptor.DiffFile);
         Assert.Equal(new string('c', 64), descriptor.DiffSha256);
         Assert.Equal(new[] { "src/Item.cs", "docs/Readme.md" }, descriptor.Paths);
+        Assert.Equal("profile._-1", Assert.Single(descriptor.ObservationProfileIds));
     }
 
     [Theory]

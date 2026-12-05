@@ -158,8 +158,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         WorkerRequire(!WorkerRootsOverlap(descriptor.ToolRoot, descriptor.SubjectRoot)
             && !WorkerRootsOverlap(descriptor.ToolRoot, descriptor.OutputParent) && !WorkerRootsOverlap(descriptor.SubjectRoot, descriptor.OutputParent)
             && Contained(descriptor.ToolRoot, descriptor.PolicyFile)
-            && (descriptor.DiffFile is null ? descriptor.DiffSha256 is null : descriptor.DiffSha256 is not null && Contained(descriptor.ToolRoot, descriptor.DiffFile))
-            && (descriptor.Solution is null || Contained(descriptor.SubjectRoot, descriptor.Solution)));
+            && (descriptor.DiffFile is null ? descriptor.DiffSha256 is null : descriptor.DiffSha256 is not null && Contained(descriptor.ToolRoot, descriptor.DiffFile)));
         var descriptorPath = descriptor.DescriptorPath!;
         var separator = descriptorPath.LastIndexOf('/');
         var controlRoot = descriptorPath[..separator];
@@ -167,8 +166,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
             && descriptor.SocketPath == controlRoot + "/broker/control.sock"
             && !WorkerRootsOverlap(controlRoot, descriptor.ToolRoot) && !WorkerRootsOverlap(controlRoot, descriptor.SubjectRoot)
             && !WorkerRootsOverlap(controlRoot, descriptor.OutputParent));
-        WorkerRequire(descriptor.OutputParentIdentity.Inode > 0 && descriptor.OutputParentIdentity.Uid == workerUid
-            && descriptor.OutputParentIdentity.Gid == workerGid);
+        WorkerRequire(descriptor.OutputParentIdentity.Uid == workerUid && descriptor.OutputParentIdentity.Gid == workerGid);
         return descriptor;
     }
 
