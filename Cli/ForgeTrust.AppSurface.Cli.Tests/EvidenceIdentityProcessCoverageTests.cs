@@ -185,11 +185,11 @@ public sealed class EvidenceIdentityProcessCoverageTests
             }
             catch (OperationCanceledException) when (building.IsCompleted) { }
             finally { process?.Dispose(); }
-        }
 
-        if (OperatingSystem.IsWindows())
-        {
-            await DeleteExitedGitProbeAsync(fixture.ExecutablePath);
+            if (OperatingSystem.IsWindows())
+            {
+                await DeleteExitedGitProbeAsync(fixture.ExecutablePath);
+            }
         }
     }
 
