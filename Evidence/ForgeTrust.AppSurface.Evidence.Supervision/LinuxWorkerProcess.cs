@@ -698,8 +698,6 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         var failed = false;
         var groupJoined = Volatile.Read(ref _dispatchAttempted) == 0;
         var unitJoined = groupJoined;
-        var pipesClosed = _pipes is null;
-        var monitorJoined = _exit is null;
         try
         {
             if (!groupJoined)
@@ -722,55 +720,21 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             }
         }
         catch { failed = true; }
-        if (_exit is not null)
-        {
-            try { await _exit.ConfigureAwait(false); }
-            catch { failed = true; }
-            monitorJoined = _exit.IsCompleted;
-            if (monitorJoined) _stopTiming?.Observe(LinuxWorkerStopMilestone.MonitorJoined);
-        }
-        if (_pipes is not null)
-        {
-            var outputClose = await _pipes.FinalizeWorkerOutputAsync(output =>
-            {
-                _output = output;
-                _stopTiming?.Observe(LinuxWorkerStopMilestone.PumpsJoined);
-            }).ConfigureAwait(false);
-            pipesClosed = outputClose.Closed;
-            failed |= outputClose.Failed;
-        }
+        var (pipesClosed, outputFailed) = await JoinMonitorAndCloseOutputAsync(_exit,
+            () => _stopTiming?.Observe(LinuxWorkerStopMilestone.MonitorJoined),
+            _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(ObserveFinalOutput) : null).ConfigureAwait(false);
+        failed |= outputFailed;
         try { _observations?.Dispose(); }
         catch { failed = true; unitJoined = false; }
-        try
+        if (!await TryFinishWorkerObservationAsync(SampleFinalStateAsync, _backend, CheckAfterBackendClose).ConfigureAwait(false))
         {
-            _owner.RequireCleanup(default);
-            if (Volatile.Read(ref _dispatchAttempted) != 0)
-            {
-                // Keep the original AddRef until this last authenticated terminal/kernel observation
-                // after pumps and the original monitor have joined. No renewed deadline is introduced.
-                var stopped = await _backend!.ReadUnitAsync(Unit, _cleanupDeadline!.Token).ConfigureAwait(false);
-                _failedSettlementUnit = stopped;
-                unitJoined &= _recipe!.HasStopped(stopped) && (_worker is null || stopped.ExecMainPid == _worker.Pid);
-                var finalGroup = LinuxCgroupProbe.Read(Unit, default);
-                _failedSettlementGroup = finalGroup;
-                _failedSettlementGroupAfterPumps = true;
-                _stopTiming?.Observe(LinuxWorkerStopMilestone.FinalUnitAndGroupSampled);
-                groupJoined &= LinuxAccountUtility.GroupEmpty(finalGroup);
-            }
-            _backend?.Dispose();
-            var pending = _pending.Snapshot;
-            if (!pending.IsSettled) groupJoined = false;
-            if (failed || !unitJoined || !groupJoined || !pipesClosed || !monitorJoined) failed = true;
-            _owner.RequireCleanup(default);
+            failed = true;
+            Interlocked.Exchange(ref _physicallySettled, 0);
         }
-        catch { failed = true; Interlocked.Exchange(ref _physicallySettled, 0); }
-        // Even a failed inspection must attempt the original connection close, after all real task joins.
-        try { _backend?.Dispose(); }
-        catch { failed = true; Interlocked.Exchange(ref _physicallySettled, 0); }
         try
         {
             if (EvidenceNativeQualification.ParentReplacementEnabled
-                && monitorJoined && _exit is { IsCompleted: true }
+                && _exit is { IsCompleted: true }
                 && _worker is not null && _failedSettlementUnit is not null && _failedSettlementGroup is not null
                 && _output is not null)
             {
@@ -794,6 +758,72 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         // transient true projection that a later owner recheck or descriptor close could revoke.
         Interlocked.Exchange(ref _physicallySettled, 1);
         _stopTiming?.Observe(LinuxWorkerStopMilestone.SettlementPublished);
+
+        void ObserveFinalOutput(SupervisionOutputReceipt output)
+        {
+            _output = output;
+            _stopTiming?.Observe(LinuxWorkerStopMilestone.PumpsJoined);
+        }
+
+        async Task SampleFinalStateAsync()
+        {
+            _owner.RequireCleanup(default);
+            if (Volatile.Read(ref _dispatchAttempted) == 0) return;
+            // Keep the original AddRef through the final authenticated terminal and cgroup observations.
+            var stopped = await _backend!.ReadUnitAsync(Unit, _cleanupDeadline!.Token).ConfigureAwait(false);
+            _failedSettlementUnit = stopped;
+            unitJoined &= _recipe!.HasStopped(stopped) && (_worker is null || stopped.ExecMainPid == _worker.Pid);
+            var finalGroup = LinuxCgroupProbe.Read(Unit, default);
+            _failedSettlementGroup = finalGroup;
+            _failedSettlementGroupAfterPumps = true;
+            _stopTiming?.Observe(LinuxWorkerStopMilestone.FinalUnitAndGroupSampled);
+            groupJoined &= LinuxAccountUtility.GroupEmpty(finalGroup);
+        }
+
+        bool CheckAfterBackendClose()
+        {
+            groupJoined &= _pending.Snapshot.IsSettled;
+            var settled = !failed && unitJoined && groupJoined && pipesClosed;
+            _owner.RequireCleanup(default);
+            return settled;
+        }
+    }
+
+    /// <summary>Joins the original worker monitor before finalizing both original output streams.</summary>
+    /// <param name="monitor">The original terminal monitor, when started.</param>
+    /// <param name="observeMonitorJoin">Records that the original monitor returned or faulted.</param>
+    /// <param name="finalizeOutput">Joins the original pumps and closes their handles, when allocated.</param>
+    /// <returns>The joined output closure and any separately latched monitor or output failure.</returns>
+    internal static async Task<(bool PipesClosed, bool Failed)> JoinMonitorAndCloseOutputAsync(Task? monitor,
+        Action observeMonitorJoin, Func<Task<(bool Closed, bool Failed)>>? finalizeOutput)
+    {
+        var monitorFailed = false;
+        if (monitor is not null)
+        {
+            try { await monitor.ConfigureAwait(false); }
+            catch { monitorFailed = true; }
+            observeMonitorJoin();
+        }
+        if (finalizeOutput is null) return (true, monitorFailed);
+        var output = await finalizeOutput().ConfigureAwait(false);
+        return (output.Closed, monitorFailed || output.Failed);
+    }
+
+    /// <summary>Completes the final observations, closes the original backend, then checks the owner's final state.</summary>
+    /// <param name="sampleFinalState">The final authenticated terminal and cgroup observations.</param>
+    /// <param name="backend">The original backend, retained through sampling and closed even if sampling fails.</param>
+    /// <param name="checkAfterClose">The caller's final join, owner and deadline checks.</param>
+    /// <returns>Whether sampling, closure and the caller's checks all succeeded.</returns>
+    internal static async Task<bool> TryFinishWorkerObservationAsync(Func<Task> sampleFinalState, IDisposable? backend,
+        Func<bool> checkAfterClose)
+    {
+        try
+        {
+            try { await sampleFinalState().ConfigureAwait(false); }
+            finally { backend?.Dispose(); }
+            return checkAfterClose();
+        }
+        catch { return false; }
     }
 
     private async Task DisposeCoreAsync(TaskCompletionSource completion)

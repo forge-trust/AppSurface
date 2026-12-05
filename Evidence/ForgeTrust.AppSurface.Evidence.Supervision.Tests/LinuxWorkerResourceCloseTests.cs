@@ -98,6 +98,71 @@ public sealed class LinuxWorkerResourceCloseTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingOutputDoesNotConcealAnOriginalMonitorFailure(bool monitorFailed)
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var monitor = monitorFailed ? Task.FromCanceled(cancellation.Token) : null;
+        var joins = 0;
+
+        var outcome = await LinuxWorkerProcess.JoinMonitorAndCloseOutputAsync(monitor, () => joins++, null).WaitAsync(Guard);
+
+        Assert.Equal((true, monitorFailed), outcome);
+        Assert.Equal(monitorFailed ? 1 : 0, joins);
+    }
+
+    [Theory]
+    [InlineData(null, true, true)]
+    [InlineData(null, false, true)]
+    [InlineData("sample", true, false)]
+    [InlineData("close", true, false)]
+    [InlineData("recheck", true, false)]
+    [InlineData("unsettled", true, false)]
+    public async Task FinalWorkerObservationClosesTheBackendBeforeItsLastOwnerCheck(
+        string? failingStep, bool backendAcquired, bool expected)
+    {
+        var sample = Signal();
+        var calls = new List<string>();
+        using var backend = backendAcquired ? new DeadlineClose(() => Attempt("close")) : null;
+        var finish = LinuxWorkerProcess.TryFinishWorkerObservationAsync(() =>
+        {
+            calls.Add("sample");
+            return sample.Task;
+        }, backend, () =>
+        {
+            Attempt("recheck");
+            return failingStep != "unsettled";
+        });
+
+        try
+        {
+            Assert.Equal(["sample"], calls);
+            Assert.False(finish.IsCompleted);
+            if (failingStep == "sample") sample.SetException(new IOException("original sample failed"));
+            else sample.SetResult();
+            Assert.Equal(expected, await finish.WaitAsync(Guard));
+        }
+        finally
+        {
+            sample.TrySetResult();
+            await finish.WaitAsync(Guard);
+        }
+
+        if (backendAcquired) Assert.Throws<ObjectDisposedException>(() => backend!.Token);
+        if (!backendAcquired) Assert.Equal(["sample", "recheck"], calls);
+        else if (failingStep is "sample" or "close") Assert.Equal(["sample", "close"], calls);
+        else Assert.Equal(["sample", "close", "recheck"], calls);
+
+        void Attempt(string step)
+        {
+            calls.Add(step);
+            if (step == failingStep) throw new IOException("private fixture detail");
+        }
+    }
+
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class ListenerClose(Func<ValueTask> close) : IAsyncDisposable

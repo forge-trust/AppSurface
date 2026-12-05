@@ -295,12 +295,13 @@ public sealed class LinuxOutputPipesTests
     }
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(false, false, true)]
-    public async Task WorkerFinalizerReportsOriginalReceiptBeforeClosingReads(
-        bool failRead, bool failWriterClose, bool failReaderClose)
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(false, false, false, true)]
+    public async Task WorkerFinalizerJoinsTheMonitorThenReportsOriginalReceiptBeforeClosingReads(
+        bool failRead, bool failWriterClose, bool failReaderClose, bool failMonitor)
     {
         var stdout = new CloseBarrierStream(fail: failReaderClose);
         var stderr = new GatedReadStream(failRead: failRead);
@@ -309,7 +310,10 @@ public sealed class LinuxOutputPipesTests
         var owner = new SupervisionOutputPipeOwnership(stdout, stderr, first, second);
         var collection = owner.BeginCollectAsync(default);
         var observations = new List<SupervisionOutputReceipt>();
-        var finalization = owner.FinalizeWorkerOutputAsync(observations.Add);
+        var monitor = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var monitorJoined = false;
+        var finalization = LinuxWorkerProcess.JoinMonitorAndCloseOutputAsync(monitor.Task, () => monitorJoined = true,
+            () => owner.FinalizeWorkerOutputAsync(observations.Add));
         try
         {
             await Task.WhenAll(stdout.Entered.Task, stderr.Entered.Task).WaitAsync(Guard);
@@ -317,10 +321,17 @@ public sealed class LinuxOutputPipesTests
 
             stdout.ReleaseEof();
             stderr.ReleaseEof();
-            await stdout.CloseEntered.Task.WaitAsync(Guard);
             var collected = await collection.WaitAsync(Guard);
+            Assert.Empty(observations);
+            Assert.False(stdout.CloseEntered.Task.IsCompleted);
+            Assert.False(monitorJoined);
+
+            if (failMonitor) monitor.SetException(new IOException("original monitor failed"));
+            else monitor.SetResult();
+            await stdout.CloseEntered.Task.WaitAsync(Guard);
 
             Assert.False(finalization.IsCompleted);
+            Assert.True(monitorJoined);
             Assert.Same(collected, Assert.Single(observations));
             Assert.Equal(failRead ? SupervisionOutputFailure.ReadFailed : SupervisionOutputFailure.None, collected.Failure);
             Assert.Equal(0, stdout.DisposeCount);
@@ -330,12 +341,13 @@ public sealed class LinuxOutputPipesTests
         {
             stdout.ReleaseEof();
             stderr.ReleaseEof();
+            monitor.TrySetResult();
             stdout.ReleaseClose();
             await finalization.WaitAsync(Guard);
         }
 
         // A local writer close failure stays latched through disposal, even after both readers close.
-        Assert.Equal((!failWriterClose && !failReaderClose, failRead || failWriterClose || failReaderClose),
+        Assert.Equal((!failWriterClose && !failReaderClose, failRead || failWriterClose || failReaderClose || failMonitor),
             await finalization.WaitAsync(Guard));
         Assert.Equal(1, stdout.DisposeCount);
         Assert.Equal(1, stderr.DisposeCount);
@@ -352,7 +364,8 @@ public sealed class LinuxOutputPipesTests
         var owner = new SupervisionOutputPipeOwnership(stdout, stderr, writes.First, writes.Second);
         var observationCount = 0;
 
-        var result = await owner.FinalizeWorkerOutputAsync(_ => observationCount++).WaitAsync(Guard);
+        var result = await LinuxWorkerProcess.JoinMonitorAndCloseOutputAsync(null, () => throw new InvalidOperationException(),
+            () => owner.FinalizeWorkerOutputAsync(_ => observationCount++)).WaitAsync(Guard);
 
         Assert.Equal((true, true), result);
         Assert.Equal(0, observationCount);
