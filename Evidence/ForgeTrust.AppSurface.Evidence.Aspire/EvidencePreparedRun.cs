@@ -16,6 +16,10 @@ public sealed partial class EvidenceHostBootstrap
     /// <param name="timeProvider">Clock for callback deadlines and current invocation measurements.</param>
     /// <param name="cancellationToken">Preparation cancellation; actual owned work remains retained until settlement.</param>
     /// <returns>An owned single-use prepared run exposing the exact fresh resource closure.</returns>
+    /// <exception cref="EvidenceHostException">
+    /// The plan combines a legacy contract version with a named selector (<c>reuse.plan_invalid</c>), or the
+    /// named plan is supplied with captured patch bytes (<c>reuse.patch_named_profile</c>).
+    /// </exception>
     /// <remarks>
     /// Register immutable execution and fixture identities without building an Aspire application. Compose only the
     /// identifiers passed to the RunAsync factory. Dispose the prepared run even when execution is not requested.
@@ -104,7 +108,8 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (options.VerifyReuse && !options.Reuse)
             throw new EvidenceHostException("reuse.verify_requires_reuse", "A reuse audit requires opt-in reuse.", "Enable Reuse or remove VerifyReuse.");
-        if (plan.RequestedProfileId is not null && options.CapturedPatch is not null)
+        if (plan.ContractVersion == EvidenceContractVersions.V12
+            && plan.RequestedProfileId is not null && options.CapturedPatch is not null)
             throw new EvidenceHostException("reuse.patch_named_profile", "A named profile cannot consume captured patch bytes.", "Remove CapturedPatch or prepare a path-based plan with its matching patch.");
         EvidenceProducerReuseOptions.ValidateCapturedPatch(options.CapturedPatch, nameof(options));
         if (!EvidenceExecutionTimeouts.IsValidProducerCleanup(options.ProducerCleanupTimeout)
@@ -397,7 +402,7 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         {
             frozen = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
         }
-        catch (JsonException) when (plan.ContractVersion == EvidenceContractVersions.V12)
+        catch (JsonException) when (plan.ContractVersion == EvidenceContractVersions.V12 || plan.RequestedProfileId is not null)
         {
             throw new EvidenceHostException("reuse.plan_invalid", "The supplied named plan or recorded selection is invalid.",
                 "Resolve the named profile from a complete policy before preparation.");

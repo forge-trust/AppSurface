@@ -76,6 +76,35 @@ public sealed class EvidencePreparedFailureCoverageTests
         Assert.Equal(0, calls);
     }
 
+    [Theory]
+    [InlineData("1.0", false)]
+    [InlineData("1.0", true)]
+    [InlineData("1.1", false)]
+    [InlineData("1.1", true)]
+    public async Task LegacyPlanWithNamedSelectorReportsInvalidPlanBeforeRegistration(string contractVersion, bool withPatch)
+    {
+        var pathPlan = Plan();
+        var draft = pathPlan with
+        {
+            ContractVersion = contractVersion,
+            RequestedProfileId = pathPlan.Profile.Id,
+            PlanDigest = string.Empty,
+        };
+        var plan = draft with { PlanDigest = EvidenceDigest.CanonicalSha256(draft) };
+        var options = new EvidenceHostOptions
+        {
+            EnvironmentReader = _ => null,
+            CapturedPatch = withPatch ? ReadOnlyMemory<byte>.Empty : (ReadOnlyMemory<byte>?)null,
+        };
+        var calls = 0;
+
+        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => EvidenceHostBootstrap.PrepareAsync(
+            plan, _ => calls++, options));
+
+        Assert.Equal("reuse.plan_invalid", failure.Code);
+        Assert.Equal(0, calls);
+    }
+
     [Fact]
     public async Task NamedPreparationReplaysWholePolicyBeforeRegistration()
     {
