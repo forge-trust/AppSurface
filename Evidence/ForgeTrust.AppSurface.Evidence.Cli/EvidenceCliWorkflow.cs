@@ -227,19 +227,25 @@ internal sealed class EvidenceCliWorkflow
     /// <param name="outputDirectory">The directory that receives the manifest and summary.</param>
     /// <param name="cancellationToken">Cancels writing the outputs.</param>
     /// <param name="reuseDecisions">Optional reuse decisions to include in the human-readable summary.</param>
+    /// <param name="plan">
+    /// The plan the manifest was produced from. When it selects a scoped coverage producer, the summary keeps the plan
+    /// summary's <c>scopedCoverageProducers</c> entry, which the manifest alone cannot rebuild. <c>run</c> always passes
+    /// it; null omits the entry.
+    /// </param>
     /// <exception cref="EvidenceCliException">The generated manifest exceeds the JSON input ceiling (<c>ASEVD217</c>).</exception>
     public async Task WriteManifestAsync(
         EvidenceManifest manifest,
         string outputDirectory,
         CancellationToken cancellationToken,
-        IReadOnlyList<EvidenceReuseSummaryDecision>? reuseDecisions = null)
+        IReadOnlyList<EvidenceReuseSummaryDecision>? reuseDecisions = null,
+        EvidencePlan? plan = null)
     {
         ArgumentNullException.ThrowIfNull(manifest);
         await WriteOutputAsync(
             outputDirectory,
             Path.Join(outputDirectory, "evidence-manifest.json"),
             SerializeBoundedOutput(manifest, "manifest"),
-            () => CreateSummary(manifest, reuseDecisions),
+            () => CreateSummary(manifest, reuseDecisions, plan),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -385,6 +391,8 @@ internal sealed class EvidenceCliWorkflow
             $"Required resources: {FormatIds(plan.Profile.Resources.Select(static resource => resource.Id))}",
             // Test producers list their projects, filters and minimums so a reviewer sees the selection before it runs.
             .. TestEvidenceRunSupport.FormatPlan(plan),
+            // Scoped coverage producers list their projects and sources, since the claim covers nothing outside them.
+            .. ScopedCoverageReceipt.FormatPlan(plan),
         ];
         return string.Join(Environment.NewLine, lines);
     }
@@ -632,16 +640,25 @@ internal sealed class EvidenceCliWorkflow
     {
         var obligations = plan.Profile.Obligations.Select(static obligation => obligation.Id).ToArray();
         var testProducers = reuseDecisions is null ? TestEvidenceRunSupport.DescribePlan(plan) : null;
+        var scopedProducers = ScopedCoverageReceipt.DescribePlan(plan);
 
         return new("plan", plan.Profile.Id, plan.Profile.Scope.ToString(), plan.MatchedRuleIds, obligations,
-            testProducers is { Length: > 0 } ? testProducers : null, reuseDecisions,
+            testProducers is { Length: > 0 } ? testProducers : null,
+            scopedProducers.Length > 0 ? scopedProducers : null, reuseDecisions,
             "Run 'appsurface evidence run' only when the selected producer capabilities are ready.");
     }
 
-    private static ManifestSummary CreateSummary(EvidenceManifest manifest, IReadOnlyList<EvidenceReuseSummaryDecision>? reuseDecisions)
-        => new("manifest", manifest.ClaimKind.ToString(), manifest.ExecutionVerdict.ToString(),
+    private static ManifestSummary CreateSummary(
+        EvidenceManifest manifest,
+        IReadOnlyList<EvidenceReuseSummaryDecision>? reuseDecisions,
+        EvidencePlan? plan)
+    {
+        var scopedProducers = plan is null ? [] : ScopedCoverageReceipt.DescribePlan(plan);
+        return new("manifest", manifest.ClaimKind.ToString(), manifest.ExecutionVerdict.ToString(),
             manifest.Eligibility.ToString(), manifest.EnvelopeStatus.ToString(), manifest.ClosedObligationIds,
-            manifest.UnmediatedObligationIds, reuseDecisions, GetManifestGuidance(manifest.ClaimKind).Json);
+            manifest.UnmediatedObligationIds, scopedProducers.Length > 0 ? scopedProducers : null, reuseDecisions,
+            GetManifestGuidance(manifest.ClaimKind).Json);
+    }
 
     private sealed record PlanSummary(
         [property: JsonPropertyName("kind")] string Kind,
@@ -650,6 +667,7 @@ internal sealed class EvidenceCliWorkflow
         [property: JsonPropertyName("matchedRules")] IReadOnlyList<string> MatchedRules,
         [property: JsonPropertyName("obligations")] IReadOnlyList<string> Obligations,
         [property: JsonPropertyName("testProducers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object[]? TestProducers,
+        [property: JsonPropertyName("scopedCoverageProducers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object[]? ScopedCoverageProducers,
         [property: JsonPropertyName("reuseDecisions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceReuseSummaryDecision>? ReuseDecisions,
         [property: JsonPropertyName("next")] string Next);
 
@@ -661,6 +679,7 @@ internal sealed class EvidenceCliWorkflow
         [property: JsonPropertyName("envelopeStatus")] string EnvelopeStatus,
         [property: JsonPropertyName("closedObligations")] IReadOnlyList<string> ClosedObligations,
         [property: JsonPropertyName("unmediatedObligations")] IReadOnlyList<string> UnmediatedObligations,
+        [property: JsonPropertyName("scopedCoverageProducers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object[]? ScopedCoverageProducers,
         [property: JsonPropertyName("reuseDecisions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceReuseSummaryDecision>? ReuseDecisions,
         [property: JsonPropertyName("next")] string Next);
 

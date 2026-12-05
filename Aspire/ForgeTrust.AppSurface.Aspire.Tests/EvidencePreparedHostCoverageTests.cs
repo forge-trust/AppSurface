@@ -61,6 +61,8 @@ public sealed class EvidencePreparedHostCoverageTests
 
         var result = await prepared.RunAsync((_, _) => ValueTask.FromException<EvidenceHostResourceScope>(
             new IOException("controlled resource startup failure")));
+        // No host was created, so the producer is disposed only by the run's background cleanup, which RunAsync starts
+        // but does not join. Disposal joins it; asserting before that races the cleanup.
         await prepared.DisposeAsync();
 
         Assert.Equal(EvidenceExecutionVerdict.Incomplete, result.ExecutionVerdict);
