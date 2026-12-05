@@ -33,12 +33,14 @@ public sealed class EvidencePlanner
     /// </remarks>
     public EvidencePlan ResolveProfile(EvidencePolicy policy, string profileId)
     {
-        ValidatePolicy(policy, namedSelection: true);
+        var profiles = ValidatePolicyAndIndexProfiles(policy, namedSelection: true);
         RequireIdentifier(profileId, "requested profile id");
 
-        var profile = policy.Profiles.FirstOrDefault(profile => string.Equals(profile.Id, profileId, StringComparison.Ordinal))
-            ?? throw new EvidencePlanningException("ASEVD150", "The requested evidence profile is not declared in the policy.",
+        if (!profiles.TryGetValue(profileId, out var profile))
+        {
+            throw new EvidencePlanningException("ASEVD150", "The requested evidence profile is not declared in the policy.",
                 "Use the exact, case-sensitive ID of a profile in the supplied policy.");
+        }
 
         if (profile.Producers.Any(static producer => producer.IsCoverageProducer()
             && producer.CoverageGate?.RequiresPatch == true))
@@ -96,7 +98,7 @@ public sealed class EvidencePlanner
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(changedPaths);
 
-        ValidatePolicy(policy);
+        var profiles = ValidatePolicyAndIndexProfiles(policy, namedSelection: false);
         if (changedPaths.Count == 0)
         {
             throw new EvidencePlanningException(
@@ -105,7 +107,6 @@ public sealed class EvidencePlanner
                 "Supply explicit --path input or a unified diff containing changed files.");
         }
 
-        var profiles = policy.Profiles.ToDictionary(static profile => profile.Id, StringComparer.Ordinal);
         var selected = new List<(EvidenceProfile Profile, string RuleId)>();
 
         foreach (var changedPath in changedPaths)
@@ -210,9 +211,13 @@ public sealed class EvidencePlanner
     /// </summary>
     /// <param name="policy">Policy to validate.</param>
     /// <remarks>Use <see cref="ResolveProfile"/> to validate and select a profile for a named run.</remarks>
-    public static void ValidatePolicy(EvidencePolicy policy) => ValidatePolicy(policy, namedSelection: false);
+    public static void ValidatePolicy(EvidencePolicy policy) => ValidatePolicyAndIndexProfiles(policy, namedSelection: false);
 
-    private static void ValidatePolicy(EvidencePolicy policy, bool namedSelection)
+    /// <summary>Validates the complete policy and returns the exact-ID profile map used to check its references.</summary>
+    /// <param name="policy">Policy to validate.</param>
+    /// <param name="namedSelection">Whether to validate coverage kinds using the named-selection rules.</param>
+    /// <returns>The case-sensitive profile lookup used by the resolver after validation succeeds.</returns>
+    private static IReadOnlyDictionary<string, EvidenceProfile> ValidatePolicyAndIndexProfiles(EvidencePolicy policy, bool namedSelection)
     {
         ArgumentNullException.ThrowIfNull(policy);
         RequireIdentifier(policy.Id, "policy id");
@@ -255,6 +260,8 @@ public sealed class EvidencePlanner
                 throw new EvidencePlanningException("ASEVD106", $"Rule '{rule.Id}' references unknown profile '{rule.ProfileId}'.", "Declare the profile or correct the rule.");
             }
         }
+
+        return profiles;
     }
 
     private static void ValidateProfile(EvidenceProfile profile, bool namedSelection)
