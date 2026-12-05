@@ -38,6 +38,58 @@ public sealed class LocalEvidenceSdkIdentityTests
             """));
     }
 
+    [Theory]
+    [InlineData("Version: 10.0.402", "Version: ")]
+    [InlineData("Runtime Environment:", "Other Environment:")]
+    [InlineData("Base Path:", "Other Path:")]
+    public void SelectedSdkIdentity_RejectsAnIncompleteReport(string previous, string replacement)
+    {
+        var report = SdkReport().Replace(previous, replacement, StringComparison.Ordinal);
+
+        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(report));
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_RejectsAnUnrootedSdkPath()
+    {
+        var report = $"""
+            .NET SDK:
+             Version: 10.0.402
+
+            Runtime Environment:
+             Base Path: sdk{Path.DirectorySeparatorChar}10.0.402
+            """;
+
+        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(report));
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_AcceptsReportsWithoutAWorkloadSection()
+    {
+        var report = SdkReport();
+        var start = report.IndexOf(".NET workloads installed:", StringComparison.Ordinal);
+        var end = report.IndexOf("Host:", start, StringComparison.Ordinal);
+
+        var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report.Remove(start, end - start));
+
+        Assert.NotNull(identity);
+        Assert.Empty(identity.InstalledWorkloads);
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_KeepsReportedWorkloadProvenance()
+    {
+        string[] provenance = ["Installation Source: SDK 10.0.400", "Manifest Path: installed.xml",
+            "Install Type: FileBased", "Workload version: 10.0.400.2"];
+        var report = SdkReport().Replace("Host:", string.Join('\n', provenance) + "\n\nHost:", StringComparison.Ordinal);
+
+        var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report);
+
+        Assert.NotNull(identity);
+        Assert.Equal(new[] { "[wasm-tools]", "Manifest Version: 10.0.1/10.0.400" }.Concat(provenance),
+            identity.InstalledWorkloads);
+    }
+
     private static string IdentityDigest(string report)
     {
         var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report);
