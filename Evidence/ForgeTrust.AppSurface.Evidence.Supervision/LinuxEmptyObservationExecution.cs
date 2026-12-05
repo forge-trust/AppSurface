@@ -367,50 +367,20 @@ internal static partial class LinuxEmptyObservationExecution
                     Record(error); cleanupFailed = true;
                     // This separate, bounded checkpoint explains a later capture failure without
                     // replacing the earlier server failure or any original settlement predicate.
-                    try
-                    {
-                        owner.RequireControlIdentity(cleanupToken);
-                        var bytes = LinuxCancellationProjectionFailure.EncodeDetached(owner.RunId,
-                            cancellationProjectionStage, error);
-                        using var diagnostic = Console.OpenStandardError();
-                        await diagnostic.WriteAsync(bytes, cleanupToken).ConfigureAwait(false);
-                        await diagnostic.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                        await diagnostic.FlushAsync(cleanupToken).ConfigureAwait(false);
-                        owner.RequireControlIdentity(cleanupToken);
-                    }
-                    catch (Exception diagnosticError) when (Recoverable(diagnosticError)) { Record(diagnosticError); }
                     // A joined nonzero worker can lack the successful negative-kernel projection.
                     // Retain the original post-pump unit/group and lifetime state if READY committed.
                     // A pre-READY or otherwise unjoined failure keeps the existing pump-only fallback.
                     // Neither diagnostic replaces the first fault or upgrades settlement/cleanup.
-                    if (!cancellationProjectionWriteAttempted) try
-                        {
-                            owner.RequireControlIdentity(cleanupToken);
-                            var diagnostic = worker.CaptureFailedSettlementObservation(input, owner, accounts,
-                                workspace, server, cleanupToken).Bytes;
-                            cancellationProjectionWriteAttempted = true; // A partial write forbids a second large record.
-                            using var stderr = Console.OpenStandardError();
-                            await stderr.WriteAsync(diagnostic, cleanupToken).ConfigureAwait(false);
-                            await stderr.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                            await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
-                            owner.RequireControlIdentity(cleanupToken);
-                        }
-                        catch (Exception diagnosticError) when (Recoverable(diagnosticError))
-                        {
-                            Record(diagnosticError);
-                            if (!cancellationProjectionWriteAttempted) try
-                                {
-                                    owner.RequireControlIdentity(cleanupToken);
-                                    var diagnostic = worker.CaptureJoinedOutputDiagnostic(owner.RunId);
-                                    cancellationProjectionWriteAttempted = true;
-                                    using var stderr = Console.OpenStandardError();
-                                    await stderr.WriteAsync(diagnostic, cleanupToken).ConfigureAwait(false);
-                                    await stderr.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                                    await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
-                                    owner.RequireControlIdentity(cleanupToken);
-                                }
-                                catch (Exception outputError) when (Recoverable(outputError)) { Record(outputError); }
-                        }
+                    await WriteCancellationFailureRecordsAsync(
+                        () => LinuxCancellationProjectionFailure.EncodeDetached(owner.RunId, cancellationProjectionStage, error),
+                        cancellationProjectionWriteAttempted ? [] :
+                        [
+                            () => worker.CaptureFailedSettlementObservation(input, owner, accounts,
+                                workspace, server, cleanupToken).Bytes,
+                            () => worker.CaptureJoinedOutputDiagnostic(owner.RunId),
+                        ],
+                        () => owner.RequireControlIdentity(cleanupToken), Record, Console.OpenStandardError, cleanupToken)
+                        .ConfigureAwait(false);
                 }
             if (custody is null && input is not null && owner is not null && accounts is not null
                 && workspace is not null && worker is not null && server is not null)
@@ -487,6 +457,44 @@ internal static partial class LinuxEmptyObservationExecution
 #endif
         }
         return manifest;
+    }
+
+    /// <summary>Writes the bounded cancellation diagnostic and at most one fallback payload.</summary>
+    /// <param name="describeFailure">Captures the bounded diagnostic for the original projection failure.</param>
+    /// <param name="fallbacks">Ordered capture attempts for the original joined holders. Empty after earlier payload I/O.</param>
+    /// <param name="requireCurrentOwner">The caller's original owner check, before capture and after flushing.</param>
+    /// <param name="recordFailure">Records recoverable errors without altering the existing terminal result.</param>
+    /// <param name="openError">Opens a writer that the attempt owns through its recheck and close.</param>
+    /// <param name="token">The original cleanup token for the write and flush.</param>
+    /// <remarks>The caller supplies all native checks and data. Once payload output is attempted, even a partial
+    /// write or failed close forbids any later fallback payload. Failure of the small diagnostic is recorded
+    /// independently of that payload limit.</remarks>
+    internal static async Task WriteCancellationFailureRecordsAsync(Func<byte[]> describeFailure,
+        IReadOnlyList<Func<byte[]>> fallbacks, Action requireCurrentOwner, Action<Exception> recordFailure,
+        Func<Stream> openError, CancellationToken token)
+    {
+        await TryWriteAsync(describeFailure).ConfigureAwait(false);
+        foreach (var capture in fallbacks)
+            if (await TryWriteAsync(capture).ConfigureAwait(false))
+                break;
+
+        async Task<bool> TryWriteAsync(Func<byte[]> capture)
+        {
+            var writeAttempted = false;
+            try
+            {
+                requireCurrentOwner();
+                var bytes = capture();
+                writeAttempted = true;
+                using var error = openError();
+                await error.WriteAsync(bytes.AsMemory(), token).ConfigureAwait(false);
+                await error.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), token).ConfigureAwait(false);
+                await error.FlushAsync(token).ConfigureAwait(false);
+                requireCurrentOwner();
+            }
+            catch (Exception error) when (Recoverable(error)) { recordFailure(error); }
+            return writeAttempted;
+        }
     }
 
 #if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06

@@ -82,4 +82,91 @@ public sealed class LinuxCancellationProjectionFailureTests
         Assert.Equal("ASEVD410: Cancellation projection diagnostic data rejected.", error.Message);
         Assert.Null(error.InnerException);
     }
+
+    [Fact]
+    public async Task MissingJoinedSettlementFallsBackToTheJoinedPumpRecord()
+    {
+        using var diagnostic = new MemoryStream();
+        using var pumps = new MemoryStream();
+        var streams = new Queue<Stream>([diagnostic, pumps]);
+        var missing = new IOException("Joined settlement is unavailable.");
+        var recorded = new List<Exception>();
+        var operations = new List<string>();
+
+        await LinuxEmptyObservationExecution.WriteCancellationFailureRecordsAsync(
+            () => { operations.Add("describe failure"); return "diagnostic"u8.ToArray(); },
+            [
+                () => { operations.Add("capture settlement"); throw missing; },
+                () => { operations.Add("capture pumps"); return "pump record"u8.ToArray(); },
+            ],
+            () => operations.Add("recheck owner"), recorded.Add, streams.Dequeue, CancellationToken.None);
+
+        Assert.Equal([
+            "recheck owner", "describe failure", "recheck owner",
+            "recheck owner", "capture settlement", "recheck owner", "capture pumps", "recheck owner",
+        ], operations);
+        Assert.Same(missing, Assert.Single(recorded));
+        Assert.Equal("diagnostic\n", Encoding.UTF8.GetString(diagnostic.ToArray()));
+        Assert.Equal("pump record\n", Encoding.UTF8.GetString(pumps.ToArray()));
+    }
+
+    [Fact]
+    public async Task PartialSettlementWriteDisallowsAnotherPayload()
+    {
+        using var diagnostic = new MemoryStream();
+        var error = new IOException("Partial settlement write.");
+        using var settlement = new PartialWriteStream(error);
+        var streams = new Queue<Stream>([diagnostic, settlement]);
+        var recorded = new List<Exception>();
+
+        await LinuxEmptyObservationExecution.WriteCancellationFailureRecordsAsync(
+            () => "diagnostic"u8.ToArray(),
+            [() => "settlement record"u8.ToArray(), () => throw new Xunit.Sdk.XunitException("Unexpected pump capture.")],
+            () => { }, recorded.Add, streams.Dequeue, CancellationToken.None);
+
+        Assert.Same(error, Assert.Single(recorded));
+        Assert.Equal("diagnostic\n", Encoding.UTF8.GetString(diagnostic.ToArray()));
+        Assert.Equal("s", Encoding.UTF8.GetString(settlement.ToArray()));
+    }
+
+    [Fact]
+    public async Task FailedSmallDiagnosticStillAllowsTheJoinedSettlement()
+    {
+        var error = new IOException("Partial diagnostic write.");
+        using var diagnostic = new PartialWriteStream(error);
+        using var settlement = new MemoryStream();
+        var streams = new Queue<Stream>([diagnostic, settlement]);
+        var recorded = new List<Exception>();
+
+        await LinuxEmptyObservationExecution.WriteCancellationFailureRecordsAsync(
+            () => "diagnostic"u8.ToArray(),
+            [() => "settlement record"u8.ToArray(), () => throw new Xunit.Sdk.XunitException("Unexpected pump capture.")],
+            () => { }, recorded.Add, streams.Dequeue, CancellationToken.None);
+
+        Assert.Same(error, Assert.Single(recorded));
+        Assert.Equal("d", Encoding.UTF8.GetString(diagnostic.ToArray()));
+        Assert.Equal("settlement record\n", Encoding.UTF8.GetString(settlement.ToArray()));
+    }
+
+    [Fact]
+    public async Task EmptyFallbackListLeavesOnlyTheSmallDiagnostic()
+    {
+        using var diagnostic = new MemoryStream();
+        var recorded = new List<Exception>();
+
+        await LinuxEmptyObservationExecution.WriteCancellationFailureRecordsAsync(
+            () => "diagnostic"u8.ToArray(), [], () => { }, recorded.Add, () => diagnostic, CancellationToken.None);
+
+        Assert.Empty(recorded);
+        Assert.Equal("diagnostic\n", Encoding.UTF8.GetString(diagnostic.ToArray()));
+    }
+
+    private sealed class PartialWriteStream(IOException error) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Write(buffer.Span[..1]);
+            return ValueTask.FromException(error);
+        }
+    }
 }
