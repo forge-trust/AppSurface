@@ -312,6 +312,47 @@ public sealed class LinuxRunAccountsTests
         Assert.Null(error.InnerException);
     }
 
+    [Fact]
+    public void ReverseUserLookupRequiresTheCompleteForwardRecord()
+    {
+        var data = Data();
+        LinuxRunAccountNss.RequireReverseUser(data.Worker, data.Worker with { });
+        foreach (var mismatch in new[]
+        {
+            null,
+            data.Worker with { Name = data.Names.Subject },
+            data.Worker with { Uid = data.Subject.Uid },
+            data.Worker with { Gid = data.Subject.Gid },
+            data.Worker with { Home = "/different" },
+            data.Worker with { Shell = "/bin/false" },
+        })
+        {
+            var failure = Assert.Throws<LinuxRunAccountException>(() => LinuxRunAccountNss.RequireReverseUser(
+                data.Worker, mismatch));
+            Assert.Equal(LinuxRunAccountFailure.IdentityMismatch, failure.Failure);
+        }
+    }
+
+    [Fact]
+    public void ReverseGroupLookupRequiresBothTheSelectedNameAndNumber()
+    {
+        var data = Data();
+        var group = data.Results;
+        var matching = group with { };
+        Assert.Same(matching, LinuxRunAccountNss.RequireReverseGroup(group.Name, group.Gid, matching));
+        foreach (var mismatch in new[]
+        {
+            null,
+            group with { Name = data.Names.Worker },
+            group with { Gid = data.WorkerGroup.Gid },
+        })
+        {
+            var failure = Assert.Throws<LinuxRunAccountException>(() => LinuxRunAccountNss.RequireReverseGroup(
+                group.Name, group.Gid, mismatch));
+            Assert.Equal(LinuxRunAccountFailure.IdentityMismatch, failure.Failure);
+        }
+    }
+
     private static IdentityData Data()
     {
         var names = LinuxRunAccountNames.Create(Run);

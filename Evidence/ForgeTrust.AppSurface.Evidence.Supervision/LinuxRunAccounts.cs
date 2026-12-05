@@ -602,7 +602,8 @@ internal static partial class LinuxRunAccountNss
                 {
                     var uid = name == names.Worker ? expected.WorkerUid : expected.SubjectUid;
                     var gid = name == names.Worker ? expected.WorkerGid : expected.SubjectGid;
-                    if (user.Uid != uid || user.Gid != gid || User(name, uid) != user) throw Mismatch();
+                    if (user.Uid != uid || user.Gid != gid) throw Mismatch();
+                    RequireReverseUser(user, User(name, uid));
                 }
                 RequirePrimaryOnly(user);
             }
@@ -615,7 +616,8 @@ internal static partial class LinuxRunAccountNss
                     var gid = name == names.Worker ? expected.WorkerGid
                         : name == names.Subject ? expected.SubjectGid : expected.ResultsGid;
                     var reverse = Group(name, gid);
-                    if (group.Gid != gid || reverse is null || reverse.Name != name || reverse.Gid != gid) throw Mismatch();
+                    if (group.Gid != gid) throw Mismatch();
+                    RequireReverseGroup(name, gid, reverse);
                 }
             }
             Check(owner, token, cleanup: true);
@@ -661,19 +663,34 @@ internal static partial class LinuxRunAccountNss
         foreach (var user in new[] { worker, subject })
         {
             Check(owner, token);
-            if (User(user.Name, user.Uid) != user) throw Mismatch();
+            RequireReverseUser(user, User(user.Name, user.Uid));
             Check(owner, token);
             RequirePrimaryOnly(user);
         }
         foreach (var group in new[] { workerGroup, subjectGroup, results })
         {
             Check(owner, token);
-            var reverse = Group(group.Name, group.Gid);
-            if (reverse is null || reverse.Name != group.Name || reverse.Gid != group.Gid || !reverse.Members.IsEmpty)
-                throw Mismatch();
+            var reverse = RequireReverseGroup(group.Name, group.Gid, Group(group.Name, group.Gid));
+            if (!reverse.Members.IsEmpty) throw Mismatch();
         }
         Check(owner, token);
         return snapshot;
+    }
+
+    /// <summary>Requires the reverse numeric user lookup to return the same complete copied user record.</summary>
+    /// <remarks>The caller performs both native lookups. Comparing records cannot establish ownership or release.</remarks>
+    internal static void RequireReverseUser(LinuxRunAccountUser forward, LinuxRunAccountUser? reverse)
+    {
+        if (reverse != forward) throw Mismatch();
+    }
+
+    /// <summary>Requires the reverse numeric group lookup to return the original selected name and group ID.</summary>
+    /// <returns>The matched record, for any caller-specific membership check.</returns>
+    /// <remarks>The caller retains the native lookup and owner checks around these sampled values.</remarks>
+    internal static LinuxRunAccountGroup RequireReverseGroup(string name, uint gid, LinuxRunAccountGroup? reverse)
+    {
+        if (reverse is null || reverse.Name != name || reverse.Gid != gid) throw Mismatch();
+        return reverse;
     }
 
     private static void Check(LinuxOwnerActivation owner, CancellationToken token, bool cleanup = false)
