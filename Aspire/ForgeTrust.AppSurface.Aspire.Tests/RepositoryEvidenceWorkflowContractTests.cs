@@ -46,6 +46,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceReusePackageProofTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePackedReuseJourneyTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeEvidenceProgramTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceOutputTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceCommandRunnerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryGitChangesTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowContractTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PackageChecksProducerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeProducerCleanupTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
     ];
 
     private static readonly string[] ExpectedDocsAndCachingSelectors =
@@ -285,6 +294,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             .ToArray();
 
         Assert.Equal(expected, selectors);
+        Assert.Equal(2728, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
         var lockedRestore = FindStep(securitySteps, "Restore coverage security tests (locked)")["run"].AsScalar();
         const string loadProjects = "$projects = @(Get-Content -LiteralPath '.github/workflows/native-coverage-test-projects.txt')";
         Assert.Contains(loadProjects, lockedRestore);
@@ -325,7 +335,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
-    public void NativeMacOsAndWindowsLanesRetainBothSuitesWithABoundedExecutionAllowance()
+    public void NativeMacAndWindowsLanesRetainBothSuitesWithTheirBoundedExecutionAllowance()
     {
         Assert.Equal("${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 45 || 25 }}",
             NativeJob["timeout-minutes"].AsScalar());
@@ -504,6 +514,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("ignore", failureArtifact["if-no-files-found"].AsScalar());
         Assert.Contains("capture-path=$env:COVERAGE_DOGFOOD_OUTPUT", capture);
         Assert.DoesNotContain("python", capture, StringComparison.OrdinalIgnoreCase);
+        var packedDiagnosticsUpload = FindStep(securitySteps, "Upload packed reuse journey diagnostics");
+        Assert.Equal(
+            "packed-reuse-journey-diagnostics-${{ matrix.os }}-${{ github.run_attempt }}",
+            packedDiagnosticsUpload["with"].AsMapping()["name"].AsScalar());
 
         var build = jobs["build"].AsMapping();
         Assert.Contains("coverage-security-platform", build["needs"].AsSequence().Select(node => node.AsScalar()));
@@ -653,6 +667,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         AssertCommandOption(neutralProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
 
         var reuseCommand = reuseProof["run"].AsScalar();
+        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", reuseCommand, StringComparison.Ordinal);
+        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"proof-path=$proof\"", reuseCommand, StringComparison.Ordinal);
         var extendFeedCommand = FindDotnetInvocation(reuseCommand, "--operation", "pack-candidate-feed");
         AssertCommandOption(extendFeedCommand, "--mode", "extend-neutral");
         AssertCommandOption(extendFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
@@ -676,7 +692,35 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("native-coverage-library-proof/proof.json", upload);
         Assert.Contains("native-coverage-library-proof/published-proof/runs/**", upload);
         Assert.Contains("${{ runner.temp }}/native-coverage-library-feed/pack-logs/pack-*.log", upload);
-        Assert.Contains("${{ runner.temp }}/native-evidence-reuse-package-proof/packed-progress.jsonl", upload);
+        var packedUpload = FindStep(steps, "Preserve packed reuse acceptance proof");
+        Assert.Equal("${{ always() && steps.reuse-package-proof.outputs.proof-path != '' }}", packedUpload["if"].AsScalar());
+        var packedPaths = packedUpload["with"].AsMapping()["path"].AsScalar()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        const string packedRoot = "${{ steps.reuse-package-proof.outputs.proof-path }}/";
+        Assert.All(packedPaths, path => Assert.StartsWith(packedRoot, path, StringComparison.Ordinal));
+        Assert.Contains(packedRoot + "packed-progress.jsonl", packedPaths);
+        Assert.Contains(packedRoot + "proof.json", packedPaths);
+        Assert.Contains(packedRoot + "*.log", packedPaths);
+    }
+
+    [Fact]
+    public void NativeLaneSummaryLinksAvailableEvidenceArtifacts()
+    {
+        var steps = NativeJob["steps"].AsSequence();
+        Assert.Equal("upload-packed-reuse", FindStep(steps, "Preserve packed reuse acceptance proof")["id"].AsScalar());
+        var summary = FindStep(steps, "Write lane summary");
+        var environment = summary["env"].AsMapping();
+        Assert.Equal("${{ steps.upload.outputs.artifact-url }}", environment["ARTIFACT_URL"].AsScalar());
+        Assert.Equal("${{ steps.upload-packed-reuse.outputs.artifact-url }}", environment["PACKED_REUSE_ARTIFACT_URL"].AsScalar());
+        var script = summary["run"].AsScalar();
+        var artifactUrls = new[] { "ARTIFACT_URL", "PACKED_REUSE_ARTIFACT_URL" }
+            .Select(variable => Regex.Escape($"$env:{variable}"));
+        foreach (var url in artifactUrls)
+        {
+            Assert.Matches(
+                $$"""(?im)^[ \t]*if\s*\(\s*{{url}}\s*\)\s*\{\s*\$lines\.Add\s*\(\s*"[^"]*{{url}}(?!\w)[^"]*"\s*\)\s*\}""",
+                script);
+        }
     }
 
     [Fact]

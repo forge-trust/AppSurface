@@ -180,7 +180,7 @@ does not permit early resource release or clear unresolved execution authority.
 
 If a factory returns its scope after cancellation or disposal won the host-admission handoff, the framework
 retains and disposes that scope without starting readiness or producers. Admission and disposal share one
-handoff; disposal after admission joins the already-owned run. The [prepared lifecycle inventory](evidence-prepared-lifecycle.md)
+handoff; disposal after admission joins the already-owned run. `RunAsync` returning does not mean cleanup finished: when no host was created, such as after a factory fault, producers and resources are disposed by background cleanup that only `DisposeAsync` joins. The [prepared lifecycle inventory](evidence-prepared-lifecycle.md)
 maps these ownership transitions, failure outcomes, authority-release conditions, and regression tests.
 
 ## Migrating an existing prepared host

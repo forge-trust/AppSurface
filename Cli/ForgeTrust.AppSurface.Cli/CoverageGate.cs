@@ -860,6 +860,23 @@ internal sealed record PatchCoverageLine(
     int? CoveredConditions,
     int? ValidConditions);
 
+/// <summary>
+/// One merged Cobertura line row for a single package, file and line.
+/// </summary>
+/// <param name="Covered">Whether any row for this package, file and line had a hit.</param>
+/// <param name="CoveredConditions">Summed covered condition count, or <see langword="null"/> when no row reported conditions.</param>
+/// <param name="ValidConditions">Summed condition count, or <see langword="null"/> when no row reported conditions.</param>
+internal sealed record CoberturaLineRow(bool Covered, int? CoveredConditions, int? ValidConditions);
+
+/// <summary>
+/// A Cobertura report read by package: the package names it lists and its line rows keyed by package, file and line.
+/// </summary>
+/// <param name="ReportedPackages">Every named package element in the report, including packages with no rows.</param>
+/// <param name="Rows">Rows keyed by package name, then repository-relative file path, then one-based line number.</param>
+internal sealed record CoberturaPackageCoverage(
+    IReadOnlySet<string> ReportedPackages,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, IReadOnlyDictionary<int, CoberturaLineRow>>> Rows);
+
 internal enum PatchDiffParseStatus
 {
     Empty,
@@ -1794,34 +1811,77 @@ internal static class PatchCoverageEvaluator
         CancellationToken cancellationToken,
         Func<Stream>? coverageStreamFactory = null)
     {
+        // Every row counts, whichever package holds it, so a file split across packages is scored as one file.
         var lineHits = new Dictionary<string, Dictionary<int, PatchLineCoverageData>>(StringComparer.Ordinal);
+        await ReadCoberturaRowsAsync(
+            coveragePath,
+            repositoryRoot,
+            coverageStreamFactory,
+            onPackage: null,
+            onRow: (_, file, line, covered, branches) => MergeRow(GetOrAdd(lineHits, file), line, covered, branches),
+            cancellationToken);
+        return lineHits;
+    }
 
+    /// <summary>
+    /// Streams the line rows of a Cobertura report once, the single parse both the repository-wide patch gate and the
+    /// scoped patch claim read from.
+    /// </summary>
+    /// <remarks>
+    /// A row is reported only inside a non-empty <c>class</c> element whose file is under
+    /// <paramref name="repositoryRoot"/>, with integer <c>number</c> and <c>hits</c> attributes. Its package is the
+    /// enclosing named, non-empty <c>package</c> element, or <see langword="null"/> outside one, so a caller that
+    /// keeps packages apart can skip unpackaged rows while the gate still counts them.
+    /// </remarks>
+    /// <param name="coveragePath">Merged Cobertura XML file, used for opening and for the ASCOV006 message.</param>
+    /// <param name="repositoryRoot">Repository root used to make absolute report filenames repository-relative.</param>
+    /// <param name="coverageStreamFactory">Optional stream source used instead of opening <paramref name="coveragePath"/>.</param>
+    /// <param name="onPackage">Optional callback for each named <c>package</c> element, including one with no rows.</param>
+    /// <param name="onRow">Callback for each row: package or null, file, line number, whether it had a hit, and its branch counts.</param>
+    /// <param name="cancellationToken">Cancellation token checked once per XML node.</param>
+    /// <exception cref="CommandException">ASCOV006 when the XML cannot be parsed or a condition count is out of range.</exception>
+    private static async Task ReadCoberturaRowsAsync(
+        string coveragePath,
+        string repositoryRoot,
+        Func<Stream>? coverageStreamFactory,
+        Action<string>? onPackage,
+        Action<string?, string, int, bool, PatchBranchCoverageCounts?> onRow,
+        CancellationToken cancellationToken)
+    {
         try
         {
             await using var stream = coverageStreamFactory?.Invoke() ?? File.OpenRead(coveragePath);
             using var reader = XmlReader.Create(stream, ReaderSettings);
+            string? currentPackage = null;
             string? currentFile = null;
-
             while (await reader.ReadAsync())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-
-                if (reader.NodeType == XmlNodeType.Element
-                    && string.Equals(reader.Name, "class", StringComparison.Ordinal))
+                var isElement = reader.NodeType == XmlNodeType.Element;
+                var isEnd = reader.NodeType == XmlNodeType.EndElement;
+                if ((isElement || isEnd) && string.Equals(reader.Name, "package", StringComparison.Ordinal))
                 {
-                    currentFile = NormalizeCoveragePath(reader.GetAttribute("filename"), repositoryRoot);
-                    continue;
-                }
+                    var name = isElement ? reader.GetAttribute("name") : null;
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        onPackage?.Invoke(name);
+                    }
 
-                if (reader.NodeType == XmlNodeType.EndElement
-                    && string.Equals(reader.Name, "class", StringComparison.Ordinal))
-                {
+                    currentPackage = !string.IsNullOrWhiteSpace(name) && !reader.IsEmptyElement ? name : null;
                     currentFile = null;
                     continue;
                 }
 
+                if ((isElement || isEnd) && string.Equals(reader.Name, "class", StringComparison.Ordinal))
+                {
+                    currentFile = isElement && !reader.IsEmptyElement
+                        ? NormalizeCoveragePath(reader.GetAttribute("filename"), repositoryRoot)
+                        : null;
+                    continue;
+                }
+
                 if (currentFile is null
-                    || reader.NodeType != XmlNodeType.Element
+                    || !isElement
                     || !string.Equals(reader.Name, "line", StringComparison.Ordinal)
                     || !int.TryParse(reader.GetAttribute("number"), NumberStyles.None, CultureInfo.InvariantCulture, out var lineNumber)
                     || !int.TryParse(reader.GetAttribute("hits"), NumberStyles.None, CultureInfo.InvariantCulture, out var hits))
@@ -1829,30 +1889,99 @@ internal static class PatchCoverageEvaluator
                     continue;
                 }
 
-                if (!lineHits.TryGetValue(currentFile, out var fileHits))
-                {
-                    fileHits = new Dictionary<int, PatchLineCoverageData>();
-                    lineHits.Add(currentFile, fileHits);
-                }
-
-                PatchBranchCoverageCounts? branches = TryReadBranchCoverage(reader, out var branchCoverage)
-                    ? branchCoverage
-                    : null;
-                if (fileHits.TryGetValue(lineNumber, out var existing))
-                {
-                    fileHits[lineNumber] = existing.Merge(hits > 0, branches);
-                    continue;
-                }
-
-                fileHits[lineNumber] = new PatchLineCoverageData(hits > 0, branches);
+                PatchBranchCoverageCounts? branches = TryReadBranchCoverage(reader, out var branchCoverage) ? branchCoverage : null;
+                onRow(currentPackage, currentFile, lineNumber, hits > 0, branches);
             }
         }
         catch (XmlException ex)
         {
             throw new CommandException($"ASCOV006 Failed to parse Cobertura XML '{coveragePath}': {ex.Message}");
         }
+    }
 
-        return lineHits;
+    private static Dictionary<int, PatchLineCoverageData> GetOrAdd(
+        Dictionary<string, Dictionary<int, PatchLineCoverageData>> files,
+        string file)
+    {
+        if (!files.TryGetValue(file, out var rows))
+        {
+            rows = [];
+            files.Add(file, rows);
+        }
+
+        return rows;
+    }
+
+    /// <summary>Merges a row into its line: covered when any row has a hit, and condition counts summed.</summary>
+    private static void MergeRow(Dictionary<int, PatchLineCoverageData> rows, int line, bool covered, PatchBranchCoverageCounts? branches) =>
+        rows[line] = rows.TryGetValue(line, out var existing)
+            ? existing.Merge(covered, branches)
+            : new PatchLineCoverageData(covered, branches);
+
+    /// <summary>
+    /// Reads a Cobertura report into rows keyed by package, repository-relative file and line, plus the set of package
+    /// names the report lists, in one streaming pass.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the read-only view the scoped patch coverage claim scores from. The repository-wide patch gate keeps its
+    /// own file-and-line map, in which hits from every package count; this view keeps packages apart so a scoped claim
+    /// can count only the assembly a source entry declares. Rows for one package, file and line are merged the same
+    /// way the gate merges them: covered when any row has a hit, and condition counts summed.
+    /// </para>
+    /// <para>
+    /// A package element with an empty or missing <c>name</c> is ignored, and so are rows outside any package and rows
+    /// whose file is outside <paramref name="repositoryRoot"/>. A package listed with no rows is still reported, which
+    /// is how an instrumented assembly with no executable lines shows up.
+    /// </para>
+    /// </remarks>
+    /// <param name="coveragePath">Merged Cobertura XML file.</param>
+    /// <param name="repositoryRoot">Repository root used to make absolute report filenames repository-relative.</param>
+    /// <param name="cancellationToken">Cancellation token checked once per XML node.</param>
+    /// <returns>The package-keyed rows and the reported package names, both compared ordinally.</returns>
+    /// <exception cref="CommandException">ASCOV006 when the XML cannot be parsed or a condition count is out of range.</exception>
+    internal static async Task<CoberturaPackageCoverage> ReadPackageCoverageAsync(
+        string coveragePath,
+        string repositoryRoot,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(coveragePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(repositoryRoot);
+        var packages = new HashSet<string>(StringComparer.Ordinal);
+        var rows = new Dictionary<string, Dictionary<string, Dictionary<int, PatchLineCoverageData>>>(StringComparer.Ordinal);
+        await ReadCoberturaRowsAsync(
+            coveragePath,
+            repositoryRoot,
+            coverageStreamFactory: null,
+            onPackage: name => packages.Add(name),
+            onRow: (package, file, line, covered, branches) =>
+            {
+                // Rows outside a named package belong to no declarable assembly, so a scoped claim cannot score them.
+                if (package is null)
+                {
+                    return;
+                }
+
+                if (!rows.TryGetValue(package, out var files))
+                {
+                    files = new Dictionary<string, Dictionary<int, PatchLineCoverageData>>(StringComparer.Ordinal);
+                    rows.Add(package, files);
+                }
+
+                MergeRow(GetOrAdd(files, file), line, covered, branches);
+            },
+            cancellationToken);
+
+        var readOnlyRows = rows.ToDictionary(
+            static package => package.Key,
+            static package => (IReadOnlyDictionary<string, IReadOnlyDictionary<int, CoberturaLineRow>>)package.Value.ToDictionary(
+                static file => file.Key,
+                static file => (IReadOnlyDictionary<int, CoberturaLineRow>)file.Value.ToDictionary(
+                    static line => line.Key,
+                    static line => new CoberturaLineRow(line.Value.Covered, line.Value.Branches?.Covered, line.Value.Branches?.Valid)),
+                StringComparer.Ordinal),
+            StringComparer.Ordinal);
+        return new CoberturaPackageCoverage(packages, readOnlyRows);
     }
 
     private static bool TryReadBranchCoverage(XmlReader reader, out PatchBranchCoverageCounts coverage)

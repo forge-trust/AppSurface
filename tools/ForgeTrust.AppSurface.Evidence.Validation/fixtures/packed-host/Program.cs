@@ -42,7 +42,7 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
     registration.AddResource("web", "kestrel-body-and-health-v1");
 }, Options("first")))
 {
-    Check(prepared.RequiredResourceIds.SequenceEqual(new[] { "web" }), "first exact resource closure");
+    CheckPreparedRun(prepared.RequiredResourceIds.SequenceEqual(new[] { "web" }), "first exact resource closure", prepared);
     first = await prepared.RunAsync(async (requested, token) =>
     {
         Check(requested.SequenceEqual(new[] { "web" }), "first factory exact web");
@@ -72,9 +72,8 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
         catch { await app.DisposeAsync(); throw; }
     });
     Console.WriteLine("packed-host: fresh RunAsync completed");
-    CheckHostRun(first.ExecutionVerdict == EvidenceExecutionVerdict.Passed
-        && first.ProducerResults.Count == 1 && first.ProducerResults[0].Outcome == EvidenceProducerOutcome.Passed,
-        "fresh host passed", prepared, first);
+    CheckPreparedRun(first.ExecutionVerdict == EvidenceExecutionVerdict.Passed
+        && first.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Passed }], "fresh host passed", prepared, first);
 }
 Check(state.Cleaned == 1 && firstProducer.Runs == 1 && first.Metrics.CleanupCompleted, "fresh actual application cleanup");
 Console.WriteLine("packed-host: fresh prepared owner disposed");
@@ -89,13 +88,13 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
     registration.AddResource("web", "kestrel-body-and-health-v1");
 }, Options("second")))
 {
-    Check(prepared.RequiredResourceIds.Count == 0, "all hit empty resource closure");
+    CheckPreparedRun(prepared.RequiredResourceIds.Count == 0, "all hit empty resource closure", prepared);
     second = await prepared.RunAsync((_, _) =>
     { secondFactoryCount++; throw new InvalidOperationException("All-hit factory must not start Kestrel"); });
-    CheckHostRun(second.ExecutionVerdict == EvidenceExecutionVerdict.Passed
+    CheckPreparedRun(second.ExecutionVerdict == EvidenceExecutionVerdict.Passed
         && second.ClaimKind == EvidenceClaimKind.LocalReusedComplete
         && second.Eligibility == EvidenceClaimEligibility.Informational
-        && second.ProducerResults.Count == 1 && second.ProducerResults[0].Outcome == EvidenceProducerOutcome.Reused,
+        && second.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Reused }],
         "warm host informational reuse", prepared, second);
     Check(EvidenceManifestBuilder.Verify(prepared.Plan, second) && !EvidenceManifestBuilder.VerifyForGate(prepared.Plan, second), "current claim verification");
     restored = Path.Join(prepared.ArtifactDirectories["http"], "reports", "result.txt");
@@ -112,19 +111,27 @@ await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"), JsonSerializer.
     claim = second.ClaimKind.ToString(), eligibility = second.Eligibility.ToString(), restoredArtifact = restored, assemblies
 }, new JsonSerializerOptions { WriteIndented = true }));
 
-static void CheckHostRun(bool condition, string reason, EvidencePreparedRun prepared, EvidenceManifest manifest)
+static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }
+static void CheckPreparedRun(bool condition, string assertion, EvidencePreparedRun prepared, EvidenceManifest? manifest = null)
 {
     if (condition) return;
-
-    Console.Error.WriteLine($"packed-host: assertion '{reason}' failed. verdict={manifest.ExecutionVerdict} claim={manifest.ClaimKind} eligibility={manifest.Eligibility}");
-    foreach (var decision in prepared.Decisions)
-        Console.Error.WriteLine($"packed-host: reuse {decision.ProducerId} {decision.Status} {decision.Reason}: {decision.Diagnostic}");
-    foreach (var result in manifest.ProducerResults)
-        Console.Error.WriteLine($"packed-host: producer {result.ProducerId} {result.Outcome}: {result.Diagnostic}");
-    throw new InvalidOperationException(reason);
+    Console.Error.WriteLine("packed-host: " + JsonSerializer.Serialize(new
+    {
+        assertion,
+        requiredResourceIds = prepared.RequiredResourceIds,
+        decisions = prepared.Decisions.Select(decision => new
+        { decision.ProducerId, status = decision.Status.ToString(), decision.Reason, decision.Diagnostic }),
+        manifest = manifest is null ? null : new
+        {
+            verdict = manifest.ExecutionVerdict.ToString(),
+            claim = manifest.ClaimKind.ToString(),
+            eligibility = manifest.Eligibility.ToString(),
+            producers = manifest.ProducerResults.Select(result => new
+            { result.ProducerId, outcome = result.Outcome.ToString(), result.Diagnostic }),
+        },
+    }));
+    throw new InvalidOperationException(assertion);
 }
-
-static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }
 sealed class State { internal Uri? Endpoint; internal int Cleaned; }
 sealed class Producer(State state) : IEvidenceProducer
 {

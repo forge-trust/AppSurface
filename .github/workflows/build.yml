@@ -340,12 +340,18 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$feed"
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_VERSION=$env:COVERAGE_CLI_CANDIDATE_VERSION"
 
+      - name: Create packed reuse diagnostics directory
+        id: packed-reuse-diagnostics
+        shell: pwsh
+        run: |
+          $root = & ./.github/scripts/new-packed-reuse-root.ps1
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$root"
+
       - name: Run coverage security contracts
         shell: pwsh
         env:
-          APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ runner.temp }}/packed-reuse-diagnostics
+          APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ steps.packed-reuse-diagnostics.outputs.path }}
         run: |
-          New-Item -ItemType Directory -Force -Path $env:APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS | Out-Null
           $dogfood = 'tools/ForgeTrust.AppSurface.Coverage.Dogfood/bin/Release/net10.0/ForgeTrust.AppSurface.Coverage.Dogfood.dll'
           $filter = & dotnet $dogfood --print-test-filter native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -431,13 +437,22 @@ jobs:
           path: |
             ${{ runner.temp }}/coverage-native-results
             ${{ runner.temp }}/packed-reuse-journey-feed/pack-logs/pack-*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/pack-*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/source.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/proof.json
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/packed-progress.jsonl
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/fixture-progress.jsonl
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload packed reuse journey diagnostics
+        if: ${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packed-reuse-journey-diagnostics-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/pack-*.log
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/source.log
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/proof/proof.json
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/proof/*.log
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/proof/packed-progress.jsonl
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/fixture-progress.jsonl
+          if-no-files-found: ignore
           retention-days: 7
 
   keycloak-theme-evidence:

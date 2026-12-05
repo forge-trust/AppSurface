@@ -629,7 +629,7 @@ public sealed class AppSurfaceWebPushOptionsAndSenderTests
 
     private sealed class BlockingCancellationCustody : IAppSurfaceWebPushSubscriptionCustody
     {
-        private readonly ManualResetEventSlim callbackRelease = new(initialState: false);
+        private readonly TaskCompletionSource callbackRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource CallbackStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -657,7 +657,7 @@ public sealed class AppSurfaceWebPushOptionsAndSenderTests
                 try
                 {
                     CallbackStarted.TrySetResult();
-                    callbackRelease.Wait();
+                    callbackRelease.Task.GetAwaiter().GetResult();
                 }
                 finally
                 {
@@ -665,13 +665,14 @@ public sealed class AppSurfaceWebPushOptionsAndSenderTests
                 }
             });
             Started.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            // A second token registration could wake this method and dispose the blocking callback before it runs.
+            await callbackRelease.Task;
             return AppSurfaceWebPushTerminalDisposition.Completed;
         }
 
         public async Task ReleaseCallbackAsync()
         {
-            callbackRelease.Set();
+            callbackRelease.TrySetResult();
             if (!CallbackStarted.Task.IsCompleted)
             {
                 // Preserve the callback-start failure rather than replacing it with a teardown timeout.
@@ -679,7 +680,6 @@ public sealed class AppSurfaceWebPushOptionsAndSenderTests
             }
 
             await CallbackCompleted.Task.WaitAsync(TimeSpan.FromSeconds(30));
-            callbackRelease.Dispose();
         }
     }
 }

@@ -71,10 +71,10 @@ public sealed class CoverageArtifactWorkspaceBudgetTests
     }
 
     [Fact]
-    public void MeasureWithRetry_StopsAfterThreeFailuresAndPreservesTheLastExceptionInstance()
+    public void MeasureWithRetry_ExhaustsTheBoundedBackoffAndPreservesTheLastExceptionInstance()
     {
         var attempts = 0;
-        var failures = new IOException[3];
+        var failures = new IOException[5];
 
         var thrown = Assert.ThrowsAny<IOException>(() => EvidenceWorkspace.MeasureWithRetry(
             () =>
@@ -84,8 +84,8 @@ public sealed class CoverageArtifactWorkspaceBudgetTests
                 throw failure;
             }, static () => { }, retryTransientWindowsErrors: true));
 
-        Assert.Equal(3, attempts);
-        Assert.Same(failures[2], thrown);
+        Assert.Equal(5, attempts);
+        Assert.Same(failures[^1], thrown);
     }
 
     [Fact]
@@ -147,6 +147,21 @@ public sealed class CoverageArtifactWorkspaceBudgetTests
         Assert.Equal(123456, measured);
         Assert.Equal(2, attempts);
         Assert.Equal(3, validations);
+    }
+
+    [Fact]
+    public void MeasureWithRetry_RechecksOwnershipWhenArchiveDeletionOutlastsTheEarlyRetries()
+    {
+        var attempts = 0;
+        var validations = 0;
+
+        var measured = EvidenceWorkspace.MeasureWithRetry(
+            () => ++attempts <= 4 ? throw CreateException(typeof(UnauthorizedAccessException), unchecked((int)0x80070005)) : 123456,
+            () => validations++, retryTransientWindowsErrors: true);
+
+        Assert.Equal(123456, measured);
+        Assert.Equal(5, attempts);
+        Assert.Equal(6, validations);
     }
 
     private static Exception CreateException(Type exceptionType, int hresult)

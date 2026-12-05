@@ -59,6 +59,7 @@ public sealed class EvidencePreparedHostCoverageTests
         var producer = new Producer("check");
         EvidenceManifest result;
 
+        // RunAsync starts background cleanup when resource startup fails. Disposing joins it before the assertions.
         await using (var prepared = await fixture.PrepareAsync(producer))
         {
             result = await prepared.RunAsync((_, _) => ValueTask.FromException<EvidenceHostResourceScope>(
@@ -69,6 +70,7 @@ public sealed class EvidencePreparedHostCoverageTests
         Assert.Equal(EvidenceClaimKind.None, result.ClaimKind);
         Assert.Equal(EvidenceProducerOutcome.Unavailable, Assert.Single(result.ProducerResults).Outcome);
         Assert.Equal(0, producer.Runs);
+
         Assert.Equal(1, producer.Disposals);
     }
 

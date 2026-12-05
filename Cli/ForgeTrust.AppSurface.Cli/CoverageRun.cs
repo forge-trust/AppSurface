@@ -171,6 +171,12 @@ internal sealed partial class CoverageRunCommand : ICommand
     public string[] ExclusiveTestProjects { get; set; } = [];
 
     /// <summary>
+    /// Gets or sets a UTF-8 policy file containing solution test project basenames that should run exclusively.
+    /// </summary>
+    [CommandOption("exclusive-test-project-file", Description = "Solution test project basenames to run exclusively, one per line in a UTF-8 file.")]
+    public string? ExclusiveTestProjectFilePath { get; set; }
+
+    /// <summary>
     /// Gets or sets test logger arguments forwarded to <c>dotnet test</c>. Repeat this option for multiple loggers.
     /// </summary>
     [CommandOption("logger", Description = "Repeatable dotnet test logger value, such as junit;LogFilePath=... .")]
@@ -313,6 +319,16 @@ internal sealed partial class CoverageRunCommand : ICommand
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
         }
 
+        if (ExclusiveTestProjectFilePath is not null && string.IsNullOrWhiteSpace(ExclusiveTestProjectFilePath))
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "--exclusive-test-project-file requires a path.",
+                "The supplied policy-file path is empty or whitespace.",
+                "Pass a readable UTF-8 file containing solution test project basenames.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
         var scheduleMode = ParseScheduleMode();
         var priorityTestProjects = PriorityTestProjects.Where(project => !string.IsNullOrWhiteSpace(project)).ToArray();
         if (scheduleMode == CoverageRunScheduleMode.InputOrder && !string.IsNullOrWhiteSpace(ScheduleTimings))
@@ -379,7 +395,10 @@ internal sealed partial class CoverageRunCommand : ICommand
             watchdogMode,
             coverageDriver,
             RequireNonSandbox)
-        { ArtifactRetention = ArtifactRetention };
+        {
+            ArtifactRetention = ArtifactRetention,
+            ExclusiveTestProjectFilePath = ExclusiveTestProjectFilePath,
+        };
     }
 
     private CoverageRunScheduleMode ParseScheduleMode()
@@ -545,6 +564,9 @@ internal sealed record CoverageRunRequest(
 {
     /// <summary>Gets current-invocation duplicate retention; no-clean preservation takes precedence.</summary>
     internal string ArtifactRetention { get; init; } = "managed";
+
+    /// <summary>Gets the optional file of exclusive solution test project basenames.</summary>
+    internal string? ExclusiveTestProjectFilePath { get; init; }
 
     /// <summary>Disables incremental build reuse for the explicit fan-in project inventory.</summary>
     internal bool RequireRebuild { get; init; }
@@ -1498,6 +1520,16 @@ internal sealed class CoverageRunWorkflow
     {
         var exclusionPatterns = CoverageProjectExclusionMatcher.NormalizePatterns(request.ExcludeTestProjects);
         var explicitProjects = request.TestProjects.Where(project => !string.IsNullOrWhiteSpace(project)).ToArray();
+        if (explicitProjects.Length > 0 && request.ExclusiveTestProjectFilePath is not null)
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "--exclusive-test-project-file cannot be combined with --test-project.",
+                "The policy file is resolved against solution-discovered test projects.",
+                "Use --solution with the policy file, or remove it when selecting explicit test projects.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
         if (explicitProjects.Length > 0 && exclusionPatterns.Count > 0)
         {
             throw CoverageRunDiagnostics.Create(
@@ -1550,6 +1582,7 @@ internal sealed class CoverageRunWorkflow
         }
 
         var included = new List<string>();
+        var discoveredTestProjects = new List<string>();
         var skipped = new List<CoverageSkippedProject>();
         var exclusionMatches = exclusionPatterns.ToDictionary(
             pattern => pattern,
@@ -1564,6 +1597,7 @@ internal sealed class CoverageRunWorkflow
 
             if (IsDiscoveredTestProject(candidate))
             {
+                discoveredTestProjects.Add(candidate);
                 var matchedPatterns = exclusionPatterns
                     .Where(pattern => CoverageProjectExclusionMatcher.IsMatch(pattern, candidate))
                     .ToArray();
@@ -1602,6 +1636,18 @@ internal sealed class CoverageRunWorkflow
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
         }
 
+        if (request.ExclusiveTestProjectFilePath is { } policyFilePath)
+        {
+            var policyProjects = ReadExclusiveTestProjectPolicy(
+                policyFilePath,
+                currentDirectory,
+                discoveredTestProjects);
+            request = request with
+            {
+                ExclusiveTestProjects = request.ExclusiveTestProjects.Concat(policyProjects).ToArray(),
+            };
+        }
+
         foreach (var excludedProject in skipped.Where(project => project.ExclusionPatterns is not null))
         {
             var fullPath = ResolveUserPath(excludedProject.ProjectPath, solutionDirectory);
@@ -1637,6 +1683,125 @@ internal sealed class CoverageRunWorkflow
 
         var projects = await CreateProjectsAsync(included, skipped, solutionDirectory, request, cancellationToken);
         return new CoverageProjectResolution(solutionPath, solutionDirectory, projects, skipped);
+    }
+
+    private static IReadOnlyList<string> ReadExclusiveTestProjectPolicy(
+        string policyFilePath,
+        string currentDirectory,
+        IReadOnlyList<string> discoveredTestProjects)
+    {
+        var resolvedPath = ResolveUserPath(policyFilePath, currentDirectory);
+        byte[] contents;
+        try
+        {
+            contents = File.ReadAllBytes(resolvedPath);
+        }
+        catch (Exception exception) when (exception is IOException
+            or UnauthorizedAccessException
+            or System.Security.SecurityException
+            or ArgumentException
+            or NotSupportedException)
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "Exclusive test project policy file could not be read.",
+                $"Path: {resolvedPath}. {exception.Message}",
+                "Pass an existing readable UTF-8 file containing solution test project basenames.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
+        if (contents.AsSpan().StartsWith(Encoding.UTF8.Preamble))
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "Exclusive test project policy file must use UTF-8 without a byte-order mark.",
+                $"Path: {resolvedPath}.",
+                "Save the policy file as UTF-8 without a byte-order mark and use LF or CRLF line endings.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
+        string text;
+        try
+        {
+            text = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(contents);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "Exclusive test project policy file must use valid UTF-8.",
+                $"Path: {resolvedPath}. {exception.Message}",
+                "Save the policy file as UTF-8 without a byte-order mark and use LF or CRLF line endings.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
+        var normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        if (normalized.Contains('\r'))
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "Exclusive test project policy file must use LF or CRLF line endings.",
+                $"Path: {resolvedPath}.",
+                "Replace bare carriage returns with LF or CRLF line endings.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
+        var entries = normalized.Split('\n').Where(entry => !string.IsNullOrWhiteSpace(entry)).ToArray();
+        if (entries.Length == 0)
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "Exclusive test project policy file contains no project basenames.",
+                $"Path: {resolvedPath}.",
+                "List at least one discovered solution test project basename.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
+        var duplicateEntries = entries
+            .GroupBy(entry => entry, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToArray();
+        if (duplicateEntries.Length > 0)
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "Exclusive test project policy file contains duplicate basenames.",
+                string.Join(", ", duplicateEntries),
+                "Keep one case-insensitively unique basename for each exclusive test project.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+        }
+
+        var selectedProjects = new List<string>(entries.Length);
+        foreach (var entry in entries)
+        {
+            if (entry.Contains('/') || entry.Contains('\\') || !entry.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+            {
+                throw CoverageRunDiagnostics.Create(
+                    "ASCOV101",
+                    "Exclusive test project policy entries must be project basenames.",
+                    $"Entry: {entry}.",
+                    "Use one .csproj filename without directory separators on each nonblank line.",
+                    "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+            }
+
+            var matches = discoveredTestProjects
+                .Where(project => string.Equals(Path.GetFileName(project), entry, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (matches.Length != 1)
+            {
+                throw CoverageRunDiagnostics.Create(
+                    "ASCOV101",
+                    "Exclusive test project policy basename must match exactly one discovered solution test project.",
+                    $"Entry: {entry}. Matches: {matches.Length.ToString(CultureInfo.InvariantCulture)}.",
+                    "Use a unique basename from the selected solution's discovered test projects.",
+                    "Cli/ForgeTrust.AppSurface.Cli/README.md#exclusive-project-policy-file");
+            }
+
+            selectedProjects.Add(matches[0]);
+        }
+
+        return selectedProjects;
     }
 
     private static string ResolveSolutionPath(string? requestedSolution, string currentDirectory)
