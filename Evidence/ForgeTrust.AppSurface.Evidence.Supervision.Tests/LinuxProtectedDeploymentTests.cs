@@ -203,6 +203,65 @@ public sealed class LinuxProtectedDeploymentTests
         Assert.Throws<EvidenceAdmissionException>(() => LinuxDirectoryData.Parse(bytes));
     }
 
+    [Fact]
+    public void KernelInventoryReadsTheCompleteDirectoryAtTheNameLimit()
+    {
+        var blocks = new Queue<byte[]>([Block(".", "c"), Block("b", ".."), Block("a"), []]);
+        var buffer = new byte[128];
+
+        var inventory = LinuxDirectoryData.ReadNames(buffer, maximumNames: 3, target =>
+        {
+            Assert.Same(buffer, target);
+            var next = blocks.Dequeue();
+            next.CopyTo(target, 0);
+            return next.Length;
+        }, LinuxProtectedDeployment.InvalidDeployment);
+
+        Assert.Empty(blocks);
+        Assert.Equal(["a", "b", "c"], inventory);
+    }
+
+    [Theory]
+    [InlineData(2, "first")]
+    [InlineData(1, "extra")]
+    public void KernelInventoryRejectsDuplicatesAndExcessNamesAcrossBlocks(int maximumNames, string nextName)
+    {
+        var blocks = new Queue<byte[]>([Block("first"), Block(nextName), []]);
+        var rejection = LinuxWorkspaceLayout.Invalid();
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxDirectoryData.ReadNames(new byte[128], maximumNames, target =>
+            {
+                var next = blocks.Dequeue();
+                next.CopyTo(target, 0);
+                return next.Length;
+            }, () => rejection));
+
+        Assert.Same(rejection, error);
+        Assert.Single(blocks);
+    }
+
+    [Fact]
+    public void KernelInventoryPreservesAnInterruptedRead()
+    {
+        var firstBlock = Block("first");
+        using var cancellation = new CancellationTokenSource();
+        var reads = 0;
+
+        var error = Assert.Throws<OperationCanceledException>(() => LinuxDirectoryData.ReadNames(
+            new byte[128], maximumNames: 3, target =>
+            {
+                cancellation.Token.ThrowIfCancellationRequested();
+                reads++;
+                firstBlock.CopyTo(target, 0);
+                cancellation.Cancel();
+                return firstBlock.Length;
+            }, LinuxWorkspaceLayout.Invalid));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Equal(1, reads);
+    }
+
     private static LinuxProtectedMetadata Directory() => new(1, 1, 2, 0, 0, 0x41ed, 2, 4096, 1, 0, 1, 0);
     private static LinuxProtectedMetadata File() => new(1, 1, 3, 0, 0, 0x81a4, 1, 1, 1, 0, 1, 0);
     private static void Reject(LinuxProtectedMetadata value, bool directory, bool sharedRead, long maximumBytes) =>

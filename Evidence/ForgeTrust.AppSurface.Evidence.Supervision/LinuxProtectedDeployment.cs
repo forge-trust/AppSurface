@@ -61,6 +61,27 @@ internal static class LinuxDirectoryData
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
+    /// <summary>Decodes a complete bounded inventory, checking for duplicates across kernel reads.</summary>
+    /// <param name="buffer">The fixed-capacity scratch buffer reused for every read.</param>
+    /// <param name="maximumNames">The maximum number of distinct children, excluding dot entries.</param>
+    /// <param name="readBlock">Reads the next kernel block into the buffer, or returns zero at EOF.</param>
+    /// <param name="rejectInventory">The calling owner's closed diagnostic for duplicate or excess children.</param>
+    /// <returns>Sorted, detached names from the complete scan.</returns>
+    /// <remarks>The caller retains its directory and performs its own identity and deadline checks.
+    /// Malformed kernel records continue to report the decoder's deployment diagnostic.</remarks>
+    internal static IReadOnlyList<string> ReadNames(byte[] buffer, int maximumNames,
+        Func<byte[], int> readBlock, Func<EvidenceAdmissionException> rejectInventory)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        while (true)
+        {
+            var count = readBlock(buffer);
+            if (count == 0) return Array.AsReadOnly(names.Order(StringComparer.Ordinal).ToArray());
+            foreach (var name in Parse(buffer.AsSpan(0, count)))
+                if (names.Count >= maximumNames || !names.Add(name)) throw rejectInventory();
+        }
+    }
+
     /// <summary>Decodes one actual kernel block, rejecting malformed, duplicate or unsafe names.</summary>
     internal static IReadOnlyList<string> Parse(ReadOnlySpan<byte> block)
     {
@@ -186,19 +207,13 @@ internal sealed class LinuxProtectedNode
         if (!_directory) throw LinuxProtectedDeployment.InvalidDeployment();
         Check(token, _deadline); Recheck();
         using var fresh = OpenAt2(Fd(_handle), ".", DirectoryFlags, 0, ChildResolution);
-        var buffer = new byte[32 * 1024];
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        while (true)
+        var names = LinuxDirectoryData.ReadNames(new byte[32 * 1024], LinuxProtectedDeployment.MaximumNodes, buffer =>
         {
             Check(token, _deadline);
-            var length = ReadDirectory(fresh, buffer);
-            if (length == 0) break;
-            foreach (var name in LinuxDirectoryData.Parse(buffer.AsSpan(0, length)))
-                if (names.Count >= LinuxProtectedDeployment.MaximumNodes || !names.Add(name))
-                    throw LinuxProtectedDeployment.InvalidDeployment();
-        }
+            return ReadDirectory(fresh, buffer);
+        }, LinuxProtectedDeployment.InvalidDeployment);
         Check(token, _deadline); Recheck();
-        return Array.AsReadOnly(names.Order(StringComparer.Ordinal).ToArray());
+        return names;
     }
 
     /// <summary>Classifies an actual link-safe child, without opening special files for data access.</summary>

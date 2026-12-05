@@ -186,16 +186,8 @@ internal sealed partial class LinuxRunWorkspace
     private static IReadOnlyList<string> ReadN09Names(SafeFileHandle directory)
     {
         using var fresh = OpenAt2(Fd(directory), ".", DirectoryFlags, 0, ChildResolution);
-        var buffer = new byte[4096];
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        while (true)
-        {
-            var count = ReadDirectory(fresh, buffer);
-            if (count == 0) break;
-            foreach (var name in LinuxDirectoryData.Parse(buffer.AsSpan(0, count)))
-                if (names.Count >= 4 || !names.Add(name)) throw LinuxWorkspaceLayout.Invalid();
-        }
-        return names.Order(StringComparer.Ordinal).ToArray();
+        return LinuxDirectoryData.ReadNames(new byte[4096], maximumNames: 4,
+            buffer => ReadDirectory(fresh, buffer), LinuxWorkspaceLayout.Invalid);
     }
 
     private sealed class N09AllocationSlot(SafeFileHandle parent, SafeFileHandle slot,

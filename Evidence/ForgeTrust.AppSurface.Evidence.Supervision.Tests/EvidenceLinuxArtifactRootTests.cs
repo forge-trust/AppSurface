@@ -251,11 +251,17 @@ public sealed class EvidenceLinuxArtifactRootTests
         Directory.Move(path, original);
         Directory.CreateDirectory(path);
         File.WriteAllText(TestPathUtils.PathUnder(path, "replacement.bin"), "");
-        var buffer = new byte[4096];
+        var buffer = new byte[64];
+        var reads = 0;
 
-        var count = EvidenceLinuxFileSystem.ReadDirectory(descriptor, buffer);
+        var inventory = LinuxDirectoryData.ReadNames(buffer, maximumNames: 1, target =>
+        {
+            reads++;
+            return EvidenceLinuxFileSystem.ReadDirectory(descriptor, target);
+        }, LinuxProtectedDeployment.InvalidDeployment);
 
-        Assert.Equal("retained.bin", Assert.Single(LinuxDirectoryData.Parse(buffer.AsSpan(0, count))));
+        Assert.Equal("retained.bin", Assert.Single(inventory));
+        Assert.True(reads >= 3); // Dot entries plus the retained name do not fit in one block.
         Assert.Equal(0, EvidenceLinuxFileSystem.ReadDirectory(descriptor, buffer));
     }
 
