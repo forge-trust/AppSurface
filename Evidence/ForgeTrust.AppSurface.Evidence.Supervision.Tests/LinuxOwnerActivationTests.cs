@@ -16,6 +16,7 @@ public sealed class LinuxOwnerActivationTests
     public void CompleteSampleFitsOriginalDeadlineWithoutIssuingALease()
     {
         var (unit, service) = Properties();
+        LinuxSystemdBackend.RequireOwnerWireShape(unit, service);
         var sample = LinuxOwnerFacts.Parse(unit, service);
         Require(sample);
         Assert.Equal(LinuxOwnerFacts.GuardPath(Run), Assert.Single(sample.Conditions).Parameter);
@@ -297,19 +298,57 @@ public sealed class LinuxOwnerActivationTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void WrongCompoundArrayKindsCannotEnterTheNativeOwnerProjection(int kind)
+    [InlineData("Conditions", false)]
+    [InlineData("ExecStart", true)]
+    [InlineData("EnvironmentFiles", true)]
+    public void MissingAndWrongCompoundArrayKindsCannotEnterTheNativeOwnerProjection(string key, bool inService)
     {
-        var wrong = kind switch
+        var (unit, service) = Properties();
+        var properties = inService ? service : unit;
+        properties.Remove(key);
+        AssertClosed(() => LinuxSystemdBackend.RequireOwnerWireShape(unit, service));
+
+        foreach (var wrong in new[]
         {
-            0 => VariantValue.ArrayOfVariant(System.Array.Empty<VariantValue>()),
-            1 => (VariantValue)"canary",
-            _ => VariantValue.Array(System.Array.Empty<string>())
-        };
-        // Each control isolates the actual shared wire-kind guard; other malformed members cannot mask it.
-        AssertClosed(() => LinuxSystemdBackend.RequireOwnerStructArray(wrong));
+            VariantValue.ArrayOfVariant(System.Array.Empty<VariantValue>()),
+            (VariantValue)"canary",
+            VariantValue.Array(System.Array.Empty<string>())
+        })
+        {
+            properties[key] = wrong;
+            AssertClosed(() => LinuxSystemdBackend.RequireOwnerWireShape(unit, service));
+        }
+    }
+
+    [Fact]
+    public void OwnerProjectionRequiresAnExecStartCommandAndStringEnvironmentValues()
+    {
+        var (unit, service) = Properties();
+        var command = service["ExecStart"];
+        service["ExecStart"] = new Array<Struct<string, Array<string>, bool, ulong, ulong, ulong, ulong, uint, int, int>>()
+            .AsVariantValue();
+        LinuxSystemdBackend.RequireOwnerWireShape(unit, service);
+        AssertClosed(() => LinuxOwnerFacts.Parse(unit, service));
+
+        service["ExecStart"] = command;
+        service["Environment"] = VariantValue.Array(new[] { 0u });
+        LinuxSystemdBackend.RequireOwnerWireShape(unit, service);
+        AssertClosed(() => LinuxOwnerFacts.Parse(unit, service));
+    }
+
+    [Fact]
+    public void OwnerProjectionBoundsSampledTextAndRejectsControlCharacters()
+    {
+        var (unit, service) = Properties();
+        var maximumText = new string('x', 4096);
+        service["Restart"] = maximumText;
+        Assert.Equal(maximumText, LinuxOwnerFacts.Parse(unit, service).Restart);
+
+        service["Restart"] = maximumText + "canary";
+        AssertClosed(() => LinuxOwnerFacts.Parse(unit, service));
+
+        service["Restart"] = "no\ncanary";
+        AssertClosed(() => LinuxOwnerFacts.Parse(unit, service));
     }
 
     [Fact]
@@ -506,7 +545,10 @@ public sealed class LinuxOwnerActivationTests
             ["SubState"] = "running",
             ["ActiveEnterTimestampMonotonic"] = 1_000_000ul,
             ["ConditionResult"] = true,
-            ["Conditions"] = VariantValue.ArrayOfVariant(new[] { VariantValue.Struct("ConditionPathExists", false, false, LinuxOwnerFacts.GuardPath(Run), 1) })
+            ["Conditions"] = new Array<Struct<string, bool, bool, string, int>>
+            {
+                Struct.Create("ConditionPathExists", false, false, LinuxOwnerFacts.GuardPath(Run), 1)
+            }.AsVariantValue()
         };
         var argv = new[]
         {
@@ -531,11 +573,13 @@ public sealed class LinuxOwnerActivationTests
             ["Restart"] = "no",
             ["FinalKillSignal"] = 9,
             ["SendSIGKILL"] = true,
-            ["ExecStart"] = VariantValue.ArrayOfVariant(new[] { VariantValue.Struct("/usr/bin/env", VariantValue.Array(argv), false,
-                0ul, 0ul, 0ul, 0ul, 123u, 0, 0) }),
+            ["ExecStart"] = new Array<Struct<string, Array<string>, bool, ulong, ulong, ulong, ulong, uint, int, int>>
+            {
+                Struct.Create("/usr/bin/env", new Array<string>(argv), false, 0ul, 0ul, 0ul, 0ul, 123u, 0, 0)
+            }.AsVariantValue(),
             ["Environment"] = VariantValue.Array(LinuxOwnerFacts.FixedEnvironment.ToArray()),
             ["UnsetEnvironment"] = VariantValue.Array(LinuxOwnerFacts.UnsafeEnvironment.ToArray()),
-            ["EnvironmentFiles"] = VariantValue.ArrayOfVariant(System.Array.Empty<VariantValue>()),
+            ["EnvironmentFiles"] = new Array<Struct<string, bool>>().AsVariantValue(),
             ["PassEnvironment"] = VariantValue.Array(System.Array.Empty<string>())
         };
         return (unit, service);
