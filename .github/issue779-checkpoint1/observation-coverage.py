@@ -1,8 +1,9 @@
 """Measure the fixed Observation selectors without changing pristine qualification.
 
 None repeats both roles after pristine qualification. The negative selectors
-repeat supervisor execution on separate fresh runners. Reports supply coverage
-data and grant no Observation, package, or release authority.
+repeat supervisor execution on separate fresh runners. N09 also measures the
+original worker's cancellation and joined failure. Reports supply coverage data
+and grant no Observation, package, or release authority.
 """
 
 import base64
@@ -69,6 +70,8 @@ ROOT_TYPES_REQUIRED_IN_NONE_REPORT = (
 )
 OWNER_DEATH_SELECTORS = ("N13", "N14", "N15")
 # These probes are reached only after successful worker authentication.
+# The N09 supervisor reads EvidenceOriginalCancellationCheckpoint.Frame and Case.
+# Its worker replay measures the execution body and leaves that shared type uninstrumented.
 WORKER_NAMESPACE = "ForgeTrust.AppSurface.Evidence.Contracts"
 WORKER_TYPES = ("EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution")
 N12_WORKER_TYPE = "LinuxN12WorkerLaunch"
@@ -183,7 +186,7 @@ def measure_worker_replay(inputs, supervisor_report, selector):
     worker.mkdir(mode=0o700)
     report = worker / "coverage.cobertura.xml"
     options = ("--single-hit", "--merge-with", str(supervisor_report))
-    if selector == "None":
+    if QUALIFICATION_NAMESPACE in worker_hits.WORKER_REPLAY_MODULES[selector]:
         measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
                 (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", *options,
                 additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
@@ -260,9 +263,7 @@ def verify_report(raw, selector):
     report = ET.fromstring(raw)
     packages = report.findall("./packages/package")
     package_names = [package.get("name", "") for package in packages]
-    expected_modules = {MODULE}
-    if selector == "None":
-        expected_modules.add(QUALIFICATION_NAMESPACE)
+    expected_modules = set(worker_hits.WORKER_REPLAY_MODULES.get(selector, (MODULE,)))
     if len(package_names) != len(expected_modules) or set(package_names) != expected_modules:
         raise ValueError("The native report must contain the exact replay module package inventory.")
     positive_classes = set()
@@ -291,6 +292,7 @@ def verify_report(raw, selector):
         for name in (*root_names, f"{WORKER_NAMESPACE}.{WORKER_CONTROL}"):
             if name not in hit_types:
                 raise ValueError(f"The native report must contain positive hits for {name}.")
+    if QUALIFICATION_NAMESPACE in expected_modules:
         if not any(QUALIFICATION_AUTHENTICATED_STATE_MACHINE.fullmatch(name) for name in positive_classes):
             raise ValueError("The native report must contain positive post-authentication worker execution hits.")
     if selector == "N12" and not any(N12_WORKER_LAUNCH_STATE_MACHINE.fullmatch(name) for name in positive_classes):
@@ -316,10 +318,8 @@ def replay(role):
             or instrumented["files"].keys() != original["files"].keys()):
         raise ValueError("Coverage instrumentation changed the published tool inventory.")
     changed = {name for name, file in instrumented["files"].items() if file != original["files"][name]}
-    qualification_dll = worker_hits.QUALIFICATION_MODULE + ".dll"
-    required = {MODULE + ".dll"}
-    if role == "worker" and selector == "None":
-        required.add(qualification_dll)
+    modules = worker_hits.WORKER_REPLAY_MODULES[selector] if role == "worker" else (MODULE,)
+    required = {module + ".dll" for module in modules}
     allowed = required | {dll.removesuffix(".dll") + ".pdb" for dll in required}
     if not required <= changed or not changed <= allowed:
         raise ValueError("Coverage instrumentation changed an unexpected published file.")
@@ -426,7 +426,10 @@ def return_hits(directory, leaf, uid, gid, selector="None", workflow=None):
                         and execution["workflow_identity"] == workflow, "coverage-replay-workflow")
     flushed = release_root_hit(root, leaf, uid, gid, selector in OWNER_DEATH_SELECTORS)
     if selector in worker_hits.WORKER_REPLAY_MODULES:
-        fixture = binding.read(native / "retained" / "fixture-result.json", 4096, deadline=deadline)
+        if selector == "N09":
+            fixture, _ = worker_hits.read_n09_fixture(native, parsed, workflow, deadline=deadline)
+        else:
+            fixture = binding.read(native / "retained" / "fixture-result.json", 4096, deadline=deadline)
         retain_completed_fixture(binding.digest(fixture), selector)
     if selector == "None":
         sys.stdout.buffer.write(result)
@@ -483,8 +486,7 @@ def retain_completed_fixture(expected_hash, selector="None"):
     raw = binding.read(leaf, 4096, deadline=time.monotonic() + 5)
     outcome = binding.decode(raw)
     if (binding.digest(raw) != expected_hash or outcome["generation"] != fixture.name
-            or outcome["schema"] != worker_hits.FIXTURE_SCHEMAS[selector]
-            or outcome["n01_exit"] != 0 or outcome["owned_process_groups_joined"] is not True):
+            or not worker_hits.fixture_joined(outcome, selector)):
         raise ValueError("The native fixture does not match the completed replay.")
     destination = parent.with_name("appsurface-evidence-coverage-retained-" + fixture.name)
     if os.path.lexists(destination):

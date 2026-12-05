@@ -1,5 +1,5 @@
 @RETAINER_PREFIX@
-inner=(n09-observation.json logs/n03/broker.events.jsonl logs/n03/broker.stderr logs/n03/worker.stdout logs/n03/worker.stderr logs/n03/worker-peer.trace logs/n03/broker-live.json logs/n03/broker-live.json.argv logs/n03/broker-live-after.json logs/n03/broker-live-after.json.argv logs/n03/worker-live.json logs/n03/worker-live.json.argv logs/n03/result.json logs/n03/failure.json fixture-result.json raw-evidence-plan.json raw-evidence-manifest.json raw-evidence-summary.json worker-live.json request-policy.sha256 final-files.sha256 logs/n01.stdout logs/n01.stderr logs/n02.stdout logs/n02.stderr logs/n02.trace logs/observer.stdout logs/observer.stderr logs/kill.log logs/stop.log logs/n02.file-limit logs/n02.limits logs/n02.facts.json logs/n02.io.trace logs/n02.credentials.json logs/n02-higher.stdout logs/n02-higher.stderr logs/n02-higher.trace logs/n02-higher.file-limit logs/n02-higher.limits logs/n02-higher.facts.json logs/n02-higher.io.trace logs/n02-higher.credentials.json n02-startup-limit-diagnostic.pending n02-startup-limit-diagnostic.json)
+inner=(n09-observation.json logs/n03/broker.events.jsonl logs/n03/broker.stderr logs/n03/worker.stdout logs/n03/worker.stderr logs/n03/worker-peer.trace logs/n03/broker-live.json logs/n03/broker-live.json.argv logs/n03/broker-live-after.json logs/n03/broker-live-after.json.argv logs/n03/worker-live.json logs/n03/worker-live.json.argv logs/n03/result.json logs/n03/failure.json fixture-result.json raw-evidence-plan.json raw-evidence-manifest.json raw-evidence-summary.json worker-live.json worker-live.argv logs/n01-observer-terminal.json request-policy.sha256 final-files.sha256 logs/n01.stdout logs/n01.stderr logs/n02.stdout logs/n02.stderr logs/n02.trace logs/observer.stdout logs/observer.stderr logs/kill.log logs/stop.log logs/n02.file-limit logs/n02.limits logs/n02.facts.json logs/n02.io.trace logs/n02.credentials.json logs/n02-higher.stdout logs/n02-higher.stderr logs/n02-higher.trace logs/n02-higher.file-limit logs/n02-higher.limits logs/n02-higher.facts.json logs/n02-higher.io.trace logs/n02-higher.credentials.json n02-startup-limit-diagnostic.pending n02-startup-limit-diagnostic.json)
 inner+=(negative-setup.json negative-post-join.json negative-worker-projection.json negative-kernel-observation.json negative-worker-raw.json negative-root-failure.json negative-root-terminal.txt negative-descriptor.json negative-account-ids.tsv n05-worker.stdout n05-worker.stderr n06-worker.stdout n06-worker.stderr)
 
 inner+=(signal.json kernel.json joined-streams.json root-failure.json worker.stdout worker.stderr worker-control.json filesystem-nss-observation.json cancellation-capture.json)
@@ -12,6 +12,9 @@ add_file() {
  if [[ ! -e $from && ! -L $from ]]; then missing=$((missing+1)); return; fi
  case "$relative" in
   n09-observation.json) cap=4096 ;;
+  worker-live.json) cap=4096 ;;
+  worker-live.argv) cap=16384 ;;
+  logs/n01-observer-terminal.json) cap=4096 ;;
   negative-setup.json) cap=1024 ;;
   negative-post-join.json) cap=1024 ;;
   negative-worker-projection.json) cap=1024 ;;

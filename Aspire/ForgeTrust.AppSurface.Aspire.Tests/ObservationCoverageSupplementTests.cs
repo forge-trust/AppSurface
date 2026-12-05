@@ -34,6 +34,18 @@ public sealed class ObservationCoverageSupplementTests
         Assert.True(File.Exists(fixture.RetainedFile("None", ObservationCoverageSupplement.ReportFileName)));
         Assert.True(File.Exists(fixture.RetainedFile("None", ObservationCoverageSupplement.ReceiptFileName)));
         Assert.True(File.Exists(fixture.RetainedFile("None", ObservationCoverageSupplement.ResultFileName)));
+        var retainedN09 = XDocument.Load(fixture.RetainedFile("N09", ObservationCoverageSupplement.ReportFileName));
+        var n09Packages = retainedN09.Root!.Elements("packages").Elements("package").ToArray();
+        Assert.Equal(new[]
+        {
+            "ForgeTrust.AppSurface.Evidence.Observation.Qualification",
+            "ForgeTrust.AppSurface.Evidence.Supervision",
+        }, n09Packages.Select(package => package.Attribute("name")?.Value).Order(StringComparer.Ordinal));
+        var qualificationPackage = Assert.Single(n09Packages, package =>
+            package.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification");
+        Assert.Contains(qualificationPackage.Elements("classes").Elements("class"), coverageClass =>
+            coverageClass.Attribute("name")?.Value.StartsWith(
+                Fixture.QualificationExecutionClass + "/<RunAuthenticatedAsync>d__", StringComparison.Ordinal) == true);
         Assert.NotNull(fixture.ScratchRoot);
         Assert.False(Directory.Exists(fixture.ScratchRoot));
     }
@@ -925,29 +937,33 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("/<WriteAndVerifyAsync>d__3")]
-    [InlineData("/<RunAuthenticatedAsync>d__")]
-    [InlineData("/<RunAuthenticatedAsync>d__3x")]
-    public async Task ComposeAsync_RequiresHitsFromTheAuthenticatedQualificationStateMachine(string classSuffix)
+    [InlineData("None", "")]
+    [InlineData("None", "/<WriteAndVerifyAsync>d__3")]
+    [InlineData("None", "/<RunAuthenticatedAsync>d__")]
+    [InlineData("None", "/<RunAuthenticatedAsync>d__3x")]
+    [InlineData("N09", "")]
+    public async Task ComposeAsync_RequiresHitsFromTheAuthenticatedQualificationStateMachine(
+        string selector, string classSuffix)
     {
         using var fixture = new Fixture();
-        var report = XDocument.Load(fixture.InputReport);
+        var report = XDocument.Load(fixture.InputFile(selector, ObservationCoverageSupplement.ReportFileName));
         var qualification = report.Descendants("package").Single(package =>
             (string?)package.Attribute("name") == "ForgeTrust.AppSurface.Evidence.Observation.Qualification");
         qualification.Descendants("class").Single()
             .SetAttributeValue("name", Fixture.QualificationExecutionClass + classSuffix);
-        await fixture.WriteBoundReportAsync(report);
+        await fixture.WriteBoundReportAsync(report, selector);
 
         await fixture.AssertInputRejectedAsync("authenticated worker execution");
     }
 
     [Theory]
     [InlineData("missing qualification", "None", "exact module package inventory")]
+    [InlineData("missing qualification", "N09", "exact module package inventory")]
     [InlineData("duplicate package", "None", "exact module package inventory")]
     [InlineData("foreign package", "None", "exact module package inventory")]
     [InlineData("qualification on another selector", "N04", "exact module package inventory")]
     [InlineData("mismatched qualification source", "None", "exact Qualification candidate source file")]
+    [InlineData("mismatched qualification source", "N09", "exact Qualification candidate source file")]
     [InlineData("Supervision source outside module", "None", "existing Supervision candidate source file")]
     [InlineData("foreign qualification class", "None", "outside its native replay module scope")]
     public async Task ComposeAsync_EnforcesSelectorPackageAndSourceScope(
@@ -1578,7 +1594,8 @@ public sealed class ObservationCoverageSupplementTests
             {
                 Directory.CreateDirectory(SelectorDirectory(selector));
                 File.WriteAllText(InputFile(selector, ObservationCoverageSupplement.ReportFileName),
-                    $"<!-- Selector {selector} -->\n" + (selector == "None" ? noneReplayReport : replayReport), new UTF8Encoding(false));
+                    $"<!-- Selector {selector} -->\n" + (selector is "None" or "N09" ? noneReplayReport : replayReport),
+                    new UTF8Encoding(false));
                 WriteResult(selector, SourceCaptureSha256);
                 WriteReceipt(selector);
             }

@@ -651,7 +651,7 @@ internal static class ObservationCoverageSupplement
         var packages = root.Elements("packages").Elements("package").ToArray();
         if (origin == ReportOrigin.NativeReplay)
         {
-            var expectedPackages = selector == "None"
+            var expectedPackages = selector is "None" or "N09"
                 ? new HashSet<string>([SupervisionModule, QualificationModule], StringComparer.Ordinal)
                 : new HashSet<string>([SupervisionModule], StringComparer.Ordinal);
             var packageNames = packages.Select(package => package.Attribute("name")?.Value ?? string.Empty).ToArray();

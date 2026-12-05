@@ -2,6 +2,7 @@
 
 import base64
 import ctypes
+import io
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import time
 
 import binding
@@ -18,10 +20,11 @@ import binding
 MODULE = "ForgeTrust.AppSurface.Evidence.Supervision"
 QUALIFICATION_MODULE = "ForgeTrust.AppSurface.Evidence.Observation.Qualification"
 MODULES = (MODULE, QUALIFICATION_MODULE)
-WORKER_REPLAY_MODULES = {"None": MODULES, "N12": (MODULE,)}
+WORKER_REPLAY_MODULES = {"None": MODULES, "N12": (MODULE,), "N09": MODULES}
 FIXTURE_SCHEMAS = {
     "None": "issue779-native-n01-n02-n03-fixture-v1",
     "N12": "issue779-native-n12-fixture-v1",
+    "N09": "issue779-n09-retained-slot-fixture-v1",
 }
 HIT_NAME_PATTERNS = {
     module: re.compile(re.escape(module) + r"_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -35,6 +38,7 @@ FAN_NONBLOCK = 0x00000002
 FAN_MARK_ADD = 0x00000001
 FAN_MARK_FILESYSTEM = 0x00000100
 FAN_CLOSE_WRITE = 0x00000008
+N09_MAX_ARCHIVE = 33619968
 
 
 def hit_leaf(image, directory=Path("/tmp"), module=MODULE):
@@ -114,13 +118,15 @@ def retain_events(observer, leaves, retained):
 
 
 def read_joined_hits(pid, fd, live, fixture, selector):
-    unit = fixture["worker_unit"]
+    if not fixture_joined(fixture, selector):
+        raise ValueError("The coverage event does not belong to the selected joined worker.")
+    unit = (f"appsurface-evidence-worker-{fixture['generation']}.service"
+            if selector == "N09" else fixture["worker_unit"])
     if (type(pid) is not int or pid <= 1 or pid != live["pid"]
+            or type(live["start_time_ticks"]) is not str
             or live["cgroup"] != "0::/system.slice/" + unit
             or not re.fullmatch(r"[1-9][0-9]*", live["start_time_ticks"])
-            or live["post_exec_image_pinned"] is not True or live["exact_worker_arguments"] is not True
-            or fixture["schema"] != FIXTURE_SCHEMAS[selector]
-            or fixture["owned_process_groups_joined"] is not True or fixture["n01_exit"] != 0):
+            or live["post_exec_image_pinned"] is not True or live["exact_worker_arguments"] is not True):
         raise ValueError("The coverage event does not belong to the selected joined worker.")
     before = os.fstat(fd)
     if (not stat.S_ISREG(before.st_mode) or before.st_mode & 0o022 or before.st_nlink not in (0, 1)
@@ -161,6 +167,86 @@ def validate_tracker_set(leaves, retained, selector):
         raise ValueError("Worker trackers were written by different processes.")
 
 
+def fixture_joined(outcome, selector):
+    """Recognize only the fixed completed fixture shapes used for worker custody."""
+    if (selector not in FIXTURE_SCHEMAS or type(outcome) is not dict
+            or outcome.get("schema") != FIXTURE_SCHEMAS[selector]):
+        return False
+    if selector == "N09":
+        return (type(outcome.get("generation")) is str
+                and re.fullmatch(r"[0-9a-f]{32}", outcome["generation"]) is not None
+                and type(outcome.get("root_launch_exit")) is int and outcome["root_launch_exit"] == 1
+                and outcome.get("fixture_processes_joined") is True
+                and outcome.get("fresh_generated_groups_empty") is True)
+    return (type(outcome.get("n01_exit")) is int and outcome["n01_exit"] == 0
+            and outcome.get("owned_process_groups_joined") is True)
+
+
+def _read_native_file(path, maximum, *, deadline):
+    """Read one checked root-private member from the completed native output."""
+    before = path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+            or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1):
+        raise ValueError("The N09 native output member is not privately retained.")
+    raw = binding.read(path, maximum, deadline=deadline)
+    if binding._identity(before) != binding._identity(path.lstat()):
+        raise ValueError("The N09 native output member changed during verification.")
+    return raw
+
+
+def read_n09_archive(archive_raw, *, deadline):
+    """Read only the two bounded members from the driver's already-validated USTAR."""
+    members = {}
+    required = {"fixture-result.json", "worker-live.json"}
+    with tarfile.open(fileobj=io.BytesIO(archive_raw), mode="r:") as archive:
+        for entry in archive:
+            binding.require(time.monotonic() < deadline, "coverage-n09-archive-deadline")
+            if entry.name not in required:
+                continue
+            if entry.name in members or not entry.isfile() or not 0 < entry.size <= 4096:
+                raise ValueError("The N09 archive has an invalid worker fixture or live sample.")
+            with archive.extractfile(entry) as member:
+                members[entry.name] = member.read()
+    if set(members) != required:
+        raise ValueError("The N09 archive is missing its worker fixture or live sample.")
+    return members["fixture-result.json"], binding.decode(members["worker-live.json"])
+
+
+def read_n09_fixture(output, result, workflow, *, deadline):
+    """Bind tracker custody to the original source-verified N09 replay archive.
+
+    The native driver publishes its result only after validating the joined
+    process and the independent live sample. Read those exact immutable inputs
+    by digest before matching the kernel close-write events to the worker.
+    """
+    output = Path(output)
+    info = output.lstat()
+    if (output.resolve(strict=True) != output or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("The N09 result directory is not root-owned and private.")
+    recorded = binding.decode(_read_native_file(output / "result.json", binding.MAX_JSON,
+                                                 deadline=deadline))
+    if recorded != result or recorded["selector"] != "N09":
+        raise ValueError("The N09 result does not match the completed driver run.")
+
+    evidence_raw = _read_native_file(output / "N09-evidence.json", binding.MAX_JSON, deadline=deadline)
+    evidence = binding.decode(evidence_raw)
+    case, = recorded["cases"]
+    if (case["case"] != "N09" or case["passed"] is not True or case["skipped"] is not False
+            or binding.digest(evidence_raw) != case["evidence_sha256"]
+            or evidence["schema"] != "issue779-checkpoint1-n09-evidence-v1"
+            or evidence["selector"] != "N09" or evidence["workflow_identity"] != workflow
+            or evidence["procedure_sha256"] != case["procedure_sha256"]
+            or any(evidence[key] != recorded[key] for key in
+                   ("source", "source_capture_sha256", "build_receipt_sha256"))):
+        raise ValueError("The N09 evidence does not match the completed driver run.")
+
+    archive = _read_native_file(output / "native-private.tar", N09_MAX_ARCHIVE, deadline=deadline)
+    if evidence["archive_bytes"] != len(archive) or evidence["archive_sha256"] != binding.digest(archive):
+        raise ValueError("The N09 retained archive does not match the verified evidence.")
+    return read_n09_archive(archive, deadline=deadline)
+
+
 def observe(selector, plan, native, workflow, *leaf_names):
     if sys.platform != "linux" or os.geteuid() != 0 or selector not in WORKER_REPLAY_MODULES:
         raise ValueError("The hit observer requires the native Linux replay and a pinned hit name.")
@@ -192,10 +278,16 @@ def observe(selector, plan, native, workflow, *leaf_names):
             retain_events(observer, leaves, retained)
         validate_tracker_set(leaves, retained, selector)
         output = Path(native)
-        live = binding.decode(binding.read(output / "retained" / "worker-live.json", 4096, deadline=deadline))
-        fixture = binding.decode(binding.read(output / "retained" / "fixture-result.json", 4096, deadline=deadline))
         result = binding.decode(binding.read(output / "result.json", deadline=deadline))
         binding.require(result["selector"] == selector, "coverage-worker-selector")
+        if selector == "N09":
+            fixture_raw, live = read_n09_fixture(output, result, workflow, deadline=deadline)
+            fixture = binding.decode(fixture_raw)
+        else:
+            live = binding.decode(binding.read(output / "retained" / "worker-live.json", 4096,
+                                               deadline=deadline))
+            fixture = binding.decode(binding.read(output / "retained" / "fixture-result.json", 4096,
+                                                  deadline=deadline))
         raw = {module: read_joined_hits(*retained[module], live, fixture, selector) for module in leaves}
         sys.stdout.buffer.write(binding.canonical({
             "result": result,

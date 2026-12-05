@@ -30,6 +30,14 @@ current capture and supplies the N09 member allowlist and caps. The original
 archive has its separate 33,619,968-byte bound. Individual logs have an 8 MiB
 bound.
 
+The shared [live worker observer](../fragments/worker-live-observer-start.sh)
+starts before the supervisor and samples the generated worker independently.
+The archive retains the live identity, exact worker arguments, and observer
+exit status. Retained validation matches them to the original joined worker
+in the kernel projection. The separate [coverage replay](../../README.md#native-coverage-replays)
+requires both tracker writes to belong to that worker before using their hits.
+A missing live sample or an incomplete join rejects the replay.
+
 N09 installs the shared [slot-record parser](../parsers/check_n09_records.py)
 and [cancellation-record parser](../parsers/check_cancellation_records.py)
 under their existing reviewed filenames. Retained evidence uses the same

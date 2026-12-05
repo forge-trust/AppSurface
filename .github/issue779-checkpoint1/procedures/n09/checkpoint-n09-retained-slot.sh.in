@@ -205,6 +205,11 @@ cancellation_end_ms=$((cancellation_root_start_ms+240000)); ((cancellation_end_m
 readonly cancellation_root_start_ms cancellation_end_ms
 diagnostic_stage=n09
 launched=1
+worker_live_sample=$private/worker-live.json
+worker_live_terminal=$private/logs/n01-observer-terminal.json
+worker_live_stdout=$log/observer.stdout
+worker_live_stderr=$log/observer.stderr
+@WORKER_LIVE_OBSERVER_START@
 (ulimit -f 8192; exec setsid timeout --signal=KILL "$(remaining)" systemd-run --quiet --wait --pipe --unit="$owner" "${props[@]}" /usr/bin/env -i "${fixed_env[@]}" "$host" "$managed" evidence supervise --request "$request" >"$log/n01.stdout" 2>"$log/n01.stderr") & launch_pid=$!
 pin_owned_pg "$launch_pid"
 
@@ -220,6 +225,13 @@ if [[ $negative_launch != 1 || -n $launch_pid || -s $log/n01.stdout ]]; then
  printf 'NEGATIVE_LAUNCH_JOIN:%d:%d:%d\n' "$negative_launch" "$launch_retired" "$root_stdout_empty" >&2
  fail cancellation-root-outcome
 fi
+[[ -s $worker_live_sample ]] || fail N09-worker-live-missing
+set +e; join_owned observer_pid; observed=$?; set -e
+[[ $observed == 0 ]] || fail N09-worker-live-observer
+[[ $(bounded stat -c '%u:%g:%a:%h' "$worker_live_sample") == 0:0:600:1 && $(bounded stat -c %s "$worker_live_sample") -le 4096 ]] || fail N09-worker-live-sample-shape
+worker_live_argv=${worker_live_sample%.json}.argv
+[[ $(bounded stat -c '%u:%g:%a:%h' "$worker_live_argv") == 0:0:600:1 && $(bounded stat -c %s "$worker_live_argv") -le 16384 ]] || fail N09-worker-live-argv-shape
+[[ $(bounded stat -c '%u:%g:%a:%h' "$worker_live_terminal") == 0:0:600:1 && $(bounded stat -c %s "$worker_live_terminal") -le 4096 ]] || fail N09-worker-live-terminal-shape
 [[ $(bounded stat -c '%u:%g:%a:%h' "$log/n01.stderr") == 0:0:600:1 && $(bounded stat -c %s "$log/n01.stderr") -le 114688 ]] || fail cancellation-root-log-bound
 # systemd-run --wait returned after original root exit and pipe EOF; join_owned also
 # confirms the registered launch process group is absent. Check source units before parsing.

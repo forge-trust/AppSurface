@@ -120,14 +120,14 @@ class ObservationCoverageTests(unittest.TestCase):
         excludes = [args[index + 1] for index, arg in enumerate(args) if arg == "--exclude-by-file"]
         prefix = "[ForgeTrust.AppSurface.Evidence.Supervision]ForgeTrust.AppSurface.Evidence."
         if worker:
-            namespace, types = (("Contracts", WORKER_REPLAY_TYPES) if selector == "None"
+            namespace, types = (("Contracts", WORKER_REPLAY_TYPES) if selector in {"None", "N09"}
                                 else ("Supervision", ("LinuxN12WorkerLaunch",)))
         else:
             namespace = "Supervision"
             selected = SUPERVISOR_REPLAY_TYPES if selector == "None" else NEGATIVE_SUPERVISOR_REPLAY_TYPES
             types = selected + ROOT_TYPES_REQUIRED_IN_NONE_REPORT
         expected_includes = [f"{prefix}{namespace}.{name}*" for name in types]
-        qualification_worker = worker and selector == "None"
+        qualification_worker = worker and selector in {"None", "N09"}
         if qualification_worker:
             expected_includes.append(coverage.QUALIFICATION_WORKER_INCLUDE)
         self.assertEqual(expected_includes, includes,
@@ -142,8 +142,8 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertEqual(expected_excludes, excludes)
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
-            report = NONE_COMPOSED_REPORT if selector == "None" else N12_COMPOSED_REPORT
-        elif selector == "N12":
+            report = N12_COMPOSED_REPORT if selector == "N12" else NONE_COMPOSED_REPORT
+        elif selector in {"N09", "N12"}:
             (self.replay / "supervisor-flush").write_bytes(b"1")
             report = b"{}"
         else:
@@ -254,6 +254,29 @@ class ObservationCoverageTests(unittest.TestCase):
             with self.subTest(report=report), self.assertRaisesRegex(ValueError, "positive joined worker launch"):
                 coverage.verify_report(report, "N12")
 
+    def test_n09_binds_the_joined_cancelled_worker_report(self):
+        with (patch.dict(os.environ, {"C1_SELECTOR": "N09"}),
+              patch.object(binding, "verify_build"),
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=self.fake_coverlet) as command):
+            coverage.capture()
+
+        self.assertEqual(2, command.call_count)
+        receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
+        report = (self.artifact / "coverage.cobertura.xml").read_bytes()
+        self.assertEqual(NONE_COMPOSED_REPORT, report)
+        self.assertEqual("N09", receipt["selector"])
+        self.assertEqual(binding.digest(report), receipt["reportSha256"])
+        self.assertEqual(binding.digest((self.replay / "worker" / "result.json").read_bytes()),
+                         receipt["replayResultSha256"])
+
+    def test_n09_requires_both_modules_and_the_authenticated_worker_body(self):
+        for report, error in ((NEGATIVE_SUPERVISOR_REPORT, "exact replay module package inventory"),
+                              (NONE_COMPOSED_REPORT.replace(b"RunAuthenticatedAsync", b"RunAsync"),
+                               "positive post-authentication worker execution")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                coverage.verify_report(report, "N09")
+
     def test_owner_death_without_a_flush_records_no_coverage_report(self):
         self.capture_negative_selector("N13", b"0")
         receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
@@ -305,20 +328,25 @@ class ObservationCoverageTests(unittest.TestCase):
         # exercised in binding tests, while this case tests retention policy.
         with (patch.object(coverage, "FIXTURE_PARENT", parent), patch.object(os, "geteuid", return_value=0),
               patch.object(Path, "lstat", root_lstat), patch.object(binding, "read", side_effect=lambda path, *a, **kw: path.read_bytes())):
-            fixtures = (("None", "issue779-native-n01-n02-n03-fixture-v1", "f" * 32),
-                        ("N12", "issue779-native-n12-fixture-v1", "e" * 32))
-            for selector, schema, generation in fixtures:
+            successful_exit = {"n01_exit": 0, "owned_process_groups_joined": True}
+            cancelled_exit = {"case": "N09", "root_launch_exit": 1, "fixture_processes_joined": True,
+                              "fresh_generated_groups_empty": True, "account_disposition": "closed-and-nss-absent",
+                              "native_acceptance": False, "trusted": False, "publication": False}
+            failed_exit = ({"owned_process_groups_joined": False}, {"n01_exit": 1})
+            failed_cancellation = ({"fixture_processes_joined": False}, {"root_launch_exit": 0},
+                                   {"fresh_generated_groups_empty": False})
+            fixtures = (("None", "issue779-native-n01-n02-n03-fixture-v1", "f" * 32, successful_exit, failed_exit),
+                        ("N12", "issue779-native-n12-fixture-v1", "e" * 32, successful_exit, failed_exit),
+                        ("N09", "issue779-n09-retained-slot-fixture-v1", "a" * 32, cancelled_exit, failed_cancellation))
+            for selector, schema, generation, terminal, failure_changes in fixtures:
                 with self.subTest(selector=selector):
                     parent.mkdir(mode=0o700)
                     child = parent / generation
                     child.mkdir(mode=0o700)
                     fixture = child / "fixture-result.json"
-                    good = {"schema": schema, "generation": generation, "n01_exit": 0,
-                            "owned_process_groups_joined": True}
-                    errors = ({**good, "owned_process_groups_joined": False}, {**good, "n01_exit": 1},
-                              {**good, "schema": "other-fixture"})
-                    for data in errors:
-                        fixture.write_bytes(binding.canonical(data))
+                    good = {"schema": schema, "generation": generation, **terminal}
+                    for changes in (*failure_changes, {"schema": "other-fixture"}):
+                        fixture.write_bytes(binding.canonical({**good, **changes}))
                         fixture.chmod(0o600)
                         with self.assertRaisesRegex(ValueError, "does not match"):
                             coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()), selector)
@@ -346,11 +374,13 @@ class ObservationCoverageTests(unittest.TestCase):
                 original["files"][worker_hits.QUALIFICATION_MODULE + ".dll"],
         }}
         (self.replay / "worker").mkdir(parents=True)
-        with (patch.object(binding, "inventory", return_value=instrumented),
-              patch.object(subprocess, "run") as command):
-            with self.assertRaisesRegex(ValueError, "changed an unexpected published file"):
-                coverage.replay("worker")
-        command.assert_not_called()
+        for selector in ("None", "N09"):
+            with (self.subTest(selector=selector), patch.dict(os.environ, {"C1_SELECTOR": selector}),
+                  patch.object(binding, "inventory", return_value=instrumented),
+                  patch.object(subprocess, "run") as command):
+                with self.assertRaisesRegex(ValueError, "changed an unexpected published file"):
+                    coverage.replay("worker")
+                command.assert_not_called()
 
     def test_n12_worker_replay_rejects_qualification_instrumentation(self):
         instrumented = {"directories": {}, "files": {

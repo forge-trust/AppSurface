@@ -291,7 +291,7 @@ this replay's instrumentation. The hit observer requires one tracker per
 assembly and binds both close events to the same joined worker. The selector's
 existing report and receipt bind the two package measurements together.
 Intake accepts Qualification lines only from the execution-body file in
-`None`; the other selectors retain the Supervision package.
+`None` and N09. The other selectors retain the Supervision package.
 
 N02 and N03 reject before reaching the measured code. The root platform
 guard, the worker handshake, and the shared descriptor parser stay outside
@@ -304,7 +304,13 @@ path embedded by Coverlet. N13–N15 can complete without flushing a tracker
 when an owner is killed or stopped. That outcome retains the selector result
 and supplies no coverage hits.
 
-N12 also runs a separate worker replay that instruments only the
+N09 also repeats [cancellation before activation](procedures/n09/README.md) with
+worker instrumentation. The [hit observer](observation_worker_hits.py) matches
+both trackers to the independently observed worker and the retained original
+kernel and cleanup records. The composed replay report requires hits from the
+authenticated Qualification body.
+
+N12 runs a separate worker replay that instruments only the
 [worker's descendant launcher](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxN12Descendant.cs).
 The supervisor and output holder use the original shared helpers outside this
 measurement. The observer verifies the single tracker against the PID and

@@ -42,6 +42,9 @@ NORMAL_EXIT_FRAGMENTS = (
     (b"@ORDINARY_OS_AUDIT_INPUT@\n", "procedures/fragments/ordinary-os-audit-input.sh"),
     (b"@N03_N01_RUN@\n", "procedures/fragments/n03-n01-run.sh"),
 )
+WORKER_LIVE_OBSERVER_MARKER = b"@WORKER_LIVE_OBSERVER_START@\n"
+WORKER_LIVE_OBSERVER_CASES = ("None", "N09", "N12")
+WORKER_LIVE_OBSERVER = "procedures/fragments/worker-live-observer-start.sh"
 REQUEST_PREPARATION_CASES = ("None", "N04", "N05", "N06", "N07", "N08", "N09", "N12")
 ORDINARY_OS_BATCH_CASES = (*PREFLIGHT_CASES, *NORMAL_EXIT_CASES, "N05", "N06")
 BOUNDED_FAILURE_REPORTING_MARKER = b"@BOUNDED_FAILURE_REPORTING@\n"
@@ -54,6 +57,7 @@ FRAGMENTS_BEFORE_MANIFEST = (
       for marker, path in NEGATIVE_OS_DECLARATION_FRAGMENTS),
     (N03_PREREQUISITE_MARKER, N03_PREREQUISITE, N03_PREREQUISITE_CASES),
     *((marker, path, NORMAL_EXIT_CASES) for marker, path in NORMAL_EXIT_FRAGMENTS),
+    (WORKER_LIVE_OBSERVER_MARKER, WORKER_LIVE_OBSERVER, WORKER_LIVE_OBSERVER_CASES),
     (N03_RUN_BODY_MARKER, N03_RUN_BODY, N03_RUN_BODY_CASES),
     (b"@RUNTIME_ELF_CLOSURE@\n", "procedures/fragments/runtime-elf-closure.sh",
      ("None", "N04", "N07", "N08", "N09", "N10", "N11", "N12", "N16")),
