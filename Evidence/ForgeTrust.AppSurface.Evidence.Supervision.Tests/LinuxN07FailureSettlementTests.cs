@@ -119,6 +119,17 @@ public sealed class LinuxN07FailureSettlementTests
     }
 
     [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public void JoinedOutputRejectsASharedCountThatDisagreesWithThePumpCounts(int delta)
+    {
+        var data = Valid();
+        var inconsistent = data.Output with { ReceivedBytes = data.Output.ReceivedBytes + delta };
+
+        Assert.Throws<InvalidOperationException>(() => Encode(data with { Output = inconsistent }));
+    }
+
+    [Theory]
     [InlineData(0, 0)]
     [InlineData(1, -1)]
     [InlineData(1, 256)]

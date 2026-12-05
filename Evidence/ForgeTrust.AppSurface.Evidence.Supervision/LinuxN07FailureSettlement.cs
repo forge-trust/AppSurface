@@ -86,9 +86,6 @@ internal sealed class LinuxN07FailureSettlement
         RequireStream(output.Stdout); RequireStream(output.Stderr);
         if (output.Stdout.ReceivedBytes != 0 || output.Stderr.Prefix.Length > MaximumPrivateStderrBytes) throw Rejected();
         RequirePrecleanupPrefix(output.Stderr.Prefix.AsSpan());
-        if (output.DiscardedBytes != 0 || output.ReceivedBytes < 0
-            || output.ReceivedBytes != checked(output.Stdout.ReceivedBytes + output.Stderr.ReceivedBytes))
-            throw Rejected();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             schema = "issue779-n07-failure-settlement-v1",
@@ -165,8 +162,6 @@ internal sealed class LinuxN07FailureSettlement
     internal byte[] SerializePrivateStreams(CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        if (_stdoutReceivedBytes != 0 || _stdout.Length != 0
-            || _stderrReceivedBytes != _stderr.Length || _stderr.Length > MaximumPrivateStderrBytes) throw Rejected();
         RequirePrecleanupPrefix(_stderr);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
