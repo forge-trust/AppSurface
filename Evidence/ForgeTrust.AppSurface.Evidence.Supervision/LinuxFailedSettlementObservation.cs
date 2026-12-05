@@ -103,8 +103,8 @@ internal sealed class LinuxFailedSettlementObservation
             if (generation == Guid.Empty || identity is null || state is null || pending is null || output is null
                 || descriptorSha256 is not { Length: 64 }
                 || descriptorSha256.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f'))
-                || !state.StartupJoined || !state.StopJoined || !pending.StartReserved || !pending.StartJoined
-                || !pending.Closed || !pending.StopJoined || !Enum.IsDefined(state.Monitor)
+                || !state.StartupJoined || !state.StopJoined || !pending.ReservedStartAndStopJoined
+                || !Enum.IsDefined(state.Monitor)
                 || !Enum.IsDefined(pending.FirstFailure) || !Enum.IsDefined(scenario)
                 || stopTiming is not null && scenario != LinuxFailedSettlementScenario.WorkerStall
                 || accountIds is not null && scenario != LinuxFailedSettlementScenario.WorkerStall) throw Rejected();

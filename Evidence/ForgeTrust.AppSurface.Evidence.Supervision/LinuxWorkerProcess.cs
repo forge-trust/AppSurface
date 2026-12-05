@@ -246,8 +246,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         owner.RequireControlIdentity(token);
         var pending = _pending.Snapshot;
         LinuxCgroupSample? group = null;
-        if (!_lifetime.StopJoined || !PhysicallySettled || !pending.StopJoined || pending.IsFailed
-            || (pending.StartReserved && !pending.StartJoined) || _exit?.IsCompleted != true
+        if (!_lifetime.StopJoined || !PhysicallySettled || !pending.IsSettled || _exit?.IsCompleted != true
             || _output is not { Successful: true }
             || !LinuxAccountUtility.GroupEmpty(group = LinuxCgroupProbe.Read(Unit, token)))
             throw LinuxSystemdBackend.InvalidControl();
@@ -364,8 +363,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         CancellationToken token, LinuxFailedSettlementScenario scenario)
     {
         var pending = _pending.Snapshot;
-        if (!_lifetime.StartJoined || !_lifetime.StopJoined || !pending.StartReserved
-            || !pending.StartJoined || !pending.Closed || !pending.StopJoined
+        if (!_lifetime.StartJoined || !_lifetime.StopJoined || !pending.ReservedStartAndStopJoined
             || _exit?.IsCompleted != true || _output is null || _worker is null)
             throw LinuxSystemdBackend.InvalidControl();
         var state = new LinuxFailedSettlementState(_lifetime.StartJoined, _lifetime.StopJoined,
@@ -766,8 +764,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             }
             _backend?.Dispose();
             var pending = _pending.Snapshot;
-            if (!pending.StopJoined || pending.IsFailed || (pending.StartReserved && !pending.StartJoined))
-                groupJoined = false;
+            if (!pending.IsSettled) groupJoined = false;
             if (failed || !unitJoined || !groupJoined || !pipesClosed || !monitorJoined) failed = true;
             _owner.RequireCleanup(default);
         }

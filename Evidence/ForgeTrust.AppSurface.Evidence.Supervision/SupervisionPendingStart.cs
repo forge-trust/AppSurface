@@ -31,6 +31,10 @@ internal sealed record SupervisionPendingStartSnapshot(
     /// <summary>Gets whether any procedure failure is latched.</summary>
     internal bool IsFailed => FirstFailure != SupervisionPendingStartFailure.None;
 
+    /// <summary>Gets whether the reserved start and its stop sequence have joined, including on failure.</summary>
+    /// <remarks>A stop before reservation has no start to attest. This reports task bookkeeping only.</remarks>
+    internal bool ReservedStartAndStopJoined => StartReserved && StartJoined && Closed && StopJoined;
+
     /// <summary>Gets successful procedure settlement, not proof that a unit, process, or cgroup exited.</summary>
     internal bool IsSettled => Closed && StopJoined && (!StartReserved || StartJoined) && !IsFailed;
 }

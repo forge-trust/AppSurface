@@ -21,6 +21,7 @@ public sealed class SupervisionPendingStartTests
             Assert.True(owner.Snapshot.StartReserved);
             Assert.False(owner.Snapshot.StartJoined);
             Assert.False(owner.Snapshot.Started);
+            Assert.False(owner.Snapshot.ReservedStartAndStopJoined);
             Assert.False(owner.Snapshot.IsSettled);
             startCalls++;
             return Task.FromResult(Job);
@@ -29,6 +30,7 @@ public sealed class SupervisionPendingStartTests
         Assert.Equal(1, startCalls);
         Assert.True(owner.Snapshot.Started);
         Assert.True(owner.Snapshot.StartJoined);
+        Assert.False(owner.Snapshot.ReservedStartAndStopJoined);
         Assert.False(owner.Snapshot.IsSettled);
         var stops = 0;
         await owner.StopAsync(_ => { stops++; return Task.CompletedTask; }, default).WaitAsync(Guard);
@@ -36,6 +38,7 @@ public sealed class SupervisionPendingStartTests
         Assert.True(owner.Snapshot.StartReserved);
         Assert.True(owner.Snapshot.Closed);
         Assert.True(owner.Snapshot.StopJoined);
+        Assert.True(owner.Snapshot.ReservedStartAndStopJoined);
         Assert.True(owner.Snapshot.IsSettled);
     }
 
@@ -50,6 +53,7 @@ public sealed class SupervisionPendingStartTests
         Assert.Equal(0, starts);
         Assert.Equal(1, stops);
         Assert.False(owner.Snapshot.StartReserved);
+        Assert.False(owner.Snapshot.ReservedStartAndStopJoined);
         Assert.True(owner.Snapshot.IsSettled);
         await owner.StopAsync(_ => throw new InvalidOperationException("private-replay-canary"), default);
         Assert.Equal(1, stops);
@@ -85,6 +89,7 @@ public sealed class SupervisionPendingStartTests
             await repeatEntered.Task.WaitAsync(Guard);
             Assert.Equal(2, calls);
             Assert.False(stop.IsCompleted);
+            Assert.False(owner.Snapshot.ReservedStartAndStopJoined);
             Assert.False(owner.Snapshot.IsSettled);
             releaseRepeat.TrySetResult();
             await stop.WaitAsync(Guard);
@@ -129,6 +134,7 @@ public sealed class SupervisionPendingStartTests
             Assert.True(owner.Snapshot.StartReserved);
             Assert.True(owner.Snapshot.StartJoined);
             Assert.True(owner.Snapshot.StopJoined);
+            Assert.True(owner.Snapshot.ReservedStartAndStopJoined);
             Assert.False(owner.Snapshot.IsSettled);
         }
         finally

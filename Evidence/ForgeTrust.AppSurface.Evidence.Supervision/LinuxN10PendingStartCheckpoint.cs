@@ -171,8 +171,8 @@ internal sealed class LinuxN10PendingStartCheckpoint
     /// <remarks>The snapshot alone confers no physical exit, custody, or case authority.</remarks>
     internal static void RequireJoinedCancelledStart(SupervisionPendingStartSnapshot pending)
     {
-        if (!pending.StartReserved || pending.Started || !pending.StartJoined || !pending.Closed
-            || !pending.StopJoined || pending.FirstFailure != SupervisionPendingStartFailure.StartCancelled)
+        if (!pending.ReservedStartAndStopJoined || pending.Started
+            || pending.FirstFailure != SupervisionPendingStartFailure.StartCancelled)
             throw LinuxSystemdBackend.InvalidControl();
     }
 }
