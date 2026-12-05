@@ -16,6 +16,7 @@ public sealed class LinuxN12DescendantTests
     [InlineData(" 1")]
     [InlineData("1\n")]
     [InlineData("2147483648")]
+    [InlineData("12345678901")]
     [InlineData("canary")]
     public void NoncanonicalPidDataRejectsWithoutEcho(string value)
     {
@@ -43,6 +44,30 @@ public sealed class LinuxN12DescendantTests
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData("/run//appsurface.dll")]
+    [InlineData("/run/private\ncanary.dll")]
+    public void SameImageLaunchRejectsNoncanonicalEntryPaths(string entry)
+    {
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxN12Descendant.CreateStartInfo("/usr/dotnet", entry, 1));
+
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.DoesNotContain("canary", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SameImageLaunchRejectsAnOverlongEntryPath()
+    {
+        var entry = "/run/" + new string('a', 4096) + ".dll";
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxN12Descendant.CreateStartInfo("/usr/dotnet", entry, 1));
+
+        Assert.Equal("ASEVD410", error.Code);
+    }
+
+    [Theory]
     [InlineData("N12-child-ready:123\n", true)]
     [InlineData("N12-child-ready:124\n", false)]
     [InlineData("N12-child-ready:0123\n", false)]
@@ -54,6 +79,18 @@ public sealed class LinuxN12DescendantTests
         if (valid) await LinuxN12Descendant.ReadReadyAsync(stream, 123, default);
         else Assert.Equal("ASEVD410", (await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
             LinuxN12Descendant.ReadReadyAsync(stream, 123, default))).Code);
+    }
+
+    [Fact]
+    public async Task InvalidExpectedPidRejectsAnAckWithoutConsumingThePipe()
+    {
+        using var stream = new MemoryStream("N12-child-ready:123\n"u8.ToArray());
+
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            LinuxN12Descendant.ReadReadyAsync(stream, 0, default));
+
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.Equal(0, stream.Position);
     }
 
     [Fact]
