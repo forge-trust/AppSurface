@@ -133,6 +133,26 @@ internal sealed class LinuxWorkspaceLayout
             || value.LinkCount != 1 || value.Length != (ulong)bytes) throw Invalid(); // Regular 0440.
     }
 
+    /// <summary>Requires a fresh root-owned, empty regular file with exactly one link before sealing.</summary>
+    internal static void RequireCreatedDescriptor(LinuxProtectedMetadata value)
+    {
+        RequireCreatedRootNode(value, 0x8000);
+        if (value.LinkCount != 1 || value.Length != 0) throw Invalid();
+    }
+
+    /// <summary>Requires a fresh root-owned directory with no bits beyond owner read, write, and search.</summary>
+    internal static void RequireCreatedDirectory(LinuxProtectedMetadata value)
+    {
+        RequireCreatedRootNode(value, 0x4000);
+        if ((value.Mode & 0x0fff & ~0x1c0) != 0) throw Invalid();
+    }
+
+    private static void RequireCreatedRootNode(LinuxProtectedMetadata value, int modeType)
+    {
+        if (value.Inode == 0 || value.Uid != 0 || value.Gid != 0 || (value.Mode & 0xf000) != modeType)
+            throw Invalid();
+    }
+
     /// <summary>Copies bounded root-selected bytes. JSON grammar and admission are separate caller obligations.</summary>
     internal static byte[] CopyDescriptor(byte[] bytes)
     {
@@ -190,16 +210,10 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         LinuxWorkspaceLayout layout, List<DirectoryNode> nodes)
     { _owner = owner; _accounts = accounts; _layout = layout; _nodes = nodes; }
 
-    /// <summary>Gets the selected generation path; it grants no authority to reconstruct this owner.</summary>
-    internal string RootPath => _layout.Root;
     /// <summary>Gets the fixed bounded UNIX socket path, without creating or adopting a listener.</summary>
     internal string ControlSocket => _layout.ControlSocket;
-    /// <summary>Gets the fixed descriptor filename path; publication status must be checked separately.</summary>
-    internal string DescriptorPath => _layout.DescriptorPath;
     /// <summary>Gets the actually prepared worker-owned 0700 artifact parent path.</summary>
     internal string OutputParent => _layout.OutputParent;
-    /// <summary>Gets the fixed allocation component, not an allocated artifact-root lease.</summary>
-    internal string OutputSlot => LinuxWorkspaceLayout.ArtifactSlot;
     /// <summary>Gets the prepared raw result path; no subject traversal is inferred.</summary>
     internal string RawResultsRoot => _layout.RawResultsRoot;
     /// <summary>Gets immutable layout comparison data; it cannot reconstruct native workspace ownership.</summary>
@@ -217,8 +231,6 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     internal bool DescriptorWritten { get { lock (_gate) return !_closed && !_quarantined && _descriptor is not null; } }
     /// <summary>Gets the actual sealed byte digest as data, or null before successful publication.</summary>
     internal string? DescriptorSha256 { get { lock (_gate) return _descriptorHash; } }
-    /// <summary>Gets whether use has irreversibly failed; preserved paths may not be recursively deleted.</summary>
-    internal bool IsQuarantined { get { lock (_gate) return _quarantined; } }
 
     /// <summary>Exclusively creates this generation, its three children and the nested broker under protected /run.</summary>
     /// <remarks>Any failure closes all obtained FDs and preserves partial generation paths; it never chmods a collision.</remarks>
@@ -346,8 +358,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 writer = OpenAt2(Fd(parent.Handle), LinuxWorkspaceLayout.DescriptorName,
                     0x01 | 0x40 | 0x80 | 0x800 | 0x20000 | 0x80000, 0x1a0, ChildResolution);
                 var created = LinuxProtectedMetadata.From(StatFd(writer));
-                if (created.Uid != 0 || created.Gid != 0 || created.Inode == 0 || created.Mode >> 12 != 8
-                    || created.LinkCount != 1 || created.Length != 0) throw LinuxWorkspaceLayout.Invalid();
+                LinuxWorkspaceLayout.RequireCreatedDescriptor(created);
                 RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, created);
                 Check(token);
                 if (Fchown(writer, 0, _layout.WorkerGid) != 0 || Fchmod(writer, 0x1a0) != 0)
@@ -498,8 +509,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         var node = new DirectoryNode(handle, parent, name, policy);
         _nodes.Add(node);
         var created = LinuxProtectedMetadata.From(StatFd(handle));
-        if (created.Inode == 0 || created.Uid != 0 || created.Gid != 0 || created.Mode >> 12 != 4
-            || (created.Mode & 0x0fff & ~0x1c0) != 0) throw LinuxWorkspaceLayout.Invalid();
+        LinuxWorkspaceLayout.RequireCreatedDirectory(created);
         RequireSameNamed(parent.Handle, name, created);
         Check(token);
         if (Fchown(handle, policy.Uid, policy.Gid) != 0 || Fchmod(handle, policy.Permissions) != 0)
@@ -552,16 +562,32 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         while ((ulong)offset < expected.Length)
         {
             Check(token, purpose);
-            var count = RandomAccess.Read(file, buffer.AsSpan(0,
+            var count = ReadRequiredChunk(file, buffer.AsSpan(0,
                 (int)Math.Min((ulong)buffer.Length, expected.Length - (ulong)offset)), offset);
-            if (count == 0) throw LinuxWorkspaceLayout.Invalid();
             hash.AppendData(buffer.AsSpan(0, count)); offset += count;
             Check(token, purpose);
         }
-        if (RandomAccess.Read(file, buffer.AsSpan(0, 1), offset) != 0
-            || LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
+        RequireEndOfFile(file, offset);
+        if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
         Check(token, purpose);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Reads a nonempty positional chunk of a previously counted retained file.</summary>
+    /// <remarks>The caller supplies a nonempty window within the counted length and retains ownership and identity checks.</remarks>
+    internal static int ReadRequiredChunk(SafeFileHandle file, Span<byte> destination, long offset)
+    {
+        var count = RandomAccess.Read(file, destination, offset);
+        if (count == 0) throw LinuxWorkspaceLayout.Invalid();
+        return count;
+    }
+
+    /// <summary>Requires EOF at the counted offset of an already owned descriptor.</summary>
+    /// <remarks>The caller retains the original metadata and owner checks around the read.</remarks>
+    internal static void RequireEndOfFile(SafeFileHandle file, long offset)
+    {
+        Span<byte> probe = stackalloc byte[1];
+        if (RandomAccess.Read(file, probe, offset) != 0) throw LinuxWorkspaceLayout.Invalid();
     }
 
     private void Check(CancellationToken token, InspectionPurpose purpose = InspectionPurpose.Work)

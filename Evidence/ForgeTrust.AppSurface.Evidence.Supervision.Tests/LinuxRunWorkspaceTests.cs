@@ -1,5 +1,6 @@
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -249,6 +250,72 @@ public sealed class LinuxRunWorkspaceTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NewlyCreatedNodesRequireRootIdentityAndTheRequestedKind(bool directory)
+    {
+        var mode = directory ? (ushort)0x41c0 : (ushort)0x81a0;
+        var value = Metadata(mode, uid: 0, gid: 0) with { LinkCount = 1, Length = 0 };
+        Action<LinuxProtectedMetadata> require = directory
+            ? LinuxWorkspaceLayout.RequireCreatedDirectory : LinuxWorkspaceLayout.RequireCreatedDescriptor;
+
+        require(value);
+        Reject(() => require(value with { Inode = 0 }));
+        Reject(() => require(value with { Uid = 65010 }));
+        Reject(() => require(value with { Gid = 65011 }));
+        Reject(() => require(value with { Mode = directory ? (ushort)0x81a0 : (ushort)0x41c0 }));
+    }
+
+    [Fact]
+    public void NewDescriptorMustBeEmptyAndSingleLinkedBeforeWriting()
+    {
+        var value = Metadata(mode: 0x81a0, uid: 0, gid: 0) with { LinkCount = 1, Length = 0 };
+
+        Reject(() => LinuxWorkspaceLayout.RequireCreatedDescriptor(value with { LinkCount = 2 }));
+        Reject(() => LinuxWorkspaceLayout.RequireCreatedDescriptor(value with { Length = 1 }));
+    }
+
+    [Theory]
+    [InlineData(0x41c8)] // Group search.
+    [InlineData(0x49c0)] // Setuid.
+    [InlineData(0x41c1)] // Other search.
+    public void NewDirectoryMustStartWithoutSharedAccessOrSpecialBits(int mode) =>
+        Reject(() => LinuxWorkspaceLayout.RequireCreatedDirectory(Metadata((ushort)mode, uid: 0, gid: 0)));
+
+    [Fact]
+    public void RetainedFileReadsContinueAtAnExplicitOffsetWithoutMovingTheHandle()
+    {
+        using var file = OpenFileSample();
+        var payload = new byte[4097];
+        payload[0] = 0x31;
+        payload[^2] = 0x7a;
+        payload[^1] = 0xff;
+        file.Write(payload);
+        file.Flush();
+        file.Position = 17;
+        var read = new byte[payload.Length];
+
+        Assert.Equal(4096, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, read.AsSpan(0, 4096), 0));
+        Assert.Equal(1, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, read.AsSpan(4096), 4096));
+        LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, payload.Length);
+
+        Assert.Equal(payload, read);
+        Assert.Equal(17, file.Position);
+    }
+
+    [Fact]
+    public void RetainedFileChecksRejectTruncationAndGrowthRelativeToTheCountedSize()
+    {
+        using var file = OpenFileSample();
+        file.SetLength(4097);
+        var buffer = new byte[2];
+
+        Assert.Equal(1, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, buffer, 4096));
+        Reject(() => LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, buffer.AsSpan(1), 4097));
+        Reject(() => LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, 4096));
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(65536)]
     public void DescriptorBoundariesCopyBytesWithoutParsingOrAliasing(int length)
@@ -279,6 +346,13 @@ public sealed class LinuxRunWorkspaceTests
 
     private static LinuxProtectedMetadata Metadata(ushort mode, uint uid, uint gid) =>
         new(0, 27, 83, uid, gid, mode, 2, 4096, 1, 2, 3, 4);
+
+    private static FileStream OpenFileSample()
+    {
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-retained-sample-{Guid.NewGuid():N}");
+        return new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096,
+            FileOptions.DeleteOnClose);
+    }
 
     private static bool Overlaps(string left, string right) =>
         left == right || left.StartsWith(right + "/", StringComparison.Ordinal)

@@ -402,13 +402,13 @@ internal sealed partial class LinuxRunWorkspace
                     {
                         Check(token);
                         At(LinuxCustodyOperation.FileRead, kind);
-                        var count = RandomAccess.Read(node.Handle, bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset);
-                        if (count == 0) throw LinuxWorkspaceLayout.Invalid();
+                        var count = LinuxRunWorkspace.ReadRequiredChunk(node.Handle,
+                            bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset);
                         offset += count;
                     }
                     At(LinuxCustodyOperation.HashEof, kind);
-                    if (RandomAccess.Read(node.Handle, new byte[1], offset) != 0
-                        || Convert.ToHexStringLower(SHA256.HashData(bytes)) != node.Hash) throw LinuxWorkspaceLayout.Invalid();
+                    LinuxRunWorkspace.RequireEndOfFile(node.Handle, offset);
+                    if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != node.Hash) throw LinuxWorkspaceLayout.Invalid();
                     RecheckTree(terminal: true, token);
                     return bytes;
                 }
@@ -513,13 +513,13 @@ internal sealed partial class LinuxRunWorkspace
             {
                 Check(token);
                 At(LinuxCustodyOperation.HashRead, node.Kind);
-                var count = RandomAccess.Read(node.Handle, buffer.AsSpan(0, (int)Math.Min((ulong)buffer.Length, expected.Length - (ulong)offset)), offset);
-                if (count == 0) throw LinuxWorkspaceLayout.Invalid();
+                var count = LinuxRunWorkspace.ReadRequiredChunk(node.Handle,
+                    buffer.AsSpan(0, (int)Math.Min((ulong)buffer.Length, expected.Length - (ulong)offset)), offset);
                 hash.AppendData(buffer.AsSpan(0, count)); offset += count;
             }
             At(LinuxCustodyOperation.HashEof, node.Kind);
-            if (RandomAccess.Read(node.Handle, buffer.AsSpan(0, 1), offset) != 0
-                || LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
+            LinuxRunWorkspace.RequireEndOfFile(node.Handle, offset);
+            if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
             RequireNamed(node, expected); Check(token);
             At(LinuxCustodyOperation.HashFinalize, node.Kind);
             return Convert.ToHexStringLower(hash.GetHashAndReset());
