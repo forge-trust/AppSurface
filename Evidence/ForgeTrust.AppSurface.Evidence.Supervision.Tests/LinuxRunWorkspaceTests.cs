@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Testing;
@@ -313,6 +314,53 @@ public sealed class LinuxRunWorkspaceTests
         Assert.Equal(1, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, buffer, 4096));
         Reject(() => LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, buffer.AsSpan(1), 4097));
         Reject(() => LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, 4096));
+    }
+
+    [Fact]
+    public void RetainedFileHashChecksEachChunkAndPreservesTheStreamPosition()
+    {
+        using var file = OpenFileSample();
+        byte[] payload = new byte[4097];
+        payload[0] = 0x31;
+        payload[^1] = 0xff;
+        file.Write(payload);
+        file.Flush();
+        file.Position = 17;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var checks = new List<string>();
+
+        var end = LinuxRunWorkspace.AppendCountedHash(file.SafeFileHandle, (ulong)payload.Length, hash,
+            () => checks.Add("before"), () => checks.Add("after"));
+        LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, end);
+
+        Assert.Equal(payload.Length, end);
+        Assert.Equal(17, file.Position);
+        Assert.Equal(SHA256.HashData(payload), hash.GetHashAndReset());
+        Assert.Equal(new[] { "before", "after", "before", "after" }, checks);
+    }
+
+    [Fact]
+    public void RetainedFileHashStopsBeforeTheNextChunkWhenTheOriginalCheckCancels()
+    {
+        using var file = OpenFileSample();
+        byte[] payload = new byte[4097];
+        payload[^1] = 0xff;
+        file.Write(payload);
+        file.Flush();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var original = new CancellationTokenSource();
+        var reads = 0;
+
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            LinuxRunWorkspace.AppendCountedHash(file.SafeFileHandle, (ulong)payload.Length, hash, () =>
+            {
+                if (++reads == 2) original.Cancel();
+                original.Token.ThrowIfCancellationRequested();
+            }));
+
+        Assert.Equal(original.Token, error.CancellationToken);
+        Assert.Equal(2, reads);
+        Assert.Equal(SHA256.HashData(payload.AsSpan(0, 4096)), hash.GetHashAndReset());
     }
 
     [Theory]

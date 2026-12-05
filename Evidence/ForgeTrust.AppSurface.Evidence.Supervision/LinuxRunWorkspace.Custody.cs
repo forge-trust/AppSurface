@@ -515,16 +515,11 @@ internal sealed partial class LinuxRunWorkspace
             var expected = node.Terminal ?? node.Original;
             if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[4096];
-            long offset = 0;
-            while ((ulong)offset < expected.Length)
+            var offset = LinuxRunWorkspace.AppendCountedHash(node.Handle, expected.Length, hash, () =>
             {
                 Check(token);
                 At(LinuxCustodyOperation.HashRead, node.Kind);
-                var count = LinuxRunWorkspace.ReadRequiredChunk(node.Handle,
-                    buffer.AsSpan(0, (int)Math.Min((ulong)buffer.Length, expected.Length - (ulong)offset)), offset);
-                hash.AppendData(buffer.AsSpan(0, count)); offset += count;
-            }
+            });
             At(LinuxCustodyOperation.HashEof, node.Kind);
             LinuxRunWorkspace.RequireEndOfFile(node.Handle, offset);
             if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();

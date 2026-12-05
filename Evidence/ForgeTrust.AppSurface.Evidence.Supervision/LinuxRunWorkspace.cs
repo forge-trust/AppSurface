@@ -557,20 +557,38 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         Check(token, purpose);
         if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[4096];
-        long offset = 0;
-        while ((ulong)offset < expected.Length)
-        {
-            Check(token, purpose);
-            var count = ReadRequiredChunk(file, buffer.AsSpan(0,
-                (int)Math.Min((ulong)buffer.Length, expected.Length - (ulong)offset)), offset);
-            hash.AppendData(buffer.AsSpan(0, count)); offset += count;
-            Check(token, purpose);
-        }
+        void CheckRead() => Check(token, purpose);
+        var offset = AppendCountedHash(file, expected.Length, hash, CheckRead, CheckRead);
         RequireEndOfFile(file, offset);
         if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
         Check(token, purpose);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Hashes the counted extent of an already retained file in fixed positional chunks.</summary>
+    /// <param name="file">The original retained read handle.</param>
+    /// <param name="length">The expected size from the caller's retained metadata.</param>
+    /// <param name="hash">The caller's digest accumulator.</param>
+    /// <param name="beforeRead">The existing check and diagnostics immediately before each chunk.</param>
+    /// <param name="afterRead">The existing per-chunk check after hashing, when required.</param>
+    /// <returns>The offset at which the caller must separately verify EOF and retained metadata.</returns>
+    /// <remarks>The caller retains handle ownership, initial and final identity checks, and the original deadline.</remarks>
+    internal static long AppendCountedHash(SafeFileHandle file, ulong length, IncrementalHash hash,
+        Action beforeRead, Action? afterRead = null)
+    {
+        var buffer = new byte[4096];
+        long offset = 0;
+        while ((ulong)offset < length)
+        {
+            beforeRead();
+            var count = ReadRequiredChunk(file, buffer.AsSpan(0,
+                (int)Math.Min((ulong)buffer.Length, length - (ulong)offset)), offset);
+            hash.AppendData(buffer.AsSpan(0, count));
+            offset += count;
+            afterRead?.Invoke();
+        }
+
+        return offset;
     }
 
     /// <summary>Reads a nonempty positional chunk of a previously counted retained file.</summary>
