@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -66,6 +67,79 @@ public sealed class LinuxWorkerStopTimingTests
         Assert.Equal(17, snapshot.FinalUnitAndGroupSampled);
         Assert.Equal(19, snapshot.SettlementPublished); Assert.Equal(19, snapshot.StopJoined);
         Assert.NotSame(snapshot, timing.Snapshot);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ObservedStopWaitsForTheRequestAndTheOriginalLifetimeFinalization(bool requestFails)
+    {
+        var guard = TimeSpan.FromSeconds(5);
+        var clock = new Clock();
+        var timing = new LinuxWorkerStopTiming(clock);
+        var lifetime = new SupervisionWorkerLifetime();
+        await lifetime.StartAsync(_ => Task.CompletedTask, default).WaitAsync(guard);
+        var request = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalizationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var stop = timing.ObserveStop(() => (TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(5), 15_000_000UL),
+            () => lifetime.StopAsync(() => timing.ObserveStopRequestAsync(() => request.Task), () =>
+            {
+                finalizationEntered.SetResult();
+                return finish.Task;
+            }));
+
+        try
+        {
+            var pending = Assert.IsType<LinuxWorkerStopTimingSnapshot>(timing.Snapshot);
+            Assert.Equal(0, pending.FirstStopStarted);
+            Assert.Null(pending.FirstStopReplied);
+            Assert.Null(pending.StopJoined);
+            Assert.False(finalizationEntered.Task.IsCompleted);
+            Assert.False(stop.IsCompleted);
+
+            clock.Advance(2);
+            if (requestFails) request.SetException(new IOException("original stop failed"));
+            else request.SetResult();
+            await finalizationEntered.Task.WaitAsync(guard);
+
+            var finishing = Assert.IsType<LinuxWorkerStopTimingSnapshot>(timing.Snapshot);
+            if (requestFails) Assert.Null(finishing.FirstStopReplied);
+            else Assert.Equal(2, finishing.FirstStopReplied);
+            Assert.Null(finishing.StopJoined);
+            Assert.False(stop.IsCompleted);
+
+            clock.Advance(5);
+            finish.SetResult();
+            if (requestFails) await Assert.ThrowsAsync<EvidenceAdmissionException>(() => stop.WaitAsync(guard));
+            else await stop.WaitAsync(guard);
+        }
+        finally
+        {
+            request.TrySetResult();
+            finish.TrySetResult();
+            try { await stop.WaitAsync(guard); }
+            catch (EvidenceAdmissionException) when (requestFails) { }
+        }
+
+        Assert.True(lifetime.StopJoined);
+        var joined = Assert.IsType<LinuxWorkerStopTimingSnapshot>(timing.Snapshot);
+        Assert.Equal(7, joined.StopJoined);
+        Assert.Null(joined.SettlementPublished);
+    }
+
+    [Fact]
+    public async Task FailedAllowanceDiagnosticCannotReplaceTheOriginalStopFault()
+    {
+        var timing = new LinuxWorkerStopTiming(new Clock());
+        var fault = new IOException("original stop failed");
+
+        var stop = timing.ObserveStop(() => throw new InvalidOperationException("allowance unavailable"),
+            () => Task.FromException(fault));
+
+        Assert.Same(fault, await Assert.ThrowsAsync<IOException>(() => stop));
+        Assert.Null(timing.Snapshot);
     }
 
     /// <summary>A failed request remains without reply and does not invent a later exit or successful join.</summary>

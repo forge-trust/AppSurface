@@ -513,19 +513,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// </remarks>
     internal Task StopAndJoinAsync()
     {
-        if (_stopTiming is not null)
-        {
-            try { _stopTiming.Begin(_input.DiagnosticRemaining, TimeSpan.FromSeconds(_input.Request.StoppingSeconds), _recipe?.RuntimeMicroseconds); }
-            catch (Exception) { } // Numeric diagnostics cannot replace the original stop result.
-        }
-        var stop = _lifetime.StopAsync(ContainAsync, FinalizeAsync);
-        return _stopTiming is null ? stop : ObserveStopJoinAsync(stop);
-    }
-
-    private async Task ObserveStopJoinAsync(Task original)
-    {
-        try { await original.ConfigureAwait(false); }
-        finally { _stopTiming!.Observe(LinuxWorkerStopMilestone.StopJoined); }
+        return _stopTiming is null
+            ? _lifetime.StopAsync(ContainAsync, FinalizeAsync)
+            : _stopTiming.ObserveStop(() => (_input.DiagnosticRemaining,
+                    TimeSpan.FromSeconds(_input.Request.StoppingSeconds), _recipe?.RuntimeMicroseconds),
+                () => _lifetime.StopAsync(ContainAsync, FinalizeAsync));
     }
 
     /// <summary>Requires natural zero-status exit, successful original startup/cleanup/output and a live cleanup bound.</summary>
@@ -693,13 +685,29 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     private async Task ContainAsync()
     {
         _stopTiming?.Observe(LinuxWorkerStopMilestone.ContainmentStarted);
-        try
+        var (deadline, teardownStarted) = OpenContainmentDeadline(() =>
         {
             _owner.BeginRootTeardown();
-            _cleanupDeadline = CancellationTokenSource.CreateLinkedTokenSource(_owner.RootTeardownToken);
+            return _owner.RootTeardownToken;
+        });
+        _cleanupDeadline = deadline;
+        if (!teardownStarted) Fail();
+        await _pending.StopAsync(StopSelectedUnitAsync, deadline.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>Links containment to the original owner teardown or returns an already-cancelled deadline.</summary>
+    /// <param name="beginTeardown">Begins the original owner's teardown and returns its token.</param>
+    /// <returns>The owned deadline and whether it could be linked to the existing owner.</returns>
+    /// <remarks>Even with a cancelled deadline the caller still joins its reserved start. No allowance is renewed.</remarks>
+    internal static (CancellationTokenSource Deadline, bool TeardownStarted) OpenContainmentDeadline(Func<CancellationToken> beginTeardown)
+    {
+        try { return (CancellationTokenSource.CreateLinkedTokenSource(beginTeardown()), true); }
+        catch
+        {
+            var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            return (cancelled, false);
         }
-        catch { _cleanupDeadline = new CancellationTokenSource(); _cleanupDeadline.Cancel(); Fail(); }
-        await _pending.StopAsync(StopSelectedUnitAsync, _cleanupDeadline.Token).ConfigureAwait(false);
     }
 
     private async Task StopSelectedUnitAsync(CancellationToken token)
@@ -713,10 +721,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         stopDeadline.CancelAfter(TimeSpan.FromTicks(Math.Min(_owner.CleanupRemaining.Ticks,
             TimeSpan.FromSeconds(_input.Request.StoppingSeconds).Ticks)));
         using var stop = await LinuxSystemdBackend.ConnectAsync(stopDeadline.Token).ConfigureAwait(false);
-        var stopAttempt = _stopTiming?.StopRequestStarted();
-        await stop.StopUnitAsync(Unit, stopDeadline.Token).ConfigureAwait(false);
-        if (stopAttempt is int attempt) _stopTiming?.StopRequestReplied(attempt);
+        if (_stopTiming is null) await RequestStopAsync().ConfigureAwait(false);
+        else await _stopTiming.ObserveStopRequestAsync(RequestStopAsync).ConfigureAwait(false);
         _owner.RequireCleanup(stopDeadline.Token);
+
+        Task RequestStopAsync() => stop.StopUnitAsync(Unit, stopDeadline.Token);
     }
 
     private async Task FinalizeAsync()

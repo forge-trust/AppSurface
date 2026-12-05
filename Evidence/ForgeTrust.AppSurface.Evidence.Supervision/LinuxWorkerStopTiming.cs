@@ -74,6 +74,37 @@ internal sealed class LinuxWorkerStopTiming(TimeProvider clock)
     private readonly long?[] _milestones = new long?[11];
     private int _stopAttempts;
 
+    /// <summary>Samples the original allowance and observes the unmodified lifetime stop task.</summary>
+    /// <param name="sampleAllowance">Reads the available original allowance and runtime for the diagnostic.</param>
+    /// <param name="stop">Starts or joins the original worker lifetime's stop task.</param>
+    /// <returns>The original stop outcome, with the join recorded only after it returns.</returns>
+    internal Task ObserveStop(Func<(TimeSpan Remaining, TimeSpan Stopping, ulong? Runtime)> sampleAllowance,
+        Func<Task> stop)
+    {
+        try
+        {
+            var (remaining, stopping, runtime) = sampleAllowance();
+            Begin(remaining, stopping, runtime);
+        }
+        catch (Exception) { } // Numeric diagnostics cannot replace the original stop result.
+        return WaitForStopAsync(stop());
+
+        async Task WaitForStopAsync(Task original)
+        {
+            try { await original.ConfigureAwait(false); }
+            finally { Observe(LinuxWorkerStopMilestone.StopJoined); }
+        }
+    }
+
+    /// <summary>Observes one actual stop request and records its reply only after the original task succeeds.</summary>
+    /// <param name="request">The original bounded systemd stop operation.</param>
+    internal async Task ObserveStopRequestAsync(Func<Task> request)
+    {
+        var attempt = StopRequestStarted();
+        await request().ConfigureAwait(false);
+        StopRequestReplied(attempt);
+    }
+
     /// <summary>Records only the first caller's original allowance samples; no clock or budget is renewed.</summary>
     internal void Begin(TimeSpan remaining, TimeSpan stopping, ulong? runtime)
     {

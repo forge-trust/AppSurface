@@ -114,6 +114,59 @@ public sealed class LinuxWorkerResourceCloseTests
         Assert.Equal(monitorFailed ? 1 : 0, joins);
     }
 
+    [Fact]
+    public void ContainmentDeadlineIsCancelledByItsOriginalOwner()
+    {
+        using var owner = new CancellationTokenSource();
+        var (deadline, teardownStarted) = LinuxWorkerProcess.OpenContainmentDeadline(() => owner.Token);
+        using (deadline)
+        {
+            Assert.True(teardownStarted);
+            Assert.False(deadline.IsCancellationRequested);
+
+            owner.Cancel();
+
+            Assert.True(deadline.IsCancellationRequested);
+        }
+    }
+
+    [Fact]
+    public async Task FailedOwnerTeardownPreventsStopDispatchButStillJoinsTheReservedStart()
+    {
+        var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid()));
+        var originalStart = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var start = pending.StartAsync(_ => originalStart.Task, default);
+        var (deadline, teardownStarted) = LinuxWorkerProcess.OpenContainmentDeadline(() => throw new IOException("owner failed"));
+        using var cleanup = deadline;
+        var stops = 0;
+        var stop = pending.StopAsync(_ =>
+        {
+            stops++;
+            return Task.CompletedTask;
+        }, cleanup.Token);
+
+        try
+        {
+            Assert.False(teardownStarted);
+            Assert.True(cleanup.IsCancellationRequested);
+            Assert.True(pending.Snapshot.Closed);
+            Assert.False(stop.IsCompleted);
+            Assert.Equal(0, stops);
+        }
+        finally
+        {
+            originalStart.TrySetResult("/org/freedesktop/systemd1/job/1");
+            await start.WaitAsync(Guard);
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stop.WaitAsync(Guard));
+            Assert.Equal(cleanup.Token, cancelled.CancellationToken);
+        }
+
+        Assert.Equal(0, stops);
+        Assert.True(pending.Snapshot.ReservedStartAndStopJoined);
+        Assert.False(pending.Snapshot.IsSettled);
+        Assert.Equal(SupervisionPendingStartFailure.StopCancelled, pending.Snapshot.FirstFailure);
+    }
+
     [Theory]
     [InlineData(null, true, true)]
     [InlineData(null, false, true)]
