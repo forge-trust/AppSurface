@@ -40,6 +40,7 @@ internal sealed class LinuxEmptyObservationControlServer
     private readonly TaskCompletionSource _exitIntent = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _executionGate = new();
     private Task? _execution;
+    private readonly FailureLatchedDrainJoin _drainJoin;
     private int _ioJoined;
     private int _localOwnersClosed;
     private int _connectionCloseFailed;
@@ -218,6 +219,7 @@ internal sealed class LinuxEmptyObservationControlServer
         _input = input; _owner = owner; _listener = listener; _worker = worker;
         _accounts = accounts; _workspace = workspace;
         _sequence = new(_ledger, StopEmptyDescendantsAsync);
+        _drainJoin = new(_failures, _sequence);
     }
 
     /// <summary>Binds the original actual owners and verifies a genuine resolved empty targeted policy before server construction.</summary>
@@ -483,29 +485,27 @@ internal sealed class LinuxEmptyObservationControlServer
                 // Cancel and join this original added task under the same requests/root deadline.
                 try { cancellationLifetime.Cancel(); }
                 catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); ioJoined = false; _sequence.RecordFailure(); }
-                try { await _cancellationSignal.ConfigureAwait(false); }
-                catch (OperationCanceledException) when (cancellationLifetime.IsCancellationRequested) { }
-                catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); ioJoined = false; _sequence.RecordFailure(); }
+                // Compound boolean AND is intentional: each remaining original join still runs after a failure.
+                ioJoined &= await _drainJoin.JoinAsync(() => _cancellationSignal!, stage,
+                    expectedCancellation: cancellationLifetime.Token).ConfigureAwait(false);
                 stage = LinuxControlFailureStage.AcceptCancel;
                 try { accepts.Cancel(); }
                 catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); _sequence.RecordFailure(); }
                 // Interrupt and join original root-rendezvous I/O before joining its parent handlers.
-                try { if (_n04 is not null) await _n04.CloseAndJoinAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error))
-                { _failures.Capture(LinuxControlFailureStage.HandlerJoin, null, error); ioJoined = false; _sequence.RecordFailure(); }
-                try { if (_n07 is not null) await _n07.CloseAndJoinAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error))
-                { _failures.Capture(LinuxControlFailureStage.HandlerJoin, null, error); ioJoined = false; _sequence.RecordFailure(); }
+                if (_n04 is not null)
+                    ioJoined &= await _drainJoin.JoinAsync(() => _n04.CloseAndJoinAsync(),
+                        LinuxControlFailureStage.HandlerJoin).ConfigureAwait(false);
+                if (_n07 is not null)
+                    ioJoined &= await _drainJoin.JoinAsync(() => _n07.CloseAndJoinAsync(),
+                        LinuxControlFailureStage.HandlerJoin).ConfigureAwait(false);
                 // Valid EXIT intent retains live handlers through their writes. Failure without EXIT still
                 // closes all results first to interrupt their original I/O, as before.
                 var exitIntent = _exitIntent.Task.IsCompleted;
                 stage = LinuxControlFailureStage.ListenerClose;
-                try
-                {
-                    if (exitIntent) await _listener.CloseAcceptAdmissionAsync().ConfigureAwait(false);
-                    else await _listener.DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error, _listener.FirstFailure); ioJoined = false; _sequence.RecordFailure(); }
+                ioJoined &= await _drainJoin.JoinAsync(() => exitIntent
+                    ? _listener.CloseAcceptAdmissionAsync()
+                    : _listener.DisposeAsync().AsTask(), stage,
+                    previousFailure: () => _listener.FirstFailure).ConfigureAwait(false);
                 if (pending is not null)
                 {
                     stage = LinuxControlFailureStage.PendingAcceptJoin;
@@ -513,20 +513,17 @@ internal sealed class LinuxEmptyObservationControlServer
                     catch (Exception error) when (Recoverable(error)) { /* Listener drain independently latches unexpected failure; pending accept cancellation is expected. */ }
                 }
                 stage = LinuxControlFailureStage.HandlersJoin;
-                try { await Task.WhenAll(handlers).ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); ioJoined = false; _sequence.RecordFailure(); }
+                ioJoined &= await _drainJoin.JoinAsync(() => Task.WhenAll(handlers), stage).ConfigureAwait(false);
                 if (exitIntent)
                 {
                     stage = LinuxControlFailureStage.ListenerClose;
-                    try { await _listener.DisposeAsync().ConfigureAwait(false); }
-                    catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error, _listener.FirstFailure); ioJoined = false; _sequence.RecordFailure(); }
+                    ioJoined &= await _drainJoin.JoinAsync(() => _listener.DisposeAsync().AsTask(), stage,
+                        previousFailure: () => _listener.FirstFailure).ConfigureAwait(false);
                 }
                 stage = LinuxControlFailureStage.DescendantsStop;
-                try { await _sequence.StopAsync(CleanupToken()).ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); _sequence.RecordFailure(); }
+                await _drainJoin.JoinAsync(() => _sequence.StopAsync(CleanupToken()), stage).ConfigureAwait(false);
                 stage = LinuxControlFailureStage.ControlsJoin;
-                try { await _ledger.CloseAndJoinControlsAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); ioJoined = false; _sequence.RecordFailure(); }
+                ioJoined &= await _drainJoin.JoinAsync(() => _ledger.CloseAndJoinControlsAsync(), stage).ConfigureAwait(false);
                 if (_n07 is not null && (pending is null || pending.IsCompleted)
                     && handlers.All(task => task.IsCompleted) && _ledger.ActiveControls == 0)
                     Interlocked.Exchange(ref _n07OriginalTasksCompleted, 1);
@@ -911,6 +908,49 @@ internal sealed class LinuxEmptyObservationControlServer
         token.ThrowIfCancellationRequested();
         _owner.RequireControlIdentity(default);
         token.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>Joins one original server-drain operation and records its failure without detaching later joins.</summary>
+    /// <remarks>Expected original signal cancellation counts as joined; caught failures remain separately latched.</remarks>
+    internal sealed class FailureLatchedDrainJoin
+    {
+        private readonly LinuxControlFailureLatch _failures;
+        private readonly SupervisionControlSequence _sequence;
+
+        /// <summary>Uses the server's original first-failure latch and control sequence.</summary>
+        internal FailureLatchedDrainJoin(LinuxControlFailureLatch failures, SupervisionControlSequence sequence)
+        {
+            ArgumentNullException.ThrowIfNull(failures);
+            ArgumentNullException.ThrowIfNull(sequence);
+            _failures = failures;
+            _sequence = sequence;
+        }
+
+        /// <summary>Awaits the supplied original operation and records a caught drain failure.</summary>
+        /// <param name="join">The original synchronous or asynchronous operation, invoked inside failure capture.</param>
+        /// <param name="stage">The fixed server stage active for this join.</param>
+        /// <param name="previousFailure">An earlier listener observation, read only if this join fails.</param>
+        /// <param name="expectedCancellation">The original signal lifetime token whose requested cancellation is expected.</param>
+        /// <returns>True if the original operation joined or its original signal cancellation was expected.</returns>
+        internal async Task<bool> JoinAsync(Func<Task> join, LinuxControlFailureStage stage,
+            Func<LinuxControlFailure?>? previousFailure = null, CancellationToken expectedCancellation = default)
+        {
+            try
+            {
+                await join().ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (expectedCancellation.IsCancellationRequested)
+            {
+                return true;
+            }
+            catch (Exception error) when (Recoverable(error))
+            {
+                _failures.Capture(stage, null, error, previousFailure?.Invoke());
+                _sequence.RecordFailure();
+                return false;
+            }
+        }
     }
 
     private static bool Recoverable(Exception error) =>
