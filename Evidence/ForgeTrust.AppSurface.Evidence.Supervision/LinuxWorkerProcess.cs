@@ -166,20 +166,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             || token != owner.RootTeardownToken)
             throw LinuxSystemdBackend.InvalidControl();
         var descriptor = server.RequireN07FailedReadyDescriptor(input, owner, accounts, workspace, this, token);
-        var pending = _pending.Snapshot;
-        if (!_lifetime.StartJoined || !_lifetime.StopJoined || !pending.StartReserved
-            || !pending.StartJoined || !pending.Closed || !pending.StopJoined
-            || _exit?.IsCompleted != true || _output is null || _worker is null)
-            throw LinuxSystemdBackend.InvalidControl();
-        var state = new LinuxFailedSettlementState(_lifetime.StartJoined, _lifetime.StopJoined,
-            _lifetime.Failed, PhysicallySettled, LinuxFailedSettlementObservation.ClosedTaskState(_exit),
-            _failedSettlementGroupAfterPumps);
-        var observation = LinuxFailedSettlementObservation.CreateDetached(owner.RunId, _worker.SampledFacts,
-            descriptor, state, pending, _failedSettlementUnit, _failedSettlementGroup, _output, token,
-            LinuxFailedSettlementScenario.ParentReplacement);
-        owner.RequireControlIdentity(token);
-        token.ThrowIfCancellationRequested();
-        return observation;
+        return CaptureJoinedFailedSettlement(descriptor, token, LinuxFailedSettlementScenario.ParentReplacement);
     }
 #endif
 
@@ -366,6 +353,16 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             || token != owner.RootTeardownToken)
             throw LinuxSystemdBackend.InvalidControl();
         var descriptor = server.RequireNegativeReadyDescriptor(input, owner, accounts, workspace, this, token);
+        return CaptureJoinedFailedSettlement(descriptor, token,
+            EvidenceNativeQualification.CancellationEnabled ? LinuxFailedSettlementScenario.OriginalCancellation
+                : LinuxFailedSettlementScenario.WorkerStall);
+    }
+
+    /// <summary>Copies the original joined worker facts after the caller verifies its scenario-specific READY binding.</summary>
+    /// <remarks>Failure data cannot replace custody, account release, or execution success.</remarks>
+    private LinuxFailedSettlementObservation CaptureJoinedFailedSettlement(string descriptor,
+        CancellationToken token, LinuxFailedSettlementScenario scenario)
+    {
         var pending = _pending.Snapshot;
         if (!_lifetime.StartJoined || !_lifetime.StopJoined || !pending.StartReserved
             || !pending.StartJoined || !pending.Closed || !pending.StopJoined
@@ -374,17 +371,15 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         var state = new LinuxFailedSettlementState(_lifetime.StartJoined, _lifetime.StopJoined,
             _lifetime.Failed, PhysicallySettled, LinuxFailedSettlementObservation.ClosedTaskState(_exit),
             _failedSettlementGroupAfterPumps);
-        var observation = LinuxFailedSettlementObservation.CreateDetached(owner.RunId, _worker.SampledFacts,
+        var observation = LinuxFailedSettlementObservation.CreateDetached(_owner.RunId, _worker.SampledFacts,
             descriptor, state, pending, _failedSettlementUnit, _failedSettlementGroup, _output, token,
-            EvidenceNativeQualification.CancellationEnabled ? LinuxFailedSettlementScenario.OriginalCancellation
-                : LinuxFailedSettlementScenario.WorkerStall,
 #if EVIDENCE_PRIVATE_N11
-            _stopTiming?.Snapshot, accounts.RequireControlOwnedBy(owner, token)
+            scenario, _stopTiming?.Snapshot, _accounts.RequireControlOwnedBy(_owner, token)
 #else
-            _stopTiming?.Snapshot
+            scenario
 #endif
             );
-        owner.RequireControlIdentity(token);
+        _owner.RequireControlIdentity(token);
         token.ThrowIfCancellationRequested();
         return observation;
     }
