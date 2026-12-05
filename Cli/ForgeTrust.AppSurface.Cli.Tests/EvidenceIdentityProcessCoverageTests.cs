@@ -186,6 +186,31 @@ public sealed class EvidenceIdentityProcessCoverageTests
             catch (OperationCanceledException) when (building.IsCompleted) { }
             finally { process?.Dispose(); }
         }
+
+        if (OperatingSystem.IsWindows())
+        {
+            await DeleteExitedGitProbeAsync(fixture.ExecutablePath);
+        }
+    }
+
+    private static async Task DeleteExitedGitProbeAsync(string executablePath)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var timeout = TimeSpan.FromSeconds(2);
+        while (true)
+        {
+            try
+            {
+                File.Delete(executablePath);
+                return;
+            }
+            catch (UnauthorizedAccessException) when (Stopwatch.GetElapsedTime(started) < timeout)
+            {
+                // The PID has exited, but Windows can still deny deletion of the executable image.
+                // gstack-timing-ok: bounded retry of the specific denied cleanup operation.
+                await Task.Delay(TimeSpan.FromMilliseconds(25));
+            }
+        }
     }
 
     private static EvidenceProducerIdentityRequest Request(string root, EvidenceProducerDeclaration? declaration = null)
@@ -201,6 +226,8 @@ public sealed class EvidenceIdentityProcessCoverageTests
     {
         private readonly Dictionary<string, string?> _original;
 
+        internal string ExecutablePath { get; }
+
         internal GitProcessFixture(string root, string mode)
         {
             if (mode.StartsWith("inventory-", StringComparison.Ordinal) || mode.StartsWith("common-", StringComparison.Ordinal))
@@ -214,7 +241,7 @@ public sealed class EvidenceIdentityProcessCoverageTests
                 File.WriteAllText(TestPathUtils.PathUnder(root, "git-probe-files.json"), JsonSerializer.Serialize(files));
             }
             var bin = TestPathUtils.PathUnder(root, "git-bin");
-            CoverageLeaseProbeStager.Stage(bin, "git");
+            ExecutablePath = CoverageLeaseProbeStager.Stage(bin, "git");
             var values = new Dictionary<string, string>
             {
                 ["APPSURFACE_IDENTITY_GIT_PROBE_ROOT"] = root,
