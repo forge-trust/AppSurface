@@ -63,7 +63,7 @@ internal static class LinuxSlotNegativeObservation
                 || output.Stdout.Prefix.IsDefault || output.Stderr.Prefix.IsDefault
                 || output.Stdout.ReceivedBytes != 0 || output.Stdout.Prefix.Length != 0
                 || output.Stderr.ReceivedBytes is <= 0 or > MaximumWorkerBytes
-                || output.Stderr.ReceivedBytes != output.Stderr.Prefix.Length || output.DiscardedBytes != 0)
+                || output.Stderr.ReceivedBytes != output.Stderr.Prefix.Length)
                 throw Rejected();
             var stderr = output.Stderr.Prefix.AsSpan();
             var newline = stderr.IndexOf((byte)'\n');

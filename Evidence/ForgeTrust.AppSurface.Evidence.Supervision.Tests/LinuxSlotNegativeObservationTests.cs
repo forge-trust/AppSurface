@@ -43,8 +43,31 @@ public sealed class LinuxSlotNegativeObservationTests
     {
         foreach (var parent in new[] { Parent with { Inode = 0 }, Parent with { Uid = 0 }, Parent with { Gid = 0 }, Parent with { Mode = 0x41ff } })
             Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", parent, Slot, Sentinel, new('a', 64)));
-        foreach (var sentinel in new[] { Sentinel with { LinkCount = 2 }, Sentinel with { Length = 0 }, Sentinel with { Mode = 0x8184 }, Sentinel with { Uid = 0 } })
-            Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", Parent, Slot, sentinel, new('a', 64)));
+        LinuxProtectedMetadata[] invalidSlots =
+        [
+            Slot with { Inode = 0 },
+            Slot with { Inode = Parent.Inode },
+            Slot with { Mode = 0x41c8 },
+            Slot with { Uid = Target.Uid },
+            Slot with { Gid = Target.Gid },
+        ];
+        foreach (var slot in invalidSlots)
+            Assert.Throws<InvalidOperationException>(() =>
+                LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", Parent, slot, Sentinel, new('a', 64)));
+
+        LinuxProtectedMetadata[] invalidSentinels =
+        [
+            Sentinel with { Inode = 0 },
+            Sentinel with { LinkCount = 2 },
+            Sentinel with { Length = 0 },
+            Sentinel with { Length = 129 },
+            Sentinel with { Mode = 0x8184 },
+            Sentinel with { Uid = 0 },
+            Sentinel with { Gid = 0 },
+        ];
+        foreach (var sentinel in invalidSentinels)
+            Assert.Throws<InvalidOperationException>(() =>
+                LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", Parent, Slot, sentinel, new('a', 64)));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N06", "setup", Parent, Link, Sentinel with { Uid = 0, Gid = 0 }, "canary"));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", Parent, Slot, Sentinel, new('a', 64), Target));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N06", "setup", Parent, Link with { Length = 13 }, Sentinel with { Uid = 0, Gid = 0 }, new('a', 64), Target));
@@ -132,6 +155,11 @@ public sealed class LinuxSlotNegativeObservationTests
     [InlineData("signal-error")]
     [InlineData("truncated")]
     [InlineData("nonempty-stdout")]
+    [InlineData("inconsistent-stdout")]
+    [InlineData("missing-stdout-prefix")]
+    [InlineData("missing-stderr-prefix")]
+    [InlineData("empty-stderr")]
+    [InlineData("oversized-stderr")]
     public void IncompleteOrFailedStreamIsNeverCredited(string defect)
     {
         var output = Output();
@@ -143,9 +171,44 @@ public sealed class LinuxSlotNegativeObservationTests
             "quota" => output with { QuotaExceeded = true },
             "signal-error" => output with { StopSignalFailed = true },
             "truncated" => output with { Stderr = output.Stderr with { Prefix = output.Stderr.Prefix.RemoveAt(0) } },
-            _ => output with { Stdout = new(1, [1], true, SupervisionOutputFailure.None), ReceivedBytes = output.ReceivedBytes + 1 },
+            "nonempty-stdout" => output with { Stdout = new(1, [1], true, SupervisionOutputFailure.None), ReceivedBytes = output.ReceivedBytes + 1 },
+            "inconsistent-stdout" => output with { Stdout = output.Stdout with { Prefix = [1] } },
+            "missing-stdout-prefix" => output with { Stdout = output.Stdout with { Prefix = default } },
+            "missing-stderr-prefix" => output with { Stderr = output.Stderr with { Prefix = default } },
+            "empty-stderr" => Output(string.Empty),
+            "oversized-stderr" => Output(new string('x', LinuxSlotNegativeObservation.MaximumWorkerBytes + 1)),
+            _ => throw new ArgumentOutOfRangeException(nameof(defect)),
         };
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N05", output));
+    }
+
+    [Fact]
+    public void JoinedOutputRequiresASelectedSlotCaseAndAReceipt()
+    {
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N04", Output()));
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N05", null!));
+    }
+
+    [Theory]
+    [InlineData("missing-delimiter")]
+    [InlineData("overlong-first-line")]
+    [InlineData("carriage-return")]
+    [InlineData("nonobject")]
+    public void JoinedOutputRequiresBoundedLineFramingAndAnAllocationObject(string defect)
+    {
+        var stderr = defect switch
+        {
+            "missing-delimiter" => Allocation,
+            "overlong-first-line" => new string(' ', 1024) + Allocation + "\n" + LinuxSlotNegativeObservation.WorkerTerminal,
+            "carriage-return" => Allocation + "\r\n" + LinuxSlotNegativeObservation.WorkerTerminal,
+            "nonobject" => "[]\n" + LinuxSlotNegativeObservation.WorkerTerminal,
+            _ => throw new ArgumentOutOfRangeException(nameof(defect)),
+        };
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            LinuxSlotNegativeObservation.EncodeJoinedOutput("N05", Output(stderr)));
+        Assert.Equal("ASEVD410: Private slot observation rejected.", error.Message);
+        Assert.Null(error.InnerException);
     }
 
     [Theory]
