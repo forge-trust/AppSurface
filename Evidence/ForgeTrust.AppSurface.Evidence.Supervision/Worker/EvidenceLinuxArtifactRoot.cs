@@ -258,34 +258,47 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
             if (!_files.TryGetValue(relativePath, out var retained)) throw new IOException("Artifact was not created by this root.");
             if (retained.Length != expectedLength) throw new IOException("Artifact length does not match the expected value.");
             var before = RequireFileBinding(relativePath, retained.Handle, retained.Identity, expectedLength);
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
-            try
-            {
-                long offset = 0;
-                while (offset < expectedLength)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var count = (int)Math.Min(buffer.Length, expectedLength - offset);
-                    var read = await RandomAccess.ReadAsync(retained.Handle, buffer.AsMemory(0, count), offset, cancellationToken).ConfigureAwait(false);
-                    if (read == 0) throw new IOException("Artifact ended before its expected length.");
-                    hash.AppendData(buffer, 0, read);
-                    offset += read;
-                }
-                var extra = new byte[1];
-                if (await RandomAccess.ReadAsync(retained.Handle, extra, expectedLength, cancellationToken).ConfigureAwait(false) != 0)
-                    throw new IOException("Artifact exceeds its expected length.");
-                var actual = Convert.ToHexString(hash.GetHashAndReset());
-                if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(actual), Encoding.ASCII.GetBytes(expectedSha256.ToUpperInvariant())))
-                    throw new IOException("Artifact SHA-256 does not match.");
-            }
-            finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+            await RequireRetainedBytesAsync(retained.Handle, expectedLength, expectedSha256, cancellationToken).ConfigureAwait(false);
             var after = RequireFileBinding(relativePath, retained.Handle, retained.Identity, expectedLength);
             if (before.ChangeSeconds != after.ChangeSeconds || before.ChangeNanoseconds != after.ChangeNanoseconds
                 || before.ModifySeconds != after.ModifySeconds || before.ModifyNanoseconds != after.ModifyNanoseconds)
                 throw new IOException("Artifact contents changed while they were being verified.");
         }
         finally { _sync.Release(); }
+    }
+
+    /// <summary>Checks the exact byte count and digest of an already retained artifact handle.</summary>
+    /// <param name="handle">The caller's retained file handle, kept open through the completed read.</param>
+    /// <param name="expectedLength">The validated expected byte count.</param>
+    /// <param name="expectedSha256">The validated hexadecimal SHA-256 digest.</param>
+    /// <param name="cancellationToken">The original artifact verification token.</param>
+    /// <remarks>The artifact owner checks identity, name and metadata around this read.</remarks>
+    /// <exception cref="IOException">The file reaches EOF early, contains additional bytes or has a different digest.</exception>
+    internal static async ValueTask RequireRetainedBytesAsync(SafeFileHandle handle, long expectedLength,
+        string expectedSha256, CancellationToken cancellationToken)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            long offset = 0;
+            while (offset < expectedLength)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = (int)Math.Min(buffer.Length, expectedLength - offset);
+                var read = await RandomAccess.ReadAsync(handle, buffer.AsMemory(0, count), offset, cancellationToken).ConfigureAwait(false);
+                if (read == 0) throw new IOException("Artifact ended before its expected length.");
+                hash.AppendData(buffer, 0, read);
+                offset += read;
+            }
+            var extra = new byte[1];
+            if (await RandomAccess.ReadAsync(handle, extra, expectedLength, cancellationToken).ConfigureAwait(false) != 0)
+                throw new IOException("Artifact exceeds its expected length.");
+            var actual = Convert.ToHexString(hash.GetHashAndReset());
+            if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(actual), Encoding.ASCII.GetBytes(expectedSha256.ToUpperInvariant())))
+                throw new IOException("Artifact SHA-256 does not match.");
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     /// <summary>Closes all retained handles after callers have joined every writer and verifier.</summary>

@@ -64,6 +64,42 @@ public sealed class EvidenceLinuxArtifactRootTests
         Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CheckPlatform, operation);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(160 * 1024 + 7)]
+    public async Task RetainedBytesVerifyTheWholeExtentWithoutMovingTheHandlePosition(int length)
+    {
+        using var file = OpenRetainedSample();
+        var contents = new byte[length];
+        if (length > 0) contents[^1] = 17;
+        file.Write(contents);
+        file.Flush();
+
+        await EvidenceLinuxArtifactRoot.RequireRetainedBytesAsync(file.SafeFileHandle, length,
+            Digest(contents).ToLowerInvariant(), default);
+
+        Assert.Equal(length, file.Position);
+    }
+
+    [Theory]
+    [InlineData(-1, "Artifact exceeds its expected length.")]
+    [InlineData(0, "Artifact SHA-256 does not match.")]
+    [InlineData(1, "Artifact ended before its expected length.")]
+    public async Task RetainedBytesRejectGrowthTruncationAndDigestMismatch(int lengthDelta, string message)
+    {
+        using var file = OpenRetainedSample();
+        var contents = new byte[160 * 1024 + 7];
+        file.Write(contents);
+        file.Flush();
+        contents[^1] = 17; // The supplied digest describes different bytes from the original handle.
+
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            EvidenceLinuxArtifactRoot.RequireRetainedBytesAsync(file.SafeFileHandle, contents.Length + lengthDelta,
+                Digest(contents), default).AsTask());
+
+        Assert.Equal(message, error.Message);
+    }
+
     [LinuxX64ArtifactFact]
     public async Task WritesAndVerifiesIndependentNestedArtifacts()
     {
@@ -531,6 +567,10 @@ public sealed class EvidenceLinuxArtifactRootTests
         [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
 
     private static string Digest(byte[] contents) => Convert.ToHexString(SHA256.HashData(contents));
+
+    private static FileStream OpenRetainedSample() =>
+        new(TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-artifact-sample-{Guid.NewGuid():N}"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096, FileOptions.DeleteOnClose);
 
     private static uint DifferentId(uint value) => value == uint.MaxValue ? value - 1 : value + 1;
 
