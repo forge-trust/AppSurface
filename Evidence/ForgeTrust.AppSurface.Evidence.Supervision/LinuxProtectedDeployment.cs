@@ -223,12 +223,18 @@ internal sealed class LinuxProtectedNode
     /// <summary>Reads one small protected request, never the full deployment into managed memory.</summary>
     internal byte[] ReadRequest(CancellationToken token) => ReadBounded(64 * 1024, token);
 
+    /// <summary>Decides whether sampled file length fits a positive caller limit within the canonical input cap.</summary>
+    /// <remarks>This compares metadata only; it does not select, open, or authorize a file.</remarks>
+    internal static bool IsBoundedReadAllowed(bool directory, ulong length, long maximumBytes) =>
+        !directory && maximumBytes > 0 && maximumBytes <= EvidenceCanonicalJson.MaximumInputBytes
+        && length <= (ulong)maximumBytes;
+
     /// <summary>Reads one retained regular file under a positive counted limit, with original deadline/name checks.</summary>
     /// <remarks>The limit is comparison data; the already opened node and its retained parent chain select the file.</remarks>
     internal byte[] ReadBounded(long maximumBytes, CancellationToken token, LinuxInputDeadline? deadline = null)
     {
-        if (_directory || maximumBytes <= 0 || maximumBytes > EvidenceCanonicalJson.MaximumInputBytes
-            || Metadata.Length > (ulong)maximumBytes) throw LinuxProtectedDeployment.InvalidDeployment();
+        if (!IsBoundedReadAllowed(_directory, Metadata.Length, maximumBytes))
+            throw LinuxProtectedDeployment.InvalidDeployment();
         var bytes = new byte[checked((int)Metadata.Length)];
         var offset = 0;
         Read(token, memory => { memory.Span.CopyTo(bytes.AsSpan(offset)); offset += memory.Length; }, deadline);

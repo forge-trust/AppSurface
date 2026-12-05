@@ -95,6 +95,28 @@ public sealed class LinuxProtectedDeploymentTests
         Reject(Directory() with { Inode = 0 }, true, true, 0);
     }
 
+    [Fact]
+    public void BoundedReadDecisionAcceptsRegularFileAtCallerAndCanonicalLimits()
+    {
+        var maximum = (long)EvidenceCanonicalJson.MaximumInputBytes;
+
+        Assert.True(LinuxProtectedNode.IsBoundedReadAllowed(false, 1, 1));
+        Assert.True(LinuxProtectedNode.IsBoundedReadAllowed(false, (ulong)maximum - 1, maximum));
+        Assert.True(LinuxProtectedNode.IsBoundedReadAllowed(false, (ulong)maximum, maximum));
+    }
+
+    [Fact]
+    public void BoundedReadDecisionRejectsDirectoriesInvalidLimitsAndOversizedFiles()
+    {
+        var maximum = (long)EvidenceCanonicalJson.MaximumInputBytes;
+
+        Assert.False(LinuxProtectedNode.IsBoundedReadAllowed(true, 1, 1));
+        Assert.False(LinuxProtectedNode.IsBoundedReadAllowed(false, 1, 0));
+        Assert.False(LinuxProtectedNode.IsBoundedReadAllowed(false, 1, -1));
+        Assert.False(LinuxProtectedNode.IsBoundedReadAllowed(false, 1, maximum + 1));
+        Assert.False(LinuxProtectedNode.IsBoundedReadAllowed(false, (ulong)maximum + 1, maximum));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("/")]
