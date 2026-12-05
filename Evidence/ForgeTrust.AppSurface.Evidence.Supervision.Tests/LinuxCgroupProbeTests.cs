@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -57,6 +58,24 @@ public sealed class LinuxCgroupProbeTests
         var valid = LinuxCgroupProbe.ParseEvents("populated 0\nfrozen 0\n"u8);
         Assert.False(valid.Populated);
         Assert.False(valid.Frozen);
+    }
+
+    [Fact]
+    public void EventsDescriptorReadsThroughEofAndRejectsAByteOverItsLimit()
+    {
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-events-{Guid.NewGuid():N}");
+        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            bufferSize: 4096, FileOptions.DeleteOnClose);
+        var sample = new byte[LinuxCgroupProbe.MaximumEventsBytes];
+        sample[0] = (byte)'p';
+        sample[^1] = (byte)'\n';
+        file.Write(sample);
+        file.Flush();
+
+        Assert.Equal(sample, LinuxCgroupProbe.ReadEvents(file.SafeFileHandle, CancellationToken.None));
+
+        file.SetLength(sample.Length + 1);
+        AssertClosed(() => LinuxCgroupProbe.ReadEvents(file.SafeFileHandle, CancellationToken.None));
     }
 
     [Fact]

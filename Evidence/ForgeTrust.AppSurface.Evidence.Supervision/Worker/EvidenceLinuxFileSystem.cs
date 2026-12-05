@@ -55,6 +55,31 @@ internal static class EvidenceLinuxFileSystem
         return checked((int)result);
     }
 
+    /// <summary>Reads a positional snapshot with one extra byte to detect overflow.</summary>
+    /// <param name="handle">An open descriptor. The caller retains ownership.</param>
+    /// <param name="maximum">The caller's limit, between 1 byte and 64 KiB.</param>
+    /// <param name="rejectOversize">The caller's closed diagnostic for an oversized sample.</param>
+    /// <param name="token">The original sampling cancellation token.</param>
+    /// <returns>The bytes through EOF within the limit.</returns>
+    /// <remarks>This uses portable IO. The caller verifies the identity of its own descriptor before reading.</remarks>
+    internal static byte[] ReadBounded(SafeFileHandle handle, int maximum,
+        Func<EvidenceAdmissionException> rejectOversize, CancellationToken token)
+    {
+        if (maximum is < 1 or > 64 * 1024)
+            throw new ArgumentOutOfRangeException(nameof(maximum));
+        var bytes = new byte[maximum + 1];
+        var offset = 0;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = RandomAccess.Read(handle, bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset);
+            token.ThrowIfCancellationRequested();
+            if (count == 0) return bytes[..offset];
+            offset += count;
+            if (offset > maximum) throw rejectOversize();
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct OpenHow { internal ulong Flags; internal ulong Mode; internal ulong Resolve; }
 

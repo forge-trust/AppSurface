@@ -259,21 +259,12 @@ internal static class LinuxCgroupProbe
         throw Rejected();
     }
 
-    private static byte[] ReadEvents(SafeFileHandle handle, CancellationToken token)
-    {
-        var bytes = new byte[MaximumEventsBytes + 1];
-        var length = 0;
-        while (length < bytes.Length)
-        {
-            token.ThrowIfCancellationRequested();
-            var count = RandomAccess.Read(handle, bytes.AsSpan(length), length);
-            token.ThrowIfCancellationRequested();
-            if (count == 0) return bytes[..length];
-            length += count;
-            if (length > MaximumEventsBytes) throw Rejected();
-        }
-        throw Rejected();
-    }
+    /// <summary>Reads bounded bytes from the caller's retained events descriptor.</summary>
+    /// <param name="handle">The open descriptor. The caller retains and rechecks the kernel identity.</param>
+    /// <param name="token">The original sampling token.</param>
+    /// <returns>The events bytes through EOF within the cgroup limit.</returns>
+    internal static byte[] ReadEvents(SafeFileHandle handle, CancellationToken token) =>
+        ReadBounded(handle, MaximumEventsBytes, Rejected, token);
 
     private static void RequirePlatform()
     {

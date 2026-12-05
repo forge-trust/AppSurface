@@ -469,22 +469,8 @@ internal sealed class LinuxProcessIdentity : IDisposable
     /// <param name="token">The original sampling cancellation token.</param>
     /// <returns>The bytes read through EOF within the limit.</returns>
     /// <remarks>The caller authenticates the proc descriptor. This read alone grants no live process identity.</remarks>
-    internal static byte[] ReadBounded(SafeFileHandle handle, int maximum, CancellationToken token)
-    {
-        if (maximum is < 1 or > LinuxProcessData.MaximumStatusBytes)
-            throw new ArgumentOutOfRangeException(nameof(maximum));
-        var bytes = new byte[maximum + 1];
-        var offset = 0;
-        while (true)
-        {
-            token.ThrowIfCancellationRequested();
-            var count = RandomAccess.Read(handle, bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset);
-            token.ThrowIfCancellationRequested();
-            if (count == 0) return bytes[..offset];
-            offset += count;
-            if (offset > maximum) throw Rejected();
-        }
-    }
+    internal static byte[] ReadBounded(SafeFileHandle handle, int maximum, CancellationToken token) =>
+        EvidenceLinuxFileSystem.ReadBounded(handle, maximum, Rejected, token);
 
     private static ProcNodeMetadata InspectRetainedProcess(SafeFileHandle handle, ref LinuxControlFailureStage stage)
     {
