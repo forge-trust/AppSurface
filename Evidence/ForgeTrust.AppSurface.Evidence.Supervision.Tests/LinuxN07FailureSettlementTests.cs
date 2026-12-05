@@ -162,6 +162,65 @@ public sealed class LinuxN07FailureSettlementTests
         Assert.Throws<InvalidOperationException>(() => Encode(data with { Terminal = terminal }));
     }
 
+    [Theory]
+    [InlineData("dead", true)]
+    [InlineData("running", false)]
+    public void InactiveUnitMustHaveTheDeadSubstate(string substate, bool settled)
+    {
+        var data = Valid(code: 1, status: 1);
+        data = data with { Terminal = data.Terminal with { ActiveState = "inactive", SubState = substate } };
+
+        if (!settled)
+        {
+            Assert.Throws<InvalidOperationException>(() => Encode(data));
+            return;
+        }
+
+        using var json = JsonDocument.Parse(Encode(data).Bytes);
+        var terminal = json.RootElement.GetProperty("terminal");
+        Assert.Equal("inactive", terminal.GetProperty("active_state").GetString());
+        Assert.Equal("dead", terminal.GetProperty("sub_state").GetString());
+        Assert.False(json.RootElement.GetProperty("native_acceptance").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("missing stdout")]
+    [InlineData("missing stderr")]
+    [InlineData("unset stdout prefix")]
+    [InlineData("oversized retained stderr prefix")]
+    [InlineData("negative stdout count")]
+    [InlineData("excessive shared limit")]
+    public void MalformedJoinedObservationsCannotProduceFailureRecords(string defect)
+    {
+        var data = Valid();
+        var output = data.Output;
+        var oversized = defect == "oversized retained stderr prefix"
+            ? ImmutableArray.CreateRange(new byte[1024 * 1024 + 1]) : ImmutableArray<byte>.Empty;
+        output = defect switch
+        {
+            "missing stdout" => output with { Stdout = null! },
+            "missing stderr" => output with { Stderr = null! },
+            "unset stdout prefix" => output with { Stdout = output.Stdout with { Prefix = default } },
+            "oversized retained stderr prefix" => output with
+            {
+                Stderr = output.Stderr with { Prefix = oversized, ReceivedBytes = oversized.Length },
+                ReceivedBytes = oversized.Length,
+                ReceivedByteLimit = oversized.Length,
+            },
+            "negative stdout count" => output with
+            {
+                Stdout = output.Stdout with { ReceivedBytes = -1 },
+                ReceivedBytes = output.ReceivedBytes - 1,
+            },
+            "excessive shared limit" => output with { ReceivedByteLimit = long.MaxValue },
+            _ => throw new ArgumentOutOfRangeException(nameof(defect)),
+        };
+
+        var failure = Assert.Throws<InvalidOperationException>(() => Encode(data with { Output = output }));
+        Assert.Equal("N07 failure settlement data rejected.", failure.Message);
+        Assert.Null(failure.InnerException);
+    }
+
     [Fact]
     public void HashesFullBytesWithoutEchoAndReturnsCopies()
     {
