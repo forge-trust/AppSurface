@@ -16,6 +16,7 @@ public sealed class EvidenceObservationQualificationCoverageTests
     private static readonly TimeSpan StoppingAllowance = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CollectionAllowance = TimeSpan.FromSeconds(10);
 
+#if EVIDENCE_ORDINARY_IMAGE
     [Fact]
     public void OrdinaryImageLeavesPrivateQualificationDisabled()
     {
@@ -35,6 +36,7 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.False(EvidenceNativeQualification.IsOwnerDeathAcceptedWorkPhaseFrame("ready\n"u8));
         Assert.Null(EvidenceNativeQualification.CreateCancellationCheckpoint());
     }
+#endif
 
     [Theory]
     [InlineData("none", nameof(EvidenceAllocationErrorClass.None))]
@@ -237,8 +239,12 @@ public sealed class EvidenceObservationQualificationCoverageTests
         await EvidenceObservationWorkerExecution.ReportJoinedWorkerFailureAsync(execution, phase, outer, output);
 
         Assert.Same(original, execution.TerminalException);
+#if EVIDENCE_ORDINARY_IMAGE || EVIDENCE_PRIVATE_N12
         Assert.Equal(LinuxObservationWorkerFailure.Mark(phase, EvidenceNativeObservationErrorKind.Io) + Environment.NewLine,
             output.ToString());
+#else
+        Assert.Empty(output.ToString());
+#endif
     }
 
     [Fact]
@@ -252,8 +258,12 @@ public sealed class EvidenceObservationQualificationCoverageTests
         await EvidenceObservationWorkerExecution.ReportJoinedWorkerFailureAsync(execution, phase,
             new PlatformNotSupportedException("unpublished outer detail"), output);
 
+#if EVIDENCE_ORDINARY_IMAGE || EVIDENCE_PRIVATE_N12
         Assert.Equal(LinuxObservationWorkerFailure.Mark(phase, EvidenceNativeObservationErrorKind.Unsupported) + Environment.NewLine,
             output.ToString());
+#else
+        Assert.Empty(output.ToString());
+#endif
     }
 
     [Theory]
