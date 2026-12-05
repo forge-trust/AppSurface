@@ -35,14 +35,21 @@ internal sealed class EvidenceN07PrecleanupFault
 
     /// <summary>Writes one complete bounded frame on original inherited stderr under the stage token.</summary>
     /// <remarks>The caller awaits this original operation; no timer, callback or detached writer is created.</remarks>
-    internal async Task WriteBeforeRethrowAsync(CancellationToken token)
+    internal Task WriteBeforeRethrowAsync(CancellationToken token) =>
+        WriteBeforeRethrowAsync(Console.OpenStandardError, token);
+
+    /// <summary>Transfers the one captured frame using an owned writer and the original stage token.</summary>
+    /// <param name="openError">Opens the stream after the sole write claim is acquired.</param>
+    /// <param name="token">The existing stage token, checked before the claim and after the flush.</param>
+    /// <remarks>Writing and closing the stream cannot supply worker or settlement authority.</remarks>
+    internal async Task WriteBeforeRethrowAsync(Func<Stream> openError, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (Interlocked.Exchange(ref _writeClaimed, 1) != 0 || Bytes is not { } bytes)
             throw new InvalidOperationException("N07 precleanup transfer rejected.");
         var frame = new byte[checked(bytes.Length + 1)];
         bytes.CopyTo(frame, 0); frame[^1] = (byte)'\n';
-        using var stderr = Console.OpenStandardError();
+        using var stderr = openError();
         await stderr.WriteAsync(frame.AsMemory(), token).ConfigureAwait(false);
         await stderr.FlushAsync(token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
