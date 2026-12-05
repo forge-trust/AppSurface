@@ -99,9 +99,22 @@ internal static partial class LinuxN12Descendant
         RequirePrivatePlatform();
         if (GetParentPid() != ParsePid(parentPid)) throw Rejected();
         token.ThrowIfCancellationRequested();
-        using var output = Console.OpenStandardOutput();
-        using var error = Console.OpenStandardError();
-        var ready = Encoding.ASCII.GetBytes(ReadyPrefix + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "\n");
+        await HoldInheritedOutputAsync(Console.OpenStandardOutput, Console.OpenStandardError, Environment.ProcessId, token)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Holds the inherited output stream while acknowledging the child PID to the private error pipe.</summary>
+    /// <param name="openOutput">Opens the output stream retained for the whole hold.</param>
+    /// <param name="openError">Opens the distinct private ACK writer.</param>
+    /// <param name="pid">The current child PID, used as data in the acknowledgement.</param>
+    /// <param name="token">The original caller cancellation token; the hold starts no timer.</param>
+    /// <remarks>The production caller requires the private platform and actual parent before opening either stream.</remarks>
+    internal static async Task HoldInheritedOutputAsync(Func<Stream> openOutput, Func<Stream> openError, int pid,
+        CancellationToken token)
+    {
+        using var output = openOutput();
+        using var error = openError();
+        var ready = Encoding.ASCII.GetBytes(ReadyPrefix + pid.ToString(CultureInfo.InvariantCulture) + "\n");
         await error.WriteAsync(ready, token).ConfigureAwait(false);
         await error.FlushAsync(token).ConfigureAwait(false);
         await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);

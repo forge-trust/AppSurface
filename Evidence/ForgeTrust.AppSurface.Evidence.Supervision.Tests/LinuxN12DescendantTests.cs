@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -113,6 +114,41 @@ public sealed class LinuxN12DescendantTests
         Assert.Equal("ASEVD410", error.Code);
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("canary", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ChildAcknowledgementLeavesTheOriginalOutputWriterOpenUntilTheHoldEnds()
+    {
+        var guard = TimeSpan.FromSeconds(5);
+        using var stage = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(guard);
+        using var stdoutReader = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+        using var stdoutWriter = new AnonymousPipeClientStream(PipeDirection.Out, stdoutReader.ClientSafePipeHandle);
+        using var errorReader = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+        using var errorWriter = new AnonymousPipeClientStream(PipeDirection.Out, errorReader.ClientSafePipeHandle);
+        var hold = LinuxN12Descendant.HoldInheritedOutputAsync(() => stdoutWriter, () => errorWriter,
+            Environment.ProcessId, stage.Token);
+
+        try
+        {
+            await LinuxN12Descendant.ReadReadyAsync(errorReader, Environment.ProcessId, deadline.Token).WaitAsync(guard);
+            Assert.False(hold.IsCompleted);
+            Assert.False(stdoutWriter.SafePipeHandle.IsClosed);
+
+            var eof = stdoutReader.ReadAsync(new byte[1].AsMemory(), deadline.Token).AsTask();
+            Assert.False(eof.IsCompleted);
+            stage.Cancel();
+            var cancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hold.WaitAsync(guard));
+            Assert.Equal(stage.Token, cancellation.CancellationToken);
+            Assert.Equal(0, await eof.WaitAsync(guard));
+            Assert.Equal(0, await errorReader.ReadAsync(new byte[1].AsMemory(), deadline.Token));
+        }
+        finally
+        {
+            stage.Cancel();
+            if (!hold.IsCompleted)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hold.WaitAsync(guard));
+        }
     }
 
 #if !EVIDENCE_PRIVATE_N12
