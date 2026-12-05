@@ -354,12 +354,27 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
             acceptedWork.TrySetResult();
         }
 #endif
-        using var output = new MemoryStream();
-        var buffer = new byte[8192];
 #if EVIDENCE_PRIVATE_N16
         n16Exit?.Mark(4);
 #endif
-        while (output.Length <= MaximumResponseBytes)
+        var response = await ReadControlResponseAsync(stream, cancellationToken).ConfigureAwait(false);
+#if EVIDENCE_PRIVATE_N16
+        n16Exit?.Mark(5);
+#endif
+        return response;
+    }
+
+    /// <summary>Reads a single line-delimited acknowledgement with the fixed control response byte limit.</summary>
+    /// <param name="stream">The original request stream, already authenticated by the caller.</param>
+    /// <param name="cancellationToken">The original request cancellation.</param>
+    /// <returns>Detached response data after a terminated, bounded frame with a successful acknowledgement.</returns>
+    /// <remarks>Authentication and response-specific checks remain with the caller. The read can include bytes after the
+    /// terminator because this exchange consumes one response and then closes its connection.</remarks>
+    internal static async Task<JsonElement> ReadControlResponseAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        while (true)
         {
             var count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (count == 0) throw new EvidenceAdmissionException("ASEVD402", "Protected control acknowledgement is missing.");
@@ -372,12 +387,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
             var response = EvidenceCanonicalJson.Deserialize<JsonElement>(output.ToArray(), MaximumResponseBytes);
             if (!response.GetProperty("ok").GetBoolean())
                 throw new EvidenceAdmissionException("ASEVD420", "The protected broker rejected execution or its output budget.");
-#if EVIDENCE_PRIVATE_N16
-            n16Exit?.Mark(5);
-#endif
             return response;
         }
-
-        throw new EvidenceAdmissionException("ASEVD420", "Control response exceeds its byte limit.");
     }
 }

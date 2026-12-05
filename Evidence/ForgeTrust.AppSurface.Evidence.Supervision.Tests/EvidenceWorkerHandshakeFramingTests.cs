@@ -3,7 +3,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Checks the worker-side frame reader's data and lifetime contract.</summary>
+/// <summary>Checks the worker-side frame readers' data and lifetime contracts.</summary>
 public sealed class EvidenceWorkerHandshakeFramingTests
 {
     [Fact]
@@ -70,5 +70,47 @@ public sealed class EvidenceWorkerHandshakeFramingTests
 
         Assert.Equal(caller.Token, error.CancellationToken);
         Assert.Equal(0, input.Position);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public async Task ControlResponseEnforcesItsByteLimitAcrossMultipleReads(int excess, bool accepted)
+    {
+        const int limit = 3 * 1024 * 1024;
+        var frame = new byte[limit + excess + 1];
+        frame.AsSpan().Fill((byte)' ');
+        "{\"ok\":true,\"value\":17}"u8.CopyTo(frame);
+        frame[^1] = (byte)'\n';
+        using var input = new MemoryStream(frame);
+
+        if (accepted)
+        {
+            var response = await EvidenceLinuxWorkerSupervisor.ReadControlResponseAsync(input, default);
+
+            Assert.Equal(17, response.GetProperty("value").GetInt32());
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+                EvidenceLinuxWorkerSupervisor.ReadControlResponseAsync(input, default));
+
+            Assert.Equal("ASEVD420", failure.Code);
+            Assert.Contains("byte limit", failure.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("", "ASEVD402")]
+    [InlineData("{\"ok\":true}", "ASEVD402")]
+    [InlineData("{\"ok\":false}\n", "ASEVD420")]
+    public async Task ControlResponseRequiresATerminatedSuccessfulAcknowledgement(string frame, string code)
+    {
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(frame));
+
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.ReadControlResponseAsync(input, default));
+
+        Assert.Equal(code, failure.Code);
     }
 }
