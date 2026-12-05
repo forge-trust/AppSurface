@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -11,10 +12,78 @@ public sealed class LinuxOutputPipesTests
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
 
     [OutsideRootLinuxX64Fact]
-    public void NativePipeFactoryRejectsUnsupportedOrUnprivilegedCallersWithClosedFailure()
-    {
-        var failure = Assert.Throws<SupervisionOutputPipeException>(() => LinuxOutputPipes.Create());
+    public void NativePipeFactoryRejectsUnsupportedOrUnprivilegedCallersWithClosedFailure() =>
+        AssertInvalidNativePipe(() => LinuxOutputPipes.Create());
 
+    [Theory]
+    [InlineData(-1, 8)]
+    [InlineData(7, -1)]
+    [InlineData(7, 7)]
+    public void NativePipeRejectsInvalidOrAliasedDescriptorNumbers(int read, int write) =>
+        AssertInvalidNativePipe(() => LinuxOutputPipes.RequireDistinctDescriptors(read, write));
+
+    [Theory]
+    [InlineData(-1, 1, 1, 1)]
+    [InlineData(0, -1, 1, 1)]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(0, 0, 1, 1)]
+    [InlineData(0, 1, -1, 1)]
+    [InlineData(0, 1, 1, -1)]
+    [InlineData(0, 1, 0, 1)]
+    [InlineData(0, 1, 1, 0)]
+    public void NativePipeRequiresBothAccessModesAndCloseOnExec(int read, int write, int readFd, int writeFd) =>
+        AssertInvalidNativePipe(() => LinuxOutputPipes.RequireDescriptorFlags(read, write, readFd, writeFd));
+
+    [Theory]
+    [InlineData("read type")]
+    [InlineData("write type")]
+    [InlineData("zero inode")]
+    [InlineData("device major")]
+    [InlineData("device minor")]
+    [InlineData("inode mismatch")]
+    [InlineData("reader uid")]
+    [InlineData("reader gid")]
+    [InlineData("writer uid")]
+    [InlineData("writer gid")]
+    public void NativePipeRequiresMatchingRootOwnedFifoFacts(string mismatch)
+    {
+        var reader = PipeMetadata();
+        var writer = reader;
+        switch (mismatch)
+        {
+            case "read type": reader.Mode = 0x8180; break;
+            case "write type": writer.Mode = 0x8180; break;
+            case "zero inode": reader.Inode = writer.Inode = 0; break;
+            case "device major": writer.DeviceMajor++; break;
+            case "device minor": writer.DeviceMinor++; break;
+            case "inode mismatch": writer.Inode++; break;
+            case "reader uid": reader.Uid = 1000; break;
+            case "reader gid": reader.Gid = 1000; break;
+            case "writer uid": writer.Uid = 1000; break;
+            case "writer gid": writer.Gid = 1000; break;
+            default: throw new ArgumentOutOfRangeException(nameof(mismatch));
+        }
+
+        AssertInvalidNativePipe(() => LinuxOutputPipes.RequirePipeIdentity(in reader, in writer));
+    }
+
+    [Fact]
+    public void NativePipeAcceptsMatchingFactsWithUnrelatedStatusFlags()
+    {
+        var reader = PipeMetadata();
+        var writer = reader;
+
+        LinuxOutputPipes.RequireDistinctDescriptors(0, 8);
+        LinuxOutputPipes.RequireDescriptorFlags(0x800, 0x801, 1, 1); // O_NONBLOCK does not change access mode.
+        LinuxOutputPipes.RequirePipeIdentity(in reader, in writer);
+    }
+
+    private static EvidenceLinuxFileSystem.Statx PipeMetadata() =>
+        new() { DeviceMajor = 1, DeviceMinor = 2, Inode = 17, Mode = 0x1180 };
+
+    private static void AssertInvalidNativePipe(Action check)
+    {
+        var failure = Assert.Throws<SupervisionOutputPipeException>(check);
         Assert.Equal(SupervisionOutputPipeFailure.InvalidPipe, failure.Failure);
         Assert.Null(failure.InnerException);
     }

@@ -159,8 +159,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         SafeFileHandle? write = null;
         try
         {
-            if (descriptors[0] < 0 || descriptors[1] < 0 || descriptors[0] == descriptors[1])
-                throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+            RequireDistinctDescriptors(descriptors[0], descriptors[1]);
             read = new SafeFileHandle((nint)descriptors[0], ownsHandle: true);
             descriptors[0] = -1;
             write = new SafeFileHandle((nint)descriptors[1], ownsHandle: true);
@@ -169,16 +168,10 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
             var writeFlags = Fcntl(write, 3);
             var readDescriptorFlags = Fcntl(read, 1); // F_GETFD; -1 is failure, not a set CLOEXEC bit.
             var writeDescriptorFlags = Fcntl(write, 1);
-            if (readFlags < 0 || writeFlags < 0 || (readFlags & 3) != 0 || (writeFlags & 3) != 1
-                || readDescriptorFlags < 0 || writeDescriptorFlags < 0
-                || (readDescriptorFlags & 1) != 1 || (writeDescriptorFlags & 1) != 1)
-                throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+            RequireDescriptorFlags(readFlags, writeFlags, readDescriptorFlags, writeDescriptorFlags);
             var reader = StatFd(read);
             var writer = StatFd(write);
-            if ((reader.Mode & 0xf000) != 0x1000 || (writer.Mode & 0xf000) != 0x1000 || reader.Inode == 0
-                || reader.DeviceMajor != writer.DeviceMajor || reader.DeviceMinor != writer.DeviceMinor
-                || reader.Inode != writer.Inode || reader.Uid != 0 || reader.Gid != 0 || writer.Uid != 0 || writer.Gid != 0)
-                throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+            RequirePipeIdentity(in reader, in writer);
             return (read, write);
         }
         catch
@@ -191,6 +184,34 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
             }
             throw;
         }
+    }
+
+    /// <summary>Checks the two descriptor numbers returned by successful pipe acquisition.</summary>
+    /// <remarks>This check does not open a descriptor or take ownership of either number.</remarks>
+    internal static void RequireDistinctDescriptors(int read, int write)
+    {
+        if (read < 0 || write < 0 || read == write)
+            throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+    }
+
+    /// <summary>Checks the sampled access modes and close-on-exec flags of both descriptors.</summary>
+    internal static void RequireDescriptorFlags(int readFlags, int writeFlags, int readDescriptorFlags,
+        int writeDescriptorFlags)
+    {
+        if (readFlags < 0 || writeFlags < 0 || (readFlags & 3) != 0 || (writeFlags & 3) != 1
+            || readDescriptorFlags < 0 || writeDescriptorFlags < 0
+            || (readDescriptorFlags & 1) != 1 || (writeDescriptorFlags & 1) != 1)
+            throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+    }
+
+    /// <summary>Checks that both sampled descriptors identify the same root-owned FIFO.</summary>
+    /// <remarks>Sampled metadata is only comparison data. The factory obtains it from its actual retained handles.</remarks>
+    internal static void RequirePipeIdentity(in Statx reader, in Statx writer)
+    {
+        if ((reader.Mode & 0xf000) != 0x1000 || (writer.Mode & 0xf000) != 0x1000 || reader.Inode == 0
+            || reader.DeviceMajor != writer.DeviceMajor || reader.DeviceMinor != writer.DeviceMinor
+            || reader.Inode != writer.Inode || reader.Uid != 0 || reader.Gid != 0 || writer.Uid != 0 || writer.Gid != 0)
+            throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
     }
 
     [LibraryImport("libc", EntryPoint = "pipe2", SetLastError = true)]
