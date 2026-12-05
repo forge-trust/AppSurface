@@ -321,16 +321,9 @@ internal static partial class LinuxEmptyObservationExecution
                         // Even a faulted write may have emitted a partial line. Do not append another
                         // potentially large projection once any original output write was attempted.
                         cancellationProjectionWriteAttempted = true;
-                        cancellationProjectionStage = LinuxCancellationProjectionStage.SignalWrite;
-                        await Console.Error.WriteLineAsync(signal).ConfigureAwait(false);
-                        cancellationProjectionStage = LinuxCancellationProjectionStage.KernelWrite;
-                        await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observed.Kernel.Bytes)).ConfigureAwait(false);
-                        cancellationProjectionStage = LinuxCancellationProjectionStage.JoinedStreamWrite;
-                        cleanupToken.ThrowIfCancellationRequested();
-                        await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observed.JoinedStreams).AsMemory(),
-                            cleanupToken).ConfigureAwait(false);
-                        cancellationProjectionStage = LinuxCancellationProjectionStage.FinalBound;
-                        cleanupToken.ThrowIfCancellationRequested();
+                        await WriteCancellationRecordsAsync(signal, () => observed.Kernel.Bytes, observed.JoinedStreams,
+                            currentStage => cancellationProjectionStage = currentStage, static () => Console.Error, cleanupToken)
+                            .ConfigureAwait(false);
                         cancellationProjectionWritten = true;
                     }
                     catch (Exception error) when (Recoverable(error))
@@ -402,6 +395,29 @@ internal static partial class LinuxEmptyObservationExecution
 #endif
         }
         return manifest;
+    }
+
+    /// <summary>Writes the original cancellation signal, kernel and joined-stream records in order.</summary>
+    /// <param name="signal">The already captured signal record.</param>
+    /// <param name="copyKernelRecord">Copies the already captured kernel record at its write stage.</param>
+    /// <param name="joinedStreams">The already encoded joined output record.</param>
+    /// <param name="setStage">Records the checkpoint before each write and the final token check.</param>
+    /// <param name="getError">Returns the caller-owned error writer for each original write.</param>
+    /// <param name="token">The original cleanup token used for the joined-stream write and final check.</param>
+    /// <remarks>The caller authenticates and captures the records and marks the attempt before calling.
+    /// A failed or cancelled write stops the sequence and keeps the failing checkpoint.</remarks>
+    internal static async Task WriteCancellationRecordsAsync(string signal, Func<byte[]> copyKernelRecord,
+        byte[] joinedStreams, Action<LinuxCancellationProjectionStage> setStage, Func<TextWriter> getError, CancellationToken token)
+    {
+        setStage(LinuxCancellationProjectionStage.SignalWrite);
+        await getError().WriteLineAsync(signal).ConfigureAwait(false);
+        setStage(LinuxCancellationProjectionStage.KernelWrite);
+        await getError().WriteLineAsync(System.Text.Encoding.UTF8.GetString(copyKernelRecord())).ConfigureAwait(false);
+        setStage(LinuxCancellationProjectionStage.JoinedStreamWrite);
+        token.ThrowIfCancellationRequested();
+        await getError().WriteLineAsync(System.Text.Encoding.UTF8.GetString(joinedStreams).AsMemory(), token).ConfigureAwait(false);
+        setStage(LinuxCancellationProjectionStage.FinalBound);
+        token.ThrowIfCancellationRequested();
     }
 
     /// <summary>Writes the bounded cancellation diagnostic and at most one fallback payload.</summary>

@@ -162,6 +162,64 @@ public sealed class LinuxCancellationProjectionFailureTests
     }
 
     [Fact]
+    public async Task CancellationRecordsAreWrittenInOrderBeforeTheFinalBound()
+    {
+        using var output = new StringWriter();
+        var stages = new List<LinuxCancellationProjectionStage>();
+        await LinuxEmptyObservationExecution.WriteCancellationRecordsAsync(
+            "signal", () => "kernel"u8.ToArray(), "joined"u8.ToArray(), stages.Add, () => output, default);
+
+        Assert.Equal($"signal{output.NewLine}kernel{output.NewLine}joined{output.NewLine}", output.ToString());
+        Assert.Equal([LinuxCancellationProjectionStage.SignalWrite, LinuxCancellationProjectionStage.KernelWrite,
+            LinuxCancellationProjectionStage.JoinedStreamWrite, LinuxCancellationProjectionStage.FinalBound], stages);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task PartialCancellationRecordWriteStopsAtTheOriginalFailingStage(int failedWrite)
+    {
+        var fault = new IOException("Incomplete diagnostic write.");
+        using var output = new InterruptedRecordWriter(failedWrite, fault);
+        var stage = LinuxCancellationProjectionStage.Unknown;
+        var records = new[] { "signal", "kernel", "joined" };
+        var phases = new[] { LinuxCancellationProjectionStage.SignalWrite, LinuxCancellationProjectionStage.KernelWrite,
+            LinuxCancellationProjectionStage.JoinedStreamWrite };
+
+        var observed = await Assert.ThrowsAsync<IOException>(() => LinuxEmptyObservationExecution.WriteCancellationRecordsAsync(
+            records[0], () => Encoding.UTF8.GetBytes(records[1]), Encoding.UTF8.GetBytes(records[2]),
+            current => stage = current, () => output, default));
+
+        Assert.Same(fault, observed);
+        Assert.Equal(phases[failedWrite - 1], stage);
+        Assert.Equal(failedWrite, output.Attempts);
+        var completed = string.Concat(records.Take(failedWrite - 1).Select(record => record + output.NewLine));
+        Assert.Equal(completed + records[failedWrite - 1][0], output.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationBeforeJoinedWriteOrFinalBoundPreservesTheOriginalToken(bool afterJoinedWrite)
+    {
+        using var output = new StringWriter();
+        using var cancellation = new CancellationTokenSource();
+        var cancelAt = afterJoinedWrite ? LinuxCancellationProjectionStage.FinalBound
+            : LinuxCancellationProjectionStage.JoinedStreamWrite;
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => LinuxEmptyObservationExecution.WriteCancellationRecordsAsync(
+                "signal", () => "kernel"u8.ToArray(), "joined"u8.ToArray(), current =>
+                {
+                    if (current == cancelAt) cancellation.Cancel();
+                }, () => output, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        var completed = $"signal{output.NewLine}kernel{output.NewLine}";
+        Assert.Equal(afterJoinedWrite ? completed + "joined" + output.NewLine : completed, output.ToString());
+    }
+
+    [Fact]
     public async Task DiagnosticOutputPreservesRecordBoundariesAndFlushesOnRequest()
     {
         using var lifetime = new CancellationTokenSource();
@@ -219,6 +277,24 @@ public sealed class LinuxCancellationProjectionFailureTests
         {
             Write(buffer.Span[..1]);
             return ValueTask.FromException(error);
+        }
+    }
+
+    private sealed class InterruptedRecordWriter(int failedWrite, IOException error) : StringWriter
+    {
+        internal int Attempts { get; private set; }
+
+        public override Task WriteLineAsync(string? value)
+        {
+            if (++Attempts != failedWrite) return base.WriteLineAsync(value);
+            if (value is { Length: > 0 }) Write(value[0]);
+            return Task.FromException(error);
+        }
+
+        public override Task WriteLineAsync(ReadOnlyMemory<char> value, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return WriteLineAsync(value.ToString());
         }
     }
 }
