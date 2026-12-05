@@ -302,15 +302,18 @@ internal sealed class EvidenceWorkerExecution
                     return (EvidenceWorkerStageOutcome.Cancelled, default);
                 }
 
-                bool staleLease;
                 EvidenceWorkerStageOutcome? rejectedOutcome = null;
                 lock (_gate)
                 {
+                    var staleLease = !HasCurrentArmedLease();
                     if (Remaining(deadline, stageStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
                     {
                         LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence stage deadline exceeded."));
                     }
-                    staleLease = !HasCurrentArmedLease();
+                    else if (callerCancellationToken.IsCancellationRequested)
+                    {
+                        LatchLocked(EvidenceWorkerTerminalCode.CallerCancelled, new OperationCanceledException(callerCancellationToken));
+                    }
                     if (staleLease && _terminalCode == EvidenceWorkerTerminalCode.None)
                     {
                         LatchLocked(EvidenceWorkerTerminalCode.AdmissionClosed, null);
@@ -488,6 +491,7 @@ internal sealed class EvidenceWorkerExecution
             var value = await task.ConfigureAwait(false);
             lock (_gate)
             {
+                var stateAndLeaseAreCurrent = _terminalCode == terminalCodeAtCollectionStart && HasCurrentArmedLease();
                 if (Remaining(deadline, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
                 {
                     LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence collection deadline exceeded."));
@@ -498,7 +502,7 @@ internal sealed class EvidenceWorkerExecution
                     LatchLocked(EvidenceWorkerTerminalCode.CallerCancelled, new OperationCanceledException(callerCancellationToken));
                     return (EvidenceWorkerStageOutcome.Cancelled, default);
                 }
-                if (_terminalCode != terminalCodeAtCollectionStart || !HasCurrentArmedLease())
+                if (!stateAndLeaseAreCurrent)
                 {
                     if (_terminalCode == EvidenceWorkerTerminalCode.None) LatchLocked(EvidenceWorkerTerminalCode.AdmissionClosed, null);
                     return (EvidenceWorkerStageOutcome.Failed, default);

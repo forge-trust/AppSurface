@@ -208,6 +208,37 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_RejectsStageValueWhenInterruptedDuringTheFinalLeaseCheck(bool cancelCaller)
+    {
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        var deadline = TimeSpan.FromSeconds(2);
+        using var caller = new CancellationTokenSource();
+
+        var stage = execution.ExecuteAsync(EvidenceRunStage.Resource, deadline, _ =>
+        {
+            supervisor.ObserveNextLeaseRead(cancelCaller ? caller.Cancel : () => clock.ElapseWithoutDeliveringTimers(deadline));
+            return ValueTask.FromResult("unpublished stage value");
+        }, caller.Token).AsTask();
+        var result = await stage.WaitAsync(TestGuard);
+
+        Assert.Equal(cancelCaller ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(cancelCaller ? EvidenceWorkerTerminalCode.CallerCancelled : EvidenceWorkerTerminalCode.DeadlineExceeded,
+            execution.TerminalCode);
+        if (cancelCaller)
+            Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+        else
+            Assert.IsType<TimeoutException>(execution.TerminalException);
+        Assert.True(execution.IsAdmissionClosed);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
     [Fact]
     public async Task ExecuteAsync_FailsStopWhenCallbackIgnoresCancellationPastGrace()
     {
@@ -1006,6 +1037,37 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CollectionCompleted);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectAsync_RejectsResultWhenInterruptedDuringTheFinalLeaseCheck(bool cancelCaller)
+    {
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        var deadline = TimeSpan.FromSeconds(2);
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        using var caller = new CancellationTokenSource();
+
+        var collection = execution.CollectAsync(deadline, _ =>
+        {
+            supervisor.ObserveNextLeaseRead(cancelCaller ? caller.Cancel : () => clock.ElapseWithoutDeliveringTimers(deadline));
+            return ValueTask.FromResult("unpublished output");
+        }, caller.Token).AsTask();
+        var result = await collection.WaitAsync(TestGuard);
+
+        Assert.Equal(cancelCaller ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(cancelCaller ? EvidenceWorkerTerminalCode.CallerCancelled : EvidenceWorkerTerminalCode.DeadlineExceeded,
+            execution.TerminalCode);
+        if (cancelCaller)
+            Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+        else
+            Assert.IsType<TimeoutException>(execution.TerminalException);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.False(execution.CollectionCompleted);
+    }
+
     public enum SupervisorFailure
     {
         None,
@@ -1159,8 +1221,17 @@ public sealed class EvidenceWorkerExecutionPortableTests
 
     private sealed class FakeSupervisor : IEvidenceExecutionSupervisor
     {
+        private Action? _onNextLeaseRead;
+
         internal bool IsLeaseArmed { get; set; } = true;
-        public bool IsArmed => IsLeaseArmed;
+        public bool IsArmed
+        {
+            get
+            {
+                Interlocked.Exchange(ref _onNextLeaseRead, null)?.Invoke();
+                return IsLeaseArmed;
+            }
+        }
         internal string RunIdValue { get; set; } = "portable-worker-run";
         public string RunId => RunIdValue;
         internal int RequestStopCalls { get; private set; }
@@ -1172,6 +1243,8 @@ public sealed class EvidenceWorkerExecutionPortableTests
         internal TaskCompletionSource PausedPhaseStarted { get; } = Signal();
         internal TaskCompletionSource ReleasePausedPhase { get; } = Signal();
         internal TaskCompletionSource PausedPhaseSettled { get; } = Signal();
+
+        internal void ObserveNextLeaseRead(Action observer) => Interlocked.Exchange(ref _onNextLeaseRead, observer);
 
         public void CloseAdmission()
         {
