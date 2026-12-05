@@ -665,7 +665,8 @@ internal sealed class LinuxCustodyFailure
     /// In that case only Cancelled is retained, with no fabricated node, operation or error code.
     /// Cancellation context is retained only from an explicit cancellation or a forward callback;
     /// local closure and final recheck run during cleanup and cannot explain an earlier cancellation.
-    /// Mismatched callback categories are discarded rather than credited to another procedure.
+    /// A different known procedure discards mismatched callback details. If the procedure is unknown or
+    /// None, the callback details are retained with None as the procedure category.
     /// </remarks>
     internal static LinuxCustodyFailure FromTransfer(SupervisionCustodyFailure procedure,
         LinuxCustodyFailure? first, Exception? normalized)

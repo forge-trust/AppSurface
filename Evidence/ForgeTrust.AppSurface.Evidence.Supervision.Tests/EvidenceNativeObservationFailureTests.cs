@@ -185,6 +185,25 @@ public sealed class EvidenceNativeObservationFailureTests
     }
 
     [Theory]
+    [InlineData((int)SupervisionCustodyFailure.None)]
+    [InlineData(int.MaxValue)]
+    public void MissingProcedureCategoryRetainsTheFirstClosedCallbackDetails(int procedure)
+    {
+        var original = Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Descriptor, []));
+        var first = LinuxCustodyFailure.Capture(SupervisionCustodyFailure.PreflightFailed,
+            LinuxCustodyNodeKind.Descriptor, LinuxCustodyOperation.InventoryPolicy, original);
+
+        var detail = LinuxCustodyFailure.FromTransfer((SupervisionCustodyFailure)procedure, first, new IOException());
+
+        Assert.Equal(SupervisionCustodyFailure.None, detail.Procedure);
+        Assert.Equal(LinuxCustodyNodeKind.Descriptor, detail.NodeKind);
+        Assert.Equal(LinuxCustodyOperation.InventoryPolicy, detail.Operation);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Admission, detail.ErrorKind);
+        Assert.Equal("ASEVD402", detail.DiagnosticCode);
+    }
+
+    [Theory]
     [InlineData((int)SocketError.OperationAborted, (int)LinuxControlFailureStage.ListenerNativeAcceptOperationAborted)]
     [InlineData((int)SocketError.Interrupted, (int)LinuxControlFailureStage.ListenerNativeAcceptInterrupted)]
     [InlineData((int)SocketError.ConnectionAborted, (int)LinuxControlFailureStage.ListenerNativeAcceptConnectionAborted)]
