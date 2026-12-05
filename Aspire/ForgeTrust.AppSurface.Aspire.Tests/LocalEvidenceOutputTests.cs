@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -455,6 +456,20 @@ public sealed class LocalEvidenceOutputTests : IDisposable
 
         Assert.Equal(previous, await File.ReadAllBytesAsync(Under(LocalRoot, "latest-failure.zip")));
         Assert.Empty(Directory.EnumerateDirectories(Under(LocalRoot, ".scratch")));
+    }
+
+    [Fact]
+    public async Task MarkerWriteFailure_ClearsPartialMarkerBeforeStartingWork()
+    {
+        var marker = Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup");
+        await Assert.ThrowsAsync<EncoderFallbackException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory,
+                (_, _) => throw new Xunit.Sdk.XunitException("An unwritten cleanup marker must prevent work from starting."),
+                Under(_repository, "raw-output") + "\ud800"));
+
+        Assert.False(Path.Exists(marker));
+        Assert.Equal(0, await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory,
+            (_, _) => Task.FromResult(RunOutcome.NoChanges)));
     }
 
     [Theory]

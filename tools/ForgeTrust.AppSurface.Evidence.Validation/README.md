@@ -45,6 +45,8 @@ unreadable or oversized manifest also keeps scratch. The validator tracks the ho
 and confirms subprocess exit and closure of both output pipes before declaring cleanup complete.
 Both `local` and `local-plan` record their output path in `appsurface-local-evidence/run.pending-cleanup`
 when there is no earlier marker. It lives beside `run.lock`, relative to `git rev-parse --absolute-git-dir`.
+If writing the new marker fails before validation starts, the validator tries to remove the partial marker
+and reports the original write error.
 A crash or unconfirmed cleanup leaves the marker in place and blocks execution even with an explicit
 `--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
 marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
@@ -246,8 +248,8 @@ entrypoints always use `SolutionCoverageProducer.CollectAsync`. Replacing that c
 not produce a collection receipt or acceptance evidence.
 
 Collection uses the CLI's [longest-first schedule](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run)
-for non-exclusive projects. The validator and the [shell coverage wrapper](../../scripts/coverage-solution.sh)
-forward [the repository exclusive project policy](../../scripts/coverage-exclusive-projects.txt) to
+for non-exclusive projects. The validator and the [shell coverage wrapper](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh)
+forward [the repository exclusive project policy](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt) to
 `coverage run --exclusive-test-project-file`. The coverage run workflow parses the file as strict UTF-8
 without a byte-order mark and LF or CRLF line endings. Each nonblank line contains one unique project
 basename that must match exactly one discovered solution test project. Invalid files and project selections

@@ -698,9 +698,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ steps.upload.outputs.artifact-url }}", environment["ARTIFACT_URL"].AsScalar());
         Assert.Equal("${{ steps.upload-packed-reuse.outputs.artifact-url }}", environment["PACKED_REUSE_ARTIFACT_URL"].AsScalar());
         var script = summary["run"].AsScalar();
-        foreach (var variable in new[] { "ARTIFACT_URL", "PACKED_REUSE_ARTIFACT_URL" })
+        var artifactUrls = new[] { "ARTIFACT_URL", "PACKED_REUSE_ARTIFACT_URL" }
+            .Select(variable => Regex.Escape($"$env:{variable}"));
+        foreach (var url in artifactUrls)
         {
-            var url = Regex.Escape($"$env:{variable}");
             Assert.Matches(
                 $$"""(?im)^[ \t]*if\s*\(\s*{{url}}\s*\)\s*\{\s*\$lines\.Add\s*\(\s*"[^"]*{{url}}(?!\w)[^"]*"\s*\)\s*\}""",
                 script);

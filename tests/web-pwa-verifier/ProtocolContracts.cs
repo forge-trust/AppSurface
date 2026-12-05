@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ForgeTrust.AppSurface.Testing;
 
 internal static class ProtocolContracts
 {
@@ -85,8 +86,10 @@ internal static class ProtocolContracts
                 await PwaVerifier.ValidateReportAsync(cancelledReport, exitCode: 1, cancellation.Token);
                 throw new InvalidOperationException("Expected cancellation when validation reads the end of an interrupted report.");
             }
-            catch (OperationCanceledException exception) when (exception.CancellationToken == cancellation.Token)
+            catch (OperationCanceledException exception)
             {
+                TestHost.Check(exception.CancellationToken == cancellation.Token,
+                    "Report validation propagated cancellation from a different token.");
             }
         }
 
@@ -96,7 +99,7 @@ internal static class ProtocolContracts
 
         using var checkout = new TempDirectory();
         await CreateFixtureCheckout(checkout.Path);
-        var evidenceDirectory = Path.Combine(checkout.Path, "evidence");
+        var evidenceDirectory = TestPathUtils.PathUnder(checkout.Path, "evidence");
         Directory.CreateDirectory(evidenceDirectory);
 
         await PublishesValidFailureAndRefusesMalformedOutput(checkout.Path, evidenceDirectory, validFailure);
@@ -144,7 +147,7 @@ internal static class ProtocolContracts
     private static async Task ChildInterruptionPreservesPriorEvidenceAsync(
         string fixtureRoot, string evidenceDirectory, string failedReport)
     {
-        var evidence = Path.Combine(evidenceDirectory, "interrupted-report.json");
+        var evidence = TestPathUtils.PathUnder(evidenceDirectory, "interrupted-report.json");
         const string previous = "previous-evidence-preserved";
         await File.WriteAllTextAsync(evidence, previous);
 
@@ -231,8 +234,8 @@ internal static class ProtocolContracts
 
         const string previousIdentity = "prior-launch";
         var childDirectory = Path.Combine(fixtureRoot, "examples", "web-pwa-install");
-        var changeIdentity = Path.Combine(fixtureRoot, "change-identity");
-        var substitute = Path.Combine(childDirectory, "substitute-identity");
+        var changeIdentity = TestPathUtils.PathUnder(fixtureRoot, "change-identity");
+        var substitute = TestPathUtils.PathUnder(childDirectory, "substitute-identity");
         foreach (var replaceAfterReadiness in new[] { false, true })
         {
             try

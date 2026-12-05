@@ -33,7 +33,7 @@ internal static class LocalEvidenceOutput
         internal RunOutcome? Outcome { get; private set; }
 
         /// <summary>Runs the callback under the pending cleanup marker owned by this invocation.</summary>
-        /// <remarks>Planning may proceed with an earlier marker. Only the invocation that created it can clear it.</remarks>
+        /// <remarks>Planning may proceed with an earlier marker. Only the invocation that created it can clear it, including when writing it fails before the callback starts.</remarks>
         /// <param name="output">The output path recorded in the marker and passed to the callback.</param>
         /// <param name="pending">The worktree's cleanup marker path. The caller must hold the worktree lock.</param>
         /// <param name="operation">The local operation used to check whether the outcome includes a manifest.</param>
@@ -41,17 +41,18 @@ internal static class LocalEvidenceOutput
         internal async Task<RunOutcome> RunWithRetryGuardAsync(string output, string pending, string operation,
             Func<string, ManagedRun, Task<RunOutcome>> run)
         {
-            var ownsMarker = !Path.Exists(pending);
-            if (ownsMarker)
-            {
-                using var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                using var writer = new StreamWriter(stream);
-                writer.WriteLine(output);
-            }
-
+            var ownsMarker = false;
             RunOutcome outcome;
             try
             {
+                if (!Path.Exists(pending))
+                {
+                    using var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    ownsMarker = true;
+                    using var writer = new StreamWriter(stream);
+                    writer.WriteLine(output);
+                }
+
                 outcome = await run(output, this)
                     ?? throw new InvalidOperationException("Local evidence did not report an outcome.");
                 Outcome = outcome;
@@ -84,7 +85,10 @@ internal static class LocalEvidenceOutput
     /// <summary>Describes a successful invocation with no changes, a plan, or finalized proof. Failures propagate as exceptions.</summary>
     internal sealed class RunOutcome
     {
-        private RunOutcome(LocalEvidenceArchive.Publication? publication = null) => Publication = publication;
+        private RunOutcome(LocalEvidenceArchive.Publication? publication = null)
+        {
+            Publication = publication;
+        }
 
         /// <summary>Gets the archive inputs for a completed plan or execution.</summary>
         internal LocalEvidenceArchive.Publication? Publication { get; }

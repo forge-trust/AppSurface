@@ -903,7 +903,7 @@ Use `--exclusive-test-project-file` to apply a repository policy to solution dis
 
 The command reports unreadable files, invalid encoding or line endings, duplicate entries, and missing or ambiguous project matches with `ASCOV101` before capability preflight, build, or test-suite execution. The option requires solution discovery, so it cannot be combined with explicit `--test-project` selection. Repeatable `--exclusive-test-project` remains available to external callers and can be combined with a policy file.
 
-The repository [shell coverage wrapper](../../scripts/coverage-solution.sh) and [solution coverage producer](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers) forward the policy-file path to this command.
+The repository [shell coverage wrapper](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) and [solution coverage producer](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers) forward the policy-file path to this command.
 
 #### Exclude Discovered Test Projects
 
