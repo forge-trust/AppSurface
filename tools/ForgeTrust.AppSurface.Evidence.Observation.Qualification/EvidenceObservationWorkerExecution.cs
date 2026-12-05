@@ -100,12 +100,7 @@ internal static partial class EvidenceObservationWorkerExecution
                     }
                     catch (Exception error)
                     {
-                        if (precleanupFault is not null)
-                        {
-                            precleanupFault.Capture(operation, error);
-                            try { await precleanupFault.WriteBeforeRethrowAsync(token).ConfigureAwait(false); }
-                            catch (Exception) { }
-                        }
+                        await ReportPrecleanupAllocationFaultAsync(precleanupFault, operation, error, token).ConfigureAwait(false);
                         throw;
                     }
                     root = allocatedRoot; // Retain ownership even if cancellation wins before the callback returns.
@@ -165,15 +160,12 @@ internal static partial class EvidenceObservationWorkerExecution
         catch (Exception error)
         {
             admission?.LatchFailure();
-            await execution.StopAndDisposeAsync().ConfigureAwait(false);
-            await ReportJoinedWorkerFailureAsync(execution, workerPhase, error).ConfigureAwait(false);
+            await StopAndReportWorkerFailureAsync(execution, workerPhase, error).ConfigureAwait(false);
             throw;
         }
         finally
         {
-            // Production FailFast never unwinds this finally; a live callback cannot race handle disposal.
-            if (root is not null && execution.OwnWorkStopped) await root.DisposeAsync().ConfigureAwait(false);
-            if (execution.OwnWorkStopped) privateError?.Dispose(); // Never close a writer while its original callback remains live.
+            await DisposeSettledWorkerOutputAsync(execution, root, privateError).ConfigureAwait(false);
         }
     }
 
@@ -232,6 +224,45 @@ internal static partial class EvidenceObservationWorkerExecution
         if (!budget.CompleteCollection() || result.Outcome != EvidenceWorkerStageOutcome.Passed || result.Value is null)
             throw new EvidenceAdmissionException("ASEVD410", "Final collection failed; output remains ineligible for publication.");
         return result.Value;
+    }
+
+    /// <summary>Copies the actual allocation fault to the selected precleanup diagnostic, before the callback unwinds.</summary>
+    /// <param name="fault">The original N07 reporter when that private image selected it.</param>
+    /// <param name="operation">The last observed actual allocation operation.</param>
+    /// <param name="error">The original allocation failure that the caller rethrows.</param>
+    /// <param name="token">The original worker stage token.</param>
+    /// <remarks>Diagnostic I/O cannot replace the original fault or renew the stage deadline.</remarks>
+    internal static async ValueTask ReportPrecleanupAllocationFaultAsync(EvidenceN07PrecleanupFault? fault,
+        EvidenceLinuxArtifactAllocationOperation operation, Exception error, CancellationToken token)
+    {
+        if (fault is null) return;
+        fault.Capture(operation, error);
+        try { await fault.WriteBeforeRethrowAsync(token).ConfigureAwait(false); }
+        catch (Exception) { }
+    }
+
+    /// <summary>Joins the failed worker's original work and disposers before publishing a closed diagnostic.</summary>
+    /// <param name="execution">The original failed worker lifecycle.</param>
+    /// <param name="phase">The stage reached by the caller.</param>
+    /// <param name="error">The outer failure to use when the lifecycle has no earlier terminal cause.</param>
+    /// <param name="output">Optional diagnostic writer. The default is the original process error output.</param>
+    internal static async ValueTask StopAndReportWorkerFailureAsync(EvidenceWorkerExecution execution,
+        LinuxObservationWorkerPhase phase, Exception error, TextWriter? output = null)
+    {
+        await execution.StopAndDisposeAsync().ConfigureAwait(false);
+        await ReportJoinedWorkerFailureAsync(execution, phase, error, output).ConfigureAwait(false);
+    }
+
+    /// <summary>Disposes the retained allocation and checkpoint writer after their original users have stopped.</summary>
+    /// <param name="execution">The lifecycle retaining the original work and any disposers.</param>
+    /// <param name="root">The retained allocation, when collection has yet to dispose it.</param>
+    /// <param name="privateError">The original checkpoint writer, if opened.</param>
+    /// <remarks>Production FailFast never unwinds into this cleanup. A live callback retains its original resources.</remarks>
+    internal static async ValueTask DisposeSettledWorkerOutputAsync(EvidenceWorkerExecution execution,
+        IAsyncDisposable? root, Stream? privateError)
+    {
+        if (root is not null && execution.OwnWorkStopped) await root.DisposeAsync().ConfigureAwait(false);
+        if (execution.OwnWorkStopped) privateError?.Dispose();
     }
 
     /// <summary>Reports the first closed worker failure marker only after the original work has joined.</summary>

@@ -256,6 +256,74 @@ public sealed class EvidenceObservationQualificationCoverageTests
             output.ToString());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedAllocationRetainsItsHandlesUntilTheOriginalStageAndDisposerJoin(bool hasCheckpoint)
+    {
+        using var root = OpenOwnedOutputFile();
+        using var checkpoint = hasCheckpoint ? OpenOwnedOutputFile() : null;
+        var rootHandle = root.SafeFileHandle;
+        var checkpointHandle = checkpoint?.SafeFileHandle;
+        using var diagnostic = new StringWriter();
+        var execution = CreateExecution();
+        var original = new IOException("unpublished allocation exception");
+        var stageEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDisposer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var guard = TimeSpan.FromSeconds(5);
+        Assert.True(execution.RegisterDisposer(async _ =>
+        {
+            disposerEntered.SetResult();
+            await releaseDisposer.Task;
+        }));
+        var stage = execution.ExecuteAsync<int>(EvidenceRunStage.Admission, TimeSpan.FromSeconds(10), async _ =>
+        {
+            stageEntered.SetResult();
+            await releaseStage.Task;
+            throw original;
+        }).AsTask();
+
+        var failure = Task.CompletedTask;
+        try
+        {
+            await stageEntered.Task.WaitAsync(guard);
+            await EvidenceObservationWorkerExecution.DisposeSettledWorkerOutputAsync(execution, root, checkpoint);
+            Assert.False(rootHandle.IsClosed);
+            Assert.False(checkpointHandle?.IsClosed == true);
+
+            releaseStage.SetResult();
+            Assert.Equal(EvidenceWorkerStageOutcome.Failed, (await stage.WaitAsync(guard)).Outcome);
+            failure = EvidenceObservationWorkerExecution.StopAndReportWorkerFailureAsync(execution,
+                LinuxObservationWorkerPhase.Allocate, new InvalidOperationException("outer"), diagnostic).AsTask();
+            await disposerEntered.Task.WaitAsync(guard);
+            Assert.False(failure.IsCompleted);
+            Assert.Empty(diagnostic.ToString());
+            await EvidenceObservationWorkerExecution.DisposeSettledWorkerOutputAsync(execution, root, checkpoint);
+            Assert.False(rootHandle.IsClosed);
+            Assert.False(checkpointHandle?.IsClosed == true);
+        }
+        finally
+        {
+            releaseStage.TrySetResult();
+            releaseDisposer.TrySetResult();
+            await stage.WaitAsync(guard);
+            await failure.WaitAsync(guard);
+        }
+
+        await EvidenceObservationWorkerExecution.DisposeSettledWorkerOutputAsync(execution, root, checkpoint);
+        Assert.True(rootHandle.IsClosed);
+        Assert.Equal(hasCheckpoint, checkpointHandle?.IsClosed == true);
+        Assert.Same(original, execution.TerminalException);
+        var expected = EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.None
+            || EvidenceNativeQualification.DescendantEnabled
+            ? LinuxObservationWorkerFailure.Mark(LinuxObservationWorkerPhase.Allocate, EvidenceNativeObservationErrorKind.Io)
+                + Environment.NewLine
+            : string.Empty;
+        Assert.Equal(expected, diagnostic.ToString());
+    }
+
     [Fact]
     public async Task ProtectedCollectionWaitsForTheOriginalDisposerAndReturnsItsResult()
     {
@@ -545,6 +613,25 @@ public sealed class EvidenceObservationQualificationCoverageTests
     }
 
     [Fact]
+    public async Task PrecleanupAllocationReportRetainsTheFaultWhenItsOriginalWriteIsCancelled()
+    {
+        var fault = new EvidenceN07PrecleanupFault();
+        var original = new IOException("unpublished allocation exception");
+        using var stage = new CancellationTokenSource();
+        stage.Cancel();
+
+        await EvidenceObservationWorkerExecution.ReportPrecleanupAllocationFaultAsync(null,
+            EvidenceLinuxArtifactAllocationOperation.OpenSlot, original, stage.Token);
+        await EvidenceObservationWorkerExecution.ReportPrecleanupAllocationFaultAsync(fault,
+            EvidenceLinuxArtifactAllocationOperation.OpenSlot, original, stage.Token);
+
+        using var projection = JsonDocument.Parse(Assert.IsType<byte[]>(fault.Bytes));
+        Assert.Equal("OpenSlot", projection.RootElement.GetProperty("operation").GetString());
+        Assert.Equal("Io", projection.RootElement.GetProperty("error_family").GetString());
+        Assert.DoesNotContain(original.Message, projection.RootElement.GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task WorkerCommand_RejectsMissingControlChannelBeforeExecution()
     {
         using var console = new FakeInMemoryConsole();
@@ -606,6 +693,10 @@ public sealed class EvidenceObservationQualificationCoverageTests
         CleanupAllowance,
         StoppingAllowance,
         fatalTermination: static message => new InvalidOperationException(message));
+
+    private static FileStream OpenOwnedOutputFile() =>
+        new(TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-worker-output-{Guid.NewGuid():N}"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096, FileOptions.DeleteOnClose);
 
     private static EvidenceRunTimeBudget CreateCollectionBudget(TimeProvider? timeProvider = null)
     {
