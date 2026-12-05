@@ -466,6 +466,51 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_JoinsACompletedCallbackCancellationBeforeReportingCallerCancellation()
+    {
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor, new ManualClock());
+        using var caller = new CancellationTokenSource();
+        using var releaseNotification = new ManualResetEventSlim();
+        var notificationStarted = Signal();
+        var releaseCallback = Signal();
+        var callbackCancellation = new OperationCanceledException("The owned callback was cancelled.");
+        var stage = execution.ExecuteAsync<string>(EvidenceRunStage.Resource, TimeSpan.FromSeconds(2), async _ =>
+        {
+            await releaseCallback.Task;
+            throw callbackCancellation;
+        }, caller.Token).AsTask();
+
+        // This registration runs before the earlier stage notification and holds its delivery.
+        using var notification = caller.Token.Register(() =>
+        {
+            notificationStarted.TrySetResult();
+            Assert.True(releaseNotification.Wait(TestGuard));
+        });
+        var cancellation = Task.Run(caller.Cancel);
+        try
+        {
+            await notificationStarted.Task.WaitAsync(TestGuard);
+            releaseCallback.TrySetResult();
+            var result = await stage.WaitAsync(TestGuard);
+
+            Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+            Assert.Null(result.Value);
+            Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+            Assert.Same(callbackCancellation, execution.TerminalException);
+            Assert.True(execution.OwnWorkStopped);
+            Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+        }
+        finally
+        {
+            releaseCallback.TrySetResult();
+            releaseNotification.Set();
+            await cancellation.WaitAsync(TestGuard);
+            await stage.WaitAsync(TestGuard);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteAsync_AlreadyCancelledCallerDoesNotStartCallbackAndKeepsFirstCause()
     {
         var supervisor = new FakeSupervisor();
@@ -865,12 +910,16 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.True(execution.OwnWorkStopped);
     }
 
-    [Fact]
-    public async Task CollectAsync_LatchesRecoverableCollectorFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectAsync_LatchesRecoverableCollectorFailure(bool collectorCancelledIndependently)
     {
         var execution = CreateExecution();
         Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
-        var collectorFailure = new IOException("collection failed");
+        Exception collectorFailure = collectorCancelledIndependently
+            ? new OperationCanceledException("The collector was cancelled independently.")
+            : new IOException("Collection failed.");
 
         var result = await execution.CollectAsync(
             TimeSpan.FromSeconds(2),
@@ -1071,20 +1120,25 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CollectAsync_PreservesCallerCancellationBetweenCompletionAndPublication(bool priorFailure)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task CollectAsync_PreservesCallerCancellationBetweenCompletionAndPublication(bool priorFailure,
+        bool collectorThrowsCancellation)
     {
         var clock = new ManualClock();
         var execution = CreateExecution(timeProvider: clock);
-        if (priorFailure) execution.LatchFailure();
+        var cleanupFailure = new IOException("Cleanup failed before collection.");
+        if (priorFailure) Assert.True(execution.RegisterDisposer(_ => ValueTask.FromException(cleanupFailure)));
         Assert.Equal(!priorFailure, await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
         using var caller = new CancellationTokenSource();
         var releaseCollector = Signal();
         var timerCount = clock.CreatedTimerCount;
-        var collection = execution.CollectAsync(TimeSpan.FromSeconds(2), async _ =>
+        var collection = execution.CollectAsync(TimeSpan.FromSeconds(2), async token =>
         {
             await releaseCollector.Task;
+            if (collectorThrowsCancellation) throw new OperationCanceledException(token);
             return "unpublished output";
         }, caller.Token).AsTask();
 
@@ -1105,8 +1159,8 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.Null(result.Value);
         if (priorFailure)
         {
-            Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
-            Assert.Null(execution.TerminalException);
+            Assert.Equal(EvidenceWorkerTerminalCode.CleanupFailed, execution.TerminalCode);
+            Assert.Same(cleanupFailure, execution.TerminalException);
         }
         else
         {

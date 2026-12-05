@@ -511,6 +511,11 @@ internal sealed class EvidenceWorkerExecution
             }
             return (EvidenceWorkerStageOutcome.Passed, value);
         }
+        catch (OperationCanceledException) when (callerCancellationToken.IsCancellationRequested)
+        {
+            Latch(EvidenceWorkerTerminalCode.CallerCancelled, new OperationCanceledException(callerCancellationToken));
+            return (EvidenceWorkerStageOutcome.Cancelled, default);
+        }
         catch (Exception ex) when (IsRecoverableException(ex))
         {
             Latch(EvidenceWorkerTerminalCode.StageFailed, ex);
