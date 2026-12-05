@@ -89,7 +89,8 @@ internal static class LinuxProcessData
         var text = Decode(bytes, MaximumStatBytes);
         var firstSpace = text.IndexOf(' ');
         var closing = text.LastIndexOf(')');
-        if (firstSpace < 1 || firstSpace + 1 >= text.Length || text[firstSpace + 1] != '('
+        // Decode requires a final LF, so a found space always has a following character.
+        if (firstSpace < 1 || text[firstSpace + 1] != '('
             || closing <= firstSpace + 1 || closing + 2 >= text.Length || text[closing + 1] != ' ')
             throw LinuxProcessIdentity.Rejected();
         var pid = Unsigned(text[..firstSpace]);

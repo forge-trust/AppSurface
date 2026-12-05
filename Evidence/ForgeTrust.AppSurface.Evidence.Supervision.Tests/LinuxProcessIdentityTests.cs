@@ -105,6 +105,7 @@ public sealed class LinuxProcessIdentityTests
 
     [Theory]
     [InlineData("123\n")]
+    [InlineData("123 \n")]
     [InlineData("123 (worker\n")]
     [InlineData("123 (worker)\n")]
     [InlineData("123 (worker)\tS 0\n")]
