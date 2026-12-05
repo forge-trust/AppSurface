@@ -501,6 +501,149 @@ public sealed class LinuxWorkerUnitTests
         Assert.Equal(LinuxWorkerStartupState.Running, recipe.ClassifyStartup(running));
     }
 
+    [Fact]
+    public async Task StartupWaitChecksOutputBetweenPendingAndRunningSamples()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var startup = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var running = Running(recipe);
+        var samples = new Queue<LinuxUnitProperties>([running with { MainPid = 0 }, running]);
+        var calls = new List<string>();
+
+        var result = await LinuxWorkerProcess.WaitForRunningMainAsync(recipe, token =>
+        {
+            Assert.Equal(startup.Token, token);
+            calls.Add("read");
+            return Task.FromResult(samples.Dequeue());
+        }, () => calls.Add("output"), startup.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Same(running, result);
+        Assert.Equal(["read", "output", "read"], calls);
+        Assert.Empty(samples);
+    }
+
+    [Fact]
+    public async Task StartupWaitRejectsAnAlreadyExitedWorkerBeforeCheckingPendingOutput()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        var recipe = Create(output, error);
+        var terminal = Exited(Running(recipe), status: 0);
+
+        var rejected = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            LinuxWorkerProcess.WaitForRunningMainAsync(recipe, _ => Task.FromResult(terminal),
+                () => Assert.Fail("A terminal sample must reject before checking pending output."), default));
+
+        Assert.Equal("ASEVD410", rejected.Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingStartupFailureOrCancellationPreventsAnotherRead(bool cancel)
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var startup = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var pending = Running(recipe) with { MainPid = 0 };
+        var outputFailure = new IOException("the original output failed");
+        var reads = 0;
+        var operation = LinuxWorkerProcess.WaitForRunningMainAsync(recipe, token =>
+        {
+            Assert.Equal(startup.Token, token);
+            Assert.Equal(1, ++reads);
+            return Task.FromResult(pending);
+        }, () =>
+        {
+            if (!cancel) throw outputFailure;
+            startup.Cancel();
+        }, startup.Token);
+
+        if (cancel)
+        {
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
+            Assert.Equal(startup.Token, cancelled.CancellationToken);
+        }
+        else Assert.Same(outputFailure, await Assert.ThrowsAsync<IOException>(() => operation));
+    }
+
+    [Fact]
+    public async Task MonitorWaitReturnsTheOriginalMainProcessNonzeroExit()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var monitor = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var running = Running(recipe);
+        var terminal = Exited(running, status: 17);
+        var samples = new Queue<LinuxUnitProperties>([running, terminal]);
+
+        var result = await LinuxWorkerProcess.WaitForNaturalTerminalAsync(recipe, running.MainPid, token =>
+        {
+            Assert.Equal(monitor.Token, token);
+            return Task.FromResult(samples.Dequeue());
+        }, monitor.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Same(terminal, result);
+        Assert.Equal(17, result.ExecMainStatus);
+        Assert.Empty(samples);
+    }
+
+    [Theory]
+    [InlineData("running-replacement")]
+    [InlineData("terminal-replacement")]
+    [InlineData("signal-exit")]
+    public async Task MonitorWaitRejectsSamplesThatCannotBelongToTheOriginalNaturalExit(string mismatch)
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        var recipe = Create(output, error);
+        var running = Running(recipe);
+        var terminal = Exited(running, status: 0);
+        var sample = mismatch switch
+        {
+            "running-replacement" => running with { MainPid = running.MainPid + 1, ExecMainPid = running.MainPid + 1 },
+            "terminal-replacement" => terminal with { ExecMainPid = terminal.ExecMainPid + 1 },
+            "signal-exit" => terminal with { ActiveState = "failed", SubState = "failed", ExecMainCode = 2, ExecMainStatus = 9 },
+            _ => throw new ArgumentOutOfRangeException(nameof(mismatch)),
+        };
+        var reads = 0;
+
+        var rejected = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            LinuxWorkerProcess.WaitForNaturalTerminalAsync(recipe, running.MainPid, _ =>
+            {
+                Assert.Equal(1, ++reads);
+                return Task.FromResult(sample);
+            }, default));
+
+        Assert.Equal("ASEVD410", rejected.Code);
+    }
+
+    [Fact]
+    public async Task MonitorWaitCancellationWhileRunningPreventsAnotherRead()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var monitor = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var running = Running(recipe);
+        var reads = 0;
+
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LinuxWorkerProcess.WaitForNaturalTerminalAsync(recipe, running.MainPid, token =>
+            {
+                Assert.Equal(1, ++reads);
+                Assert.Equal(monitor.Token, token);
+                monitor.Cancel();
+                return Task.FromResult(running);
+            }, monitor.Token));
+
+        Assert.Equal(monitor.Token, cancelled.CancellationToken);
+    }
+
     /// <summary>Invalid signal endpoints retain the fixed rejection beside a valid terminal signal.</summary>
     [Theory]
     [InlineData(2, 0)]
@@ -569,6 +712,15 @@ public sealed class LinuxWorkerUnitTests
     private static LinuxUnitProperties Running(LinuxWorkerUnit recipe) => new(recipe.Unit.Value,
         "loaded", "active", "running", "/system.slice/" + recipe.Unit.Value, 4001, 4001, 0, 0,
         "65010", "65011", "exec", "control-group", true, recipe.RuntimeMicroseconds, recipe.StoppingMicroseconds);
+
+    private static LinuxUnitProperties Exited(LinuxUnitProperties running, int status) => running with
+    {
+        MainPid = 0,
+        ExecMainCode = 1,
+        ExecMainStatus = status,
+        ActiveState = status == 0 ? "active" : "failed",
+        SubState = status == 0 ? "exited" : "failed",
+    };
 
     private static LinuxWorkerUnit Create(SafeFileHandle output, SafeFileHandle error, string socket = "/run/broker/control.sock",
         uint uid = 65010, uint gid = 65011, string entry = "/run/tool/appsurface.dll", string outputParent = "/run/output",

@@ -603,21 +603,13 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             // Observation cancellation may abort its bus connection. Keep it separate from the
             // original starting connection, whose AddRef must survive through final settlement.
             _observations = await LinuxSystemdBackend.ConnectAsync(startup.Token).ConfigureAwait(false);
-            while (true)
+            var running = await WaitForRunningMainAsync(_recipe, ct =>
             {
-                RequireActive(startup.Token);
-                var facts = await _observations.ReadUnitAsync(Unit, startup.Token).ConfigureAwait(false);
-                var state = _recipe.ClassifyStartup(facts);
-                if (state == LinuxWorkerStartupState.Running)
-                {
-                    _worker = LinuxProcessIdentity.Capture(facts.MainPid, _accountData.WorkerUid,
-                        _accountData.WorkerGid, Unit, startup.Token);
-                    break;
-                }
-                if (state == LinuxWorkerStartupState.Terminal) throw LinuxSystemdBackend.InvalidControl();
-                RequireOutputNotFailed();
-                await Task.Delay(TimeSpan.FromMilliseconds(25), startup.Token).ConfigureAwait(false);
-            }
+                RequireActive(ct);
+                return _observations.ReadUnitAsync(Unit, ct);
+            }, RequireOutputNotFailed, startup.Token).ConfigureAwait(false);
+            _worker = LinuxProcessIdentity.Capture(running.MainPid, _accountData.WorkerUid,
+                _accountData.WorkerGid, Unit, startup.Token);
             RequireActive(startup.Token);
             _workspace.WriteDescriptor(Descriptor(_worker, _owner.Remaining).DescriptorBytes, startup.Token);
             _worker.Recheck(startup.Token);
@@ -640,28 +632,62 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         await dispatch.ConfigureAwait(false);
         try
         {
-            while (true)
+            var facts = await WaitForNaturalTerminalAsync(_recipe!, _worker!.Pid, ct =>
             {
                 // The worker may exit naturally: owner/input remain live, proc liveness is not demanded here.
-                _owner.RequireCleanupLaunchInput(_input, token);
+                _owner.RequireCleanupLaunchInput(_input, ct);
                 RequireOutputNotFailed();
-                var facts = await _observations!.ReadUnitAsync(Unit, token).ConfigureAwait(false);
-                if (_recipe!.HasFinished(facts))
-                {
-                    if (facts.ExecMainPid != _worker!.Pid) throw LinuxSystemdBackend.InvalidControl();
-                    _owner.RequireControlIdentity(token);
-                    _naturalTerminal = facts;
-                    return facts;
-                }
-                if (!_recipe.HasRunningMain(facts) || facts.MainPid != _worker!.Pid)
-                    throw LinuxSystemdBackend.InvalidControl();
-                // Authenticated unit facts retain the captured main PID through natural exit. Requiring
-                // live /proc after a running sample would race a legitimate exit; every control I/O
-                // separately rechecks the retained live kernel identity before admitting a request.
-                await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
-            }
+                return _observations!.ReadUnitAsync(Unit, ct);
+            }, token).ConfigureAwait(false);
+            _owner.RequireControlIdentity(token);
+            _naturalTerminal = facts;
+            return facts;
         }
         catch { Fail(); throw LinuxSystemdBackend.InvalidControl(); }
+    }
+
+    /// <summary>Waits for a matching running unit and rejects a terminal result before worker capture.</summary>
+    /// <param name="recipe">The selected worker's expected unit policy.</param>
+    /// <param name="readUnit">Reads the originally selected unit under the caller's existing owner checks.</param>
+    /// <param name="requireOutput">Checks the original output while startup is pending.</param>
+    /// <param name="token">The original startup token used for each read and delay.</param>
+    /// <returns>The first matching running sample, before the caller captures the actual process identity.</returns>
+    internal static async Task<LinuxUnitProperties> WaitForRunningMainAsync(LinuxWorkerUnit recipe,
+        Func<CancellationToken, Task<LinuxUnitProperties>> readUnit, Action requireOutput, CancellationToken token)
+    {
+        while (true)
+        {
+            var facts = await readUnit(token).ConfigureAwait(false);
+            var state = recipe.ClassifyStartup(facts);
+            if (state == LinuxWorkerStartupState.Running) return facts;
+            if (state == LinuxWorkerStartupState.Terminal) throw LinuxSystemdBackend.InvalidControl();
+            requireOutput();
+            await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Waits for the original main PID's natural terminal sample.</summary>
+    /// <param name="recipe">The original worker's exact unit policy.</param>
+    /// <param name="workerPid">The already retained main PID that every usable sample must match.</param>
+    /// <param name="readUnit">Reads the original unit after owner, input and output checks.</param>
+    /// <param name="token">The original monitor token used for each read and delay.</param>
+    /// <returns>The matching terminal sample, which the caller still binds to its current owner.</returns>
+    /// <remarks>Control I/O separately rechecks the actual live process. Output, group and custody joins remain separate.</remarks>
+    internal static async Task<LinuxUnitProperties> WaitForNaturalTerminalAsync(LinuxWorkerUnit recipe, uint workerPid,
+        Func<CancellationToken, Task<LinuxUnitProperties>> readUnit, CancellationToken token)
+    {
+        while (true)
+        {
+            var facts = await readUnit(token).ConfigureAwait(false);
+            if (recipe.HasFinished(facts))
+            {
+                if (facts.ExecMainPid != workerPid) throw LinuxSystemdBackend.InvalidControl();
+                return facts;
+            }
+            if (!recipe.HasRunningMain(facts) || facts.MainPid != workerPid)
+                throw LinuxSystemdBackend.InvalidControl();
+            await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
+        }
     }
 
     private async Task ContainAsync()
