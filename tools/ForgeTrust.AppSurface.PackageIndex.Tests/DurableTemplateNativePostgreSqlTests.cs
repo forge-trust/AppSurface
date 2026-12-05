@@ -660,7 +660,8 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
         }
 
         var scriptPath = Path.Join(_root, "cancel-descendant-holds-pipes.sh");
-        var descendantPidPath = Path.Join(_root, "cancel-descendant.pid");
+        var descendantPidPath = TestPathUtils.PathUnder(_root, "cancel-descendant.pid");
+        var pendingPidPath = TestPathUtils.PathUnder(_root, "cancel-descendant.pid.tmp");
         var releaseDescendantPath = Path.Join(_root, "cancel-descendant.release");
         var stopDescendantPath = Path.Join(_root, "cancel-descendant.stop");
         var descendantExitedPath = Path.Join(_root, "cancel-descendant.exited");
@@ -678,7 +679,8 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
             + "  done\n"
             + "  exec \"" + sleepPath + "\" 60\n"
             + ") &\n"
-            + "echo $! > \"" + descendantPidPath + "\"\n"
+            // Publish the readiness file only after the shell has written the complete PID.
+            + "printf '%s\\n' \"$!\" > \"" + pendingPidPath + "\" && mv \"" + pendingPidPath + "\" \"" + descendantPidPath + "\"\n"
             + "wait\n"
             + "exec \"" + sleepPath + "\" 60\n");
         var rootTerminationVerified = false;
