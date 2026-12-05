@@ -170,6 +170,45 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_RejectsStageValueWhenOwnedWorkCompletesAfterDeadlineBeforeTimerFires()
+    {
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        var workRegistered = Signal();
+        var releaseWork = Signal();
+        var deadline = TimeSpan.FromSeconds(2);
+
+        var stage = execution.ExecuteAsync(EvidenceRunStage.Resource, deadline, _ =>
+        {
+            Assert.NotNull(execution.TrackOwnedWork(token => new ValueTask(releaseWork.Task)));
+            workRegistered.TrySetResult();
+            return ValueTask.FromResult("unpublishable stage value");
+        }).AsTask();
+
+        try
+        {
+            await workRegistered.Task.WaitAsync(TestGuard);
+            await clock.WaitForNewTimerAsync(0).WaitAsync(TestGuard);
+            clock.ElapseWithoutDeliveringTimers(deadline);
+        }
+        finally
+        {
+            releaseWork.TrySetResult();
+            await stage.WaitAsync(TestGuard);
+        }
+
+        var result = await stage;
+        Assert.Equal(EvidenceWorkerStageOutcome.TimedOut, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(EvidenceWorkerTerminalCode.DeadlineExceeded, execution.TerminalCode);
+        Assert.IsType<TimeoutException>(execution.TerminalException);
+        Assert.True(execution.IsAdmissionClosed);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_FailsStopWhenCallbackIgnoresCancellationPastGrace()
     {
         using var caller = new CancellationTokenSource();
@@ -601,8 +640,11 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CleanupCompleted);
     }
 
-    [Fact]
-    public async Task StopAndDisposeAsync_FailsStopWhenDisposerExceedsCleanupBudget()
+    [Theory]
+    [InlineData(true, "Evidence cleanup did not settle within its budget.")]
+    [InlineData(false, "Evidence cleanup completed after its budget expired.")]
+    public async Task StopAndDisposeAsync_FailsStopWhenDisposerExceedsCleanupBudget(
+        bool timerFiresBeforeDisposerCompletes, string expectedFailure)
     {
         var supervisor = new FakeSupervisor();
         var clock = new ManualClock();
@@ -630,14 +672,23 @@ public sealed class EvidenceWorkerExecutionPortableTests
         {
             await disposerStarted.Task.WaitAsync(TestGuard);
             await clock.WaitForNewTimerAsync(timersBeforeDisposal + 1).WaitAsync(TestGuard);
-            clock.Advance(CleanupAllowance + TimeSpan.FromMilliseconds(1));
+            var elapsed = CleanupAllowance + TimeSpan.FromMilliseconds(1);
+            if (timerFiresBeforeDisposerCompletes)
+            {
+                clock.Advance(elapsed);
+            }
+            else
+            {
+                clock.ElapseWithoutDeliveringTimers(elapsed);
+                releaseDisposer.TrySetResult();
+            }
 
             var cleanupFailure = await Assert.ThrowsAsync<InvalidOperationException>(() => cleanup.WaitAsync(TestGuard));
-            Assert.Equal("Evidence cleanup did not settle within its budget.", cleanupFailure.Message);
+            Assert.Equal(expectedFailure, cleanupFailure.Message);
             Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
             Assert.Null(execution.TerminalException);
             Assert.True(execution.IsAdmissionClosed);
-            Assert.False(execution.OwnWorkStopped);
+            Assert.Equal(!timerFiresBeforeDisposerCompletes, execution.OwnWorkStopped);
             Assert.False(execution.CleanupCompleted);
         }
         finally
@@ -747,9 +798,12 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CollectionCompleted);
     }
 
-    [Fact]
-    public async Task CollectAsync_DeadlineCancelsAndJoinsTheCollector()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectAsync_InterruptionCancelsAndJoinsTheCollector(bool cancelCaller)
     {
+        using var caller = new CancellationTokenSource();
         var clock = new ManualClock();
         var execution = CreateExecution(timeProvider: clock);
         Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
@@ -772,17 +826,38 @@ public sealed class EvidenceWorkerExecutionPortableTests
                 {
                     collectorSettled.TrySetResult();
                 }
-            }).AsTask();
+            }, caller.Token).AsTask();
 
-        await collectorStarted.Task.WaitAsync(TestGuard);
-        await clock.WaitForNewTimerAsync(previousTimerCount).WaitAsync(TestGuard);
-        clock.Advance(deadline + TimeSpan.FromMilliseconds(1));
-        var result = await collection.WaitAsync(TestGuard);
+        try
+        {
+            await collectorStarted.Task.WaitAsync(TestGuard);
+            if (cancelCaller)
+            {
+                caller.Cancel();
+            }
+            else
+            {
+                await clock.WaitForNewTimerAsync(previousTimerCount).WaitAsync(TestGuard);
+                clock.Advance(deadline + TimeSpan.FromMilliseconds(1));
+            }
 
-        Assert.Equal(EvidenceWorkerStageOutcome.TimedOut, result.Outcome);
-        Assert.Equal(EvidenceWorkerTerminalCode.DeadlineExceeded, execution.TerminalCode);
-        Assert.True(collectorSettled.Task.IsCompletedSuccessfully);
-        Assert.False(execution.CollectionCompleted);
+            var result = await collection.WaitAsync(TestGuard);
+            Assert.Equal(cancelCaller ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut,
+                result.Outcome);
+            Assert.Equal(cancelCaller ? EvidenceWorkerTerminalCode.CallerCancelled : EvidenceWorkerTerminalCode.DeadlineExceeded,
+                execution.TerminalCode);
+            if (cancelCaller)
+                Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+            Assert.Null(result.Value);
+            Assert.True(collectorSettled.Task.IsCompletedSuccessfully);
+            Assert.True(execution.OwnWorkStopped);
+            Assert.False(execution.CollectionCompleted);
+        }
+        finally
+        {
+            caller.Cancel();
+            await collection.WaitAsync(TestGuard);
+        }
     }
 
     [Fact]
@@ -884,6 +959,53 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CollectionCompleted);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectAsync_PreservesCallerCancellationBetweenCompletionAndPublication(bool priorFailure)
+    {
+        var clock = new ManualClock();
+        var execution = CreateExecution(timeProvider: clock);
+        if (priorFailure) execution.LatchFailure();
+        Assert.Equal(!priorFailure, await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        using var caller = new CancellationTokenSource();
+        var releaseCollector = Signal();
+        var timerCount = clock.CreatedTimerCount;
+        var collection = execution.CollectAsync(TimeSpan.FromSeconds(2), async _ =>
+        {
+            await releaseCollector.Task;
+            return "unpublished output";
+        }, caller.Token).AsTask();
+
+        try
+        {
+            await clock.WaitForNewTimerAsync(timerCount).WaitAsync(TestGuard);
+            // The first clock read after the collector completes follows the initial cancellation check.
+            clock.OnNextTimestamp(caller.Cancel);
+        }
+        finally
+        {
+            releaseCollector.TrySetResult();
+            await collection.WaitAsync(TestGuard);
+        }
+
+        var result = await collection;
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+        Assert.Null(result.Value);
+        if (priorFailure)
+        {
+            Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
+            Assert.Null(execution.TerminalException);
+        }
+        else
+        {
+            Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+            Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+        }
+        Assert.True(execution.OwnWorkStopped);
+        Assert.False(execution.CollectionCompleted);
+    }
+
     public enum SupervisorFailure
     {
         None,
@@ -895,6 +1017,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
     public enum SupervisorPause
     {
         None,
+        CloseAdmission,
         RequestStop,
         AcknowledgeExit,
     }
@@ -925,16 +1048,18 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Theory]
-    [InlineData(SupervisorPause.RequestStop, "Evidence stop request did not settle within its bounded grace.", 0, 2)]
-    [InlineData(SupervisorPause.AcknowledgeExit, "Evidence supervisor did not acknowledge owned-work exit within its bounded grace.", 1, 4)]
-    public async Task RequestTerminalStopAsync_FailsStopWhenSupervisorPhaseExceedsGrace(
-        SupervisorPause pausedPhase, string expectedFailure, int expectedExitRequests, int timerOffset)
+    [InlineData(SupervisorPause.CloseAdmission, "Evidence admission did not close within its bounded stopping grace.", 1)]
+    [InlineData(SupervisorPause.RequestStop, "Evidence stop request did not settle within its bounded grace.", 2)]
+    [InlineData(SupervisorPause.AcknowledgeExit, "Evidence supervisor did not acknowledge owned-work exit within its bounded grace.", 4)]
+    public async Task StopAndDisposeAsync_FailsStopWhenSupervisorPhaseExceedsGrace(
+        SupervisorPause pausedPhase, string expectedFailure, int timerOffset)
     {
         var supervisor = new FakeSupervisor { PausedPhase = pausedPhase };
         var clock = new ManualClock();
         var execution = CreateExecution(supervisor, clock);
+        execution.LatchFailure();
         var timerCountBeforeStop = clock.CreatedTimerCount;
-        var stop = execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.StageFailed).AsTask();
+        var stop = execution.StopAndDisposeAsync().AsTask();
 
         try
         {
@@ -962,8 +1087,8 @@ public sealed class EvidenceWorkerExecutionPortableTests
             }
         }
 
-        Assert.Equal(1, supervisor.RequestStopCalls);
-        Assert.Equal(expectedExitRequests, supervisor.WaitForOwnedExitCalls);
+        Assert.Equal(pausedPhase == SupervisorPause.CloseAdmission ? 0 : 1, supervisor.RequestStopCalls);
+        Assert.Equal(pausedPhase == SupervisorPause.AcknowledgeExit ? 1 : 0, supervisor.WaitForOwnedExitCalls);
     }
 
     [Fact]
@@ -1048,7 +1173,13 @@ public sealed class EvidenceWorkerExecutionPortableTests
         internal TaskCompletionSource ReleasePausedPhase { get; } = Signal();
         internal TaskCompletionSource PausedPhaseSettled { get; } = Signal();
 
-        public void CloseAdmission() => FailIfSelected(SupervisorFailure.CloseAdmission);
+        public void CloseAdmission()
+        {
+            // The supervisor's admission-close contract is synchronous.
+            if (PausedPhase == SupervisorPause.CloseAdmission)
+                PauseIfSelectedAsync(SupervisorPause.CloseAdmission).GetAwaiter().GetResult();
+            FailIfSelected(SupervisorFailure.CloseAdmission);
+        }
 
         public async ValueTask RequestStopAsync(CancellationToken stoppingToken)
         {
@@ -1093,6 +1224,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         private TaskCompletionSource _timerCreated = Signal();
         private long _timestamp;
         private int _createdTimerCount;
+        private Action? _onNextTimestamp;
 
         internal int CreatedTimerCount
         {
@@ -1100,7 +1232,13 @@ public sealed class EvidenceWorkerExecutionPortableTests
         }
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+        public override long GetTimestamp()
+        {
+            Interlocked.Exchange(ref _onNextTimestamp, null)?.Invoke();
+            return Interlocked.Read(ref _timestamp);
+        }
+
+        internal void OnNextTimestamp(Action action) => Interlocked.Exchange(ref _onNextTimestamp, action);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
@@ -1133,7 +1271,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
 
         internal void Advance(TimeSpan elapsed)
         {
-            Interlocked.Add(ref _timestamp, elapsed.Ticks);
+            ElapseWithoutDeliveringTimers(elapsed);
             ManualTimer[] timers;
             lock (_gate)
             {
@@ -1145,6 +1283,10 @@ public sealed class EvidenceWorkerExecutionPortableTests
                 timer.FireDue();
             }
         }
+
+        // Timer callbacks may be delivered after work completes even though its deadline has already elapsed.
+        internal void ElapseWithoutDeliveringTimers(TimeSpan elapsed) =>
+            Interlocked.Add(ref _timestamp, elapsed.Ticks);
     }
 
     private sealed class ManualTimer(ManualClock clock, TimerCallback callback, object? state) : ITimer

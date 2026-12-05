@@ -430,6 +430,7 @@ internal sealed class EvidenceWorkerExecution
     /// A pre-existing terminal failure may still produce a collected failure result. A Passed
     /// outcome means collection completed; it does not clear the terminal cause or restore eligibility.
     /// Collection cannot register new owned work or reopen stage admission.
+    /// Caller cancellation is checked even when the linked collector task finishes first.
     /// </summary>
     internal async ValueTask<(EvidenceWorkerStageOutcome Outcome, T? Value)> CollectAsync<T>(
         TimeSpan deadline,
@@ -461,7 +462,8 @@ internal sealed class EvidenceWorkerExecution
         var timeout = DelayForRemainingAsync(Min(Remaining(deadline, collectionStartedAt), JobRemaining));
         var caller = Task.Delay(Timeout.InfiniteTimeSpan, _timeProvider, callerCancellationToken);
         var completed = await Task.WhenAny(task, timeout, caller).ConfigureAwait(false);
-        if (completed != task || Remaining(deadline, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
+        if (completed != task || callerCancellationToken.IsCancellationRequested
+            || Remaining(deadline, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
         {
             var cause = callerCancellationToken.IsCancellationRequested
                 ? EvidenceWorkerTerminalCode.CallerCancelled
@@ -491,7 +493,12 @@ internal sealed class EvidenceWorkerExecution
                     LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence collection deadline exceeded."));
                     return (EvidenceWorkerStageOutcome.TimedOut, default);
                 }
-                if (_terminalCode != terminalCodeAtCollectionStart || callerCancellationToken.IsCancellationRequested || !HasCurrentArmedLease())
+                if (callerCancellationToken.IsCancellationRequested)
+                {
+                    LatchLocked(EvidenceWorkerTerminalCode.CallerCancelled, new OperationCanceledException(callerCancellationToken));
+                    return (EvidenceWorkerStageOutcome.Cancelled, default);
+                }
+                if (_terminalCode != terminalCodeAtCollectionStart || !HasCurrentArmedLease())
                 {
                     if (_terminalCode == EvidenceWorkerTerminalCode.None) LatchLocked(EvidenceWorkerTerminalCode.AdmissionClosed, null);
                     return (EvidenceWorkerStageOutcome.Failed, default);

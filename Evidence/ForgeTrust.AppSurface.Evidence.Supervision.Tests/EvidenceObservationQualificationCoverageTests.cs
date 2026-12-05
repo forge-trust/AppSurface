@@ -109,6 +109,32 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.Equal(expectedErrno, diagnostic.NativeErrno);
     }
 
+    [Theory]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.OpenFilesystemRoot, 95)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.CheckParentName, 95)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.OpenSlot, 95)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.CheckSlotName, 95)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.RecheckParentName, 95)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.RetainDescriptors, null)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.None, null)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.CheckPlatform, null)]
+    [InlineData((int)EvidenceLinuxArtifactAllocationOperation.Completed, null)]
+    public void CreateAllocationFailureDiagnostic_RestrictsUnsupportedErrnoToProtectedOperations(
+        int operation,
+        int? expectedErrno)
+    {
+        var error = new PlatformNotSupportedException("allocation-test-secret", new Win32Exception(95));
+
+        var diagnostic = EvidenceObservationWorkerExecution.CreateAllocationFailureDiagnostic(
+            EvidenceAllocationPhase.Allocation,
+            (EvidenceLinuxArtifactAllocationOperation)operation,
+            EvidenceWorkerStageOutcome.Failed,
+            EvidenceWorkerTerminalCode.StageFailed,
+            error);
+
+        Assert.Equal(expectedErrno, diagnostic.NativeErrno);
+    }
+
     [Fact]
     public void CreateAllocationFailureDiagnostic_NormalizesUndefinedFactsAndSuppressesUnrelatedNativeErrors()
     {
@@ -156,6 +182,13 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.Empty(reports);
 
         await execution.StopAndDisposeAsync();
+        EvidenceObservationWorkerExecution.ReportAllocationFailure(
+            execution,
+            EvidenceWorkerStageOutcome.Failed,
+            EvidenceAllocationPhase.Allocation,
+            EvidenceLinuxArtifactAllocationOperation.OpenSlot,
+            diagnosticSink: null);
+
         EvidenceObservationWorkerExecution.ReportAllocationFailure(
             execution,
             EvidenceWorkerStageOutcome.Passed,
@@ -325,6 +358,31 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.False(value.GetProperty("terminal_observed").GetBoolean());
         Assert.False(value.GetProperty("native_authority").GetBoolean());
         Assert.False(value.GetProperty("native_acceptance").GetBoolean());
+    }
+
+    [Fact]
+    public async Task N07PrecleanupTransfer_RejectsWithoutACapturedAllocationFault()
+    {
+        var fault = new EvidenceN07PrecleanupFault();
+
+        Assert.Null(fault.Bytes);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fault.WriteBeforeRethrowAsync(default));
+
+        Assert.Equal("N07 precleanup transfer rejected.", error.Message);
+    }
+
+    [Fact]
+    public async Task N07PrecleanupTransfer_PreservesOriginalCancellation()
+    {
+        var fault = new EvidenceN07PrecleanupFault();
+        fault.Capture(EvidenceLinuxArtifactAllocationOperation.OpenSlot, new IOException());
+        using var stage = new CancellationTokenSource();
+        stage.Cancel();
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fault.WriteBeforeRethrowAsync(stage.Token));
+
+        Assert.Equal(stage.Token, error.CancellationToken);
+        Assert.NotNull(fault.Bytes);
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -49,17 +50,77 @@ public sealed class LinuxSlotNegativeObservationTests
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N06", "setup", Parent, Link with { Length = 13 }, Sentinel with { Uid = 0, Gid = 0 }, new('a', 64), Target));
     }
 
-    [Theory]
-    [InlineData("N05")]
-    [InlineData("N06")]
-    public void JoinedOutputPreservesExactRawFailureWithoutAuthority(string caseId)
+    [Fact]
+    public void SymlinkInspectionRejectsUnboundTargetAndOwnershipFacts()
     {
-        var result = LinuxSlotNegativeObservation.EncodeJoinedOutput(caseId, Output());
+        var rootSentinel = Sentinel with { Uid = 0, Gid = 0 };
+        var digest = new string('a', 64);
+        LinuxProtectedMetadata?[] invalidTargets =
+        [
+            null,
+            Target with { Inode = 0 },
+            Target with { Mode = 0x41c0 },
+            Target with { Uid = 0 },
+            Target with { Gid = 0 },
+        ];
+        foreach (var target in invalidTargets)
+            Assert.Throws<InvalidOperationException>(() =>
+                LinuxSlotNegativeObservation.EncodeInspection("N06", "post_join", Parent, Link, rootSentinel, digest, target));
+
+        LinuxProtectedMetadata[] invalidLinks =
+        [
+            Link with { Mode = 0x41c0 },
+            Link with { Uid = Parent.Uid },
+            Link with { Gid = Parent.Gid },
+            Link with { LinkCount = 2 },
+        ];
+        foreach (var link in invalidLinks)
+            Assert.Throws<InvalidOperationException>(() =>
+                LinuxSlotNegativeObservation.EncodeInspection("N06", "post_join", Parent, link, rootSentinel, digest, Target));
+
+        foreach (var sentinel in new[] { rootSentinel with { Uid = Parent.Uid }, rootSentinel with { Gid = Parent.Gid } })
+            Assert.Throws<InvalidOperationException>(() =>
+                LinuxSlotNegativeObservation.EncodeInspection("N06", "post_join", Parent, Link, sentinel, digest, Target));
+    }
+
+    [Theory]
+    [InlineData('0')]
+    [InlineData('9')]
+    [InlineData('f')]
+    public void InspectionPreservesCanonicalDigestBoundaries(char digit)
+    {
+        var digest = new string(digit, 64);
+        using var inspection = JsonDocument.Parse(LinuxSlotNegativeObservation.EncodeInspection(
+            "N05", "post_join", Parent, Slot, Sentinel, digest));
+        Assert.Equal(digest, inspection.RootElement.GetProperty("sha256").GetString());
+    }
+
+    [Theory]
+    [InlineData('/')]
+    [InlineData(':')]
+    [InlineData('A')]
+    [InlineData('g')]
+    public void InspectionRejectsNoncanonicalDigestCharactersAtFixedLength(char digit) =>
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection(
+            "N05", "post_join", Parent, Slot, Sentinel, new string(digit, 64)));
+
+    [Theory]
+    [InlineData("N05", 17)]
+    [InlineData("N06", 17)]
+    [InlineData("N06", null)]
+    public void JoinedOutputPreservesExactRawFailureWithoutAuthority(string caseId, int? nativeErrno)
+    {
+        var allocation = JsonNode.Parse(Allocation)!.AsObject();
+        allocation["nativeErrno"] = nativeErrno;
+        var stderr = allocation.ToJsonString() + "\n" + LinuxSlotNegativeObservation.WorkerTerminal;
+        var result = LinuxSlotNegativeObservation.EncodeJoinedOutput(caseId, Output(stderr));
         using var json = JsonDocument.Parse(result.Projection);
-        Assert.Equal("CreateSlot", json.RootElement.GetProperty("allocation").GetProperty("operation").GetString());
+        var observedAllocation = json.RootElement.GetProperty("allocation");
+        Assert.Equal("CreateSlot", observedAllocation.GetProperty("operation").GetString());
+        Assert.Equal(nativeErrno, observedAllocation.GetProperty("nativeErrno").Deserialize<int?>());
         Assert.False(json.RootElement.GetProperty("native_authority").GetBoolean());
         using var raw = JsonDocument.Parse(result.Raw);
-        Assert.Equal(Encoding.UTF8.GetBytes(Allocation + "\n" + LinuxSlotNegativeObservation.WorkerTerminal),
+        Assert.Equal(Encoding.UTF8.GetBytes(stderr),
             Convert.FromBase64String(raw.RootElement.GetProperty("stderr_base64").GetString()!));
     }
 
@@ -109,6 +170,27 @@ public sealed class LinuxSlotNegativeObservationTests
         var error = Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N06", Output(allocation + "\n" + terminal)));
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("canary", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("schema", "\"unrecognized\"")]
+    [InlineData("phase", "\"Activation\"")]
+    [InlineData("stageOutcome", "\"Passed\"")]
+    [InlineData("terminalCode", "\"DeadlineExceeded\"")]
+    [InlineData("errorClass", "\"InvalidInput\"")]
+    [InlineData("nativeErrno", "false")]
+    [InlineData("nativeErrno", "4096")]
+    public void JoinedOutputRejectsOtherFailureShapesDespiteAValidTerminalLine(string field, string value)
+    {
+        var allocation = JsonNode.Parse(Allocation)!.AsObject();
+        allocation[field] = JsonNode.Parse(value);
+        var receipt = Output(allocation.ToJsonString() + "\n" + LinuxSlotNegativeObservation.WorkerTerminal);
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            LinuxSlotNegativeObservation.EncodeJoinedOutput("N06", receipt));
+
+        Assert.Equal("ASEVD410: Private slot observation rejected.", error.Message);
+        Assert.Null(error.InnerException);
     }
 
     private static byte[] Inspection(string caseId, string phase) =>

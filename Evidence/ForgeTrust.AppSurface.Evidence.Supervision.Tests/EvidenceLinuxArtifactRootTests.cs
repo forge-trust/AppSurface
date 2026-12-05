@@ -18,14 +18,33 @@ public sealed class EvidenceLinuxArtifactRootTests
             () => EvidenceLinuxArtifactRoot.Allocate(path, default, "artifacts", 0, 0)).ParamName);
     }
 
-    [Fact]
-    public void AllocationReportsInvalidArgumentsBeforeOpeningTheParentDirectory()
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("slot/another")]
+    [InlineData("slot\\another")]
+    [InlineData("slot:another")]
+    [InlineData("slot\0another")]
+    [InlineData("slot\u007fanother")]
+    public void AllocationRejectsUnsafeSlotNamesBeforeOpeningTheParentDirectory(string slotName)
     {
         var operation = EvidenceLinuxArtifactAllocationOperation.None;
         var error = Assert.Throws<ArgumentException>(() => EvidenceLinuxArtifactRoot.Allocate(
-            Path.GetTempPath(), default, "", 0, 0, out operation));
+            Path.GetTempPath(), default, slotName, 0, 0, out operation));
 
         Assert.Equal("slotName", error.ParamName);
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.ValidateArguments, operation);
+    }
+
+    [Fact]
+    public void AllocationRejectsOverlongParentPathsByUtf8Length()
+    {
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), new string('é', 2048));
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+        var error = Assert.Throws<ArgumentException>(() => EvidenceLinuxArtifactRoot.Allocate(
+            path, default, "artifacts", 0, 0, out operation));
+
+        Assert.Equal("parentPath", error.ParamName);
         Assert.Equal(EvidenceLinuxArtifactAllocationOperation.ValidateArguments, operation);
     }
 
@@ -246,8 +265,23 @@ public sealed class EvidenceLinuxArtifactRootTests
         await using var root = parent.Allocate("artifacts");
         byte[] contents = [4, 2];
 
-        await Assert.ThrowsAsync<ArgumentException>(async () => await root.WriteAsync(
-            "../outside.bin", contents, CancellationToken.None));
+        var artifactDirectory = TestPathUtils.PathUnder(parent.ParentPath, "artifacts");
+        string[] invalidPaths =
+        [
+            "../outside.bin",
+            TestPathUtils.PathUnder(artifactDirectory, "absolute.bin"),
+            "reports//item.bin",
+            new string('a', 256),
+            string.Concat(Enumerable.Repeat("segment/", 512)) + "item.bin",
+        ];
+        foreach (var invalidPath in invalidPaths)
+        {
+            var error = await Assert.ThrowsAsync<ArgumentException>(async () =>
+                await root.WriteAsync(invalidPath, contents, CancellationToken.None));
+            Assert.Equal("path", error.ParamName);
+        }
+        Assert.Empty(Directory.EnumerateFileSystemEntries(artifactDirectory));
+
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await root.WriteAsync(

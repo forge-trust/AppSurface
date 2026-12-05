@@ -29,9 +29,12 @@ public sealed class LinuxN07FailureSettlementTests
             data.Output, monitor, true, true, true, true, true);
 
     [Theory]
+    [InlineData(1, 0)]
     [InlineData(1, 1)]
+    [InlineData(1, 255)]
     [InlineData(2, 6)]
     [InlineData(3, 6)]
+    [InlineData(3, 64)]
     public void ActualNormalOrSignalCodeIsNeverRewrittenAsNormalOne(int code, int status)
     {
         using var json = JsonDocument.Parse(Encode(Valid(code, status)).Bytes);
@@ -117,6 +120,8 @@ public sealed class LinuxN07FailureSettlementTests
 
     [Theory]
     [InlineData(0, 0)]
+    [InlineData(1, -1)]
+    [InlineData(1, 256)]
     [InlineData(2, 0)]
     [InlineData(3, 65)]
     public void AmbiguousOrInvalidTerminalRejects(int code, int status) =>
@@ -267,6 +272,35 @@ public sealed class LinuxN07FailureSettlementTests
     }
 
     [Fact]
+    public void CompleteOutputCannotEstablishSettlementWhileTheOriginalGroupIsPopulated()
+    {
+        var data = Valid();
+        Assert.Throws<InvalidOperationException>(() => Encode(data with { Group = data.Group with { Populated = true } }));
+    }
+
+    [Fact]
+    public void RawSnapshotRejectsWorkerStdoutEvenWhenBothPumpsReachedEof()
+    {
+        var data = Valid();
+        var output = data.Output with
+        {
+            Stdout = new SupervisionOutputStreamReceipt(1, [0x2a], true, SupervisionOutputFailure.None),
+            ReceivedBytes = data.Output.ReceivedBytes + 1,
+        };
+        Assert.True(output.Successful);
+
+        Assert.Throws<InvalidOperationException>(() => Encode(data with { Output = output }));
+    }
+
+    [Fact]
+    public void ACompleteJsonObjectWithoutItsFrameTerminatorDoesNotQualify()
+    {
+        var prefix = Encoding.UTF8.GetBytes(SupervisionN07OwnedCheckpointTests.Frame);
+
+        Assert.Throws<InvalidOperationException>(() => LinuxN07FailureSettlement.RequirePrecleanupPrefix(prefix));
+    }
+
+    [Fact]
     public void CanceledOriginalTokenRejectsRawEncodingWithoutNewClock()
     {
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
@@ -283,5 +317,70 @@ public sealed class LinuxN07FailureSettlementTests
         Assert.False(root.RootElement.GetProperty("native_authority").GetBoolean());
         Assert.False(root.RootElement.GetProperty("native_acceptance").GetBoolean());
         Assert.DoesNotContain("private-fatal-text-canary", Encoding.UTF8.GetString(bytes));
+    }
+
+    [Fact]
+    public async Task FailureTransferWritesRawPairBeforeClosedRootFailure()
+    {
+        var settlement = Encode(Valid());
+        var digest = new string('a', 64);
+        using var destination = new StringWriter();
+
+        await LinuxN07FailureEmitter.WriteFramesAsync(settlement, digest, TaskStatus.Faulted, destination, default);
+
+        var raw = Encoding.UTF8.GetString(settlement.SerializePrivateStreams(default));
+        var closed = Encoding.UTF8.GetString(LinuxN07FailureEmitter.Encode(settlement, digest, TaskStatus.Faulted));
+        Assert.Equal(raw + destination.NewLine + closed + destination.NewLine, destination.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailureTransferRejectsWrongDigestOrUnjoinedServerBeforeWriting(bool invalidDigest)
+    {
+        var digest = new string(invalidDigest ? 'A' : 'a', 64);
+        var status = invalidDigest ? TaskStatus.Faulted : TaskStatus.Running;
+        using var destination = new StringWriter();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LinuxN07FailureEmitter.WriteFramesAsync(Encode(Valid()), digest, status, destination, default));
+
+        Assert.Empty(destination.ToString());
+    }
+
+    [Fact]
+    public async Task CancellationAfterRawPairPreventsWritingClosedRootFailure()
+    {
+        var settlement = Encode(Valid());
+        using var cleanup = new CancellationTokenSource();
+        using var destination = new CancelAfterFirstLine(cleanup);
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LinuxN07FailureEmitter.WriteFramesAsync(settlement, new string('a', 64), TaskStatus.Faulted, destination, cleanup.Token));
+
+        Assert.Equal(cleanup.Token, error.CancellationToken);
+        var raw = Encoding.UTF8.GetString(settlement.SerializePrivateStreams(default));
+        Assert.Equal(raw + destination.NewLine, destination.ToString());
+    }
+
+    [Fact]
+    public async Task CancelledCleanupRejectsNativeTransferBeforePublishing()
+    {
+        using var cleanup = new CancellationTokenSource();
+        cleanup.Cancel();
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LinuxN07FailureEmitter.WriteAsync(Encode(Valid()), new string('a', 64), TaskStatus.Faulted, cleanup.Token));
+
+        Assert.Equal(cleanup.Token, error.CancellationToken);
+    }
+
+    private sealed class CancelAfterFirstLine(CancellationTokenSource owner) : StringWriter
+    {
+        public override async Task WriteLineAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default)
+        {
+            await base.WriteLineAsync(buffer, cancellationToken);
+            owner.Cancel();
+        }
     }
 }

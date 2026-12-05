@@ -116,8 +116,10 @@ public sealed class SupervisionN07OwnedCheckpointTests
         await Assert.ThrowsAsync<EvidenceAdmissionException>(() => wait.WaitAsync(Bound));
     }
 
-    [Fact]
-    public async Task ClosureWhileWaitingForTheOriginalFramePreventsRelease()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosureOrFailureWhileWaitingForTheOriginalFramePreventsRelease(bool closeCheckpoint)
     {
         var order = new LinuxN07CheckpointOrder();
         order.Reserve();
@@ -128,12 +130,86 @@ public sealed class SupervisionN07OwnedCheckpointTests
         order.Retain(wait);
 
         Assert.False(wait.IsCompleted);
-        order.Close();
+        if (closeCheckpoint)
+            order.Close();
+        else
+            order.MarkFailed();
         stderr.SetResult(Encoding.UTF8.GetBytes(Frame));
 
         await Assert.ThrowsAsync<EvidenceAdmissionException>(() => wait.WaitAsync(Bound));
+        order.Close();
         await Assert.ThrowsAsync<EvidenceAdmissionException>(() => order.JoinAsync().WaitAsync(Bound));
         Assert.True(order.Failed);
+    }
+
+    [Fact]
+    public async Task CheckpointRetainsAndJoinsAtMostThreeOriginalOperations()
+    {
+        var order = new LinuxN07CheckpointOrder();
+        var preparation = Source();
+        var commitment = Source();
+        var nextAccept = Source();
+        order.Retain(preparation.Task);
+        order.Retain(commitment.Task);
+        order.Retain(nextAccept.Task);
+
+        Assert.Throws<EvidenceAdmissionException>(() => order.Retain(Task.CompletedTask));
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => order.JoinAsync().WaitAsync(Bound));
+        order.Close();
+
+        var join = order.JoinAsync();
+        try
+        {
+            preparation.SetResult();
+            commitment.SetResult();
+            Assert.False(join.IsCompleted);
+        }
+        finally
+        {
+            nextAccept.TrySetResult();
+            await join.WaitAsync(Bound);
+        }
+        Assert.False(order.Failed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedOrClosedCheckpointRejectsLateReadyCompletion(bool closeCheckpoint)
+    {
+        var order = new LinuxN07CheckpointOrder();
+        order.Reserve();
+        Assert.Throws<EvidenceAdmissionException>(() => order.Claim(prepared: false));
+        Assert.Throws<EvidenceAdmissionException>(() => order.Complete(prepared: true));
+        order.Claim(prepared: true);
+
+        if (closeCheckpoint)
+        {
+            order.Close();
+            Assert.Throws<EvidenceAdmissionException>(() => order.Reserve());
+            Assert.Throws<EvidenceAdmissionException>(() => order.Retain(Task.CompletedTask));
+        }
+        else
+            order.MarkFailed();
+
+        Assert.Throws<EvidenceAdmissionException>(() => order.Complete(prepared: true));
+        Assert.Throws<EvidenceAdmissionException>(() => order.Claim(prepared: false));
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            order.BeforeNextAcceptAsync(Source().Task, Bytes().Task, default).WaitAsync(Bound));
+    }
+
+    [Fact]
+    public async Task CancelledOriginalNextAcceptPreservesItsToken()
+    {
+        var order = new LinuxN07CheckpointOrder();
+        order.Reserve();
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            order.BeforeNextAcceptAsync(Source().Task, Bytes().Task, stop.Token).WaitAsync(Bound));
+
+        Assert.Equal(stop.Token, error.CancellationToken);
     }
 
     [Fact]

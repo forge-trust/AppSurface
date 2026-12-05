@@ -39,6 +39,32 @@ public sealed class SupervisionCancellationPhaseObservationTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => observed.Observed);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CollectorObservesOnlyACompleteFrameOnStderr(bool completeStderrFrame)
+    {
+        var frame = SupervisionCancellationPhaseObservation.ExpectedFrame;
+        var stderrBytes = completeStderrFrame ? frame : frame[..^1];
+        using var stdout = new MemoryStream(frame);
+        using var stderr = new MemoryStream(stderrBytes);
+        var observed = new SupervisionCancellationPhaseObservation();
+        var collector = new SupervisionOutputCollector();
+        collector.ObserveCancellation(observed);
+
+        var receipt = await collector.CollectAsync(stdout, stderr, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(receipt.Successful);
+        Assert.Equal(frame, receipt.Stdout.Prefix.ToArray());
+        Assert.Equal(stderrBytes, receipt.Stderr.Prefix.ToArray());
+        Assert.True(observed.Observed.IsCompleted);
+        if (completeStderrFrame)
+            await observed.Observed;
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => observed.Observed);
+    }
+
     [Fact]
     public async Task OverBoundFirstLineRejectsClosed()
     {

@@ -218,6 +218,24 @@ public sealed class SupervisionTeardownDeadlineTests
     }
 
     [Fact]
+    public void TimerDisposalFailureStillCancelsBorrowersAndClosesTheSchedule()
+    {
+        var clock = new ManualClock { OnTimerDispose = () => throw new IOException("private-dispose-canary") };
+        var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+
+        var error = Assert.Throws<InvalidOperationException>(() => deadline.Dispose());
+
+        Assert.Equal("The teardown schedule is unavailable.", error.Message);
+        Assert.Null(error.InnerException);
+        Assert.True(token.IsCancellationRequested);
+        Assert.Equal(1, clock.DisposedTimers);
+        Assert.Throws<ObjectDisposedException>(() => deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)));
+        deadline.Dispose();
+    }
+
+    [Fact]
     public void TimerAcquisitionFailureCannotBeRetriedOrEchoItsException()
     {
         var clock = new ManualClock { OnCreate = () => throw new IOException("private-timer-canary") };
@@ -256,6 +274,43 @@ public sealed class SupervisionTeardownDeadlineTests
         clock.Advance(TimeSpan.FromSeconds(8));
         Assert.True(token.IsCancellationRequested);
         Assert.Equal(1, clock.CreatedTimers);
+    }
+
+    [Fact]
+    public void TimerCallbackRearmFailureCancelsBorrowersAndCannotBeRecovered()
+    {
+        var clock = new ManualClock();
+        var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        clock.FailNextChange = true;
+
+        clock.FireEarly();
+
+        Assert.True(token.IsCancellationRequested);
+        Reject(() => { _ = deadline.Cancellation; });
+        Reject(() => deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)));
+        Reject(() => deadline.Dispose());
+        Assert.Equal(1, clock.DisposedTimers);
+        deadline.Dispose();
+    }
+
+    [Fact]
+    public void BorrowerCallbackFailureDoesNotEscapeTimerAndKeepsTheScheduleFailedClosed()
+    {
+        var clock = new ManualClock();
+        var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var callback = token.Register(static () => throw new InvalidOperationException("private-callback-canary"));
+
+        clock.Advance(TimeSpan.FromSeconds(10));
+
+        Assert.True(token.IsCancellationRequested);
+        Reject(() => { _ = deadline.Remaining; });
+        Reject(() => deadline.Dispose());
+        Assert.Equal(1, clock.DisposedTimers);
+        deadline.Dispose();
     }
 
     [Fact]
@@ -383,6 +438,8 @@ public sealed class SupervisionTeardownDeadlineTests
         internal long Timestamp { get; set; }
         internal DateTimeOffset Utc { get; set; } = new(2026, 10, 6, 0, 0, 0, TimeSpan.Zero);
         internal Action? OnCreate { get; set; }
+        internal Action? OnTimerDispose { get; set; }
+        internal bool FailNextChange { get; set; }
         internal int CreatedTimers { get; private set; }
         internal int DisposedTimers { get; set; }
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
@@ -413,6 +470,11 @@ public sealed class SupervisionTeardownDeadlineTests
         public bool Change(TimeSpan dueTime, TimeSpan period)
         {
             if (_disposed) return false;
+            if (clock.FailNextChange)
+            {
+                clock.FailNextChange = false;
+                return false;
+            }
             Assert.Equal(Timeout.InfiniteTimeSpan, period);
             _due = dueTime == Timeout.InfiniteTimeSpan ? null : clock.Timestamp + dueTime.Ticks;
             return true;
@@ -432,6 +494,7 @@ public sealed class SupervisionTeardownDeadlineTests
             if (_disposed) return;
             _disposed = true;
             clock.DisposedTimers++;
+            clock.OnTimerDispose?.Invoke();
         }
         public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
     }

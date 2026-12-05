@@ -85,6 +85,31 @@ public sealed class LinuxNegativeKernelObservationTests
         Assert.False(json.RootElement.GetProperty("native_acceptance").GetBoolean());
     }
 
+    [Theory]
+    [InlineData("active", "exited")]
+    [InlineData("inactive", "dead")]
+    public void LoadedUnitCanRetainItsExitedOrDeadTerminalState(string activeState, string subState)
+    {
+        var data = Valid();
+        var terminal = data.Terminal with { ActiveState = activeState, SubState = subState };
+        using var json = JsonDocument.Parse(Encode(data with { Terminal = terminal }).Bytes);
+
+        var observed = json.RootElement.GetProperty("terminal");
+        Assert.Equal(activeState, observed.GetProperty("active_state").GetString());
+        Assert.Equal(subState, observed.GetProperty("sub_state").GetString());
+    }
+
+    [Theory]
+    [InlineData("active", "dead")]
+    [InlineData("inactive", "failed")]
+    public void KernelObservationRejectsMismatchedTerminalStates(string activeState, string subState)
+    {
+        var data = Valid();
+        var terminal = data.Terminal with { ActiveState = activeState, SubState = subState };
+
+        Reject(data with { Terminal = terminal });
+    }
+
     /// <summary>A pruned group has no invented inode, device or population values.</summary>
     [Fact]
     public void AbsentGroupKeepsNulls()

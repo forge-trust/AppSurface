@@ -78,6 +78,38 @@ public sealed class ObservationCoverageSupplementTests
             await File.ReadAllBytesAsync(fixture.RetainedFile("None", ObservationCoverageSupplement.ReportFileName)));
     }
 
+    [Fact]
+    public async Task ComposeAsync_RetainsWorkerContractsHitsFromTheSupervisionAssembly()
+    {
+        using var fixture = new Fixture();
+        const string workerClass = "ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxWorkerSupervisor";
+        var workerSource = TestPathUtils.PathUnder(fixture.RepositoryRoot, "Evidence",
+            "ForgeTrust.AppSurface.Evidence.Supervision", "Worker", "EvidenceLinuxWorkerSupervisor.Handshake.cs");
+        var workerObservation = new XElement("class",
+            new XAttribute("name", workerClass),
+            new XAttribute("filename", Path.GetRelativePath(fixture.RepositoryRoot, workerSource).Replace('\\', '/')),
+            new XElement("methods"),
+            new XElement("lines", new XElement("line", new XAttribute("number", 49), new XAttribute("hits", 1))));
+        var replay = XDocument.Load(fixture.InputReport);
+        var merged = fixture.MergedReport();
+        foreach (var report in new[] { replay, merged })
+        {
+            fixture.SupervisionPackage(report).Element("classes")!.Add(new XElement(workerObservation));
+            var coverage = report.Root!;
+            coverage.SetAttributeValue("lines-covered", (int)coverage.Attribute("lines-covered")! + 1);
+            coverage.SetAttributeValue("lines-valid", (int)coverage.Attribute("lines-valid")! + 1);
+        }
+
+        await fixture.WriteBoundReportAsync(replay);
+        await fixture.ComposeAsync(fixture.MergeCallback(merged.ToString(SaveOptions.DisableFormatting)));
+
+        Assert.Equal(await File.ReadAllBytesAsync(fixture.InputReport),
+            await File.ReadAllBytesAsync(fixture.RetainedFile("None", ObservationCoverageSupplement.ReportFileName)));
+        var promoted = XDocument.Load(fixture.PrimaryReport);
+        Assert.Contains(fixture.SupervisionPackage(promoted).Descendants("class"),
+            sourceClass => (string?)sourceClass.Attribute("name") == workerClass);
+    }
+
     [Theory]
     [InlineData(ObservationCoverageSupplement.ReceiptFileName)]
     [InlineData(ObservationCoverageSupplement.ResultFileName)]
@@ -217,6 +249,8 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("include element", "cannot include external XML resources")]
     [InlineData("include namespace", "cannot include external XML resources")]
     [InlineData("metadata URI", "cannot reference external resources")]
+    [InlineData("metadata file URI", "cannot reference external resources")]
+    [InlineData("metadata network path", "cannot reference external resources")]
     [InlineData("source URI", "source paths cannot be external URIs")]
     public async Task ComposeAsync_RejectsExternalReferencesInReplayReports(string reference, string diagnostic)
     {
@@ -234,6 +268,12 @@ public sealed class ObservationCoverageSupplementTests
                 break;
             case "metadata URI":
                 root.SetAttributeValue("metadata", externalUri);
+                break;
+            case "metadata file URI":
+                root.SetAttributeValue("metadata", "file:///coverage.xml");
+                break;
+            case "metadata network path":
+                root.SetAttributeValue("metadata", "//example.invalid/coverage");
                 break;
             case "source URI":
                 root.Descendants("source").Single().Value = externalUri;
@@ -711,7 +751,6 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("negative class hit count", "invalid line observation")]
     [InlineData("foreign Supervision class", "outside its native replay module scope")]
     [InlineData("Qualification zero hits", "module with no observed source lines")]
-    [InlineData("Qualification state machine zero hits", "authenticated worker execution")]
     [InlineData("missing branch count", "invalid branch observation")]
     [InlineData("more covered than valid branches", "invalid branch observation")]
     [InlineData("invalid method line", "invalid line observation")]
@@ -756,12 +795,6 @@ public sealed class ObservationCoverageSupplementTests
                     .Elements("classes").Elements("class").Elements("lines").Elements("line"))
                     line.SetAttributeValue("hits", 0);
                 break;
-            case "Qualification state machine zero hits":
-                root.Elements("packages").Elements("package")
-                    .Single(candidate => candidate.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification")
-                    .Elements("classes").Elements("class").Single()
-                    .SetAttributeValue("name", Fixture.QualificationExecutionClass + "/<WriteAndVerifyAsync>d__3");
-                break;
             case "missing branch count":
                 classLines[0].Attribute("condition-coverage")!.Remove();
                 break;
@@ -780,6 +813,24 @@ public sealed class ObservationCoverageSupplementTests
         await fixture.WriteBoundReportAsync(report);
 
         await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("/<WriteAndVerifyAsync>d__3")]
+    [InlineData("/<RunAuthenticatedAsync>d__")]
+    [InlineData("/<RunAuthenticatedAsync>d__3x")]
+    public async Task ComposeAsync_RequiresHitsFromTheAuthenticatedQualificationStateMachine(string classSuffix)
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        var qualification = report.Descendants("package").Single(package =>
+            (string?)package.Attribute("name") == "ForgeTrust.AppSurface.Evidence.Observation.Qualification");
+        qualification.Descendants("class").Single()
+            .SetAttributeValue("name", Fixture.QualificationExecutionClass + classSuffix);
+        await fixture.WriteBoundReportAsync(report);
+
+        await fixture.AssertInputRejectedAsync("authenticated worker execution");
     }
 
     [Theory]
