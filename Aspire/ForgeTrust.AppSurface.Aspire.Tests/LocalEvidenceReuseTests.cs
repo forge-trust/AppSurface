@@ -98,6 +98,11 @@ public sealed class LocalEvidenceReuseTests
         using var fixture = await ReuseFixture.CreateAsync();
         var reuse = new LocalEvidenceReuse(fixture.Control, fixture.Archive);
 
+        var movedComparison = await reuse.BeginAsync(fixture.Inputs with { ComparisonCommit = new string('0', 40) },
+            forceFresh: false, new RepositoryCommandSettlement(), _ => Task.CompletedTask, CancellationToken.None);
+        Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, movedComparison.Decision);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged, movedComparison.Inputs.Reason);
+
         var unavailableInputs = await reuse.BeginAsync(fixture.Inputs with { ComparisonRevision = string.Empty },
             forceFresh: false, new RepositoryCommandSettlement(), _ => Task.CompletedTask, CancellationToken.None);
         Assert.Equal(LocalEvidenceReuse.Decision.InputsUnavailable, unavailableInputs.Decision);

@@ -76,14 +76,14 @@ internal sealed class RepositoryGitChanges
         }
 
         var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparison = RepositoryPackageProjectPaths.PathComparison;
         var resultsPrefix = resultsDirectory + "/";
         if (!paths.Any(path => path.StartsWith(resultsPrefix, comparison)))
             return paths;
 
         // Package discovery can read ignored projects elsewhere in TestResults. Exclude the large
         // validator scratch subtree in Git, then filter the six retained archives by exact filename.
-        var literal = OperatingSystem.IsWindows() ? "icase,top,literal" : "top,literal";
+        var literal = comparison == StringComparison.OrdinalIgnoreCase ? "icase,top,literal" : "top,literal";
         var scratchPath = RepositoryEvidenceOutputLayout.LocalManagedDirectory + "/" +
             RepositoryPackageProjectPaths.LocalEvidenceScratchName;
         var testResults = await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
@@ -92,7 +92,7 @@ internal sealed class RepositoryGitChanges
         var localPrefix = RepositoryEvidenceOutputLayout.LocalManagedDirectory + "/";
         var retainedArchives = LocalEvidenceArchive.RetainedArchiveFileNames
             .Select(name => localPrefix + name)
-            .ToHashSet(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            .ToHashSet(StringComparer.FromComparison(comparison));
         paths.AddRange(ParseFields(testResults).Where(path => !retainedArchives.Contains(path)));
         return paths;
     }

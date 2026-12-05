@@ -8,6 +8,24 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 public sealed class LocalEvidenceReuseDiagnosticsTests
 {
     [Theory]
+    [InlineData((int)LocalEvidenceReuse.Decision.SdkUnavailable, (int)LocalEvidenceInputFingerprint.UnavailableReason.SdkUnavailable, null,
+        "the selected .NET SDK could not be fingerprinted.")]
+    [InlineData((int)LocalEvidenceReuse.Decision.InputsUnavailable, (int)LocalEvidenceInputFingerprint.UnavailableReason.InputsUnavailable,
+        ".gstack/link", "validation inputs could not be fingerprinted. Could not read worktree input '.gstack/link'.")]
+    public async Task ExplainWhyEvidenceWillRunFresh(int decision, int reason, string? path, string message)
+    {
+        var snapshot = new LocalEvidenceInputFingerprint.Snapshot(null, PackageProjectSnapshot.NotSelected,
+            (LocalEvidenceInputFingerprint.UnavailableReason)reason, path);
+        var output = await CaptureConsoleAsync(() =>
+        {
+            RepositoryEvidenceOutputMessages.AnnounceReuseMiss((LocalEvidenceReuse.Decision)decision, snapshot);
+            return Task.FromResult(0);
+        });
+
+        Assert.Equal($"Local evidence reuse skipped: {message}{Environment.NewLine}", output.StandardOutput);
+    }
+
+    [Theory]
     [InlineData("local", "invalid")]
     [InlineData("local-plan", "false")]
     public async Task Program_RunAsync_RejectsUnsupportedFreshOptions(string operation, string fresh)

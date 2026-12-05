@@ -27,6 +27,46 @@ public sealed class LocalEvidenceFingerprintEdgeTests
     }
 
     [Fact]
+    public async Task CaptureAsync_ReportsInputLimitForDeepIgnoredInputs()
+    {
+        using var repository = await RepositoryFixture.CreateAsync();
+        await repository.IgnoreDirectoryAsync(".gstack");
+        var directory = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, ".gstack")).FullName;
+        for (var depth = 0; depth < 65; depth++)
+            directory = Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "d")).FullName;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "input.txt"), "deep input");
+
+        var snapshot = await CaptureAsync(repository, TestPathUtils.PathUnder(repository.Root, "unused-dotnet"));
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded, snapshot.Reason);
+        Assert.StartsWith(".gstack/d/", snapshot.DiagnosticPath, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CaptureAsync_BoundsLogicalEntriesWhenIgnoredDependenciesShareFiles()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        await repository.IgnoreDirectoryAsync("node_modules");
+        var directory = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "node_modules")).FullName;
+        var dependency = Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "dependency")).FullName;
+        for (var index = 0; index < 320; index++)
+        {
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(dependency, $"input-{index}.txt"), "shared");
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(directory, $"alias-{index}"), dependency);
+        }
+
+        var snapshot = await CaptureAsync(repository, TestPathUtils.PathUnder(repository.Root, "unused-dotnet"));
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded, snapshot.Reason);
+        Assert.StartsWith("node_modules/", snapshot.DiagnosticPath, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task FilesystemInputs_ReportMissingParentsAndUnresolvableIgnoredLinks()
     {
         if (!SupportsUnixInputInspection)
@@ -77,6 +117,45 @@ public sealed class LocalEvidenceFingerprintEdgeTests
 
         Assert.Null(snapshot.Digest);
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.SdkUnavailable, snapshot.Reason);
+    }
+
+    [Fact]
+    public async Task BeginAsync_DeclinesMatchingReceiptWhenSdkBecomesUnavailableDuringRecheck()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var sdk = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "sdk")).FullName;
+        var compiler = Directory.CreateDirectory(TestPathUtils.PathUnder(sdk, "Roslyn", "bincore")).FullName;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "dotnet.dll"), "host");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "MSBuild.dll"), "build");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(compiler, "csc.dll"), "compiler");
+        var dotnet = WriteFakeDotnet(repository.Root, """
+            if [ -f probe-failed ]; then
+                exit 9
+            fi
+            if [ -f interrupt-next-probe ]; then
+                touch probe-failed
+            fi
+            printf '.NET SDK:\n Version: 10.0.402\n Runtime Environment:\n Base Path: %s/sdk\n' "$PWD"
+            """);
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
+            "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false);
+        var before = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
+        Assert.NotNull(before.Digest);
+
+        var control = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, ".git", "appsurface-local-evidence"));
+        var reuse = new LocalEvidenceReuse(control.FullName, TestPathUtils.PathUnder(control.FullName, "latest.zip"));
+        reuse.RecordSuccess(before.Digest, new string('a', 64));
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, "interrupt-next-probe"), "fail after the first probe");
+
+        var result = await reuse.BeginAsync(inputs, false, new RepositoryCommandSettlement(),
+            _ => throw new Xunit.Sdk.XunitException("Unavailable SDK identity must prevent source admission."),
+            CancellationToken.None);
+
+        Assert.Equal(LocalEvidenceReuse.Decision.SdkUnavailable, result.Decision);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(control.FullName, "latest-pass.json")));
     }
 
     private static bool SupportsUnixInputInspection =>

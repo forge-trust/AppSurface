@@ -13,7 +13,8 @@ internal static class RepositoryPackageProjectPaths
     internal const string LocalEvidenceScratchName = ".scratch";
 
     private const string LocalEvidenceScratchPath = LocalEvidenceDirectory + "/" + LocalEvidenceScratchName;
-    private static readonly StringComparison PathComparison =
+    /// <summary>Compares repository paths using Windows case folding and ordinal comparison elsewhere.</summary>
+    internal static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     /// <summary>Whether a file name identifies a project or a project template.</summary>

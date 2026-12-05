@@ -213,8 +213,8 @@ internal static class LocalEvidenceOutput
                     var inputDigest = outcome.ReusableInputDigest;
                     var archiveDigest = await publisher.PublishSuccessAsync(publication, inputDigest is not null, cancellationToken);
                     archivePublished = true;
-                    if (inputDigest is not null && archiveDigest is not null)
-                        reuse?.RecordSuccess(inputDigest, archiveDigest);
+                    if (reuse is not null && inputDigest is not null && archiveDigest is not null)
+                        reuse.RecordSuccess(inputDigest, archiveDigest);
                 }
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)

@@ -18,8 +18,9 @@ internal static class LocalEvidenceInputFingerprint
     private const int MaximumPackageDirectoryEntries = 100_000;
     private const int MaximumPackageDirectoryDepth = 64;
     private const int MaximumDiagnosticPathLength = 160;
-    private static readonly StringComparison PathComparison =
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static readonly StringComparison PathComparison = RepositoryPackageProjectPaths.PathComparison;
+    private static readonly HashSet<string> VolatileEnvironmentNames =
+        new(StringComparer.Ordinal) { "_", "SHLVL", "PWD", "OLDPWD", "CODEX_TOOL_CALL_ID" };
     private static readonly string[] InheritedConfigNames =
     [
         "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "NuGet.Config", "NuGet.config", "nuget.config", "global.json",
@@ -118,9 +119,9 @@ internal static class LocalEvidenceInputFingerprint
             var environment = new SortedDictionary<string, string>(StringComparer.Ordinal);
             foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
             {
-                if (entry.Key is string name && entry.Value is string value
-                    && name is not ("_" or "SHLVL" or "PWD" or "OLDPWD" or "CODEX_TOOL_CALL_ID"))
-                    environment.Add(name, value);
+                var name = (string)entry.Key;
+                if (!VolatileEnvironmentNames.Contains(name))
+                    environment.Add(name, (string)entry.Value!);
             }
 
             var digest = EvidenceDigest.CanonicalSha256(new
