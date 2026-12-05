@@ -47,6 +47,8 @@ appsurface evidence run --policy .github/evidence.policy.json --profile full-sui
 
 Named planning validates the built-in `coverage` kind case-insensitively in every profile. Invalid execution options report `ASEVD129` through `ASEVD131`, and invalid artifact retention reports `ASEVD132`. Correct the policy before generating the expected plan or starting a run.
 
+The named `explain` summary shows overall thresholds for built-in `coverage` producers. Custom producers appear in the required producer list and a [consumer-owned EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) owns their execution.
+
 ### Named-profile compatibility
 
 Upgrade the producer CLI, standalone verifiers, and prepared hosts to the same coordinated package version before enabling named runs. In the source CLI fixture, `0.2.0-preview.15` rejected a generated 1.2 bundle with `ASEVD203`, and the 1.1-capable verifier built at `48395083` rejected it with `ASEVD209`. Both exited nonzero with the adjacent plan and with an explicit `--plan`. The [packed compatibility proof](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof) exercises the same reader boundary with the installed candidate.

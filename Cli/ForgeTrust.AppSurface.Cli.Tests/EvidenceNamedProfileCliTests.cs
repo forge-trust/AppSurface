@@ -377,6 +377,24 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.Contains("Overall coverage thresholds for \"coverage\": line 95.125%, branch 85.375%", summary, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("CoVeRaGe", true)]
+    [InlineData("custom", false)]
+    public void FormatSummary_ShouldShowThresholdsOnlyForBuiltInCoverage(string kind, bool showThresholds)
+    {
+        var policy = CreatePolicy();
+        var profiles = policy.Profiles.Select(profile => profile.Id == "full"
+            ? profile with { Producers = [profile.Producers.Single() with { Id = "inspection", Kind = kind }], Obligations = [] }
+            : profile).ToArray();
+        var plan = new EvidencePlanner().ResolveProfile(policy with { Profiles = profiles }, "full");
+
+        var summary = EvidenceCliWorkflow.FormatSummary(plan);
+
+        Assert.Contains("Required producers: inspection", summary, StringComparison.Ordinal);
+        Assert.Equal(showThresholds, summary.Contains(
+            "Overall coverage thresholds for \"inspection\": line 95.125%, branch 85.375%", StringComparison.Ordinal));
+    }
+
     private static async Task<string> WritePolicyAsync(string root)
     {
         var path = TestPathUtils.PathUnder(root, "evidence.policy.json");

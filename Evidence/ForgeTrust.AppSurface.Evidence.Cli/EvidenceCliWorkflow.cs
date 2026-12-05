@@ -292,8 +292,8 @@ internal sealed class EvidenceCliWorkflow
         string? artifactRoot,
         CancellationToken cancellationToken,
         bool requireGateAdmission = false) =>
-        VerifyWithArtifactsAsync(planPath, manifestPath, artifactRoot, cancellationToken, requireGateAdmission,
-            reportExpectedPlanMismatch: false);
+        VerifyWithArtifactsAsync(planPath, manifestPath, artifactRoot,
+            requireGateAdmission ? VerificationMode.Gate : VerificationMode.Integrity, cancellationToken);
 
     /// <summary>Verifies a bundle against the expected plan explicitly supplied through <c>--plan</c>.</summary>
     /// <param name="expectedPlanPath">The caller-supplied expected plan path.</param>
@@ -312,19 +312,17 @@ internal sealed class EvidenceCliWorkflow
         string? artifactRoot,
         CancellationToken cancellationToken,
         bool requireGateAdmission) =>
-        VerifyWithArtifactsAsync(expectedPlanPath, manifestPath, artifactRoot, cancellationToken, requireGateAdmission,
-            reportExpectedPlanMismatch: requireGateAdmission);
+        VerifyWithArtifactsAsync(expectedPlanPath, manifestPath, artifactRoot,
+            requireGateAdmission ? VerificationMode.ExpectedPlanGate : VerificationMode.Integrity, cancellationToken);
 
     private async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyWithArtifactsAsync(
         string planPath,
         string manifestPath,
         string? artifactRoot,
-        CancellationToken cancellationToken,
-        bool requireGateAdmission,
-        bool reportExpectedPlanMismatch)
+        VerificationMode mode,
+        CancellationToken cancellationToken)
     {
-        var verified = await VerifyBindingAsync(planPath, manifestPath, cancellationToken, requireGateAdmission,
-            reportExpectedPlanMismatch).ConfigureAwait(false);
+        var verified = await VerifyBindingAsync(planPath, manifestPath, mode, cancellationToken).ConfigureAwait(false);
         var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(manifestPath))!;
         var useDefaultRoot = string.IsNullOrWhiteSpace(artifactRoot);
         var root = useDefaultRoot ? Path.Join(outputDirectory, "artifacts") : artifactRoot!;
@@ -365,9 +363,8 @@ internal sealed class EvidenceCliWorkflow
     private async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyBindingAsync(
         string planPath,
         string manifestPath,
-        CancellationToken cancellationToken,
-        bool requireGateAdmission,
-        bool reportExpectedPlanMismatch)
+        VerificationMode mode,
+        CancellationToken cancellationToken)
     {
         var plan = await ReadJsonInputAsync<EvidencePlan>(planPath, JsonInputKind.Plan, cancellationToken)
             .ConfigureAwait(false);
@@ -393,7 +390,7 @@ internal sealed class EvidenceCliWorkflow
         }
 
         var planDigestMatchesReplay = string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
-        if (reportExpectedPlanMismatch
+        if (mode == VerificationMode.ExpectedPlanGate
             && planDigestMatchesReplay
             && !string.Equals(manifest.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
             && EvidenceManifestBuilder.VerifyPlanIntegrity(plan))
@@ -401,6 +398,7 @@ internal sealed class EvidenceCliWorkflow
             throw CreateExpectedPlanMismatch(plan, manifest);
         }
 
+        var requireGateAdmission = mode != VerificationMode.Integrity;
         if (!planDigestMatchesReplay
             || !(requireGateAdmission
                 ? EvidenceManifestBuilder.VerifyForGate(plan, manifest)
@@ -422,7 +420,10 @@ internal sealed class EvidenceCliWorkflow
     /// <summary>
     /// Formats a deterministic, human-readable summary of a resolved plan.
     /// </summary>
-    /// <remarks>The summary labels a profile as no evidence only when it declares no resources, producers, or obligations.</remarks>
+    /// <remarks>
+    /// The summary labels a profile as no evidence only when it declares no resources, producers, or obligations.
+    /// Named summaries show the overall thresholds applied by the built-in coverage producer.
+    /// </remarks>
     public static string FormatSummary(EvidencePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
@@ -441,7 +442,7 @@ internal sealed class EvidenceCliWorkflow
             lines.Add($"Selection: named profile {JsonSerializer.Serialize(requestedProfileId)} from policy {JsonSerializer.Serialize(plan.PolicyId)}");
             foreach (var producer in plan.Profile.Producers)
             {
-                if (producer.CoverageGate is not { } coverageGate)
+                if (!producer.IsCoverageProducer() || producer.CoverageGate is not { } coverageGate)
                 {
                     continue;
                 }
@@ -709,6 +710,19 @@ internal sealed class EvidenceCliWorkflow
                         : "Pass valid plan and manifest paths from the same generated evidence output directory.");
             }
         }
+    }
+
+    /// <summary>Specifies the admission and diagnostic requirements for an evidence bundle.</summary>
+    private enum VerificationMode
+    {
+        /// <summary>Check bundle integrity, replay, and artifact custody.</summary>
+        Integrity,
+
+        /// <summary>Also require a gate-eligible claim.</summary>
+        Gate,
+
+        /// <summary>Require a gate-eligible claim and report mismatch with the verified expected plan.</summary>
+        ExpectedPlanGate,
     }
 
     private enum JsonInputKind
