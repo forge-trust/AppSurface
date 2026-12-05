@@ -68,6 +68,12 @@ VERIFICATION_CATEGORIES = frozenset((
     "image-file-binding", "image-inventory", "plan-binding", "native-run-deadline",
     "native-retained-evidence", "aggregate-retained-evidence",
 ))
+N12_FIXTURE_REJECTIONS = frozenset((
+    b"N01-outcome", b"N01-summary", b"N03-final-packet", b"N03-result-changed",
+    b"N12-console-bound", b"N12-duplicate-field", b"N12-record", b"N12-single-record",
+    b"final-JSON-inspection", b"final-file-custody", b"final-file-set", b"final-workspace",
+    b"manifest-result",
+))
 
 
 def failure_diagnostic(error):
@@ -120,6 +126,19 @@ def failure_diagnostic(error):
             "stage": stage, "error_kind": kind,
             "errno": number if type(number) is int and 1 <= number <= 4095 else None,
             "exit": 1, "native_acceptance": False, "coverage_credit": False}
+
+
+def report_n12_fixture_rejection(output, *, deadline):
+    """Print only a fixed checkpoint label from the joined N12 fixture's command log."""
+    prefix = b"CHECKPOINT_REJECTED:"
+    try:
+        stderr = binding.read(output / "commands" / "00-stderr.log", 16 * 1024, deadline=deadline)
+        for line in stderr.split(b"\n"):
+            if line.startswith(prefix) and line[len(prefix):] in N12_FIXTURE_REJECTIONS:
+                print("N12_FIXTURE_REJECTION " + line[len(prefix):].decode("ascii"), file=sys.stderr)
+                return
+    except (OSError, ValueError):
+        pass  # An unreadable log cannot replace the original fixture failure.
 
 
 def retain_dependency_failure(error, output):
@@ -407,7 +426,13 @@ def run(args):
     execution = {"workflow_identity": args.workflow_identity, "generation": uuid.uuid4().hex}
     save(destination / "execution.json", binding.canonical(execution))
     supplied = context(destination, plan, build, execution, deadline=end)
-    actual = selected.execute(supplied, deadline=end)
+    try:
+        actual = selected.execute(supplied, deadline=end)
+    except ValueError as error:
+        # The source-bound N12 adapter uses this rejection only after the original fixture joins.
+        if plan["selector"] == "N12" and error.args == ("c1-stall-descendant-actual-fixture-exit",):
+            report_n12_fixture_rejection(destination, deadline=end)
+        raise
     rows = actual if type(actual) is list else [actual]
     result = {"schema": "issue779-checkpoint1-result-v1", "source": plan["source"],
               "source_capture_sha256": plan["source_capture_sha256"], "selector": plan["selector"],

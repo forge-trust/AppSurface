@@ -14,6 +14,8 @@ dispatch and reconciliation. Fixed audit rejection codes are allowlisted; unknow
 messages use a fixed fallback. No traceback, filename, command, exception text or
 private process output is included. A diagnostic cannot replace a missing native
 record, authorize a retry, change a guard or make a failed control pass.
+When the joined N12 fixture exits nonzero, the driver can also report its first
+allowlisted checkpoint rejection from the bounded command log.
 
 For the audit's unresolved/ambiguous dependency rejection only, the driver also
 copies its existing private context to the fixed `native/os-audit-dependency.json`

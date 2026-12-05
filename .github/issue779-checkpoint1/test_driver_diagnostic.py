@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import stat
 import subprocess
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
@@ -82,6 +83,38 @@ class DriverDiagnosticTests(unittest.TestCase):
         value = driver.failure_diagnostic(binding.Rejected("source-git"))
         self.assertEqual(value["category"], "source-git")
         self.assert_closed(value)
+
+    def test_n12_rejection_projects_first_exact_fixture_label_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve()
+            commands = output / "commands"
+            commands.mkdir()
+            log = commands / "00-stderr.log"
+            log.write_bytes(
+                b"CHECKPOINT_REJECTED:private-canary\n"
+                b"prefix CHECKPOINT_REJECTED:N01-outcome\n"
+                b"CHECKPOINT_REJECTED:N12-record:private-canary\n"
+                b"CHECKPOINT_REJECTED:N12-single-record\n"
+                b"CHECKPOINT_REJECTED:N12-record\n")
+            diagnostic = io.StringIO()
+            with contextlib.redirect_stderr(diagnostic):
+                driver.report_n12_fixture_rejection(output, deadline=time.monotonic() + 5)
+            self.assertEqual(diagnostic.getvalue(), "N12_FIXTURE_REJECTION N12-single-record\n")
+
+    def test_n12_rejection_ignores_unavailable_overlong_and_expired_logs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve()
+            commands = output / "commands"
+            commands.mkdir()
+            log = commands / "00-stderr.log"
+            diagnostic = io.StringIO()
+            with contextlib.redirect_stderr(diagnostic):
+                driver.report_n12_fixture_rejection(output, deadline=time.monotonic() + 5)
+                log.write_bytes(b"CHECKPOINT_REJECTED:N12-record\n" + b" " * (16 * 1024))
+                driver.report_n12_fixture_rejection(output, deadline=time.monotonic() + 5)
+                log.write_bytes(b"CHECKPOINT_REJECTED:N12-record\n")
+                driver.report_n12_fixture_rejection(output, deadline=time.monotonic() - 1)
+            self.assertEqual(diagnostic.getvalue(), "")
 
     def test_errno_timeout_and_process_diagnostics_are_closed(self):
         for number in (None, True, -1, 0, 1, 13, 4095, 4096):
