@@ -472,7 +472,7 @@ public sealed class AppSurfaceDocsHarvestCoordinatorTests
     {
         var exception = (Exception)Activator.CreateInstance(exceptionType)!;
 
-        Assert.Equal(expected, AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception));
+        Assert.Equal(expected, AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception));
     }
 
     private static AppSurfaceDocsHarvestCoordinator CreateCoordinator(

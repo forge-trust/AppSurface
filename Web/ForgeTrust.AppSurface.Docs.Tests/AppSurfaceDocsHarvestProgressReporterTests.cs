@@ -451,58 +451,84 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     }
 
     [Fact]
-    public async Task ProgressReporter_ShouldSerializeBackgroundPublishingAcrossQueuedWaves()
+    public async Task ProgressReporter_ShouldSerializeBackgroundPublishingWhenASuccessorClaimsBeforeTheOldWorkerExits()
     {
+        var timeout = TimeSpan.FromSeconds(5);
         var hub = A.Fake<IRazorWireStreamHub>();
         var published = new ConcurrentQueue<string>();
-        var heldPublicationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseHeldPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var latestPublicationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstClaimReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeFirstWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstWorkerExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var successorSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSuccessorSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var latestSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var publicationCount = 0;
+        var overlappingPublicationObserved = 0;
         A.CallTo(() => hub.PublishAsync(A<string>._, A<string>._, A<RazorWireStreamPublishOptions?>._))
-            .ReturnsLazily((string channel, string message, RazorWireStreamPublishOptions? options) =>
+            .ReturnsLazily((string _, string message, RazorWireStreamPublishOptions? _) =>
             {
                 published.Enqueue(message);
-                var currentPublicationCount = Interlocked.Increment(ref publicationCount);
-                if (message.Contains("Latest queued activity.", StringComparison.Ordinal))
+                var ordinal = Interlocked.Increment(ref publicationCount);
+                if ((ordinal > 2 && !releaseFirstSend.Task.IsCompleted)
+                    || (ordinal > 4 && !releaseSuccessorSend.Task.IsCompleted))
                 {
-                    latestPublicationObserved.TrySetResult();
+                    Interlocked.Exchange(ref overlappingPublicationObserved, 1);
                 }
 
-                if (currentPublicationCount == 2)
+                if (ordinal == 2)
                 {
-                    heldPublicationStarted.TrySetResult();
-                    return new ValueTask(releaseHeldPublication.Task);
+                    firstSendStarted.TrySetResult();
+                    return new ValueTask(releaseFirstSend.Task);
+                }
+
+                if (ordinal == 4)
+                {
+                    successorSendStarted.TrySetResult();
+                    return new ValueTask(releaseSuccessorSend.Task);
+                }
+
+                if (message.Contains("Latest queued activity.", StringComparison.Ordinal))
+                {
+                    latestSendStarted.TrySetResult();
                 }
 
                 return ValueTask.CompletedTask;
             });
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
+        using var provider = new ServiceCollection().AddSingleton(hub).BuildServiceProvider();
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             provider,
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
-        Assert.Equal(1, Volatile.Read(ref publicationCount));
-
         try
         {
-            await reporter.ActivityAsync(runId, "Held publication.");
-            await heldPublicationStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            await reporter.ActivityAsync(runId, "First held publication.");
+            await firstSendStarted.Task.WaitAsync(timeout);
+            reporter.ObserveNextPublicationHandoff(new(firstClaimReleased, resumeFirstWorker.Task, firstWorkerExited));
             await reporter.ActivityAsync(runId, "Superseded queued activity.");
+            await reporter.ActivityAsync(runId, "Coalesced activity.");
+            releaseFirstSend.TrySetResult();
+            await firstClaimReleased.Task.WaitAsync(timeout);
+            Assert.Equal(3, Volatile.Read(ref publicationCount));
+
+            await reporter.ActivityAsync(runId, "Successor held publication.");
+            await successorSendStarted.Task.WaitAsync(timeout);
+            resumeFirstWorker.TrySetResult();
+            await firstWorkerExited.Task.WaitAsync(timeout);
             await reporter.ActivityAsync(runId, "Latest queued activity.");
-            Assert.Equal(2, Volatile.Read(ref publicationCount));
         }
         finally
         {
-            releaseHeldPublication.TrySetResult();
+            releaseFirstSend.TrySetResult();
+            resumeFirstWorker.TrySetResult();
+            releaseSuccessorSend.TrySetResult();
         }
 
-        await latestPublicationObserved.Task.WaitAsync(TimeSpan.FromSeconds(1));
-
-        Assert.Equal(3, published.Count);
+        await latestSendStarted.Task.WaitAsync(timeout);
+        Assert.Equal(0, Volatile.Read(ref overlappingPublicationObserved));
+        Assert.Equal(5, published.Count);
         Assert.Contains("Latest queued activity.", published.Last(), StringComparison.Ordinal);
     }
 

@@ -21,16 +21,24 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     private readonly List<IDisposable> _resources = [];
     private readonly CancellationTokenSource _cancellation = new();
     private readonly ILogger _logger;
+    private readonly TimeSpan _shutdownTimeout;
+    private TaskCompletionSource<Task>? _workJoinProbe;
     private TaskCompletionSource? _shutdown;
     private TaskCompletionSource? _disposal;
     private long _startedStopping;
-    private TimeSpan _shutdownTimeout = DefaultTimeout;
     private int _incompleteDrainReported;
 
-    internal AppSurfaceDocsHarvestLifetime(IMemo memo, ILogger logger)
+    /// <summary>Creates a harvest owner with one budget shared by stop and disposal.</summary>
+    /// <param name="memo">The cache bound to this runtime.</param>
+    /// <param name="logger">Receives warnings from background work and cleanup.</param>
+    /// <param name="shutdownTimeout">The host's budget. An unset or infinite budget uses the finite host default.</param>
+    internal AppSurfaceDocsHarvestLifetime(IMemo memo, ILogger logger, TimeSpan? shutdownTimeout = null)
     {
         SnapshotMemo = memo;
         _logger = logger;
+        _shutdownTimeout = shutdownTimeout is { } budget && budget != Timeout.InfiniteTimeSpan
+            ? budget
+            : DefaultTimeout;
         Token = _cancellation.Token;
     }
 
@@ -46,11 +54,9 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
 
     internal bool IsStopping => Volatile.Read(ref _shutdown) is not null;
 
-    /// <summary>Uses the host budget, with a finite default for hosts configured to wait indefinitely.</summary>
-    internal void SetShutdownTimeout(TimeSpan timeout)
-    {
-        _shutdownTimeout = timeout == Timeout.InfiniteTimeSpan ? DefaultTimeout : timeout;
-    }
+    /// <summary>Lets a lifecycle test observe the admitted-work join before it releases the held worker.</summary>
+    /// <remarks>Arm the one-shot probe before shutdown and use an asynchronously continued completion source.</remarks>
+    internal void ObserveNextWorkJoin(TaskCompletionSource<Task> probe) => Volatile.Write(ref _workJoinProbe, probe);
 
     /// <summary>Transfers resources to this lifetime before the host exposes them to requests.</summary>
     internal void Own(IEnumerable<IDisposable> resources)
@@ -113,9 +119,9 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             {
                 // Shutdown cancellation is expected for admitted background work.
             }
-            catch (Exception ex) when (!IsProcessFatal(ex))
+            catch (Exception ex) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
             {
-                QueueWarning(_logger, ex, static (logger, error) =>
+                AppSurfaceDocsHarvestDiagnostics.QueueWarning(_logger, ex, static (logger, error) =>
                     logger.LogWarning(error, "AppSurface Docs background work failed."));
             }
             finally
@@ -127,11 +133,22 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     }
 
     /// <summary>Performs a synchronous publication under the same lock as the stop cutoff.</summary>
-    internal bool TryPublish(Func<bool> publish)
+    /// <typeparam name="TResult">The outcome of the admitted publication.</typeparam>
+    /// <param name="publish">The callback to invoke while admission is open.</param>
+    /// <param name="result">The callback's outcome when publication was admitted.</param>
+    /// <returns>Whether the runtime admitted and invoked the callback.</returns>
+    internal bool TryPublish<TResult>(Func<TResult> publish, [MaybeNullWhen(false)] out TResult result)
     {
         lock (_gate)
         {
-            return _shutdown is null && publish();
+            if (_shutdown is not null)
+            {
+                result = default;
+                return false;
+            }
+
+            result = publish();
+            return true;
         }
     }
 
@@ -228,16 +245,18 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             {
                 await _cancellation.CancelAsync().ConfigureAwait(false);
             }
-            catch (Exception ex) when (!IsProcessFatal(ex))
+            catch (Exception ex) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
             {
-                QueueWarning(_logger, ex, static (logger, error) =>
+                AppSurfaceDocsHarvestDiagnostics.QueueWarning(_logger, ex, static (logger, error) =>
                     logger.LogWarning(error, "An AppSurface Docs shutdown cancellation callback failed."));
             }
 
-            await Task.WhenAll(work).ConfigureAwait(false);
+            var workJoin = Task.WhenAll(work);
+            Interlocked.Exchange(ref _workJoinProbe, null)?.TrySetResult(workJoin);
+            await workJoin.ConfigureAwait(false);
             await DrainMemoRefreshesAsync().ConfigureAwait(false);
         }
-        catch (Exception ex) when (!IsProcessFatal(ex))
+        catch (Exception ex) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
         {
             ReportIncompleteDrain(ex);
         }
@@ -257,9 +276,9 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             {
                 resource.Dispose();
             }
-            catch (Exception ex) when (!IsProcessFatal(ex))
+            catch (Exception ex) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
             {
-                QueueWarning(_logger, ex, static (logger, error) =>
+                AppSurfaceDocsHarvestDiagnostics.QueueWarning(_logger, ex, static (logger, error) =>
                     logger.LogWarning(error, "An AppSurface Docs shutdown resource could not be disposed."));
             }
         }
@@ -297,41 +316,8 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     {
         if (Interlocked.Exchange(ref _incompleteDrainReported, 1) == 0)
         {
-            QueueWarning(_logger, error, static (logger, failure) =>
+            AppSurfaceDocsHarvestDiagnostics.QueueWarning(_logger, error, static (logger, failure) =>
                 logger.LogWarning(failure, "AppSurface Docs shutdown did not confirm that all runtime work finished."));
         }
     }
-
-    /// <summary>Queues a best-effort warning independently of work completion and cleanup.</summary>
-    /// <param name="logger">The logger that receives the warning.</param>
-    /// <param name="error">The exception associated with the warning, if any.</param>
-    /// <param name="writeWarning">The warning to write. Use a static callback to avoid retaining the work owner.</param>
-    internal static void QueueWarning(ILogger logger, Exception? error, Action<ILogger, Exception?> writeWarning)
-    {
-        // Keep deferred diagnostics independent of the caller's ambient context.
-        using var flow = ExecutionContext.IsFlowSuppressed()
-            ? (AsyncFlowControl?)null
-            : ExecutionContext.SuppressFlow();
-        _ = Task.Run(() => LogSafely(() => writeWarning(logger, error)));
-    }
-
-    /// <summary>Writes a lifecycle diagnostic without allowing a nonfatal logging failure to interrupt the operation.</summary>
-    /// <param name="log">The diagnostic to write, with its original exception and logging template.</param>
-    internal static void LogSafely(Action log)
-    {
-        try
-        {
-            log();
-        }
-        catch (Exception ex) when (!IsProcessFatal(ex))
-        {
-            // Logging is best effort when handling a lifecycle failure.
-        }
-    }
-
-    /// <summary>Classifies process-level failures that bypass harvest recovery throughout the runtime.</summary>
-    /// <param name="exception">The failure observed by the harvest operation.</param>
-    /// <returns>Whether the failure represents a process-level error.</returns>
-    internal static bool IsProcessFatal(Exception exception) =>
-        exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
 }

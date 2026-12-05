@@ -235,7 +235,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         {
             await activeHarvest.ConfigureAwait(false);
         }
-        catch (Exception exception) when (!AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception))
+        catch (Exception exception) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception))
         {
             // A failed active run still yields to the queued rebuild. The final failure is already represented by
             // the harvest reporter and health snapshot path.

@@ -76,6 +76,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     private CancellationTokenSource? _publicationRetryCancellation;
     private QueuedProgressPublication? _pendingPublicationRetry;
     private QueuedProgressPublication? _pendingBackgroundPublication;
+    private PublicationHandoffProbe? _publicationHandoffProbe;
     private bool _backgroundPublicationInFlight;
     private bool _suppressNextCompletionVisit;
     private bool _recordQueuedRebuildForNextRun;
@@ -104,6 +105,18 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     private readonly record struct QueuedProgressPublication(
         ProgressPublication Publication,
         bool PublishCompletionVisit);
+
+    /// <summary>Coordinates one outgoing publication worker with a successor in a lifecycle test.</summary>
+    /// <param name="Released">Signaled after the old worker relinquishes the claim.</param>
+    /// <param name="Resume">Releases the old worker to finish cleanup.</param>
+    /// <param name="Exited">Signaled after the old worker runs its cleanup.</param>
+    /// <remarks>Use asynchronously continued completion sources and release the resume gate in test cleanup.</remarks>
+    internal sealed record PublicationHandoffProbe(TaskCompletionSource Released, Task Resume, TaskCompletionSource Exited);
+
+    /// <summary>Lets a test hold the outgoing worker between releasing its claim and finishing its cleanup.</summary>
+    /// <remarks>Arm the probe before that worker releases its claim. A normal release consumes it once.</remarks>
+    internal void ObserveNextPublicationHandoff(PublicationHandoffProbe probe) =>
+        Volatile.Write(ref _publicationHandoffProbe, probe);
 
     /// <summary>
     /// Initializes a new instance of the harvest progress reporter.
@@ -690,16 +703,27 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>
-    /// Terminalizes a begun run when snapshot assembly or the cache commit fails.
-    /// </summary>
+    /// <summary>Identifies the stage that prevented a harvest run from publishing its snapshot.</summary>
+    internal enum FailureStage
+    {
+        /// <summary>Assembly ended before it produced a cacheable snapshot.</summary>
+        SnapshotAssembly,
+
+        /// <summary>The cache write failed or the cache rejected the snapshot.</summary>
+        CacheCommit,
+
+        /// <summary>The cache retained the snapshot, but a newer generation or snapshot took precedence.</summary>
+        PublicationSuperseded
+    }
+
+    /// <summary>Terminalizes a begun run that could not publish its snapshot.</summary>
     /// <param name="runId">The run that produced the snapshot.</param>
-    /// <param name="cacheCommitFailed">Whether snapshot assembly finished and the subsequent cache write failed.</param>
+    /// <param name="stage">The reason the run could not publish.</param>
     /// <remarks>
     /// This publishes a redacted failure only for the current run while the runtime is open.
     /// The caller retains ownership of any exception.
     /// </remarks>
-    internal ValueTask FailRunAsync(string runId, bool cacheCommitFailed = false)
+    internal ValueTask FailRunAsync(string runId, FailureStage stage = FailureStage.SnapshotAssembly)
     {
         ProgressPublication publication;
         lock (_gate)
@@ -722,6 +746,25 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                     })
                 .ToArray();
             SynchronizeHarvesterTelemetry_NoLock(harvesters);
+            const string retryHarvest = "Inspect the host logs for exception details, then retry the harvest.";
+            var (problem, cause, fix, activity) = stage switch
+            {
+                FailureStage.CacheCommit => (
+                    "AppSurface Docs could not commit the harvest snapshot.",
+                    "The cache write failed or the cache did not retain the replacement.",
+                    retryHarvest,
+                    "Harvest snapshot cache commit failed."),
+                FailureStage.PublicationSuperseded => (
+                    "AppSurface Docs could not publish the superseded harvest snapshot.",
+                    "A rebuild invalidated the snapshot or a newer snapshot was published.",
+                    "Load the docs again to use the current snapshot.",
+                    "Harvest snapshot publication was superseded."),
+                _ => (
+                    "AppSurface Docs could not finish building the harvest snapshot.",
+                    "Harvest post-processing failed after parser execution.",
+                    retryHarvest,
+                    "Harvest snapshot assembly failed.")
+            };
             var snapshot = snapshotWithTelemetry with
             {
                 State = AppSurfaceDocsHarvestRunState.Failed,
@@ -736,18 +779,12 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                     {
                         Code = "appsurfacedocs.harvest.aggregate_failed",
                         Severity = "Error",
-                        Problem = cacheCommitFailed
-                            ? "AppSurface Docs could not commit the harvest snapshot."
-                            : "AppSurface Docs could not finish building the harvest snapshot.",
-                        Cause = cacheCommitFailed
-                            ? "The cache write failed or the cache did not retain the replacement."
-                            : "Harvest post-processing failed after parser execution.",
-                        Fix = "Inspect the host logs for exception details, then retry the harvest."
+                        Problem = problem,
+                        Cause = cause,
+                        Fix = fix
                     }
                 ],
-                Activity = AddActivity(_snapshot.Activity, cacheCommitFailed
-                    ? "Harvest snapshot cache commit failed."
-                    : "Harvest snapshot assembly failed.")
+                Activity = AddActivity(_snapshot.Activity, activity)
             };
             _snapshot = snapshot;
             _completionVisitSuppressedRunIds.Remove(runId);
@@ -887,9 +924,9 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                 }
             }
         }
-        catch (Exception ex) when (!AppSurfaceDocsHarvestLifetime.IsProcessFatal(ex))
+        catch (Exception ex) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
         {
-            AppSurfaceDocsHarvestLifetime.QueueWarning(_logger, ex, static (logger, error) =>
+            AppSurfaceDocsHarvestDiagnostics.QueueWarning(_logger, ex, static (logger, error) =>
                 logger.LogWarning(error, "AppSurface Docs harvest progress publish failed."));
             lock (_gate)
             {
@@ -940,6 +977,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
     private async Task PublishBackgroundQueueAsync(QueuedProgressPublication queuedPublication)
     {
+        PublicationHandoffProbe? handoff = null;
         var ownsBackgroundPublicationClaim = true;
         try
         {
@@ -951,19 +989,27 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                 {
                     if (IsStopping || _pendingBackgroundPublication is not { } pendingPublication)
                     {
-                        _backgroundPublicationInFlight = false;
+                        // A successor may claim after the gate opens, so relinquish cleanup ownership first.
                         ownsBackgroundPublicationClaim = false;
-                        return;
+                        _backgroundPublicationInFlight = false;
+                        handoff = Interlocked.Exchange(ref _publicationHandoffProbe, null);
+                        break;
                     }
 
                     queuedPublication = pendingPublication;
                     _pendingBackgroundPublication = null;
                 }
             }
+
+            if (handoff is not null)
+            {
+                handoff.Released.TrySetResult();
+                await handoff.Resume;
+            }
         }
-        catch (Exception ex) when (!AppSurfaceDocsHarvestLifetime.IsProcessFatal(ex))
+        catch (Exception ex) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
         {
-            AppSurfaceDocsHarvestLifetime.QueueWarning(_logger, ex, static (logger, error) =>
+            AppSurfaceDocsHarvestDiagnostics.QueueWarning(_logger, ex, static (logger, error) =>
                 logger.LogWarning(error, "AppSurface Docs harvest progress publication loop stopped."));
         }
         finally
@@ -975,6 +1021,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                     _backgroundPublicationInFlight = false;
                 }
             }
+
+            handoff?.Exited.TrySetResult();
         }
     }
 
@@ -1176,10 +1224,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             ProgressPublication? publication = null;
             lock (_gate)
             {
-                if (ReferenceEquals(_ordinaryPublishCancellation, cancellation))
-                {
-                    _ordinaryPublishCancellation = null;
-                }
+                TryClearScheduledPublication_NoLock(ref _ordinaryPublishCancellation, cancellation);
 
                 if (!cancellation.IsCancellationRequested
                     && generation == _generation
@@ -1204,10 +1249,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         {
             lock (_gate)
             {
-                if (ReferenceEquals(_ordinaryPublishCancellation, cancellation))
-                {
-                    _ordinaryPublishCancellation = null;
-                }
+                TryClearScheduledPublication_NoLock(ref _ordinaryPublishCancellation, cancellation);
             }
         }
     }
@@ -1252,6 +1294,19 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         }
     }
 
+    private static bool TryClearScheduledPublication_NoLock(
+        ref CancellationTokenSource? slot,
+        CancellationTokenSource cancellation)
+    {
+        if (!ReferenceEquals(slot, cancellation))
+        {
+            return false;
+        }
+
+        slot = null;
+        return true;
+    }
+
     private async Task RetryPendingPublicationAsync(CancellationTokenSource cancellation)
     {
         using var _ = cancellation;
@@ -1261,10 +1316,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             QueuedProgressPublication? queuedPublication = null;
             lock (_gate)
             {
-                if (ReferenceEquals(_publicationRetryCancellation, cancellation))
-                {
-                    _publicationRetryCancellation = null;
-                }
+                TryClearScheduledPublication_NoLock(ref _publicationRetryCancellation, cancellation);
 
                 if (!cancellation.IsCancellationRequested)
                 {
@@ -1286,9 +1338,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         {
             lock (_gate)
             {
-                if (ReferenceEquals(_publicationRetryCancellation, cancellation))
+                if (TryClearScheduledPublication_NoLock(ref _publicationRetryCancellation, cancellation))
                 {
-                    _publicationRetryCancellation = null;
                     _pendingPublicationRetry = null;
                 }
             }

@@ -84,7 +84,7 @@ internal sealed class AppSurfaceDocsNamedInstancePreflightService : IHostedLifec
                     cancellationToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException
-                                              && !AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception))
+                                              && !AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception))
             {
                 throw new InvalidOperationException(
                     $"AppSurface Docs instance '{runtime.Name}' failed startup preflight. {exception.Message}",

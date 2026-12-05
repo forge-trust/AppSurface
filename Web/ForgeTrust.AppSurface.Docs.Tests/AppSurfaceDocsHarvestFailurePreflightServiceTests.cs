@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -57,12 +58,16 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
             .MustNotHaveHappened();
     }
 
-    [Fact]
-    public async Task DirectHostDisposal_ShouldCancelAndJoinAFactoryRegisteredAggregatorBeforeStartup()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectHostDisposal_ShouldApplyTheHostBudgetToAFactoryRegisteredAggregatorBeforeStartup(
+        bool budgetExpiredAtEntry)
     {
         var timeout = TimeSpan.FromSeconds(5);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workJoin = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var harvester = A.Fake<IDocHarvester>();
         A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
@@ -73,14 +78,24 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         {
             [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = Path.GetTempPath()
         });
+        if (budgetExpiredAtEntry)
+        {
+            builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.Zero);
+        }
+
         builder.Services.AddControllersWithViews();
-        builder.Services.AddSingleton(services => new DocAggregator(
-            [harvester],
-            services.GetRequiredService<AppSurfaceDocsOptions>(),
-            services.GetRequiredService<IWebHostEnvironment>(),
-            services.GetRequiredService<IMemo>(),
-            services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
-            services.GetRequiredService<ILogger<DocAggregator>>()));
+        builder.Services.AddSingleton(services =>
+        {
+            var aggregator = new DocAggregator(
+                [harvester],
+                services.GetRequiredService<AppSurfaceDocsOptions>(),
+                services.GetRequiredService<IWebHostEnvironment>(),
+                services.GetRequiredService<IMemo>(),
+                services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+                services.GetRequiredService<ILogger<DocAggregator>>());
+            aggregator.HarvestLifetime.ObserveNextWorkJoin(workJoin);
+            return aggregator;
+        });
         builder.Services.AddAppSurfaceDocs();
         var app = builder.Build();
 
@@ -91,11 +106,21 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
             var read = app.Services.GetRequiredService<DocAggregator>().GetDocsAsync();
             await started.Task.WaitAsync(timeout);
 
-            disposal = app.DisposeAsync().AsTask();
+            disposal = Task.Run(async () => await app.DisposeAsync());
             await cancellationObserved.Task.WaitAsync(timeout);
-            Assert.False(disposal.IsCompleted);
+            var joinedWork = await workJoin.Task.WaitAsync(timeout);
+            Assert.False(joinedWork.IsCompleted);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => coordinator.RequestRebuildAsync(CancellationToken.None).AsTask());
+            if (budgetExpiredAtEntry)
+            {
+                await disposal.WaitAsync(timeout);
+                Assert.False(joinedWork.IsCompleted);
+            }
+            else
+            {
+                Assert.False(disposal.IsCompleted);
+            }
 
             release.TrySetResult();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(timeout));
@@ -104,7 +129,8 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         finally
         {
             release.TrySetResult();
-            await (disposal ?? app.DisposeAsync().AsTask()).WaitAsync(timeout);
+            disposal ??= Task.Run(async () => await app.DisposeAsync());
+            await disposal.WaitAsync(timeout);
         }
 
         async Task<IReadOnlyList<DocNode>> HoldHarvestAsync(CancellationToken token)

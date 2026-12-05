@@ -126,6 +126,8 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         services.AddOptions<AppSurfaceDocsOptions>()
             .BindConfiguration(AppSurfaceDocsOptions.SectionName)
             .PostConfigure(NormalizeOptions)
+            .PostConfigure<IOptions<HostOptions>>(
+                (options, hostOptions) => options.HostShutdownTimeout = hostOptions.Value.ShutdownTimeout)
             .ValidateOnStart();
         services.AddOptions<AppSurfaceProductIntelligenceOptions>()
             .PostConfigure<AppSurfaceDocsOptions>(
@@ -169,29 +171,22 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         TryAddPythonDocHarvester(services);
         services.TryAddSingleton<DocFeaturedPageResolver>();
         services.TryAddSingleton<AppSurfaceDocsHarvestProgressReporter>();
+        services.TryAddSingleton(sp => new AppSurfaceDocsHarvestLifetime(
+            sp.GetRequiredService<IMemo>(),
+            sp.GetRequiredService<ILogger<DocAggregator>>(),
+            sp.GetService<IOptions<HostOptions>>()?.Value.ShutdownTimeout));
         services.TryAddSingleton(sp =>
         {
-            var lifetime = new AppSurfaceDocsHarvestLifetime(
-                sp.GetRequiredService<IMemo>(), sp.GetRequiredService<ILogger<DocAggregator>>());
-            if (sp.GetService<IOptions<HostOptions>>() is { } hostOptions)
-            {
-                lifetime.SetShutdownTimeout(hostOptions.Value.ShutdownTimeout);
-            }
-
-            return lifetime;
-        });
-        services.TryAddSingleton(sp =>
-        {
+            var harvesters = sp.GetServices<IDocHarvester>();
+            var options = sp.GetRequiredService<AppSurfaceDocsOptions>();
+            var environment = sp.GetRequiredService<IWebHostEnvironment>();
+            var sanitizer = sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>();
+            var urls = sp.GetRequiredService<DocsUrlBuilder>();
+            var logger = sp.GetRequiredService<ILogger<DocAggregator>>();
+            var progress = sp.GetService<AppSurfaceDocsHarvestProgressReporter>();
+            // DI disposes in reverse creation order. Resolve the harvest dependencies before their shutdown owner.
             var lifetime = sp.GetRequiredService<AppSurfaceDocsHarvestLifetime>();
-            return new DocAggregator(
-                lifetime,
-                sp.GetServices<IDocHarvester>(),
-                sp.GetRequiredService<AppSurfaceDocsOptions>(),
-                sp.GetRequiredService<IWebHostEnvironment>(),
-                sp.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
-                sp.GetRequiredService<DocsUrlBuilder>(),
-                sp.GetRequiredService<ILogger<DocAggregator>>(),
-                sp.GetService<AppSurfaceDocsHarvestProgressReporter>());
+            return new DocAggregator(lifetime, harvesters, options, environment, sanitizer, urls, logger, progress);
         });
         services.TryAddSingleton<AppSurfaceDocsHarvestCoordinator>();
         services.TryAddEnumerable(

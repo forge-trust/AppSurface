@@ -761,7 +761,10 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             harvesters,
             options,
             environment,
-            new AppSurfaceDocsHarvestLifetime(memo ?? throw new ArgumentNullException(nameof(memo)), logger),
+            new AppSurfaceDocsHarvestLifetime(
+                memo ?? throw new ArgumentNullException(nameof(memo)),
+                logger,
+                options?.HostShutdownTimeout),
             sanitizer,
             docsUrlBuilder,
             logger,
@@ -1362,11 +1365,11 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         {
             try
             {
-                await _harvestProgress.FailRunAsync(runId, cacheCommitFailed: false);
+                await _harvestProgress.FailRunAsync(runId);
             }
             catch (Exception reportingException) when (!IsFatalException(reportingException))
             {
-                AppSurfaceDocsHarvestLifetime.LogSafely(() =>
+                AppSurfaceDocsHarvestDiagnostics.LogSafely(() =>
                     _logger.LogWarning(reportingException, "AppSurface Docs could not report the snapshot assembly failure."));
             }
 
@@ -1564,7 +1567,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     private ValueTask ReportSnapshotCommitFailureAsync(CachedDocsSnapshot snapshot)
     {
         snapshot.CompleteDownloadSourcePublication(false);
-        return ReportSnapshotCommitProgressAsync(snapshot, committed: false);
+        return ReportSnapshotPublicationAsync(snapshot, AppSurfaceDocsHarvestProgressReporter.FailureStage.CacheCommit);
     }
 
     private async ValueTask PublishSnapshotAsync(long generation, CachedDocsSnapshot snapshot)
@@ -1574,18 +1577,28 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             return;
         }
 
-        var published = HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot));
-        if (!published)
+        if (!HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot), out var outcome))
         {
             snapshot.CompleteDownloadSourcePublication(false);
+            return;
         }
-        else
+
+        if (outcome == DownloadSourcePublicationOutcome.Published)
         {
-            await ReportSnapshotCommitProgressAsync(snapshot, committed: true);
+            await ReportSnapshotPublicationAsync(snapshot, failure: null);
+        }
+        else if (outcome == DownloadSourcePublicationOutcome.Superseded)
+        {
+            snapshot.CompleteDownloadSourcePublication(false);
+            await ReportSnapshotPublicationAsync(
+                snapshot,
+                AppSurfaceDocsHarvestProgressReporter.FailureStage.PublicationSuperseded);
         }
     }
 
-    private async ValueTask ReportSnapshotCommitProgressAsync(CachedDocsSnapshot snapshot, bool committed)
+    private async ValueTask ReportSnapshotPublicationAsync(
+        CachedDocsSnapshot snapshot,
+        AppSurfaceDocsHarvestProgressReporter.FailureStage? failure)
     {
         if (_harvestProgress is null)
         {
@@ -1594,13 +1607,13 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
         try
         {
-            if (committed)
+            if (failure is { } stage)
             {
-                await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
+                await _harvestProgress.FailRunAsync(snapshot.HarvestRunId, stage);
             }
             else
             {
-                await _harvestProgress.FailRunAsync(snapshot.HarvestRunId, cacheCommitFailed: true);
+                await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
             }
         }
         catch (Exception ex) when (!IsFatalException(ex))
@@ -1610,22 +1623,29 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     }
 
     private void LogSnapshotCommitReportingFailure(Exception exception) =>
-        AppSurfaceDocsHarvestLifetime.LogSafely(() =>
+        AppSurfaceDocsHarvestDiagnostics.LogSafely(() =>
             _logger.LogWarning(exception, "AppSurface Docs could not report the snapshot commit outcome."));
 
-    private bool PublishMarkdownDownloadSources(long generation, CachedDocsSnapshot snapshot)
+    private enum DownloadSourcePublicationOutcome
+    {
+        Published,
+        AlreadyPublished,
+        Superseded
+    }
+
+    private DownloadSourcePublicationOutcome PublishMarkdownDownloadSources(long generation, CachedDocsSnapshot snapshot)
     {
         lock (_markdownDownloadSourcesGate)
         {
             if (snapshot.HasPublishedDownloadSources)
             {
-                return false;
+                return DownloadSourcePublicationOutcome.AlreadyPublished;
             }
 
             if (Interlocked.Read(ref _cacheGeneration) != generation || snapshot.Sequence < _lastPublishedSnapshotSequence)
             {
                 snapshot.MarkdownDownloadSources.Release();
-                return false;
+                return DownloadSourcePublicationOutcome.Superseded;
             }
 
             // Same-generation stale-while-revalidate requests may still hold the previous snapshot. Let that source map
@@ -1634,7 +1654,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             _activeMarkdownDownloadSources = snapshot.MarkdownDownloadSources;
             _lastPublishedSnapshotSequence = snapshot.Sequence;
             snapshot.CompleteDownloadSourcePublication(true);
-            return true;
+            return DownloadSourcePublicationOutcome.Published;
         }
     }
 
@@ -2046,7 +2066,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
     private static bool IsFatalException(Exception exception)
     {
-        return AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception)
+        return AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception)
             || exception is AppDomainUnloadedException
             or BadImageFormatException
             or CannotUnloadAppDomainException

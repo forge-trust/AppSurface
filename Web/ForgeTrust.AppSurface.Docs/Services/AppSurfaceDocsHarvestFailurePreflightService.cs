@@ -85,9 +85,9 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedLife
                     {
                         await EnsureHarvestStarted();
                     }
-                    catch (Exception ex) when (!lifetime.IsStopping && !AppSurfaceDocsHarvestLifetime.IsProcessFatal(ex))
+                    catch (Exception ex) when (!lifetime.IsStopping && !AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
                     {
-                        AppSurfaceDocsHarvestLifetime.QueueWarning(logger, ex, static (warningLogger, error) =>
+                        AppSurfaceDocsHarvestDiagnostics.QueueWarning(logger, ex, static (warningLogger, error) =>
                             warningLogger.LogWarning(error, "AppSurface Docs background harvest warmup failed."));
                     }
                 });
@@ -101,7 +101,7 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedLife
         }
 
         var exception = new AppSurfaceDocsHarvestFailedException(health);
-        AppSurfaceDocsHarvestLifetime.LogSafely(() => logger.LogCritical(
+        AppSurfaceDocsHarvestDiagnostics.LogSafely(() => logger.LogCritical(
             exception,
             "AppSurface Docs strict harvest failed during startup. {Message}",
             exception.Message));

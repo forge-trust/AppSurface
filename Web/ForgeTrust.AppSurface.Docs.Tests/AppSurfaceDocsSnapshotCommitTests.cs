@@ -85,6 +85,29 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
     }
 
     [Fact]
+    public async Task ConfirmedWriteForInvalidatedGeneration_EndsTheRunWithoutPublishingTheDownload()
+    {
+        using var source = new SourceDirectory();
+        await source.WriteAsync();
+        using var cache = new ObservedCache();
+        using var memo = new Memo(cache);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var reporter = new AppSurfaceDocsHarvestProgressReporter(
+            services, NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        var aggregator = source.CreateAggregator(memo, reporter);
+        await using var owner = aggregator.HarvestLifetime;
+        cache.OnObservedStore = aggregator.InvalidateCache;
+
+        Assert.Null(await aggregator.GetMarkdownDownloadSourceAsync("guide").WaitAsync(TestTimeout));
+        Assert.Equal(1, cache.SuccessfulReads);
+        var run = reporter.CurrentSnapshot;
+        Assert.Equal(AppSurfaceDocsHarvestRunState.Failed, run.State);
+        var diagnostic = Assert.Single(run.Diagnostics);
+        Assert.Equal("AppSurface Docs could not publish the superseded harvest snapshot.", diagnostic.Problem);
+        Assert.Equal("Load the docs again to use the current snapshot.", diagnostic.Fix);
+    }
+
+    [Fact]
     public async Task StopBeforeCommit_StoresNoSnapshotAndDoesNotPublishCompletion()
     {
         using var source = new SourceDirectory();
@@ -107,12 +130,18 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         await using var owner = aggregator.HarvestLifetime;
 
         var download = aggregator.GetMarkdownDownloadSourceAsync("guide");
-        await waiting.Task.WaitAsync(TestTimeout);
-        await owner.StopAsync(CancellationToken.None).WaitAsync(TestTimeout);
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
-        Assert.Equal(0, cache.CreatedEntries);
-        Assert.Equal(AppSurfaceDocsHarvestRunState.Running, reporter.CurrentSnapshot.State);
+        try
+        {
+            await waiting.Task.WaitAsync(TestTimeout);
+            await owner.StopAsync(CancellationToken.None).WaitAsync(TestTimeout);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download.WaitAsync(TestTimeout));
+            Assert.Equal(0, cache.CreatedEntries);
+            Assert.Equal(AppSurfaceDocsHarvestRunState.Running, reporter.CurrentSnapshot.State);
+        }
+        finally
+        {
+            finish.TrySetResult();
+        }
     }
 
     [Theory]

@@ -1041,9 +1041,18 @@ public sealed class Memo : IMemo, IDisposable
             ExceptionDispatchInfo.Capture(failure.Exception).Throw();
         }
 
-        if (context.Policy.StaleWhileRevalidate.HasValue && cached is StaleCacheEntry staleEntry)
+        if (cached is StaleCacheEntry staleEntry)
         {
-            return TryReadScopedStaleValue(context, staleEntry, out read);
+            if (context.Policy.StaleWhileRevalidate.HasValue)
+            {
+                return TryReadScopedStaleValue(context, staleEntry, out read);
+            }
+
+            if (staleEntry.Classify(_utcNow()) == StaleEntryFreshness.Expired)
+            {
+                read = default;
+                return false;
+            }
         }
 
         read = new MemoScopedRead<TResult>(ReadScopedValue<TResult>(cached), null);
@@ -1115,24 +1124,19 @@ public sealed class Memo : IMemo, IDisposable
         catch (Exception exception) when (exception is not ObjectDisposedException
                                            && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
         {
-            TryStoreScopedFailure(context, exception);
+            CacheScopedFailure(context, exception);
             throw;
         }
 
-        object entry;
-        MemoryCacheEntryOptions options;
-        if (context.Policy.StaleWhileRevalidate.HasValue)
+        var committed = TryCommitScopedEntry(context, () =>
         {
-            entry = CreateStaleCacheEntry(result, context.Policy);
-            options = CreateStaleEntryOptions(context.Policy);
-        }
-        else
-        {
-            entry = new ScopedCacheEntry(result);
-            options = CreateEntryOptions(context.Policy);
-        }
+            if (context.Policy.StaleWhileRevalidate.HasValue)
+            {
+                return CreateScopedStaleCacheWrite(result, context.Policy);
+            }
 
-        var committed = TryCommitScopedEntry(context, entry, options);
+            return ((object)new ScopedCacheEntry(result), CreateEntryOptions(context.Policy));
+        });
         var receipt = new TaskCompletionSource<(bool Committed, TResult? Value)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         receipt.SetResult((committed, committed ? result : default));
@@ -1162,11 +1166,9 @@ public sealed class Memo : IMemo, IDisposable
 
             var result = await context.Factory(context.State, CancellationToken.None);
             ThrowIfDisposed();
-            var replacement = CreateStaleCacheEntry(result, context.Policy);
             var committed = TryCommitScopedEntry(
                 context,
-                replacement,
-                CreateStaleEntryOptions(context.Policy),
+                () => CreateScopedStaleCacheWrite(result, context.Policy),
                 staleEntry);
             if (committed)
             {
@@ -1191,8 +1193,7 @@ public sealed class Memo : IMemo, IDisposable
 
     private bool TryCommitScopedEntry<TState, TResult>(
         ScopedReadContext<TState, TResult> context,
-        object entry,
-        MemoryCacheEntryOptions options,
+        Func<(object Entry, MemoryCacheEntryOptions Options)> createEntry,
         StaleCacheEntry? expectedStaleEntry = null)
     {
         return context.Scope.TryCommit(() =>
@@ -1203,6 +1204,7 @@ public sealed class Memo : IMemo, IDisposable
                 return false;
             }
 
+            var (entry, options) = createEntry();
             _cache.Set(context.CacheKey, entry, options);
             return _cache.TryGetValue(context.CacheKey, out var stored) && ReferenceEquals(stored, entry);
         });
@@ -1210,26 +1212,43 @@ public sealed class Memo : IMemo, IDisposable
 
     private bool IsScopedStaleRefreshSuperseded(object key, StaleCacheEntry expectedStaleEntry)
     {
-        if (!_cache.TryGetValue(key, out var current)
-            || ReferenceEquals(current, expectedStaleEntry))
+        return _cache.TryGetValue(key, out var current)
+            && (current is not StaleCacheEntry currentStaleEntry
+                || IsFreshStaleReplacement(currentStaleEntry, expectedStaleEntry));
+    }
+
+    private bool IsFreshStaleReplacement(StaleCacheEntry current, StaleCacheEntry expected)
+    {
+        if (ReferenceEquals(current, expected))
         {
             return false;
         }
 
-        if (current is not StaleCacheEntry currentStaleEntry)
+        lock (current.Gate)
         {
-            return true;
-        }
-
-        lock (currentStaleEntry.Gate)
-        {
-            return currentStaleEntry.Classify(_utcNow()) == StaleEntryFreshness.Fresh;
+            return current.Classify(_utcNow()) == StaleEntryFreshness.Fresh;
         }
     }
 
-    private bool TryStoreScopedFailure<TState, TResult>(ScopedReadContext<TState, TResult> context, Exception exception)
+    private void CacheScopedFailure<TState, TResult>(ScopedReadContext<TState, TResult> context, Exception exception)
     {
-        return TryCommitScopedEntry(context, new CachedFailure(exception), CreateFailureEntryOptions());
+        context.Scope.TryCommit(() =>
+        {
+            if (_cache.TryGetValue(context.CacheKey, out var cached) && IsUsableScopedValue(cached))
+            {
+                return false;
+            }
+
+            _cache.Set(context.CacheKey, new CachedFailure(exception), CreateFailureEntryOptions());
+            return true;
+        });
+    }
+
+    private bool IsUsableScopedValue(object? cached)
+    {
+        return cached is not CachedFailure
+            && (cached is not StaleCacheEntry staleEntry
+                || staleEntry.Classify(_utcNow()) != StaleEntryFreshness.Expired);
     }
 
     private MemoryCacheEntryOptions CreateFailureEntryOptions() =>
@@ -1257,12 +1276,23 @@ public sealed class Memo : IMemo, IDisposable
             AbsoluteExpirationRelativeToNow = policy.AbsoluteExpiration!.Value.Add(policy.StaleWhileRevalidate!.Value)
         };
 
+    /// <summary>
+    /// Creates stale metadata and backing-cache expiration from one timestamp inside the scope commit gate.
+    /// </summary>
+    private (object Entry, MemoryCacheEntryOptions Options) CreateScopedStaleCacheWrite<TResult>(
+        TResult result,
+        CachePolicy policy)
+    {
+        var entry = CreateStaleCacheEntry(result, policy);
+        return (entry, new MemoryCacheEntryOptions { AbsoluteExpiration = entry.StaleUntilUtc });
+    }
+
     private StaleCacheEntry CreateStaleCacheEntry<TResult>(TResult result, CachePolicy policy)
     {
         var freshDuration = policy.AbsoluteExpiration!.Value;
         var staleDuration = policy.StaleWhileRevalidate!.Value;
-        var now = _utcNow();
-        return new StaleCacheEntry(result, now.Add(freshDuration), now.Add(freshDuration).Add(staleDuration));
+        var freshUntilUtc = _utcNow().Add(freshDuration);
+        return new StaleCacheEntry(result, freshUntilUtc, freshUntilUtc.Add(staleDuration));
     }
 
     private static TResult ReadScopedValue<TResult>(object? cached)
@@ -1395,15 +1425,9 @@ public sealed class Memo : IMemo, IDisposable
 
             if (_cache.TryGetValue(key, out object? cached)
                 && cached is StaleCacheEntry currentEntry
-                && !ReferenceEquals(currentEntry, staleEntry))
+                && IsFreshStaleReplacement(currentEntry, staleEntry))
             {
-                lock (currentEntry.Gate)
-                {
-                    if (currentEntry.Classify(_utcNow()) == StaleEntryFreshness.Fresh)
-                    {
-                        return;
-                    }
-                }
+                return;
             }
 
             var result = await factory(state, CancellationToken.None);

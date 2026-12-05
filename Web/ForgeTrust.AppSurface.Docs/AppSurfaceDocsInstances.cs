@@ -823,15 +823,10 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         var memo = timeProvider is null
             ? new Memo(cache)
             : new Memo(cache, failureCacheDuration: null, timeProvider: timeProvider);
-        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, aggregatorLogger);
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, aggregatorLogger, shutdownTimeout);
         try
         {
             lifetime.Own([memo, cache]);
-            if (shutdownTimeout is { } timeout)
-            {
-                lifetime.SetShutdownTimeout(timeout);
-            }
-
             var progress = new AppSurfaceDocsHarvestProgressReporter(
                 services,
                 loggerFactory.CreateLogger<AppSurfaceDocsHarvestProgressReporter>(),

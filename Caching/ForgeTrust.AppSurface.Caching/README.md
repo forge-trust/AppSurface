@@ -76,14 +76,14 @@ If a foreground factory observes caller cancellation, that cancellation applies 
 
 The scope cutoff is atomic and nonblocking. `Close()` does not cancel admitted factories or wait for cache callbacks. A commit that observes the scope open inside its commit gate wins admission and may finish after `Close()` returns. A later commit observes the closed scope and is rejected. The owner must join accepted read calls because a winning synchronous cache write can still be finishing after the cutoff. Refresh-task tracking uses a separate synchronization gate, so a drain snapshot does not wait for a cache write callback.
 
-Pass an owner-controlled cancellation token through the factory closure for detached refreshes. The token parameter supplied to a background factory is not the owner's cancellation token.
+Pass an owner-controlled cancellation token through the factory closure for detached refreshes. The token parameter supplied to a background factory is independent of the owner's cancellation token.
 
 ```csharp
 var scope = new MemoRefreshScope();
 var read = await memo.GetScopedAsync(
     scope,
     documentId,
-    (id, _) => RefreshDocumentAsync(id, ownerCancellationToken),
+    (id, _) => RefreshDocumentAsync(id, ownerCancellation.Token),
     CachePolicy.AbsoluteWithStaleWhileRevalidate(
         TimeSpan.FromMinutes(5),
         TimeSpan.FromMinutes(5)));
@@ -94,32 +94,27 @@ if (read.CommitReceipt is { } receipt)
 }
 ```
 
-For shutdown, stop issuing reads, call `scope.Close()`, join every accepted scoped read task, record any task faults or cancellations, and continue to drain the scope's background refreshes. The drain token cancels only the wait. If the deadline expires while a refresh is still running, keep the `Memo` and its cache alive until that refresh reaches a terminal state. The following fragment assumes `acceptedScopedReadTasks` is a materialized collection and `logger` is the host's logger.
+For shutdown, stop admitting reads and capture the accepted read tasks, then close the scope and signal the owner-controlled cancellation source used by the factories. Join the accepted reads before taking the background refresh snapshot so a read already in progress can register its refresh. The caller's shutdown token bounds the wait for all of this work. Retain and observe the cleanup task, including faults from cancellation callbacks or reads. If the deadline expires, cleanup continues and keeps the resources alive until the work ends. This example assumes the caller owns the Memo. For a borrowed instance, its owner coordinates disposal across all users.
 
 ```csharp
 scope.Close();
-var acceptedReads = Task.WhenAll(acceptedScopedReadTasks);
-try
+Task cleanup = FinishShutdownAsync();
+await cleanup.WaitAsync(shutdownToken);
+
+async Task FinishShutdownAsync()
 {
-    await acceptedReads;
-}
-catch (Exception)
-{
-    foreach (var acceptedRead in acceptedScopedReadTasks)
+    try
     {
-        if (acceptedRead.IsFaulted)
-        {
-            logger.LogError(acceptedRead.Exception, "An accepted scoped read failed during shutdown.");
-        }
-        else if (acceptedRead.IsCanceled)
-        {
-            logger.LogWarning("An accepted scoped read was canceled during shutdown.");
-        }
+        await Task.WhenAll(ownerCancellation.CancelAsync(), Task.WhenAll(acceptedScopedReadTasks));
+    }
+    finally
+    {
+        await scope.DrainBackgroundRefreshesAsync();
+        memo.Dispose();
+        ownerCancellation.Dispose();
+        // The cache owner can dispose the cache after its other users also finish.
     }
 }
-
-await scope.DrainBackgroundRefreshesAsync(shutdownToken); // Cancellation ends only the wait, so defer disposal until refreshes terminate.
-memo.Dispose();
 ```
 
 For deterministic observation or graceful shutdown, stop new requests, await already accepted read calls, drain their background snapshot under your existing cancellation/deadline, then dispose Memo and its borrowed cache. `Dispose()` closes admission, while admitted key-lock holders and waiters retain their shared permit until they exit. Disposal does not cancel or join factories. Grouped and ungrouped holders and waiters observe `ObjectDisposedException` when they reach the next disposed-state check. Reads accepted later are outside the drain snapshot. The [Memo ownership controls](https://github.com/forge-trust/AppSurface/blob/main/Caching/ForgeTrust.AppSurface.Caching.Tests/MemoTests.cs) hold real refreshes and verify pending drainage, cancellation without factory cancellation, publication after a join, and disposal behavior for grouped and ungrouped readers.
