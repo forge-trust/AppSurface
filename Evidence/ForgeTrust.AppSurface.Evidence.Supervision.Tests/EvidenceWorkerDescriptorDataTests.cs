@@ -108,11 +108,22 @@ public sealed class EvidenceWorkerDescriptorDataTests
         Assert.Equal("csharp/4523b7bf72a34fc7a36786857556e574", descriptor.RunId);
         Assert.Equal(123, descriptor.WorkerPid);
         Assert.Equal(456, descriptor.BrokerPid);
+        Assert.Equal(Accounts.SubjectUid, descriptor.SubjectUid);
+        Assert.Equal(Accounts.SubjectGid, descriptor.SubjectGid);
+        Assert.Equal("/opt/runtime/dotnet", descriptor.DotnetPath);
+        Assert.Equal(Layout.RawResultsRoot, descriptor.TestOutputRoot);
         Assert.Equal("/opt/tool/policy.json", descriptor.PolicyFile);
         Assert.Equal("/run/appsurface-evidence-4523b7bf72a34fc7a36786857556e574/worker/broker/control.sock", descriptor.SocketPath);
+        Assert.Equal(EntryHash, descriptor.EntrySha256);
+        Assert.Equal(new string('a', 40), descriptor.BaseRevision);
+        Assert.Equal(new string('b', 40), descriptor.SubjectRevision);
+        Assert.Equal("workflow/ref", descriptor.WorkflowIdentity);
         Assert.Equal(new[] { "src/Item.cs" }, descriptor.Paths);
         Assert.Equal("profile-1", Assert.Single(descriptor.ObservationProfileIds));
         Assert.Empty(descriptor.ObservationProducerIds);
+        Assert.Equal(30, descriptor.AdmissionSeconds);
+        Assert.Equal(120, descriptor.StartSeconds);
+        Assert.Equal(60, descriptor.CollectionSeconds);
 
         var paths = Assert.IsAssignableFrom<IList<string>>(descriptor.Paths);
         Assert.Throws<NotSupportedException>(() => paths[0] = "changed");

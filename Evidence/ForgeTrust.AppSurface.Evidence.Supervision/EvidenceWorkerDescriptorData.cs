@@ -169,9 +169,17 @@ internal sealed class EvidenceWorkerDescriptorData
 
     private static byte[] Serialize(Action<Utf8JsonWriter> write, int maximumBytes = MaximumJsonBytes)
     {
-        using var stream = new BoundedJsonStream(maximumBytes);
-        using (var writer = new Utf8JsonWriter(stream)) { write(writer); writer.Flush(); }
-        return stream.Snapshot();
+        // An array-backed stream cannot grow. Start at zero logical length while retaining the full capacity.
+        using var stream = new MemoryStream(new byte[maximumBytes], writable: true);
+        stream.SetLength(0);
+        try
+        {
+            using var writer = new Utf8JsonWriter(stream);
+            write(writer);
+            writer.Flush();
+        }
+        catch (NotSupportedException) { throw Rejected(); }
+        return stream.ToArray();
     }
 
     private static bool LowerHash(string? value) => value is { Length: 64 }
@@ -179,27 +187,4 @@ internal sealed class EvidenceWorkerDescriptorData
     private static void Require([DoesNotReturnIf(false)] bool condition) { if (!condition) throw Rejected(); }
     private static EvidenceAdmissionException Rejected() =>
         new("ASEVD402", "The worker descriptor data is invalid or exceeds its bound.");
-
-    private sealed class BoundedJsonStream(int maximumBytes) : Stream
-    {
-        private readonly byte[] _bytes = new byte[maximumBytes];
-        private int _length;
-        internal byte[] Snapshot() => _bytes.AsSpan(0, _length).ToArray();
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => _length;
-        public override long Position { get => _length; set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            Require(buffer.Length <= _bytes.Length - _length);
-            buffer.CopyTo(_bytes.AsSpan(_length));
-            _length += buffer.Length;
-        }
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-    }
 }
