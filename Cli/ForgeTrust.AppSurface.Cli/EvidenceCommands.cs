@@ -4,6 +4,7 @@ using System.Text;
 using CliFx;
 using CliFx.Binding;
 using CliFx.Infrastructure;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
@@ -208,6 +209,14 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
     [CommandOption("solution", Description = "Solution supplied to the built-in coverage producer when the selected profile requires coverage.")]
     public string? SolutionPath { get; set; }
 
+    /// <summary>Gets or sets the built-in test producer configuration. Defaults to Release.</summary>
+    [CommandOption("configuration", Description = "Built-in test producer configuration (Release or Debug). Defaults to Release.")]
+    public string? Configuration { get; set; }
+
+    /// <summary>Gets or sets whether the built-in test producer restores with NuGet locked mode.</summary>
+    [CommandOption("locked-mode", Description = "Use NuGet locked mode when restoring projects for the built-in test producer.")]
+    public bool LockedMode { get; set; }
+
     /// <summary>Gets or sets a value indicating whether the run is informative only and cannot satisfy a gate.</summary>
     [CommandOption("observation-only", Description = "Emit an informational observation claim instead of a gate-eligible claim.")]
     public bool ObservationOnly { get; set; }
@@ -237,14 +246,14 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
     internal Func<string?> StepSummaryPathResolver { get; set; } =
         static () => Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY");
 
-    /// <summary>Gets or sets the resolver for the repository root that declared test project paths are relative to.</summary>
+    /// <summary>Gets or sets the resolver for the repository root that declared test project paths, scoped coverage projects and patch paths are relative to.</summary>
     internal Func<string> RepositoryRootResolver { get; set; } =
         static () => GitRepositoryRootResolver.FindRepositoryRoot(Directory.GetCurrentDirectory());
 
     /// <inheritdoc />
     /// <remarks>
     /// Order: resolve the plan; reject selections that cannot run truthfully (<c>ASEVD214</c>, <c>ASEVD215</c>);
-    /// retire the earlier manifest, summary and selected <c>test</c> producer artifact directories (<c>ASEVD216</c> when one is a link); write the plan; run producers one at a
+    /// retire the earlier manifest, summary and selected <c>test</c> and scoped coverage producer artifact directories (<c>ASEVD216</c> when one is a link); write the plan; run producers one at a
     /// time; confirm returned artifacts on disk and downgrade a producer whose artifact is not there; write the
     /// manifest and summary. Kinds <c>coverage</c> and <c>test</c> are built in; any other kind is <c>Unavailable</c>.
     /// </remarks>
@@ -260,6 +269,16 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
             EvidenceReuseCommandOptions.ValidateContext(Reuse, plan);
             TestEvidenceRunSupport.ValidateSelection(plan);
             var hasTestProducer = plan.Profile.Producers.Any(TestEvidenceRunSupport.IsTestProducer);
+            if ((LockedMode || Configuration is not null) && !hasTestProducer)
+            {
+                throw new CommandException("--locked-mode and --configuration require a selected built-in test producer.");
+            }
+
+            if (Configuration is not (null or "Release" or "Debug"))
+            {
+                throw new CommandException("--configuration must be Release or Debug.");
+            }
+
             var testReports = new List<string>();
             string outputDirectory;
             try
@@ -310,7 +329,7 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
                 {
                     var produced = TestEvidenceRunSupport.IsTestProducer(producer)
                         ? await RunTestProducerAsync(plan, producer, artifactRoot, console, testReports, cancellationToken)
-                        : await RunProducerAsync(producer, resolution.DiffSnapshot, outputDirectory, console, cancellationToken);
+                        : await RunProducerAsync(producer, resolution.DiffSnapshot, outputDirectory, artifactRoot, console, cancellationToken);
                     var checkedResult = await TestEvidenceRunSupport.EnforceArtifactsAsync(artifactRoot, produced, cancellationToken);
                     if (!ReferenceEquals(checkedResult, produced))
                     {
@@ -322,7 +341,7 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
                 manifest = EvidenceManifestBuilder.Build(plan, results, ObservationOnly);
             }
 
-            await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions);
+            await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions, plan);
             await console.Output.WriteLineAsync(reuseDecisions is null
                 ? EvidenceCliWorkflow.FormatSummary(manifest)
                 : EvidenceCliWorkflow.FormatSummary(manifest, reuseDecisions));
@@ -366,16 +385,28 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
         EvidenceProducerDeclaration producer,
         EvidenceDiffSnapshot? diffSnapshot,
         string outputDirectory,
+        string artifactRoot,
         IConsole console,
         CancellationToken cancellationToken)
     {
-        return await _coverageProducer.RunAsync(
-            producer,
-            SolutionPath,
-            outputDirectory,
-            diffSnapshot,
-            CoverageTextWriters.Create(console.Output, console.Error),
+        var writers = CoverageTextWriters.Create(console.Output, console.Error);
+        if (!CoverageEvidenceProducer.IsScopedProducer(producer))
+        {
+            return await _coverageProducer.RunAsync(producer, SolutionPath, outputDirectory, diffSnapshot, writers, cancellationToken);
+        }
+
+        // A scoped producer writes its receipt under artifacts/<id>; the planner guarantees the id is one safe segment.
+        var execution = await _coverageProducer.RunWithInventoryAsync(
+            new(
+                Producer: producer,
+                SolutionPath: SolutionPath,
+                ExecutionRoot: outputDirectory,
+                DiffSnapshot: diffSnapshot,
+                Writers: writers,
+                ArtifactWriter: new EvidenceArtifactWriter(producer, PathUtils.PathUnder(artifactRoot, producer.Id)),
+                RepositoryRoot: RepositoryRootResolver()),
             cancellationToken);
+        return execution.Result;
     }
 
     private async Task<EvidenceProducerResult> RunTestProducerAsync(
@@ -390,6 +421,8 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
             declaration.Id,
             new TestEvidenceProducerOptions(RepositoryRootResolver())
             {
+                Configuration = Configuration ?? TestEvidenceProducerOptions.DefaultConfiguration,
+                LockedMode = LockedMode,
                 DiagnosticsDirectory = Path.Join(OutputDirectory, "diagnostics"),
                 Progress = console.Error,
             });
@@ -459,7 +492,7 @@ internal static class EvidenceReuseCommandOptions
         return receiptWait;
     }
 
-    /// <summary>Rejects local reuse in release or protected CI contexts and in profiles that select the preview test producer.</summary>
+    /// <summary>Rejects local reuse in release or protected CI contexts and in profiles that select the preview test producer (<c>ASEVD219</c>) or a scoped coverage producer (<c>ASEVD220</c>).</summary>
     /// <param name="reuse">Whether reuse is enabled; fresh invocations retain their existing behavior.</param>
     /// <param name="plan">The selected policy-bound plan.</param>
     /// <param name="environmentReader">Optional per-call environment seam, without process-wide test mutation.</param>
@@ -469,12 +502,15 @@ internal static class EvidenceReuseCommandOptions
             throw new CommandException("ASEVD215: local producer reuse is unavailable for release profiles and protected CI. Fix: run without --reuse in the trusted release workflow. Code: reuse.gate_context_forbidden. No producer or resource was started.");
         if (reuse && plan.Profile.Producers.Any(TestEvidenceRunSupport.IsTestProducer))
             throw new CommandException("ASEVD219: The preview test producer requires a fresh CLI run. Run the selected profile without --reuse. Code: reuse.test_preview_requires_fresh. No producer or resource was started.");
+        if (reuse && plan.Profile.Producers.Any(CoverageEvidenceProducer.IsScopedProducer))
+            throw new CommandException("ASEVD220: A scoped coverage producer requires a fresh CLI run. Run the selected profile without --reuse. Code: reuse.scoped_coverage_requires_fresh. No producer or resource was started.");
     }
 }
 
 /// <summary>
 /// Verifies that an immutable evidence manifest binds to its resolved plan and that its retained artifacts are intact, without rerunning producers.
 /// </summary>
+/// <remarks>Success reports the manifest's claim and eligibility and directs readers to separate provenance and gate checks.</remarks>
 [Command("evidence verify", Description = "Verify plan and manifest digests and retained artifacts without rerunning producers.")]
 internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow) : ICommand
 {
@@ -511,6 +547,7 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
                 : PlanPath;
             var (_, manifest) = await _workflow.VerifyAsync(planPath, ManifestPath, ArtifactRoot, console.RegisterCancellationHandler(), ForGate);
             await console.Output.WriteLineAsync($"Evidence manifest verified: {manifest.ClaimKind} ({manifest.Eligibility})");
+            await console.Output.WriteLineAsync(EvidenceCliWorkflow.ManifestProvenanceNotice);
         }
         catch (EvidenceCliException exception)
         {

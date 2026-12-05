@@ -344,6 +344,8 @@ appsurface pwa verify --url https://app.example.com
 appsurface pwa verify --base-url http://localhost:5055 --entry-path /account/resume --json
 ```
 
+If Ctrl+C cancels verification before the report is written, the command exits 130 without writing a JSON report. Treat an interrupted invocation as missing evidence.
+
 The verifier accepts HTTPS origins plus localhost, `127.0.0.1`, and `::1` development origins. Use `--entry-path` for the real HTML page a user lands on after auth, resume, or setup redirects; the path is app-root-relative and is resolved under any path base in `--url` or `--base-url`. The verifier follows same-origin, same-base-path redirects for entry, manifest, diagnostics, icon, service-worker, and offline fallback requests, and fails when a redirect leaves that boundary.
 
 `--surface install|push|all` selects the evidence surface. `install` is the default and preserves schema v2. `push` emits schema v3 server-known push-readiness evidence. `all` emits schema v3 with both install and push evidence. Entry-page discovery follows the selected surface: install looks for the manifest link, push looks for the AppSurface registration-helper metadata, and all checks both on the same entry page. `--expect-push enabled|disabled` applies only to `push` or `all` and defaults to `enabled`; passing it with `--surface install` is invalid. Install-only expectation flags are valid with `install` or `all`, not `push`. Use `--diagnostics-path /your/pwa-diagnostics` when the host changes `PwaOptions.DiagnosticsPath`; it defaults to `/_appsurface/pwa` and always probes that path's `status.json` child.
@@ -640,7 +642,13 @@ appsurface evidence verify ./TestResults/evidence/evidence-manifest.json
 
 The built-in producer reuses the private [`ForgeTrust.AppSurface.Evidence.Coverage`](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/README.md) engine used by `coverage run` and `coverage gate`; it writes the normal gate and patch-target artifacts beside its coverage output. When a policy requires patch thresholds, `evidence run` measures the same bounded `--diff-file` snapshot used to plan the selected profile, rather than reopening that path after execution starts. Browser E2E and resource-backed evidence belong in the separate consumer-owned [`ForgeTrust.AppSurface.Evidence.Aspire`](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md) lifecycle. An explicit policy-selected empty profile may claim `NoEvidenceRequired`; unavailable capability, a coverage producer whose required tests were filtered, a failed producer, a missing assertion, an unready declared resource, or a failed declared coverage threshold produces `ClaimKind.None` and command failure. `--observation-only` records a diagnostic claim that is deliberately ineligible for a PR or release gate.
 
-`run` also dispatches the preview built-in [`test` producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview) for policies that declare test projects for paths with no production code to cover; it reports per-project counts and makes no coverage claim. A filter declared in the policy for a `test` producer is part of the selection, so that producer can still pass when every selected test runs and passes. Profiles that select the preview test producer require fresh execution. A fresh run deletes the earlier manifest, summary, and the selected test producers’ artifact directories before it starts. See [Verifying evidence](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence) for artifact layout, `--artifact-root`, and `--for-gate`.
+`run` also dispatches the preview built-in [`test` producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview) for policies that declare test projects for paths with no production code to cover; it reports per-project counts and makes no coverage claim. A filter declared in the policy for a `test` producer is part of the selection, so that producer can still pass when every selected test runs and passes. Profiles that select the preview test producer require fresh execution. A fresh run deletes the earlier manifest, summary, and the selected test and scoped coverage producers’ artifact directories before it starts. See [Verifying evidence](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence) for artifact layout, `--artifact-root`, and `--for-gate`.
+
+A `coverage` producer may instead declare a [`coverageScope`](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#scoped-patch-coverage) block. `run` then runs only the declared test projects, scores changed lines under the declared sources from the declared assemblies' coverage, and closes `appsurface/coverage/patch-scoped@1`. It never evaluates overall thresholds, and `--reuse` is refused for it (`ASEVD220`).
+
+The test producer defaults to `Release`. Use `--configuration Debug` to override it and `--locked-mode` to require a locked NuGet restore. See [Build configuration and locked restore](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#build-configuration-and-locked-restore).
+
+The `run` summary and successful `verify` output remind readers to check manifest provenance and gate requirements separately.
 
 The v1 workflow has no outbound telemetry, no automatic assembly or test-project discovery, no Docker sandbox, no independent artifact attestation, and no semantic classifier that silently labels arbitrary getters or constructors low value. Keep generated-code exclusions and the coverage thresholds in the reviewed Evidence policy explicit. See the [EvidenceHost cookbook](../../guides/evidencehost-cookbook.md) for policy, E2E, release-envelope, and incomplete-profile patterns.
 
@@ -859,6 +867,7 @@ Options:
 - `--list-projects`: Lists selected and skipped projects without running tests.
 - `--no-discover-exclusive`: Disables automatic exclusive classification for integration or Playwright-shaped projects.
 - `--exclusive-test-project`: Repeatable project path or file name that should run exclusively.
+- `--exclusive-test-project-file`: Reads solution test project basenames to run exclusively from a UTF-8 policy file.
 - `--logger`: Repeatable `dotnet test` logger value forwarded as `--logger:<value>`.
 - `--test-argument`: Repeatable extra argument token appended to every `dotnet test` invocation. Supports split and joined forms; split form consumes exactly the next token, including dash-prefixed values.
 - `--test-results`: Managed test-result format. Use `junit` to write AppSurface-owned top-level JUnit files. Other values fail before tests run.
@@ -889,6 +898,14 @@ dotnet tool run appsurface coverage run \
 ```
 
 Use `--priority-test-project` for a known bottleneck that should start first even when its timing is missing or temporarily shorter. Priority projects must match one selected non-exclusive project. Duplicate, unmatched, ambiguous, or exclusive priority values fail before tests run so a typo does not silently change CI behavior.
+
+#### Exclusive Project Policy File
+
+Use `--exclusive-test-project-file` to apply a repository policy to solution discovery. A relative policy-file path resolves from the current working directory. The file must use strict UTF-8 without a byte-order mark and LF or CRLF line endings. Each nonblank line must contain one project basename with no directory separators. Basenames are case-insensitively unique, and each entry must match exactly one discovered solution test project using case-insensitive matching. Blank lines are ignored. The final entry may omit its line terminator.
+
+The command reports unreadable files, invalid encoding or line endings, duplicate entries, and missing or ambiguous project matches with `ASCOV101` before capability preflight, build, or test-suite execution. The option requires solution discovery, so it cannot be combined with explicit `--test-project` selection. Repeatable `--exclusive-test-project` remains available to external callers and can be combined with a policy file.
+
+The repository [shell coverage wrapper](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) and [solution coverage producer](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers) forward the policy-file path to this command.
 
 #### Exclude Discovered Test Projects
 
@@ -1124,7 +1141,7 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 
 | Code | Meaning | Fix |
 | --- | --- | --- |
-| `ASCOV101` | A command option or project path is invalid. | Correct the option value, pass an existing test project, or use a valid dedicated output path. |
+| `ASCOV101` | A command option, project path, or exclusive project policy file or selection is invalid. | Correct the option value, pass an existing test project, or use a valid dedicated output path. |
 | `ASCOV102` | Solution discovery or `dotnet sln <solution> list` failed. | Pass a valid `.sln`/`.slnx`, fix the solution file, or use repeated `--test-project`. |
 | `ASCOV103` | No Coverlet Cobertura files were produced. | Add the package required by the selected driver to every selected VSTest project, then rerun. |
 | `ASCOV104` | ReportGenerator merge failed. | Inspect per-project Cobertura files and rerun with `--dry-run` to verify selected projects. |

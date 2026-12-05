@@ -1,8 +1,10 @@
 using System.IO.Compression;
+using System.Text;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
+using RunOutcome = ForgeTrust.AppSurface.Evidence.Validation.LocalEvidenceOutput.RunOutcome;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
@@ -16,99 +18,222 @@ public sealed class LocalEvidenceOutputTests : IDisposable
     public async Task SuccessfulRun_PublishesOperationSpecificArchive(string operation, string archiveName)
     {
         var output = string.Empty;
-        var exitCode = await LocalEvidenceOutput.RunAsync(_repository, operation, (scratch, _) =>
+        var exitCode = await LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, (scratch, _) =>
         {
             output = scratch;
             Assert.Equal(Under(LocalRoot, ".scratch"), Directory.GetParent(scratch)?.Parent?.FullName);
-            return Task.FromResult(0);
+            return CompleteRunAsync(scratch, operation);
         });
 
         Assert.Equal(0, exitCode);
         Assert.False(Directory.Exists(output));
         using var archive = OpenArchive(archiveName);
-        Assert.Contains("run-status.txt", EntryNames(archive));
+        Assert.NotNull(archive.GetEntry("plan/evidence-plan.json"));
+        Assert.NotNull(archive.GetEntry("changed-paths.json"));
+        Assert.NotNull(archive.GetEntry("source-state.json"));
+        Assert.NotNull(archive.GetEntry("local-policy.json"));
+        Assert.Equal(operation == "local", archive.GetEntry("proof/evidence-manifest.json") is not null);
         Assert.Contains("Exit code: 0", ReadEntry(archive, "run-status.txt"));
+    }
+
+    [Fact]
+    public async Task ScratchCleanupFailure_PreservesTheCommittedArchiveAndReportsThePath()
+    {
+        await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+        {
+            await WriteOutputFileAsync(scratch, "package-build.log", "previous proof");
+            return await CompleteRunAsync(scratch, "local");
+        });
+
+        var workspace = string.Empty;
+        using var diagnostics = new StringWriter();
+        var exitCode = await WithDiagnosticWriterAsync(diagnostics, () =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+            {
+                workspace = Path.GetDirectoryName(scratch)!;
+                var tooDeepForCleanup = Enumerable.Repeat("d", new EvidenceWorkspaceOptions().MaxDepth + 1).ToArray();
+                Directory.CreateDirectory(Under(workspace, tooDeepForCleanup));
+                await WriteOutputFileAsync(scratch, "package-build.log", "current proof");
+                return await CompleteRunAsync(scratch, "local");
+            }));
+
+        Assert.Equal(0, exitCode);
+        Assert.True(Directory.Exists(workspace));
+        Assert.Contains($"Could not remove local evidence scratch at {workspace}", diagnostics.ToString(), StringComparison.Ordinal);
+        Assert.Contains("inventory depth limit exceeded", diagnostics.ToString(), StringComparison.Ordinal);
+        Assert.False(File.Exists(Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup")));
+        Assert.False(File.Exists(Under(LocalRoot, "latest-failure.zip")));
+        using var archive = OpenArchive("latest.zip");
+        Assert.Equal("current proof", ReadEntry(archive, "package-build.log"));
+        Assert.NotNull(archive.GetEntry("proof/evidence-manifest.json"));
+    }
+
+    [Fact]
+    public async Task FailedPublicationAnnouncement_DoesNotChangeTheCommittedResult()
+    {
+        await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+        {
+            await WriteOutputFileAsync(scratch, "package-build.log", "previous proof");
+            return await CompleteRunAsync(scratch, "local");
+        });
+
+        using var announcements = new FailingAnnouncementWriter();
+        var original = global::System.Console.Out;
+        int exitCode;
+        try
+        {
+            global::System.Console.SetOut(announcements);
+            exitCode = await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+            {
+                await WriteOutputFileAsync(scratch, "package-build.log", "current proof");
+                return await CompleteRunAsync(scratch, "local");
+            });
+        }
+        finally
+        {
+            global::System.Console.SetOut(original);
+        }
+
+        Assert.Equal(0, exitCode);
+        Assert.True(announcements.ArchiveAnnouncementAttempted);
+        Assert.True(announcements.GateAnnouncementAttempted);
+        using var archive = OpenArchive("latest.zip");
+        Assert.Equal("current proof", ReadEntry(archive, "package-build.log"));
+        Assert.NotNull(archive.GetEntry("proof/evidence-manifest.json"));
+        Assert.False(File.Exists(Under(LocalRoot, "latest-failure.zip")));
+        Assert.Empty(Directory.EnumerateDirectories(Under(LocalRoot, ".scratch")));
+    }
+
+    [Theory]
+    [InlineData(false, "did not report an outcome")]
+    [InlineData(true, "for a different operation")]
+    public async Task InvalidSuccessOutcome_DoesNotReplaceThePreviousArchive(bool returnPlan, string expectedError)
+    {
+        await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (scratch, _) =>
+            CompleteRunAsync(scratch, "local"));
+        var success = Under(LocalRoot, "latest.zip");
+        var previous = await File.ReadAllBytesAsync(success);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+            {
+                await WriteOutputFileAsync(scratch, "package-build.log", "rejected run");
+                return returnPlan ? await CompleteRunAsync(scratch, "local-plan") : null!;
+            }));
+
+        Assert.Contains(expectedError, failure.Message, StringComparison.Ordinal);
+        Assert.Equal(previous, await File.ReadAllBytesAsync(success));
+        using var diagnostics = OpenArchive("latest-failure.zip");
+        Assert.Equal("rejected run", ReadEntry(diagnostics, "package-build.log"));
+    }
+
+    [Theory]
+    [InlineData("local", "latest.zip", "latest-cancelled.zip")]
+    [InlineData("local-plan", "latest-plan.zip", "latest-plan-cancelled.zip")]
+    public async Task CancellationBeforeArchiveReplacement_RetainsPriorSuccessAndCurrentDiagnostics(
+        string operation, string successArchiveName, string cancelledArchiveName)
+    {
+        await LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, async (scratch, _) =>
+        {
+            await WriteOutputFileAsync(scratch, "package-build.log", "prior success");
+            return await CompleteRunAsync(scratch, operation);
+        });
+        var successPath = Under(LocalRoot, successArchiveName);
+        var priorSuccess = await File.ReadAllBytesAsync(successPath);
+        using var cancellation = new CancellationTokenSource();
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, async (scratch, _) =>
+            {
+                await WriteOutputFileAsync(scratch, "package-build.log", "completed before cancellation");
+                var outcome = await CompleteRunAsync(scratch, operation);
+                if (operation == "local")
+                    await File.WriteAllTextAsync(Under(scratch, "proof", "evidence-summary.md"), "Producer results collected.\n");
+                cancellation.Cancel();
+                return outcome;
+            }, cancellationToken: cancellation.Token));
+
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
+        Assert.Equal(priorSuccess, await File.ReadAllBytesAsync(successPath));
+        using var cancelledArchive = OpenArchive(cancelledArchiveName);
+        Assert.Contains("OperationCanceledException", ReadEntry(cancelledArchive, "run-status.txt"));
+        Assert.Equal("completed before cancellation", ReadEntry(cancelledArchive, "package-build.log"));
+        Assert.NotNull(cancelledArchive.GetEntry("plan/evidence-plan.json"));
+        Assert.Null(cancelledArchive.GetEntry("proof/evidence-manifest.json"));
+        if (operation == "local")
+        {
+            var summary = ReadEntry(cancelledArchive, "proof/evidence-summary.md");
+            Assert.Contains("Producer results collected.", summary, StringComparison.Ordinal);
+            Assert.Contains("Archive publication was cancelled after manifest finalization.", summary, StringComparison.Ordinal);
+            Assert.DoesNotContain("Claim:", summary, StringComparison.Ordinal);
+        }
+        Assert.False(File.Exists(Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup")));
+        Assert.Empty(Directory.EnumerateDirectories(Under(LocalRoot, ".scratch")));
     }
 
     [Theory]
     [InlineData("local", "latest.zip", "latest-failure.zip")]
     [InlineData("local-plan", "latest-plan.zip", "latest-plan-failure.zip")]
-    public async Task NonzeroRun_PublishesFailureAndPreservesPriorSuccess(
+    public async Task ThrownRunFailure_PreservesPriorSuccessAndPublishesDiagnostics(
         string operation,
         string successArchiveName,
         string failureArchiveName)
     {
-        var successOutput = await LocalEvidenceOutput.RunAsync(_repository, operation, async (scratch, _) =>
+        var successOutput = await LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, async (scratch, _) =>
         {
             await WriteOutputFileAsync(scratch, "package-build.log", "prior success");
-            return 0;
+            return await CompleteRunAsync(scratch, operation);
         });
         Assert.Equal(0, successOutput);
         var successPath = Under(LocalRoot, successArchiveName);
         var priorSuccess = await File.ReadAllBytesAsync(successPath);
 
         var failureScratch = string.Empty;
-        var failureExitCode = await LocalEvidenceOutput.RunAsync(_repository, operation, async (scratch, _) =>
-        {
-            failureScratch = scratch;
-            await WriteOutputFileAsync(scratch, "package-build.log", "current failure");
-            return 7;
-        });
+        var failure = new InvalidOperationException("expected test failure");
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, operation, GitDirectory, async (scratch, _) =>
+            {
+                failureScratch = scratch;
+                await WriteOutputFileAsync(scratch, "package-build.log", "current failure");
+                throw failure;
+            }));
 
-        Assert.Equal(7, failureExitCode);
+        Assert.Same(failure, thrown);
         Assert.False(Directory.Exists(failureScratch));
         Assert.Equal(priorSuccess, await File.ReadAllBytesAsync(successPath));
         using var priorArchive = OpenArchive(successArchiveName);
         Assert.Equal("prior success", ReadEntry(priorArchive, "package-build.log"));
         using var failureArchive = OpenArchive(failureArchiveName);
-        Assert.Contains("Exit code: 7", ReadEntry(failureArchive, "run-status.txt"));
+        Assert.Contains("Failed: InvalidOperationException: expected test failure", ReadEntry(failureArchive, "run-status.txt"));
         Assert.Equal("current failure", ReadEntry(failureArchive, "package-build.log"));
     }
 
     [Theory]
-    [InlineData("local", "latest-failure.zip")]
-    [InlineData("local-plan", "latest-plan-failure.zip")]
-    public async Task ThrownRunFailure_RetainsFailureArchiveAndRethrowsOriginalException(string operation, string archiveName)
-    {
-        var failure = new InvalidOperationException("expected test failure");
-        var scratchPath = string.Empty;
-
-        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            LocalEvidenceOutput.RunAsync(_repository, operation, async (scratch, _) =>
-            {
-                scratchPath = scratch;
-                await WriteOutputFileAsync(scratch, "package-build.log", "preserve this detail");
-                throw failure;
-            }));
-
-        Assert.Same(failure, thrown);
-        Assert.False(Directory.Exists(scratchPath));
-        using var archive = OpenArchive(archiveName);
-        Assert.Contains("Failed: InvalidOperationException: expected test failure", ReadEntry(archive, "run-status.txt"));
-        Assert.Equal("preserve this detail", ReadEntry(archive, "package-build.log"));
-    }
-
-    [Fact]
-    public async Task ArchiveCreationFailure_RetainsScratchAndRethrowsRunException()
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ArchiveCreationFailure_RetainsScratchAndRethrowsRunException(bool diagnosticWriteFails)
     {
         var failure = new InvalidOperationException("expected archive failure");
         var scratchPath = string.Empty;
         var retainedArchivePath = string.Empty;
 
-        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            LocalEvidenceOutput.RunAsync(_repository, "local", async (scratch, _) =>
+        using var diagnostics = new DiagnosticWriter(diagnosticWriteFails);
+        var thrown = await WithDiagnosticWriterAsync(diagnostics, () => Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
             {
                 scratchPath = scratch;
                 await WriteOutputFileAsync(scratch, "proof/coverage/failure-detail.log", "preserve this detail");
-                retainedArchivePath = Under(Path.GetDirectoryName(scratch)!, "retained.zip");
+                retainedArchivePath = Under(Path.GetDirectoryName(scratch)!, "latest-failure.zip.staging");
                 Directory.CreateDirectory(retainedArchivePath);
                 throw failure;
-            }));
+            })));
 
         Assert.Same(failure, thrown);
         Assert.True(Directory.Exists(scratchPath));
         Assert.True(Directory.Exists(retainedArchivePath));
         Assert.False(File.Exists(Under(LocalRoot, "latest-failure.zip")));
+        Assert.Contains("Could not retain the failed local evidence", diagnostics.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Local evidence scratch retained for inspection", diagnostics.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -117,6 +242,7 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         var retained = new[]
         {
             "plan/evidence-plan.json",
+            "proof/package-checks/artifacts/package-artifact-manifest.json",
             "plan/nested/detail.json",
             "proof/artifacts/producer/result.bin",
             "changed-paths.json",
@@ -157,11 +283,11 @@ public sealed class LocalEvidenceOutputTests : IDisposable
             "proof/coverage/nested/unlisted.bin",
         };
 
-        await LocalEvidenceOutput.RunAsync(_repository, "local", async (scratch, _) =>
+        await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
         {
             foreach (var path in retained.Concat(omitted))
                 await WriteOutputFileAsync(scratch, path, path);
-            return 0;
+            return await CompleteRunAsync(scratch, "local");
         });
 
         using var archive = OpenArchive("latest.zip");
@@ -189,7 +315,7 @@ public sealed class LocalEvidenceOutputTests : IDisposable
     [InlineData("proof/package-checks/artifacts/nested", false)]
     public void ArchiveTraversal_OnlyEntersDirectoriesThatCanContributeEntries(string directory, bool expected)
     {
-        Assert.Equal(expected, LocalEvidenceOutput.CanTraverseArchiveDirectory(directory));
+        Assert.Equal(expected, LocalEvidenceArchive.CanTraverseArchiveDirectory(directory));
     }
 
     [Theory]
@@ -201,12 +327,24 @@ public sealed class LocalEvidenceOutputTests : IDisposable
     [InlineData("completed-manifest", true)]
     [InlineData("diagnostic-only", true)]
     [InlineData("unjoined-cleanup", false)]
-    public async Task NonzeroRun_CleansScratchOnlyWhenFailureEvidenceAllowsIt(string proofState, bool cleansScratch)
+    public async Task ThrownRunFailure_CleansScratchOnlyWhenFailureEvidenceAllowsIt(string proofState, bool cleansScratch)
     {
         var scratchPath = string.Empty;
-        var exitCode = await LocalEvidenceOutput.RunAsync(_repository, "local", async (scratch, managedRun) =>
+        var runFailure = new InvalidOperationException("expected producer failure");
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, SavePartialProofAndFailAsync));
+
+        Assert.Same(runFailure, thrown);
+        Assert.Equal(!cleansScratch, Directory.Exists(scratchPath));
+        using var archive = OpenArchive("latest-failure.zip");
+        Assert.Contains(runFailure.Message, ReadEntry(archive, "run-status.txt"), StringComparison.Ordinal);
+        Assert.Equal(proofState is not ("no-proof" or "missing-manifest"),
+            archive.GetEntry("proof/evidence-manifest.json") is not null);
+
+        async Task<RunOutcome> SavePartialProofAndFailAsync(string scratch, LocalEvidenceOutput.ManagedRun managedRun)
         {
             scratchPath = scratch;
+            await WriteOutputFileAsync(scratch, "package-build.log", "preserved log");
             switch (proofState)
             {
                 case "missing-manifest":
@@ -246,15 +384,8 @@ public sealed class LocalEvidenceOutputTests : IDisposable
                     break;
             }
 
-            return 9;
-        });
-
-        Assert.Equal(9, exitCode);
-        Assert.Equal(!cleansScratch, Directory.Exists(scratchPath));
-        using var archive = OpenArchive("latest-failure.zip");
-        Assert.Contains("Exit code: 9", ReadEntry(archive, "run-status.txt"));
-        Assert.Equal(proofState is not ("no-proof" or "missing-manifest"),
-            archive.GetEntry("proof/evidence-manifest.json") is not null);
+            throw runFailure;
+        }
     }
 
     [Fact]
@@ -264,11 +395,11 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         var scratchPath = string.Empty;
 
         var thrown = await Assert.ThrowsAsync<EvidenceCommandException>(() =>
-            LocalEvidenceOutput.RunAsync(_repository, "local", (scratch, _) =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (scratch, _) =>
             {
                 scratchPath = scratch;
                 Directory.CreateDirectory(scratch);
-                return Task.FromException<int>(failure);
+                return Task.FromException<RunOutcome>(failure);
             }));
 
         Assert.Same(failure, thrown);
@@ -277,16 +408,121 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         Assert.Contains("Failed: EvidenceCommandException: owned child did not stop", ReadEntry(archive, "run-status.txt"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanningWithUnconfirmedCleanup_BlocksExecutionAndPreservesExistingMarker(bool useExplicitOutput)
+    {
+        var marker = Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup");
+        var failure = new EvidenceCommandException("cleanup_failed", "planning child did not stop");
+        var planningOutput = string.Empty;
+
+        Assert.Same(failure, await Assert.ThrowsAsync<EvidenceCommandException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local-plan", GitDirectory, (output, _) =>
+            {
+                planningOutput = output;
+                Directory.CreateDirectory(output);
+                return Task.FromException<RunOutcome>(failure);
+            }, useExplicitOutput ? Under(_repository, "raw-plan") : null)));
+
+        Assert.True(Directory.Exists(planningOutput));
+        var originalMarker = await File.ReadAllTextAsync(marker);
+        Assert.Equal(planningOutput, originalMarker.TrimEnd());
+        var blocked = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory,
+                (_, _) => throw new Xunit.Sdk.XunitException("A run with unconfirmed cleanup must not start.")));
+        Assert.Contains(marker, blocked.Message, StringComparison.Ordinal);
+
+        Assert.Equal(0, await LocalEvidenceOutput.RunAsync(_repository, "local-plan", GitDirectory,
+            (scratch, _) => CompleteRunAsync(scratch, "local-plan"),
+            useExplicitOutput ? Under(_repository, "later-plan") : null));
+        Assert.Equal(originalMarker, await File.ReadAllTextAsync(marker));
+    }
+
+    [Fact]
+    public async Task ThrownPreflightFailure_DoesNotReplaceTheLastFailureArchive()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+            {
+                await WriteOutputFileAsync(scratch, "package-build.log", "previous diagnostic");
+                throw new InvalidOperationException("previous failure");
+            }));
+        var previous = await File.ReadAllBytesAsync(Under(LocalRoot, "latest-failure.zip"));
+        var failure = new InvalidOperationException("preflight failed");
+
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (_, _) => Task.FromException<RunOutcome>(failure))));
+
+        Assert.Equal(previous, await File.ReadAllBytesAsync(Under(LocalRoot, "latest-failure.zip")));
+        Assert.Empty(Directory.EnumerateDirectories(Under(LocalRoot, ".scratch")));
+    }
+
+    [Fact]
+    public async Task MarkerWriteFailure_ClearsPartialMarkerBeforeStartingWork()
+    {
+        var marker = Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup");
+        await Assert.ThrowsAsync<EncoderFallbackException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory,
+                (_, _) => throw new Xunit.Sdk.XunitException("An unwritten cleanup marker must prevent work from starting."),
+                Under(_repository, "raw-output") + "\ud800"));
+
+        Assert.False(Path.Exists(marker));
+        Assert.Equal(0, await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory,
+            (_, _) => Task.FromResult(RunOutcome.NoChanges)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedMarkerRemoval_PreservesOriginalErrorAndBlocksRetry(bool diagnosticWriteFails)
+    {
+        var marker = Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup");
+        var failure = new IOException("original error");
+
+        using var diagnostics = new DiagnosticWriter(diagnosticWriteFails);
+        var observed = await WithDiagnosticWriterAsync(diagnostics, () => Assert.ThrowsAsync<IOException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (_, _) =>
+            {
+                File.Delete(marker);
+                Directory.CreateDirectory(marker);
+                return Task.FromException<RunOutcome>(failure);
+            })));
+        Assert.Same(failure, observed);
+        Assert.Contains("Could not clear the local evidence cleanup marker", diagnostics.ToString(), StringComparison.Ordinal);
+
+        var retry = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (_, _) => Task.FromResult(RunOutcome.NoChanges)));
+        Assert.Contains(marker, retry.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SuccessfulDelegateWithAnUnconfirmedHostCannotPublish()
+    {
+        var marker = Under(GitDirectory, "appsurface-local-evidence", "run.pending-cleanup");
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (_, run) =>
+            {
+                run.BeginHostExecution();
+                return Task.FromResult(RunOutcome.NoChanges);
+            }));
+
+        Assert.Contains("cleanup could not be confirmed", failure.Message, StringComparison.Ordinal);
+        Assert.True(File.Exists(marker));
+        Assert.False(File.Exists(Under(LocalRoot, "latest.zip")));
+    }
+
     [Fact]
     public async Task ConcurrentManagedRun_IsRejectedWhileWorktreeLockIsHeld()
     {
         var nestedRunRejected = false;
-        var exitCode = await LocalEvidenceOutput.RunAsync(_repository, "local", async (_, _) =>
+        var exitCode = await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
         {
             await Assert.ThrowsAsync<IOException>(() =>
-                LocalEvidenceOutput.RunAsync(_repository, "local", (_, _) => Task.FromResult(0)));
+                LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (_, _) => Task.FromResult(RunOutcome.NoChanges)));
             nestedRunRejected = true;
-            return 0;
+            return await CompleteRunAsync(scratch, "local");
         });
 
         Assert.True(nestedRunRejected);
@@ -310,10 +546,10 @@ public sealed class LocalEvidenceOutputTests : IDisposable
 
         var runStarted = false;
         var failure = await Assert.ThrowsAsync<IOException>(() =>
-            LocalEvidenceOutput.RunAsync(_repository, "local", (_, _) =>
+            LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, (_, _) =>
             {
                 runStarted = true;
-                return Task.FromResult(0);
+                return Task.FromResult(RunOutcome.NoChanges);
             }));
 
         Assert.False(runStarted);
@@ -322,6 +558,8 @@ public sealed class LocalEvidenceOutputTests : IDisposable
     }
 
     public void Dispose() => NativeEvidenceTestDirectory.Delete(_repository);
+
+    private string GitDirectory => Directory.CreateDirectory(Under(_repository, ".git")).FullName;
 
     private string LocalRoot => Under(_repository, "TestResults", "repository-evidence", "local");
 
@@ -344,6 +582,69 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         var path = Under(output, relativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllTextAsync(path, contents);
+    }
+
+    private static async Task<RunOutcome> CompleteRunAsync(string output, string operation)
+    {
+        var profile = new EvidenceProfile("no-evidence", EvidenceProfileScope.Targeted, [], [], []);
+        var plan = new EvidencePlan("1.0", "test-policy", "policy-digest", "diff-digest", profile, [], [], "plan-digest");
+        var planPath = Under(output, "plan", "evidence-plan.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(planPath)!);
+        await File.WriteAllBytesAsync(planPath, EvidenceCanonicalJson.Serialize(plan));
+        await WriteOutputFileAsync(output, "changed-paths.json", "[]");
+        await WriteOutputFileAsync(output, "source-state.json", "{}");
+        await WriteOutputFileAsync(output, "local-policy.json", "{}");
+        var replay = new LocalEvidenceArchive.ReplayInputs(
+            LocalEvidenceArchive.ArchiveEntry.Snapshot("[]"u8),
+            LocalEvidenceArchive.ArchiveEntry.Snapshot("{}"u8),
+            LocalEvidenceArchive.ArchiveEntry.Snapshot("{}"u8));
+        if (operation == "local-plan")
+            return RunOutcome.Planned(plan, replay);
+
+        var manifest = EvidenceManifestBuilder.Build(plan, []);
+        await WriteManifestBytesAsync(output, EvidenceCanonicalJson.Serialize(manifest));
+        return RunOutcome.Executed(plan, replay, manifest);
+    }
+
+    private static async Task<T> WithDiagnosticWriterAsync<T>(TextWriter writer, Func<Task<T>> action)
+    {
+        var original = global::System.Console.Error;
+        try
+        {
+            global::System.Console.SetError(writer);
+            return await action();
+        }
+        finally
+        {
+            global::System.Console.SetError(original);
+        }
+    }
+
+    private sealed class DiagnosticWriter(bool fail) : StringWriter
+    {
+        public override void WriteLine(string? value)
+        {
+            base.WriteLine(value);
+            if (fail) throw new IOException("test diagnostic write failure");
+        }
+    }
+
+    private sealed class FailingAnnouncementWriter : StringWriter
+    {
+        internal bool ArchiveAnnouncementAttempted { get; private set; }
+        internal bool GateAnnouncementAttempted { get; private set; }
+
+        public override void WriteLine(string? value)
+        {
+            if (value?.StartsWith("Local evidence output:", StringComparison.Ordinal) == true)
+                ArchiveAnnouncementAttempted = true;
+            else if (value?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)
+                GateAnnouncementAttempted = true;
+            else
+                return;
+
+            throw new IOException("test stdout write failure");
+        }
     }
 
     private static async Task WriteManifestAsync(string output, bool cleanupCompleted, string? producerDiagnostic)

@@ -9,6 +9,7 @@ public sealed class EvidenceReceiptSettlementProcessTests
 {
     private static readonly TimeSpan ProcessDeadline = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(100);
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
 
     [Fact]
     public async Task NormalCompletion_JoinsCooperativeDescendantThenClearsOnlyMatchingFlight()
@@ -188,6 +189,23 @@ public sealed class EvidenceReceiptSettlementProcessTests
         Assert.IsAssignableFrom<OperationCanceledException>(timeout.InnerException);
     }
 
+    [CoverageWindowsFact]
+    public async Task WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease()
+    {
+        using var tree = SettlementTree.Create();
+        var expected = new ChannelRecord(tree.ExecutionId, "nonce");
+        Task<ChannelRecord> observed;
+        using (var locked = new FileStream(tree.ChannelPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            JsonSerializer.Serialize(locked, expected);
+            locked.Flush();
+            observed = WaitForJsonAsync<ChannelRecord>(tree.ChannelPath);
+            Assert.False(observed.IsCompleted);
+        }
+
+        Assert.Equal(expected, await observed);
+    }
+
     private static Process StartHolder(SettlementTree tree)
         => StartProbe(true, "settlement-holder", tree.StoreRoot, tree.RepositoryNamespace, tree.Key, tree.ExecutionId, tree.RecordRoot);
 
@@ -231,9 +249,24 @@ public sealed class EvidenceReceiptSettlementProcessTests
         await File.WriteAllTextAsync(tree.StopPath, executionId + "|" + nonce);
     }
 
-    private static async Task<T> WaitForJsonAsync<T>(string path)
-        => await WaitUntilAsync(() => File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllBytes(path)) : default,
-            static value => value is not null, Path.GetFileName(path));
+    private static Task<T> WaitForJsonAsync<T>(string path)
+    {
+        return WaitUntilAsync(ReadPublishedRecord, static value => value is not null, Path.GetFileName(path));
+
+        T? ReadPublishedRecord()
+        {
+            try
+            {
+                using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                return JsonSerializer.Deserialize<T>(stream);
+            }
+            catch (FileNotFoundException) { return default; }
+            catch (IOException exception) when (OperatingSystem.IsWindows() && exception.HResult == WindowsSharingViolation)
+            {
+                return default;
+            }
+        }
+    }
 
     private static async Task<T> WaitUntilAsync<T>(Func<T?> read, Func<T?, bool> ready, string description)
     {

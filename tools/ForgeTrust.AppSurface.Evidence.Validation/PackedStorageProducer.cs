@@ -3,6 +3,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -14,7 +15,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed class PackedStorageProducer(ValidationSettings settings,
     Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? command = null) : IEvidenceProducer, IAsyncDisposable
 {
-    private EvidenceWorkspace? _workspace;
+    private NativeProducerWorkspace? _workspace;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command =
         command ?? new EvidenceCommandRunner().RunAsync;
     private readonly List<object> _transcript = [];
@@ -43,13 +44,14 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
         }
         finally
         {
-            if (_workspace is not null) await _workspace.DisposeAsync().ConfigureAwait(false);
+            if (_workspace is not null && !_workspace.CleanupUnconfirmed)
+                await _workspace.DisposeAsync().ConfigureAwait(false);
         }
     }
 
     private async ValueTask<EvidenceProducerResult> RunJourneyAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
     {
-        _workspace = EvidenceWorkspace.Create(settings.ScratchParent,
+        _workspace = NativeProducerWorkspace.Create(settings.ScratchParent,
             new EvidenceWorkspaceOptions(settings.MaximumScratchBytes, settings.MinimumFreeBytes));
         var root = _workspace.RootPath;
         using var package = ZipFile.OpenRead(settings.PackagePath);
@@ -93,7 +95,7 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
             ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
         };
 
-        async Task<string> Run(int expectedExit, params string[] arguments)
+        async Task<EvidenceCommandResult> RunAndCaptureAsync(string[] arguments)
         {
             var request = new EvidenceCommandRequest(settings.DotnetPath, [tool, .. arguments], root, TimeSpan.FromSeconds(60))
             {
@@ -106,11 +108,31 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
                 command = arguments,
                 result.ExitCode,
                 result.ElapsedMilliseconds,
+                result.OutputTruncated,
                 stdout = result.StandardOutput.Replace(root, "<workspace>", StringComparison.Ordinal),
                 stderr = result.StandardError.Replace(root, "<workspace>", StringComparison.Ordinal)
             });
+            return result;
+        }
+
+        async Task<string> Run(int expectedExit, params string[] arguments)
+        {
+            var result = await RunAndCaptureAsync(arguments);
             ValidationProof.Require(result.ExitCode == expectedExit && !result.OutputTruncated, "storage command exit and complete capture");
             return result.StandardOutput;
+        }
+
+        async Task CaptureStorageStatusAsync()
+        {
+            string[] arguments = ["coverage", "storage", "status", "--json"];
+            try
+            {
+                await RunAndCaptureAsync(arguments);
+            }
+            catch (EvidenceCommandException exception) when (!RepositoryCommandSettlement.IsUnconfirmedCleanup(exception))
+            {
+                _transcript.Add(new { command = arguments, failureCode = exception.Code });
+            }
         }
 
         try
@@ -122,7 +144,16 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
             await File.WriteAllTextAsync(shard, FixtureCoverage, cancellationToken);
             await Run(0, "coverage", "merge", "--source", "shards", "--output", "merged");
             var currentRoot = _workspace.GetPath("merged");
-            using var firstManifest = ValidationProof.ReadJsonFile(Path.Join(currentRoot, ".appsurface-coverage-run.json"), 16 * 1024 * 1024, cancellationToken);
+            var firstManifestPath = PathUtils.PathUnder(currentRoot, ".appsurface-coverage-run.json");
+            if (!File.Exists(firstManifestPath))
+            {
+                // Merge can succeed with degraded optional storage. Retain status from that same domain.
+                await CaptureStorageStatusAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+                return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Failed, [],
+                    "Native validation contract failed: the first merge did not publish a current storage inventory.");
+            }
+            using var firstManifest = ValidationProof.ReadJsonFile(firstManifestPath, 16 * 1024 * 1024, cancellationToken);
             var first = firstManifest.RootElement.GetProperty("inventory").EnumerateArray().ToDictionary(
                 item => item.GetProperty("path").GetString()!, item => item.GetProperty("sha256").GetString()!, StringComparer.Ordinal);
             var actualFirst = await ValidationProof.InventoryAsync(currentRoot, cancellationToken);
@@ -169,6 +200,7 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
         }
         catch (EvidenceCommandException exception)
         {
+            _workspace.RecordCommandFailure(exception);
             return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Failed, [], "Packed storage command failed: " + exception.Code + ". " + exception.Message);
         }
         finally
@@ -178,7 +210,8 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>Disposes owned scratch or reports unconfirmed child cleanup to the supervisor.</summary>
+    /// <exception cref="EvidenceCommandException">A child command reported unconfirmed cleanup and scratch was retained.</exception>
     public ValueTask DisposeAsync() => _workspace?.DisposeAsync() ?? ValueTask.CompletedTask;
 
     /// <summary>Writes this journey's zero-history policy inside its freshly owned scratch domain.</summary>

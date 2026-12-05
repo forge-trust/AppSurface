@@ -13,6 +13,8 @@ internal static class PwaVerifier
     private const string IdentityPath = "/_appsurface/verify/instance";
     private const string IdentityVariable = "APPSURFACE_PWA_VERIFY_INSTANCE";
     private const int HarnessFailure = 1;
+    private const int InterruptedExitCode = 130;
+    private const int WindowsControlCExitCode = unchecked((int)0xC000013A);
     private static readonly JsonSerializerOptions ReportOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -72,37 +74,44 @@ internal static class PwaVerifier
             var verifier = Start(Dotnet(repositoryRoot, arguments), report);
             Console.Error.WriteLine($"PWA verifier running public CLI (PID {verifier.Id}).");
             var exit = await verifier.WaitAsync(cancellationToken);
-            operation = "validating the public CLI report";
-            report.Position = 0;
-            await ValidateReportAsync(report, exit, cancellationToken);
-            currentChild = null;
-            await report.DisposeAsync();
-            report = null;
-
-            operation = "confirming the example still owns the endpoint";
-            currentChild = host;
-            using (var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            // A terminal interrupts both processes. The public CLI can exit before the verifier sees its own cancellation.
+            if (exit == InterruptedExitCode || (OperatingSystem.IsWindows() && exit == WindowsControlCExitCode))
             {
-                probe.CancelAfter(TimeSpan.FromSeconds(2));
-                if (host.HasExited || !await HasIdentityAsync(http, instance, probe.Token) || host.HasExited)
-                {
-                    throw new VerificationFailure("The launched example no longer owns the requested port.");
-                }
+                result = ReportCancellation();
             }
+            else
+            {
+                operation = "validating the public CLI report";
+                report.Position = 0;
+                await ValidateReportAsync(report, exit, cancellationToken);
+                currentChild = null;
+                await report.DisposeAsync();
+                report = null;
 
-            operation = "publishing the evidence file";
-            currentChild = null;
-            cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, evidencePath, overwrite: true);
-            temporary = null;
-            published = true;
-            Console.Error.WriteLine($"Published schema-v3 PWA evidence to {evidencePath}");
-            result = exit;
+                operation = "confirming the example still owns the endpoint";
+                currentChild = host;
+                using (var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    probe.CancelAfter(TimeSpan.FromSeconds(2));
+                    if (host.HasExited || !await HasIdentityAsync(http, instance, probe.Token) || host.HasExited)
+                    {
+                        throw new VerificationFailure("The launched example no longer owns the requested port.");
+                    }
+                }
+
+                operation = "publishing the evidence file";
+                currentChild = null;
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(temporary, evidencePath, overwrite: true);
+                temporary = null;
+                published = true;
+                Console.Error.WriteLine($"Published schema-v3 PWA evidence to {evidencePath}");
+                result = exit;
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            Console.Error.WriteLine("PWA-CANCELLED: Verification cancelled.");
-            result = 130;
+            result = ReportCancellation();
         }
         catch (Exception ex) when (ex is VerificationFailure or Win32Exception or IOException or UnauthorizedAccessException
                                    or JsonException or HttpRequestException or OperationCanceledException or InvalidOperationException)
@@ -171,6 +180,12 @@ internal static class PwaVerifier
         }
 
         return result;
+
+        static int ReportCancellation()
+        {
+            Console.Error.WriteLine("PWA-CANCELLED: Verification cancelled.");
+            return InterruptedExitCode;
+        }
 
         OwnedProcess Start(ProcessStartInfo info, Stream stdout)
         {
@@ -281,29 +296,35 @@ internal static class PwaVerifier
     }
 
     /// <summary>Checks the combined schema envelope and exit status while preserving the original report bytes.</summary>
+    /// <exception cref="OperationCanceledException">The caller cancelled report validation.</exception>
     /// <exception cref="JsonException">The text is invalid JSON or does not match the CLI's report fields.</exception>
     /// <exception cref="VerificationFailure">The bytes are invalid UTF-8 or the report is inconsistent with a combined verification run.</exception>
     internal static async Task ValidateReportAsync(Stream report, int exitCode, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         // Validate even the bytes in unrecognized fields before publishing the original file.
         using var reader = new StreamReader(report, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-        string output;
         try
         {
-            output = await reader.ReadToEndAsync(token);
+            var output = await reader.ReadToEndAsync(token);
+            token.ThrowIfCancellationRequested();
+            var evidence = JsonSerializer.Deserialize<PwaVerificationV3Report>(output, ReportOptions);
+            token.ThrowIfCancellationRequested();
+            if (evidence is not { SchemaVersion: 3, Surface: "all", Install: not null }
+                || evidence.Passed != (exitCode == 0)
+                || evidence.Install.Icons.Any(icon => icon is null)
+                || evidence.Diagnostics.Any(diagnostic => diagnostic is null))
+            {
+                throw new VerificationFailure("The CLI output is not a complete combined schema-v3 report matching its exit code.");
+            }
+        }
+        catch (Exception ex) when (token.IsCancellationRequested && ex is DecoderFallbackException or JsonException or VerificationFailure)
+        {
+            throw new OperationCanceledException("Public CLI report validation was cancelled.", ex, token);
         }
         catch (DecoderFallbackException)
         {
             throw new VerificationFailure("The public CLI returned invalid UTF-8.");
-        }
-
-        var evidence = JsonSerializer.Deserialize<PwaVerificationV3Report>(output, ReportOptions);
-        if (evidence is not { SchemaVersion: 3, Surface: "all", Install: not null }
-            || evidence.Passed != (exitCode == 0)
-            || evidence.Install.Icons.Any(icon => icon is null)
-            || evidence.Diagnostics.Any(diagnostic => diagnostic is null))
-        {
-            throw new VerificationFailure("The CLI output is not a complete combined schema-v3 report matching its exit code.");
         }
     }
 

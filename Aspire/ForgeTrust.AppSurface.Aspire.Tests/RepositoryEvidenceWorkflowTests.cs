@@ -360,6 +360,236 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             PlanOptions(paths, narrowedPolicy, NewPath("narrowed-conservative-plan")), CancellationToken.None));
     }
 
+    [Fact]
+    public async Task RunLocalAsync_RejectsNonRunBeforeCreatingOutput()
+    {
+        var paths = await WritePathsAsync([new NormalizedDiffPath("README.md")]);
+        var output = NewPath("local-plan-rejected");
+        var options = PlanOptions(paths, CheckedInPolicyPath, output);
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(
+            _ => Task.CompletedTask, new LocalEvidenceOutput.ManagedRun(null));
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            RepositoryEvidenceWorkflow.RunLocalAsync(options, CancellationToken.None, execution));
+
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
+    public void LocalExecutionContext_RequiresSourceVerificationAndManagedRun()
+    {
+        Assert.Throws<ArgumentNullException>("verifySourceAsync", () =>
+            new RepositoryEvidenceWorkflow.LocalExecutionContext(null!, new LocalEvidenceOutput.ManagedRun(null)));
+        Assert.Throws<ArgumentNullException>("managedRun", () =>
+            new RepositoryEvidenceWorkflow.LocalExecutionContext(_ => Task.CompletedTask, null!));
+    }
+
+    [Fact]
+    public async Task RunLocalAsync_ReturnsUnpublishedCandidateAndFinalizerStagesThenPromotes()
+    {
+        var paths = await WritePathsAsync([new NormalizedDiffPath("README.md")]);
+        var planned = await PlanAsync(paths, CheckedInPolicyPath);
+        var output = NewPath("local-no-evidence-run");
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        var managedRun = new LocalEvidenceOutput.ManagedRun(null);
+        var sourceChecks = 0;
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(async cancellationToken =>
+        {
+            sourceChecks++;
+            var staged = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
+                await File.ReadAllBytesAsync(manifestPath, cancellationToken));
+            Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
+            Assert.Equal(EvidenceClaimEligibility.Informational, staged.Eligibility);
+        }, managedRun);
+        var options = WorkflowOptions("run", paths, CheckedInPolicyPath,
+            ("--plan", TestPathUtils.PathUnder(planned.Output, RepositoryEvidenceOutputLayout.PlanFileName)),
+            ("--output", output));
+
+        var candidate = await RepositoryEvidenceWorkflow.RunLocalAsync(options, CancellationToken.None, execution);
+
+        Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, candidate.ClaimKind);
+        Assert.False(File.Exists(manifestPath));
+        Assert.False(managedRun.CleanupUnconfirmed);
+
+        await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(planned.Plan, candidate, output, execution, CancellationToken.None);
+
+        var published = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(manifestPath));
+        Assert.Equal(candidate.ManifestDigest, published.ManifestDigest);
+        Assert.Equal(EvidenceClaimEligibility.PullRequestGate, published.Eligibility);
+        Assert.Equal(1, sourceChecks);
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_LeavesObservationOnlyWhenCleanupIsUnconfirmedAndSummaryIsUnavailable()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var output = NewPath("cleanup-unconfirmed-finalization");
+        Directory.CreateDirectory(output);
+        Directory.CreateDirectory(TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName));
+        var managedRun = new LocalEvidenceOutput.ManagedRun(null);
+        managedRun.BeginHostExecution();
+        var sourceChecked = false;
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(_ =>
+        {
+            sourceChecked = true;
+            return Task.CompletedTask;
+        }, managedRun);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+                evidence.Plan, evidence.Manifest, output, execution, CancellationToken.None));
+
+        var staged = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(
+            TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName)));
+        Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
+        Assert.False(sourceChecked);
+        Assert.Contains("cleanup is confirmed", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_DoesNotReportDowngradeWhenInitialStageFails()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        Assert.Equal(EvidenceClaimEligibility.PullRequestGate, evidence.Manifest.Eligibility);
+        var output = Directory.CreateDirectory(NewPath("initial-stage-fails")).FullName;
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        Directory.CreateDirectory(manifestPath);
+        var summaryPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
+        await File.WriteAllTextAsync(summaryPath, "Evidence run summary.\n");
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(
+            _ => Task.CompletedTask, new LocalEvidenceOutput.ManagedRun(null));
+
+        var failure = await Record.ExceptionAsync(() => RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+            evidence.Plan, evidence.Manifest, output, execution, CancellationToken.None));
+
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected the first manifest stage to fail, got: {failure}");
+        var summary = await File.ReadAllTextAsync(summaryPath);
+        Assert.Contains("Local evidence verification failed; rerun evidence.", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("Claim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_DoesNotReportDowngradeForObservationOnlyCandidate()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var candidate = EvidenceManifestBuilder.Build(evidence.Plan, evidence.Manifest.ProducerResults, observationOnly: true);
+        var output = Directory.CreateDirectory(NewPath("observation-only-candidate")).FullName;
+        var summaryPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
+        await File.WriteAllTextAsync(summaryPath, "Evidence run summary.\n");
+        var sourceChecked = false;
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(_ =>
+        {
+            sourceChecked = true;
+            return Task.CompletedTask;
+        }, new LocalEvidenceOutput.ManagedRun(null));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+                evidence.Plan, candidate, output, execution, CancellationToken.None));
+
+        Assert.Contains("gate-eligible complete evidence", failure.Message, StringComparison.Ordinal);
+        Assert.False(sourceChecked);
+        var persisted = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(
+            TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName)));
+        Assert.Equal(candidate.ManifestDigest, persisted.ManifestDigest);
+        Assert.Equal(EvidenceClaimKind.ObservationOnly, persisted.ClaimKind);
+        var summary = await File.ReadAllTextAsync(summaryPath);
+        Assert.Contains("Local evidence verification failed; rerun evidence.", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("Claim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_RequiresExecutionContextBeforeCreatingOutput()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var output = NewPath("finalization-without-execution-context");
+
+        await Assert.ThrowsAsync<ArgumentNullException>("execution", () =>
+            RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+                evidence.Plan, evidence.Manifest, output, null!, CancellationToken.None));
+
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_KeepsObservationOnlyWhenPromotionIsCanceled()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var output = NewPath("promotion-canceled");
+        Directory.CreateDirectory(output);
+        CopySyntheticArtifactsToOutput(evidence, output);
+
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        using var cancellation = new CancellationTokenSource();
+        var managedRun = new LocalEvidenceOutput.ManagedRun(null);
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(_ =>
+        {
+            cancellation.Cancel();
+            return Task.CompletedTask;
+        }, managedRun);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+                evidence.Plan, evidence.Manifest, output, execution, cancellation.Token));
+
+        var staged = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(manifestPath));
+        Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
+        Assert.Empty(Directory.EnumerateFiles(output, RepositoryEvidenceOutputLayout.ManifestFileName + ".*.tmp"));
+    }
+
+    [Fact]
+    public async Task FinalizeLocalManifestAsync_RemovesTemporaryManifestWhenPromotionFails()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var output = NewPath("promotion-fails");
+        Directory.CreateDirectory(output);
+        CopySyntheticArtifactsToOutput(evidence, output);
+
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        byte[] stagedBytes = [];
+        var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(async cancellationToken =>
+        {
+            stagedBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken);
+            File.Delete(manifestPath);
+            Directory.CreateDirectory(manifestPath);
+        }, new LocalEvidenceOutput.ManagedRun(null));
+
+        var failure = await Record.ExceptionAsync(() =>
+            RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(
+                evidence.Plan, evidence.Manifest, output, execution, CancellationToken.None));
+
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected a blocked manifest rename, got: {failure}");
+        Assert.NotEmpty(stagedBytes);
+        Assert.True(Directory.Exists(manifestPath));
+        Assert.Empty(Directory.EnumerateFiles(output, RepositoryEvidenceOutputLayout.ManifestFileName + ".*.tmp"));
+        Directory.Delete(manifestPath);
+        await File.WriteAllBytesAsync(manifestPath, stagedBytes);
+        var staged = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(manifestPath));
+        Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
+    }
+
+    [Fact]
+    public async Task WriteManifestAtomicallyAsync_ReportsCleanupIOExceptionAndPreservesPromotionError()
+    {
+        using var diagnostics = new StringWriter();
+        await AssertPromotionErrorSurvivesCleanupFailureAsync(new IOException("test cleanup I/O failure"), diagnostics);
+    }
+
+    [Fact]
+    public async Task WriteManifestAtomicallyAsync_ReportsCleanupAccessDeniedAndPreservesPromotionError()
+    {
+        using var diagnostics = new StringWriter();
+        await AssertPromotionErrorSurvivesCleanupFailureAsync(
+            new UnauthorizedAccessException("test cleanup access denied"), diagnostics);
+    }
+
+    [Fact]
+    public async Task WriteManifestAtomicallyAsync_PreservesPromotionErrorWhenCleanupDiagnosticWriteFails()
+    {
+        using var diagnostics = new ThrowingCleanupDiagnosticWriter();
+        await AssertPromotionErrorSurvivesCleanupFailureAsync(new IOException("test cleanup I/O failure"), diagnostics);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -718,6 +948,42 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Equal(EvidenceProducerOutcome.Failed, producer.Outcome);
     }
 
+    private async Task AssertPromotionErrorSurvivesCleanupFailureAsync(Exception cleanupFailure, StringWriter diagnostics)
+    {
+        var output = Directory.CreateDirectory(NewPath("manifest-cleanup-failure")).FullName;
+        var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
+        Directory.CreateDirectory(manifestPath);
+        var originalError = global::System.Console.Error;
+        string? cleanupPath = null;
+        Exception? failure;
+
+        try
+        {
+            global::System.Console.SetError(diagnostics);
+            failure = await Record.ExceptionAsync(() =>
+                RepositoryEvidenceWorkflow.WriteManifestAtomicallyAsync(output, "{}"u8.ToArray(), CancellationToken.None, path =>
+                {
+                    cleanupPath = path;
+                    throw cleanupFailure;
+                }));
+        }
+        finally
+        {
+            global::System.Console.SetError(originalError);
+        }
+
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected a blocked manifest rename, got: {failure}");
+        Assert.NotSame(cleanupFailure, failure);
+        Assert.NotNull(cleanupPath);
+        Assert.Equal(output, Path.GetDirectoryName(cleanupPath));
+        Assert.True(File.Exists(cleanupPath));
+        Assert.True(Directory.Exists(manifestPath));
+        var message = diagnostics.ToString();
+        Assert.Contains("Could not delete temporary evidence manifest", message, StringComparison.Ordinal);
+        Assert.Contains(cleanupPath, message, StringComparison.Ordinal);
+        Assert.Contains(cleanupFailure.Message, message, StringComparison.Ordinal);
+    }
+
     private async Task<PlannedEvidence> PlanAsync(string[] pathValues, string? policyPath = null, string? scope = null)
     {
         var paths = await WritePathsAsync(pathValues.Select(path => new NormalizedDiffPath(path)).ToArray());
@@ -789,6 +1055,19 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         return new SyntheticEvidence(plan, manifest, artifactRoot, resultPath);
     }
 
+    private static void CopySyntheticArtifactsToOutput(SyntheticEvidence evidence, string output)
+    {
+        var artifactRoot = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
+        Directory.CreateDirectory(artifactRoot);
+        foreach (var sourceFile in Directory.EnumerateFiles(evidence.ArtifactRoot, "*", SearchOption.AllDirectories))
+        {
+            var relativePath = Path.GetRelativePath(evidence.ArtifactRoot, sourceFile);
+            var destination = TestPathUtils.PathUnder(artifactRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(sourceFile, destination);
+        }
+    }
+
     private static EvidencePolicy RenameProducerEverywhere(EvidencePolicy policy, string oldId, string newId) =>
         policy with
         {
@@ -815,6 +1094,15 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_temporaryRoot)) Directory.Delete(_temporaryRoot, recursive: true);
+    }
+
+    private sealed class ThrowingCleanupDiagnosticWriter : StringWriter
+    {
+        public override void WriteLine(string? value)
+        {
+            base.WriteLine(value);
+            throw new InvalidOperationException("test diagnostic writer failure");
+        }
     }
 
     private sealed record PlannedEvidence(string Paths, string Output, EvidencePlan Plan);

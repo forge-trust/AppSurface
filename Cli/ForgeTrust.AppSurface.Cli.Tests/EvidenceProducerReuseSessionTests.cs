@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -268,6 +269,36 @@ public sealed class EvidenceProducerReuseSessionTests
         finally
         {
             await fixture.GitAsync("worktree", "remove", "--force", worktree);
+        }
+    }
+
+    [Fact]
+    public async Task IdentityUnavailableDuringAdmissionPreservesProbeReasonAndWithholdsAuthority()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var identity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
+        await using var session = await fixture.PrepareAsync();
+        Assert.Equal(EvidenceProducerReuseStatus.Miss, Assert.Single(session.Decisions).Status);
+
+        var gitDirectory = TestPathUtils.PathUnder(fixture.RepositoryRoot, ".git");
+        var parkedGitDirectory = TestPathUtils.PathUnder(fixture.Root, "parked-git-directory");
+        Directory.Move(gitDirectory, parkedGitDirectory);
+        try
+        {
+            Assert.False(await session.BeginExecutionAsync(CancellationToken.None));
+
+            var decision = Assert.Single(session.Decisions);
+            Assert.Equal(EvidenceProducerReuseStatus.Unavailable, decision.Status);
+            Assert.Equal("reuse.prepared_inputs_changed", decision.Reason);
+            Assert.Contains("reuse.identity.unavailable", decision.Diagnostic, StringComparison.Ordinal);
+            Assert.DoesNotContain(fixture.Root, decision.Diagnostic, StringComparison.Ordinal);
+            Assert.Equal(0, fixture.Producer.ExecutionCount);
+            Assert.Null(EvidenceReceiptQuota.ReadAuthority(fixture.StoreRoot,
+                identity.RepositoryNamespace, identity.Key)?.InFlightExecutionId);
+        }
+        finally
+        {
+            Directory.Move(parkedGitDirectory, gitDirectory);
         }
     }
 
@@ -604,12 +635,14 @@ public sealed class EvidenceProducerReuseSessionTests
         await using var fixture = await Fixture.CreateAsync(producerCount: 2);
         await fixture.PublishFreshAllAsync();
         var writes = 0;
+        const string privateFailure = "private second audit admission failure";
         await using var audit = await fixture.PrepareAsync(verifyReuse: true,
             configureOptions: options => options with
             {
                 BeforeAuthorityWriteForTests = _ =>
                 {
-                    if (++writes == 2) throw new IOException("Controlled second audit admission failure.");
+                    if (++writes == 2)
+                        throw new IOException(privateFailure, new System.ComponentModel.Win32Exception(32, privateFailure));
                 },
             });
         var firstKey = audit.Decisions[0].ProducerKey!;
@@ -627,7 +660,12 @@ public sealed class EvidenceProducerReuseSessionTests
         Assert.Null(secondState.AuditIntentExecutionId);
         Assert.NotNull(secondState.PayloadDirectoryName);
 
-        Assert.All(audit.Decisions, decision => Assert.Equal("reuse.authority_unavailable", decision.Reason));
+        Assert.All(audit.Decisions, decision =>
+        {
+            Assert.Equal("reuse.authority_unavailable", decision.Reason);
+            Assert.Contains("IOException; native error 32", decision.Diagnostic, StringComparison.Ordinal);
+            Assert.DoesNotContain(privateFailure, decision.Diagnostic, StringComparison.Ordinal);
+        });
         var refused = EvidenceManifestBuilder.Build(fixture.Plan,
             audit.Decisions.Select(decision => new EvidenceProducerResult(
                 decision.ProducerId, EvidenceProducerOutcome.Unavailable, [], decision.Diagnostic)).ToArray(),

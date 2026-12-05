@@ -79,6 +79,7 @@ public sealed class EvidenceWorkspaceBudgetException : IOException
 public sealed class EvidenceWorkspace : IAsyncDisposable
 {
     private const string MarkerFileName = ".appsurface-evidence-workspace-owner";
+    private static ReadOnlySpan<int> WindowsInventoryRetryDelaysMilliseconds => [10, 40, 100, 250];
     private readonly string _markerPath;
     private readonly string _identity;
     private DateTime _rootCreationTimeUtc;
@@ -231,10 +232,17 @@ public sealed class EvidenceWorkspace : IAsyncDisposable
         var inventory = Inventory(RootPath, _options);
         ValidateOwnedRoot();
         DeleteOwnedTree(RootPath, inventory);
+        ReleaseOwnership();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>Closes this lease and its native identity handles, leaving any workspace bytes in place.</summary>
+    /// <remarks>Use this when child cleanup is unconfirmed. Later disposal cannot remove the retained workspace.</remarks>
+    internal void ReleaseOwnership()
+    {
+        Interlocked.Exchange(ref _disposed, 1);
         _linuxIdentity?.Dispose();
         _windowsIdentity?.Dispose();
-        Volatile.Write(ref _disposed, 1);
-        return ValueTask.CompletedTask;
     }
 
     internal static EvidenceWorkspace CreateForTests(
@@ -309,8 +317,8 @@ public sealed class EvidenceWorkspace : IAsyncDisposable
     /// <param name="retryTransientWindowsErrors">Whether the caller is running on Windows.</param>
     /// <returns>A complete measurement after successful ownership validation.</returns>
     /// <remarks>
-    /// Maintenance can delete descendants while a budget sample inventories them. At most three measurements
-    /// are attempted, separated by 10 ms, for exact access-denied, sharing-violation or delete-pending HRESULTs.
+    /// Maintenance can delete descendants while a budget sample inventories them. Retry a fresh measurement
+    /// for exact access-denied, sharing-violation or delete-pending HRESULTs, with at most 400 ms of backoff.
     /// Ownership validation, inventory bounds, quota checks and volume checks are never retried or suppressed.
     /// The delegates allow friend assemblies to verify the retry boundary without replacing production checks.
     /// </remarks>
@@ -321,11 +329,12 @@ public sealed class EvidenceWorkspace : IAsyncDisposable
             validateOwnedRoot();
             long measured;
             try { measured = measure(); }
-            catch (Exception exception) when (retryTransientWindowsErrors && attempt < 2 &&
+            catch (Exception exception) when (retryTransientWindowsErrors &&
+                attempt < WindowsInventoryRetryDelaysMilliseconds.Length &&
                 exception is IOException or UnauthorizedAccessException &&
                 exception.HResult is unchecked((int)0x80070005) or unchecked((int)0x80070020) or unchecked((int)0x8007012F))
             {
-                Thread.Sleep(10);
+                Thread.Sleep(WindowsInventoryRetryDelaysMilliseconds[attempt]);
                 continue;
             }
             validateOwnedRoot();

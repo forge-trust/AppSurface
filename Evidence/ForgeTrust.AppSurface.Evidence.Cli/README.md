@@ -29,7 +29,7 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json
 | `init --sample` | Creates a marked, non-overwriting policy, host skeleton, and local README. `--force` may replace only previously marked starter files. |
 | `doctor` | Resolves policy and diff, checks selected Docker and browser prerequisites, and reports [envelope verification status](#doctor-preflight). |
 | `explain` | Writes the resolved plan and a human-readable summary without running producers. |
-| `run` | Runs selected built-in `coverage` and preview [`test`](#test-producer-preview) evidence one producer at a time, writes a canonical plan/manifest/summary, and writes a GitHub step summary when available. Once the new plan passes validation, the command deletes the earlier manifest, summary and the selected `test` producers' artifact directories before starting producers. Consumer-owned browser/E2E or resource-backed producers run through the separate Aspire EvidenceHost package. |
+| `run` | Runs selected built-in `coverage`, [scoped coverage](#scoped-patch-coverage) and preview [`test`](#test-producer-preview) evidence one producer at a time, writes a canonical plan/manifest/summary, and writes a GitHub step summary when available. Once the new plan passes validation, the command deletes the earlier manifest, summary and the selected `test` and scoped coverage producers' artifact directories before starting producers, so a cancelled rerun cannot leave an old passing manifest or receipt behind. Consumer-owned browser/E2E or resource-backed producers run through the separate Aspire EvidenceHost package. |
 | `verify` | Recomputes binding and digest verification and checks every manifest-listed artifact on disk, without running any producer. See [Verifying evidence](#verifying-evidence). |
 
 Policy, plan, and manifest inputs use the shared [bounded JSON reader](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#bounded-json-input). The CLI counts up to 20 MiB per input before parsing and rejects malformed or ambiguous documents. Invalid or unreadable policy input reports `ASEVD205`. Invalid or unreadable plan and manifest input reports `ASEVD209`. These errors omit JSON content and raw reader messages. Missing or invalid input paths report `ASEVD204` for policy and `ASEVD208` for plans and manifests.
@@ -47,7 +47,7 @@ Use the report to prepare a run. Release-envelope validation takes place in the 
 
 ## Incomplete profiles are not complete evidence
 
-An intentionally selected `no-evidence` profile may close a gate. A skipped test project, unavailable browser, missing Docker runtime, or unsupported producer cannot. A filtered test suite cannot close a coverage assertion; it can close the [`test` assertion](#test-producer-preview) of a producer that names its filter in the plan. `run` returns a failing command and a manifest with `ClaimKind.None` for those cases, preserving the diagnostic and next action in `evidence-summary.json`.
+An intentionally selected `no-evidence` profile may close a gate. A skipped test project, unavailable browser, missing Docker runtime, or unsupported producer cannot. A filtered test suite cannot close a repository-wide coverage assertion; it can close the [`test` assertion](#test-producer-preview) of a producer that names its filter in the plan, or the [scoped patch coverage assertion](#scoped-patch-coverage) of a producer that names its projects and sources in the plan. `run` returns a failing command and a manifest with `ClaimKind.None` for those cases, preserving the diagnostic and next action in `evidence-summary.json`.
 
 For an `ObservationOnly` claim, the `next` field in `evidence-summary.json` identifies the result as informational and directs gate consumers to run fresh evidence without `--observation-only`.
 
@@ -66,6 +66,12 @@ The built-in `test` producer runs the test projects a policy declares and closes
 **Preview.** The kind `test`, the assertion id and receipt schema version 1 may change without a compatibility step until a real route has closed with them. See the [upgrade note](#upgrade-note-and-mixed-versions).
 
 **When to use it.** Use it for paths that have no production code to cover, such as workflows, scripts and release tooling, where the truthful evidence is that the tests exercising them ran. Use the `coverage` kind when a coverage threshold is the evidence. For resource-backed or browser tests, register your own producer in an [EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md); the `test` kind is not available through a resource-backed profile.
+
+### Build configuration and locked restore
+
+The test producer defaults to `Release`. Use `appsurface evidence run --configuration Debug` for a project that needs Debug. The producer uses the same configuration for project evaluation, restore, build, discovery, and execution.
+
+For CI with committed NuGet lockfiles, add `--locked-mode` to `evidence run`. The test producer uses `dotnet restore --locked-mode`, then builds with `--no-restore` and discovers and executes tests with `--no-build`. If the project dependencies and lockfile disagree, restore fails before the project builds or tests, and the producer cannot close its assertion. Prepare and commit the applicable lockfiles before opting in. These options require a selected built-in `test` producer and apply to that producer's projects. See [NuGet lockfile behavior](https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#restore-behavior-with-lock-file).
 
 ### First run
 
@@ -150,6 +156,7 @@ Execution: Passed
 Closed obligations: tooling-tests-complete
 Unmediated obligations: none
 Next: Targeted evidence is complete.
+Check manifest provenance and gate requirements separately.
 Test producer 'tooling-tests':
 | Project | Discovered | Executed | Passed | Failed | Skipped | Reason |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -157,7 +164,13 @@ Test producer 'tooling-tests':
 No coverage claim was made.
 ```
 
-`verify` prints `Evidence manifest verified: TargetedComplete (PullRequestGate)`.
+`verify` prints the manifest's claim and eligibility on its first line, followed by a reminder about
+provenance and gate requirements.
+
+```text
+Evidence manifest verified: TargetedComplete (PullRequestGate)
+Check manifest provenance and gate requirements separately.
+```
 
 An incomplete run exits non-zero with `ASEVD211`. Its first line names the operation and the project, and each incomplete project gets its reason, the next action, a documentation anchor and the command to rerun:
 
@@ -171,7 +184,7 @@ evidence run: test producer 'tooling-tests' is incomplete for tests/Tooling.Test
       test
       Tooling.Tests.csproj
       ...
-  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Debug --no-build --nologo --disable-build-servers -nodeReuse:false -tl:off
+  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Release --no-build --nologo --disable-build-servers -nodeReuse:false -tl:off
 ```
 
 Compiler and test output are not shown and not kept, because they can contain test names. The one-line shell form is printed only when every argument can be quoted safely.
@@ -207,7 +220,7 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-multitargetunsupported"></a>`MultiTargetUnsupported` | `Unavailable` | The project evaluates to more than one target framework. | This preview runs single-target projects only; declare a single-target test project. Rerunning unchanged cannot help. |
 | <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates `RunSettingsFilePath` or `VSTestSetting`. | Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
-| <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed or package error. Rerunning unchanged can help after an outage. |
+| <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
 | <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. | Run the printed command and fix the build errors. Rerunning unchanged cannot help. |
 | <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing exited non-zero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or exceeded 8 MiB (`OutputTooLarge`). | Run the printed listing command and compare its output with the documented shape. Rerunning unchanged can help only for a transient exit code. |
 | <a id="reason-runaborted"></a>`RunAborted` | `Failed` | The test host stopped, or the run exited non-zero without reporting a failed test. | The test host stopped without reporting a failed test; run the printed command to see why. Rerunning unchanged can help. |
@@ -277,8 +290,8 @@ jq -e '.ClaimKind == "TargetedComplete" and .Eligibility == "PullRequestGate"' T
 `AmbiguousIdentity`, `MissingResult` and `UnexpectedResult` name no test, by design. To find it, run the two printed commands from the project directory and compare:
 
 ```bash
-dotnet test My.Tests.csproj -c Debug --no-build --list-tests --filter "<your filter>" | sort > listed.txt
-dotnet test My.Tests.csproj -c Debug --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx"
+dotnet test My.Tests.csproj -c Release --no-build --list-tests --filter "<your filter>" | sort > listed.txt
+dotnet test My.Tests.csproj -c Release --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx"
 ```
 
 A name that appears twice in `listed.txt` is ambiguous. A `testName` in the TRX file that is not in `listed.txt`, or the reverse, is the unexpected or missing one. The usual causes are theory rows with non-serializable data and long string arguments that xunit shortens to the same text.
@@ -314,7 +327,93 @@ Tested on 2026-11-22 with released CLI 0.2.0-preview.14 against a CLI that knows
 - `run` refuses to start with `ASEVD216` when the `artifacts` directory or a `test` producer's directory under it is a symbolic link, because retiring earlier outputs would delete through the link. It checks every such directory before it deletes anything. It does not check the `--output` directory itself or its parents. Only `test` producers' artifact directories are retired.
 - The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path. The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
 
-Profiles that select the preview test producer require a fresh CLI run. Omit `--reuse` for these profiles.
+Profiles that select the preview test producer require a fresh CLI run (`ASEVD219`). Omit `--reuse` for these profiles.
+
+## Scoped patch coverage
+
+A `coverage` producer that declares a `coverageScope` block runs only the test projects it names and closes one assertion, `appsurface/coverage/patch-scoped@1`, when the changed lines under its source patterns meet its patch thresholds, counting only the coverage of the assembly each source entry declares. It never closes a repository-wide coverage assertion and never evaluates overall thresholds.
+
+**When to use it.** Use it for a pull request that touches one package, where running every test project in the solution costs more than the evidence is worth, and keep a repository-wide gate somewhere else, such as on the default branch. Use an ordinary `coverage` producer with `coverageGate` when overall coverage is the evidence, and the [`test` producer](#test-producer-preview) when the evidence is that selected tests ran with no coverage claim.
+
+```json
+{
+  "id": "config-patch-coverage",
+  "kind": "coverage",
+  "version": "1.0.0",
+  "requiredResources": [],
+  "assertionIds": ["appsurface/coverage/patch-scoped@1"],
+  "artifactSlots": [
+    { "logicalName": "scoped-coverage-receipt", "relativeRoot": "coverage-scope", "mediaType": "application/json", "required": true, "maximumBytes": 262144 }
+  ],
+  "timeoutSeconds": 900,
+  "coverageScope": {
+    "projects": ["Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj"],
+    "sources": [
+      { "pattern": "Config/ForgeTrust.AppSurface.Config/**", "assembly": "ForgeTrust.AppSurface.Config" }
+    ],
+    "minPatchLinePercent": 95,
+    "minPatchBranchPercent": 85,
+    "patchLineMode": "codecov",
+    "tolerancePercent": 0.5
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `projects` | 1 to 32 unique repository-relative test project paths, each in a subdirectory. Only these run. They are resolved against the repository root, not the current directory. A project at the repository root fails planning with `ASEVD153`, because its directory would be the whole repository. |
+| `sources` | 1 to 32 entries. `pattern` uses the producer `inputs` grammar: `*` inside a segment, `**` as a whole segment. `assembly` is the Cobertura `package` name, which is the compiled assembly name. |
+| `minPatchLinePercent`, `minPatchBranchPercent` | At least one is required, each 0 to 100. |
+| `patchLineMode`, `tolerancePercent` | As in `coverageGate`: `measurable` or `codecov`, and a grace margin subtracted from each threshold. |
+
+The planner enforces the shape with `ASEVD150` to `ASEVD161`, listed in the [planner diagnostics](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics). `coverageGate` must be absent, the profile must be `Targeted`, and the producer id must be one safe path segment.
+
+### How a scoped run is scored
+
+`run` requires `--solution` and `--diff-file`, runs the declared projects once into `coverage-scoped/<producer id>`, and reads the merged report by package. Each added line under a source pattern is scored only from rows of that entry's assembly:
+
+| Line | Result |
+| --- | --- |
+| The declared assembly has a row for the file and line | Covered or uncovered. `patchLineMode` decides partial branches. |
+| No row, and the assembly is in the report | Not applicable, for example an interface or a comment, unless another package has rows for the file. |
+| The declared assembly has no row for the file, but another package does | Mismatched. The run fails with `AssemblyMismatch`. |
+| No row, and the assembly is not in the report | Unknown. The run fails before scoring. |
+| The path matches no source pattern | Counted as out of scope, never scored. |
+
+The verdict is the first that applies:
+
+| Reason | Outcome | When |
+| --- | --- | --- |
+| `ScopeAssemblyNotInstrumented` | `Failed` | A declared assembly is missing from the merged report, whether or not the diff touched it. |
+| `AssemblyMismatch` | `Failed` | A changed in-scope file has rows only under a package other than its declared assembly, so the declared name is wrong for it. The file is listed in `unknownFiles`. |
+| `NothingInScope` | `Failed` | No changed file, by new or previous path, is under a source pattern or inside a declared test project's directory. |
+| `BelowThreshold` | `Failed` | A declared metric with at least one measurable point is under its threshold after tolerance. |
+| `Complete` | `Passed` | Otherwise. A metric with nothing to measure is `notApplicable`, never 100%. |
+| `RunFailed` | `Failed` | A declared test, the merge or the report step failed. |
+| `SolutionUnavailable`, `DiffUnavailable` | `Unavailable` | `--solution` or `--diff-file` is missing. |
+| `DeadlineExceeded` | `TimedOut` | `timeoutSeconds` expired. |
+
+A tests-only change inside a declared test project passes with both metrics `notApplicable`. A change that touches the scope and other files is scored on its in-scope lines, and the receipt counts the rest.
+
+### Scoped receipt
+
+`artifacts/<producer id>/coverage-scope/scoped-coverage-receipt.json`, schema version 1, is written for every reason, including a timeout. It holds totals only: `reason`, `overallGateEvaluated: false`, the declared `projects`, each source with `assemblyReported` (`true`, `false`, or `null` when no report was read), the `thresholds`, the `line` and `branch` metrics (`outcome`, `reason`, `changedLines`, `measurable`, `covered`, `percent`), `inScopeFiles`, `outOfScopeFiles`, and `unknownFiles` (changed files whose assembly was missing or mismatched), up to 50 paths of at most 512 characters with an `unknownFilesTruncated` flag. Per-line detail is in `coverage-scoped/<producer id>/coverage-patch-targets.json` and `.md`, which the manifest diagnostic names. Those files come from the repository-wide patch evaluator, so treat them as a guide to where to look, not as the scoped verdict: they also list changed files outside `sources`, and they merge hits from every package. The receipt's metrics are the scoped result. The planner derives the smallest allowed slot `maximumBytes` from the declaration (`ASEVD159`), so a run never finishes its tests and then fails to write the receipt.
+
+`explain` lists each scoped producer's projects, sources and thresholds, and `evidence-summary.json` carries them under `scopedCoverageProducers`, both in the plan summary that `explain` writes and in the manifest summary that `run` writes over it.
+
+### Scoped coverage pitfalls
+
+- A scoped pass says nothing about overall coverage or about changed files outside `sources`. Without an unconditional repository-wide gate, overall coverage can erode one scoped pull request at a time.
+- A line covered only by a test project that is not declared counts as uncovered. This fails closed and usually means the project list is incomplete.
+- A source file compiled into two assemblies is scored from the declared assembly only. Hits from the other assembly do not count. The per-line `coverage-patch-targets` files merge both assemblies, so they can show such a line as covered while the scoped score counts it uncovered.
+- The assembly name must match the Cobertura package name. A project that overrides `AssemblyName` needs that name declared. A name that is missing from the report fails with `ScopeAssemblyNotInstrumented`; a name that is in the report but wrong for a changed file fails with `AssemblyMismatch` when another package reports that file, even when the change only renames the file and adds no lines. A wrong name is not caught for a changed file that no package reports, such as an interface.
+- A file excluded from coverage by `[ExcludeFromCodeCoverage]` or a collector filter has no rows and is reported as not applicable. The repository-wide patch gate has the same gap.
+- Routing is not checked by the planner. A policy rule broader than the producer's sources, such as `Config/**` for a producer that answers for `Config/ForgeTrust.AppSurface.Config/**`, lets a change elsewhere under `Config/` reach the scoped producer, which then fails with `NothingInScope` or scores only part of the change. Add a policy test that every rule selecting a scoped profile matches only paths under its sources or declared test project directories.
+- The supplied patch is not checked against the checkout that was measured, as with every coverage claim today.
+- If a host enforces `timeoutSeconds` before the producer's own handler runs, the receipt is missing and the manifest is `Invalid`, which is never gate-eligible.
+- The run also writes the ordinary `coverage-gate.json` and `.md` with zero overall thresholds, only so the patch-targets files exist. Read the scoped receipt, not that gate result. If the merged report has no valid lines or branches at all, that gate step fails and the run reports `RunFailed`.
+- `--reuse` is refused for a profile with a scoped producer (`ASEVD220`). Run it fresh.
+- An older CLI drops the `coverageScope` block while reading the policy, plans the producer as an ordinary coverage producer, and reports it `Invalid` at `run` because it has no `coverageGate`. Upgrade every CLI that runs `run` or `verify` before adding a scoped producer to a shared policy.
 
 ## Verifying evidence
 
@@ -337,11 +436,16 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json [--plan <
 | `ASEVD209` | The plan or manifest could not be read as supported JSON within the input limit. | Regenerate the input using the current supported schema. |
 | `ASEVD213` | A listed artifact is missing, linked, outside the artifact root, or has a different length or SHA-256. The message names the artifact, the producer and the status. | Rerun `appsurface evidence run` and verify the plan, manifest and artifacts from that one run. |
 
-**`verify` proves integrity, not that the gate passed.** It exits 0 for an intact manifest whose claim is `None`. A gate must also read the manifest's `ClaimKind` and `Eligibility`.
+By default, `verify` checks integrity and exits 0 for an intact manifest whose claim is `None`.
+Use `--for-gate` to also require a gate-eligible claim.
+
+Before using the manifest as gate evidence, establish its provenance through the consumer's workflow and
+apply that workflow's claim and eligibility requirements. Read `ClaimKind` and `Eligibility` from the
+[manifest JSON](../ForgeTrust.AppSurface.Evidence.Contracts/README.md) in automation.
 
 ## Pitfalls
 
-- Do not run a repository-wide coverage gate after intentionally filtering out required tests and expect a complete claim. A filtered suite cannot close a coverage assertion; it can close only the `test` assertion of a producer whose filter is declared in the policy and bound into the plan.
+- Do not run a repository-wide coverage gate after intentionally filtering out required tests and expect a complete claim. A filtered suite cannot close a repository-wide coverage assertion. It can close the `test` assertion of a producer whose filter is declared in the policy, or the [scoped patch coverage](#scoped-patch-coverage) assertion of a producer whose projects and sources are declared in the policy, both bound into the plan.
 - Treat `doctor` exit code 0 and `ready_with_external_prerequisites` as [preflight results](#doctor-preflight).
   Gate releases on a `ReleaseComplete` claim from the [protected workflow with its registered verifier](../../guides/evidencehost-cookbook.md#release-evidence).
 - Do not set `--observation-only` on a job that must satisfy a PR or release gate.

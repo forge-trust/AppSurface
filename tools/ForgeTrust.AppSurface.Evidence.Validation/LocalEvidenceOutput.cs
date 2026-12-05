@@ -1,118 +1,227 @@
-using System.IO.Compression;
-using System.IO.Enumeration;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using static ForgeTrust.AppSurface.Evidence.Validation.RepositoryEvidenceOutputLayout;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Owns the default local validation scratch and publishes bounded-history results in the worktree.</summary>
 internal static class LocalEvidenceOutput
 {
-    private const string ProofPrefix = RepositoryEvidenceOutputLayout.ProofDirectoryName + "/";
-    private const string PackageChecksDirectory = ProofPrefix + RepositoryEvidenceOutputLayout.PackageChecksDirectoryName;
-
-    private static readonly HashSet<string> ExactArchivePaths = CreateExactArchivePaths();
-
-    private static readonly ArchiveDirectory[] ArchiveDirectories =
-    [
-        new(RepositoryEvidenceOutputLayout.PlanDirectoryName, recursive: true),
-        new(ProofPrefix + RepositoryEvidenceOutputLayout.ArtifactsDirectoryName, recursive: true),
-        new(ProofPrefix + "coverage", recursive: true, ShouldRetainCoverageFile),
-        new(PackageChecksDirectory + "/artifacts", recursive: false,
-            static path => path.EndsWith(".md", StringComparison.Ordinal)),
-    ];
-
-    private static HashSet<string> CreateExactArchivePaths()
+    /// <summary>Tracks worktree cleanup and the callback's outcome for one execution or plan.</summary>
+    /// <param name="packageRestoreCache">The private restore cache, or null for explicit output.</param>
+    internal sealed class ManagedRun(string? packageRestoreCache)
     {
-        var paths = new HashSet<string>(StringComparer.Ordinal)
+        private bool _hostCleanupUnconfirmed;
+
+        /// <summary>Gets the private package-gate restore cache when output is managed.</summary>
+        internal string? PackageRestoreCache { get; } = packageRestoreCache;
+
+        /// <summary>Gets the tracker for command cleanup, including nested source checks.</summary>
+        internal RepositoryCommandSettlement Settlement { get; } = new();
+
+        /// <summary>Gets whether started commands and the evidence host have confirmed cleanup.</summary>
+        internal bool CleanupUnconfirmed => _hostCleanupUnconfirmed || Settlement.HasUnconfirmedCleanup;
+
+        /// <summary>Records that host execution must report cleanup before publishing a result.</summary>
+        internal void BeginHostExecution() => _hostCleanupUnconfirmed = true;
+
+        /// <summary>Records whether the host confirmed cleanup.</summary>
+        internal void RecordHostCleanup(bool completed) => _hostCleanupUnconfirmed = !completed;
+
+        /// <summary>Gets the callback's outcome, even if clearing the retry marker subsequently fails.</summary>
+        internal RunOutcome? Outcome { get; private set; }
+
+        /// <summary>Runs the callback under the pending cleanup marker owned by this invocation.</summary>
+        /// <remarks>Planning may proceed with an earlier marker. Only the invocation that created it can clear it, including when writing it fails before the callback starts.</remarks>
+        /// <param name="output">The output path recorded in the marker and passed to the callback.</param>
+        /// <param name="pending">The worktree's cleanup marker path. The caller must hold the worktree lock.</param>
+        /// <param name="operation">The local operation used to check whether the outcome includes a manifest.</param>
+        /// <param name="run">The callback that performs the operation and reports its outcome.</param>
+        internal async Task<RunOutcome> RunWithRetryGuardAsync(string output, string pending, string operation,
+            Func<string, ManagedRun, Task<RunOutcome>> run)
         {
-            "changed-paths.json",
-            "changed.patch",
-            "local-policy.json",
-            "source-state.json",
-            "package-build.log",
-            RepositoryEvidenceOutputLayout.SummaryFileName,
-            ProofPrefix + RepositoryEvidenceOutputLayout.PlanFileName,
-            ProofPrefix + RepositoryEvidenceOutputLayout.ManifestFileName,
-            ProofPrefix + RepositoryEvidenceOutputLayout.SummaryFileName,
-            ProofPrefix + RepositoryEvidenceOutputLayout.SelectionFileName,
-        };
+            var ownsMarker = false;
+            RunOutcome outcome;
+            try
+            {
+                if (!Path.Exists(pending))
+                {
+                    using var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    ownsMarker = true;
+                    using var writer = new StreamWriter(stream);
+                    writer.WriteLine(output);
+                }
 
-        foreach (var stageName in RepositoryEvidenceOutputLayout.PackageCheckStageNames)
-            paths.Add(RepositoryEvidenceOutputLayout.PackageCheckLogArchiveEntryName(stageName));
+                outcome = await run(output, this)
+                    ?? throw new InvalidOperationException("Local evidence did not report an outcome.");
+                Outcome = outcome;
+                if (CleanupUnconfirmed)
+                    throw new InvalidOperationException("Local evidence cleanup could not be confirmed.");
+                if (outcome.Publication is { } publication && (operation == "local") != (publication.Manifest is not null))
+                    throw new InvalidOperationException("Local evidence reported an outcome for a different operation.");
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException and not StackOverflowException)
+            {
+                Settlement.Observe(failure);
+                if (ownsMarker && !CleanupUnconfirmed)
+                {
+                    try { File.Delete(pending); }
+                    catch (Exception markerFailure) when (markerFailure is IOException or UnauthorizedAccessException)
+                    {
+                        RepositoryEvidenceOutputMessages.ReportFileFailure(
+                            $"Could not clear the local evidence cleanup marker at {pending}: {markerFailure.Message}");
+                    }
+                }
+                throw;
+            }
 
-        return paths;
+            if (ownsMarker && !CleanupUnconfirmed)
+                File.Delete(pending);
+            return outcome;
+        }
     }
 
-    private static readonly EnumerationOptions OutputFiles = new()
+    /// <summary>Describes a successful invocation with no changes, a plan, or finalized proof. Failures propagate as exceptions.</summary>
+    internal sealed class RunOutcome
     {
-        RecurseSubdirectories = true,
-        AttributesToSkip = FileAttributes.ReparsePoint,
-        MaxRecursionDepth = 64,
-    };
+        private RunOutcome(LocalEvidenceArchive.Publication? publication = null)
+        {
+            Publication = publication;
+        }
 
-    /// <summary>The services that belong to a managed local run for the lifetime of its output lease.</summary>
-    /// <param name="PackageRestoreCache">The worktree's private package-gate restore cache.</param>
-    /// <param name="Settlement">The tracker that records unconfirmed command cleanup in this run.</param>
-    internal sealed record ManagedRun(string PackageRestoreCache, RepositoryCommandSettlement Settlement);
+        /// <summary>Gets the archive inputs for a completed plan or execution.</summary>
+        internal LocalEvidenceArchive.Publication? Publication { get; }
 
-    /// <summary>Runs against fresh scratch and replaces the matching compact archive after the run.</summary>
-    /// <remarks>Explicit output paths bypass this lifecycle. The package-gate build cache remains separate from scratch.</remarks>
+        /// <summary>Completes a run with an empty change inventory without replacing any archive.</summary>
+        internal static RunOutcome NoChanges { get; } = new();
+
+        /// <summary>Completes planning with the canonical plan, original policy, and changed-path inventory.</summary>
+        /// <param name="plan">The plan produced for this invocation.</param>
+        /// <param name="replayInputs">The original policy, changed-path inventory, and source record identities.</param>
+        internal static RunOutcome Planned(EvidencePlan plan, LocalEvidenceArchive.ReplayInputs replayInputs) =>
+            new(LocalEvidenceArchive.Publication.Capture(plan, replayInputs, manifest: null));
+
+        /// <summary>Completes execution with the replay inputs, finalized manifest, and its declared artifacts.</summary>
+        /// <param name="plan">The plan used for the execution.</param>
+        /// <param name="replayInputs">The original policy, changed-path inventory, and source record identities.</param>
+        /// <param name="manifest">The verified and finalized execution manifest.</param>
+        internal static RunOutcome Executed(EvidencePlan plan, LocalEvidenceArchive.ReplayInputs replayInputs,
+            EvidenceManifest manifest)
+        {
+            ArgumentNullException.ThrowIfNull(manifest);
+            return new(LocalEvidenceArchive.Publication.Capture(plan, replayInputs, manifest));
+        }
+    }
+
+    /// <summary>Runs local evidence under the worktree lock using managed scratch or caller-owned output.</summary>
+    /// <remarks>Planning and execution share the worktree lock in both output modes. A pending cleanup marker blocks only execution.</remarks>
     /// <param name="repository">The worktree that owns the managed output.</param>
     /// <param name="operation">The local execution or planning operation.</param>
-    /// <param name="run">Receives fresh scratch and the managed run's services.</param>
-    internal static async Task<int> RunAsync(string repository, string operation,
-        Func<string, ManagedRun, Task<int>> run)
+    /// <param name="gitDirectory">The worktree-specific Git metadata directory.</param>
+    /// <param name="run">Receives fresh scratch and cleanup tracking and returns the explicit run outcome.</param>
+    /// <param name="explicitOutput">The caller's fresh unpacked output directory, if supplied.</param>
+    /// <param name="cancellationToken">Cancels managed success publication before the verified archive replaces its predecessor.</param>
+    internal static async Task<int> RunAsync(string repository, string operation, string gitDirectory,
+        Func<string, ManagedRun, Task<RunOutcome>> run, string? explicitOutput = null, CancellationToken cancellationToken = default)
+    {
+        var control = RequireDirectory(PathUtils.PathUnder(gitDirectory, "appsurface-local-evidence"));
+        var lockPath = PathUtils.PathUnder(control, "run.lock");
+        RequirePlainPath(lockPath);
+        using var lease = Acquire(lockPath);
+        var pending = PathUtils.PathUnder(control, "run.pending-cleanup");
+        RequirePlainPath(pending);
+        if (operation == "local" && Path.Exists(pending))
+        {
+            var message = "Local evidence execution is blocked because a previous run may still have active commands. " +
+                $"After confirming its processes have stopped, remove the cleanup marker at {pending} and retry.";
+            RepositoryEvidenceOutputMessages.ReportFileFailure(message);
+            throw new InvalidOperationException(message);
+        }
+
+        return explicitOutput is not null
+            ? await RunExplicitOutputAsync(explicitOutput, pending, operation, run)
+            : await RunManagedOutputAsync(repository, operation, pending, run, cancellationToken);
+    }
+
+    private static async Task<int> RunExplicitOutputAsync(string output, string pending, string operation,
+        Func<string, ManagedRun, Task<RunOutcome>> run)
+    {
+        var state = new ManagedRun(null);
+        var outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
+        if (outcome.Publication?.Manifest is { } manifest)
+        {
+            var summary = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName,
+                RepositoryEvidenceOutputLayout.SummaryFileName);
+            await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summary,
+                RepositoryEvidenceOutputMessages.CompletedSummaryNote(manifest));
+        }
+        ReportGateSuccess(outcome);
+        return 0;
+    }
+
+    private static async Task<int> RunManagedOutputAsync(string repository, string operation, string pending,
+        Func<string, ManagedRun, Task<RunOutcome>> run, CancellationToken cancellationToken)
     {
         var results = RequireDirectory(PathUtils.PathUnder(repository, "TestResults"));
         var evidence = RequireDirectory(PathUtils.PathUnder(results, "repository-evidence"));
         var root = RequireDirectory(PathUtils.PathUnder(evidence, "local"));
-        var lockPath = PathUtils.PathUnder(root, "run.lock");
-        RequirePlainPath(lockPath);
-        using var lease = Acquire(lockPath);
 
-        var packageCache = PathUtils.PathUnder(root, "package-restore");
-        RequirePlainPath(packageCache);
         // Package discovery skips hidden directories. Generated consumer projects belong in scratch.
         var scratch = RequireDirectory(PathUtils.PathUnder(root, ".scratch"));
+        var packageCache = PathUtils.PathUnder(scratch, "package-restore");
+        RequirePlainPath(packageCache);
         var workspace = EvidenceWorkspace.Create(scratch, new(MinimumFreeBytes: 0));
         var output = workspace.GetPath("run");
-        var settlement = new RepositoryCommandSettlement();
+        var archivePrefix = operation == "local-plan" ? "latest-plan" : "latest";
+        var publisher = new LocalEvidenceArchive(workspace, output, root, archivePrefix);
+        var state = new ManagedRun(packageCache);
         var cleanup = false;
         var runFailed = false;
+        var archivePublished = false;
+        RunOutcome outcome;
         Console.WriteLine("Local evidence scratch: " + output);
         try
         {
-            int exitCode;
             try
             {
-                exitCode = await run(output, new ManagedRun(packageCache, settlement));
+                outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
+                if (outcome.Publication is { } publication)
+                {
+                    publisher.PublishSuccess(publication, cancellationToken);
+                    archivePublished = true;
+                }
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
                 runFailed = true;
-                settlement.Observe(exception);
                 try
                 {
-                    cleanup = await PublishAndCheckCleanupAsync(succeeded: false, $"Failed: {exception.GetType().Name}: {exception.Message}");
+                    if (Directory.Exists(output))
+                    {
+                        publisher.PublishDiagnostic($"Failed: {exception.GetType().Name}: {exception.Message}",
+                            finalized: state.Outcome?.Publication?.Manifest is not null,
+                            cancelled: exception is OperationCanceledException);
+                    }
+                    cleanup = !state.CleanupUnconfirmed && await CanCleanFailedRunAsync(output);
                 }
                 catch (Exception archiveFailure) when (archiveFailure is IOException or UnauthorizedAccessException or InvalidDataException)
                 {
-                    Console.Error.WriteLine($"Could not retain the failed local evidence: {archiveFailure.Message}");
+                    RepositoryEvidenceOutputMessages.ReportFileFailure(
+                        $"Could not retain the failed local evidence: {archiveFailure.Message}");
                 }
 
                 throw;
             }
 
-            cleanup = await PublishAndCheckCleanupAsync(succeeded: exitCode == 0, $"Exit code: {exitCode}");
-            return exitCode;
+            cleanup = true;
         }
         finally
         {
             if (!cleanup)
             {
-                Console.Error.WriteLine("Local evidence scratch retained for inspection: " + workspace.RootPath);
+                RepositoryEvidenceOutputMessages.ReportFileFailure(
+                    "Local evidence scratch retained for inspection: " + workspace.RootPath);
             }
             else
             {
@@ -120,21 +229,24 @@ internal static class LocalEvidenceOutput
                 {
                     await workspace.DisposeAsync();
                 }
-                catch (Exception exception) when (runFailed && exception is IOException or UnauthorizedAccessException)
+                catch (Exception exception) when ((runFailed || archivePublished)
+                    && exception is (IOException or UnauthorizedAccessException))
                 {
-                    Console.Error.WriteLine($"Could not remove local evidence scratch at {workspace.RootPath}: {exception.Message}");
+                    workspace.ReleaseOwnership();
+                    RepositoryEvidenceOutputMessages.ReportFileFailure(
+                        $"Could not remove local evidence scratch at {workspace.RootPath}: {exception.Message}");
                 }
             }
         }
 
-        // Keep scratch until the archive has been published and the run's cleanup is confirmed.
-        async Task<bool> PublishAndCheckCleanupAsync(bool succeeded, string status)
-        {
-            var archivePrefix = operation == "local-plan" ? "latest-plan" : "latest";
-            var archiveName = archivePrefix + (succeeded ? ".zip" : "-failure.zip");
-            Publish(workspace, output, root, archiveName, status);
-            return !settlement.HasUnconfirmedCleanup && (succeeded || await CanCleanFailedRunAsync(output));
-        }
+        ReportGateSuccess(outcome);
+        return 0;
+    }
+
+    private static void ReportGateSuccess(RunOutcome outcome)
+    {
+        if (outcome.Publication?.Manifest is { } manifest)
+            RepositoryEvidenceOutputMessages.AnnounceBestEffort($"Local evidence gate passed: {manifest.ClaimKind}. This run covers the current OS; CI requires its native matrix.");
     }
 
     private static async Task<bool> CanCleanFailedRunAsync(string output)
@@ -158,87 +270,6 @@ internal static class LocalEvidenceOutput
         }
     }
 
-    private static void Publish(EvidenceWorkspace workspace, string output, string root, string name, string status)
-    {
-        var temporary = workspace.GetPath("retained.zip");
-        using (var archive = ZipFile.Open(temporary, ZipArchiveMode.Create))
-        {
-            using (var writer = new StreamWriter(archive.CreateEntry("run-status.txt").Open()))
-                writer.WriteLine(status);
-
-            if (Directory.Exists(output))
-            {
-                var files = new FileSystemEnumerable<string>(output, static (ref FileSystemEntry entry) => entry.ToFullPath(), OutputFiles)
-                {
-                    ShouldIncludePredicate = static (ref FileSystemEntry entry) => !entry.IsDirectory,
-                    ShouldRecursePredicate = (ref FileSystemEntry entry) =>
-                        CanTraverseArchiveDirectory(RelativeArchivePath(output, entry.ToFullPath())),
-                };
-                foreach (var file in files)
-                {
-                    var relative = RelativeArchivePath(output, file);
-                    if (ShouldRetain(relative))
-                        archive.CreateEntryFromFile(file, relative, CompressionLevel.Fastest);
-                }
-            }
-        }
-
-        var destination = PathUtils.PathUnder(root, name);
-        RequirePlainPath(destination);
-        File.Move(temporary, destination, overwrite: true);
-        Console.WriteLine("Local evidence output: " + destination);
-    }
-
-    /// <summary>Identifies directories that may contain entries eligible for the compact archive.</summary>
-    /// <param name="path">The directory path relative to scratch, with forward slash separators.</param>
-    /// <returns>Whether archive enumeration should enter the directory.</returns>
-    internal static bool CanTraverseArchiveDirectory(string path)
-    {
-        var prefix = path + "/";
-        return ExactArchivePaths.Any(file => file.StartsWith(prefix, StringComparison.Ordinal))
-            || ArchiveDirectories.Any(directory => directory.CanTraverse(prefix));
-    }
-
-    private static string RelativeArchivePath(string output, string path) =>
-        Path.GetRelativePath(output, path).Replace(Path.DirectorySeparatorChar, '/');
-
-    private static bool ShouldRetain(string path)
-    {
-        if (ExactArchivePaths.Contains(path))
-            return true;
-        foreach (var directory in ArchiveDirectories)
-        {
-            if (directory.ShouldRetain(path))
-                return true;
-        }
-
-        return false;
-    }
-
-    private static bool ShouldRetainCoverageFile(string path)
-    {
-        var name = Path.GetFileName(path);
-        return name.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("junit-", StringComparison.Ordinal)
-            || name is "coverage.cobertura.xml" or "timings.json" or "summary.txt" or "reportgenerator-summary.txt"
-                or "slow-test-diagnostics.json" or "slow-test-diagnostics.md" or "coverage-gate.json" or "coverage-gate.md"
-                or "coverage-patch-targets.json" or "coverage-patch-targets.md";
-    }
-
-    private sealed class ArchiveDirectory(string path, bool recursive, Func<string, bool>? retainFile = null)
-    {
-        private readonly string _prefix = path + "/";
-
-        public bool CanTraverse(string directoryPrefix) =>
-            _prefix.StartsWith(directoryPrefix, StringComparison.Ordinal)
-            || (recursive && directoryPrefix.StartsWith(_prefix, StringComparison.Ordinal));
-
-        public bool ShouldRetain(string file) =>
-            file.StartsWith(_prefix, StringComparison.Ordinal)
-            && (recursive || !file.AsSpan(_prefix.Length).Contains('/'))
-            && (retainFile?.Invoke(file) ?? true);
-    }
-
     private static FileStream Acquire(string path)
     {
         try
@@ -247,7 +278,8 @@ internal static class LocalEvidenceOutput
         }
         catch (IOException)
         {
-            Console.Error.WriteLine("Could not lock local evidence output. Wait for any other managed validation in this worktree to finish.");
+            RepositoryEvidenceOutputMessages.ReportFileFailure(
+                "Could not lock local evidence output. Wait for the other local validation in this worktree to finish.");
             throw;
         }
     }
@@ -258,18 +290,5 @@ internal static class LocalEvidenceOutput
         Directory.CreateDirectory(path);
         RequirePlainPath(path);
         return path;
-    }
-
-    private static void RequirePlainPath(string path)
-    {
-        try
-        {
-            if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
-                throw new IOException("Local evidence storage cannot use symbolic links or reparse points: " + path);
-        }
-        catch (FileNotFoundException)
-        {
-            // A destination is allowed to be absent before it is created.
-        }
     }
 }

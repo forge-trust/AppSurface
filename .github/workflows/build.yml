@@ -84,6 +84,8 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Test evidence workflow scripts
+        run: python3 -B -m unittest discover -s .github/tests -p 'evidence_*tests.py'
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         env:
@@ -361,15 +363,22 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$feed"
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_VERSION=$env:COVERAGE_CLI_CANDIDATE_VERSION"
 
+      - name: Create packed reuse diagnostics directory
+        if: ${{ !matrix.keycloak }}
+        id: packed-reuse-diagnostics
+        shell: pwsh
+        run: |
+          $root = & ./.github/scripts/new-packed-reuse-root.ps1
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$root"
+
       - name: Run coverage security contracts
         if: ${{ !matrix.keycloak }}
         shell: pwsh
         env:
-          APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ runner.temp }}/packed-reuse-diagnostics
+          APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ steps.packed-reuse-diagnostics.outputs.path }}
           COVERAGE_TEST_PROJECTS: ${{ toJSON(matrix.testProjects) }}
           COVERAGE_TEST_FILTER: ${{ matrix.filter }}
         run: |
-          New-Item -ItemType Directory -Force -Path $env:APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS | Out-Null
           $projects = @(ConvertFrom-Json -AsHashtable $env:COVERAGE_TEST_PROJECTS)
           if ($projects.Count -eq 0) { throw 'Native coverage project inventory is empty.' }
           $filter = $env:COVERAGE_TEST_FILTER
@@ -484,13 +493,22 @@ jobs:
           path: |
             ${{ runner.temp }}/coverage-native-results
             ${{ runner.temp }}/packed-reuse-journey-feed/pack-logs/pack-*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/pack-*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/source.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/proof.json
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/*.log
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/proof/packed-progress.jsonl
-            ${{ runner.temp }}/packed-reuse-diagnostics/**/fixture-progress.jsonl
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload packed reuse journey diagnostics
+        if: ${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packed-reuse-journey-diagnostics-${{ matrix.producerId }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/pack-*.log
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/source.log
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/proof/proof.json
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/proof/*.log
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/proof/packed-progress.jsonl
+            ${{ steps.packed-reuse-diagnostics.outputs.path }}/**/fixture-progress.jsonl
+          if-no-files-found: ignore
           retention-days: 7
 
   keycloak-theme-evidence:

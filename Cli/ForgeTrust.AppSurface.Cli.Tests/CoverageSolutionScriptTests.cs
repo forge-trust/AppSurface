@@ -7,6 +7,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class CoverageSolutionScriptTests
 {
+    private const string ExclusiveProjectListName = "coverage-exclusive-projects.txt";
+
     [Fact]
     public void Script_ShouldDelegateDefaultLaneToSourceCliWithManagedEvidence()
     {
@@ -18,12 +20,7 @@ public sealed class CoverageSolutionScriptTests
         Assert.DoesNotContain("COVERAGE_RUNNER_PROJECT", script, StringComparison.Ordinal);
         Assert.DoesNotContain("\n  --include ", script, StringComparison.Ordinal);
         Assert.DoesNotContain("\n  --exclude ", script, StringComparison.Ordinal);
-        Assert.Contains("--exclusive-test-project ForgeTrust.AppSurface.Config.Tests.csproj", script, StringComparison.Ordinal);
-        Assert.Contains("--exclusive-test-project AuthAspNetCoreDevAuthExample.Tests.csproj", script, StringComparison.Ordinal);
-        Assert.Contains("--exclusive-test-project AuthWebRazorWireProofExample.Tests.csproj", script, StringComparison.Ordinal);
-        Assert.Contains("--exclusive-test-project ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj", script, StringComparison.Ordinal);
-        Assert.Contains("--exclusive-test-project ForgeTrust.RazorWire.Cli.Tests.csproj", script, StringComparison.Ordinal);
-        Assert.Contains("--exclusive-test-project ForgeTrust.AppSurface.Web.Tailwind.Tests.csproj", script, StringComparison.Ordinal);
+        Assert.Contains("--exclusive-test-project-file \"$exclusive_project_list\"", script, StringComparison.Ordinal);
         Assert.Contains("--test-results junit", script, StringComparison.Ordinal);
         Assert.Contains("--slow-test-diagnostics", script, StringComparison.Ordinal);
         Assert.DoesNotContain("--logger \"GitHubActions;report-warnings=false\"", script, StringComparison.Ordinal);
@@ -777,20 +774,21 @@ public sealed class CoverageSolutionScriptTests
     }
 
     [Fact]
-    public async Task Script_ShouldForwardResourceIntensiveSuitesAsExclusiveCoverageProjects()
+    public async Task Script_ShouldForwardExclusiveProjectPolicyPathToCoverageRun()
     {
         if (OperatingSystem.IsWindows())
         {
             return;
         }
 
-        var result = await RunScriptAsync([], null, null, dotnetExitCode: 0);
-
+        var result = await RunScriptAsync([], null, null, dotnetExitCode: 0, exclusiveProjectList: "\n\n");
         Assert.Equal(0, result.ExitCode);
-        Assert.Contains(
-            "--exclusive-test-project\nForgeTrust.AppSurface.Config.Tests.csproj\n--exclusive-test-project\nForgeTrust.AppSurface.Aspire.Tests.csproj\n--exclusive-test-project\nAuthAspNetCoreDevAuthExample.Tests.csproj\n--exclusive-test-project\nAuthWebRazorWireProofExample.Tests.csproj\n--exclusive-test-project\nForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj\n--exclusive-test-project\nForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj\n--exclusive-test-project\nForgeTrust.AppSurface.DurableExternalActivationExample.Tests.csproj\n--exclusive-test-project\nForgeTrust.RazorWire.Cli.Tests.csproj\n--exclusive-test-project\nForgeTrust.AppSurface.Web.Tailwind.Tests.csproj",
-            result.DotnetInvocations,
-            StringComparison.Ordinal);
+        var arguments = result.DotnetInvocations.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var policyArgumentIndex = Array.IndexOf(arguments, "--exclusive-test-project-file");
+        Assert.True(policyArgumentIndex >= 0);
+        Assert.EndsWith($"/scripts/{ExclusiveProjectListName}", arguments[policyArgumentIndex + 1], StringComparison.Ordinal);
+        Assert.DoesNotContain("--exclusive-test-project", arguments);
+        Assert.True(result.DotnetInvoked);
     }
 
     public static IEnumerable<object[]> RetiredWrapperInputs()
@@ -852,7 +850,8 @@ public sealed class CoverageSolutionScriptTests
         IReadOnlyList<string> arguments,
         string? environmentName,
         string? environmentValue,
-        int dotnetExitCode = 97)
+        int dotnetExitCode = 97,
+        string? exclusiveProjectList = null)
     {
         using var workspace = TemporaryDirectory.Create("appsurface-coverage-script-");
         var scriptPath = Path.Join(workspace.Path, "scripts", "coverage-solution.sh");
@@ -864,6 +863,9 @@ public sealed class CoverageSolutionScriptTests
         Directory.CreateDirectory(Path.GetDirectoryName(scriptPath)!);
         Directory.CreateDirectory(binDirectory);
         await File.WriteAllTextAsync(scriptPath, ReadScript());
+        await File.WriteAllTextAsync(
+            TestPathUtils.PathUnder(workspace.Path, "scripts", ExclusiveProjectListName),
+            exclusiveProjectList ?? ReadRepositoryFile("scripts", ExclusiveProjectListName));
         var gateScriptPath = Path.Join(workspace.Path, "scripts", "coverage-gate-fanin.sh");
         await File.WriteAllTextAsync(gateScriptPath, ReadRepositoryFile("scripts", "coverage-gate-fanin.sh"));
         if (!OperatingSystem.IsWindows())
