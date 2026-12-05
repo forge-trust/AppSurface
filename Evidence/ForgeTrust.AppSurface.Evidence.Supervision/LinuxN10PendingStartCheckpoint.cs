@@ -39,12 +39,10 @@ internal sealed class LinuxN10PendingStartCheckpoint
     /// <remarks>This internal data seam alone cannot create or reserve a systemd unit.</remarks>
     internal byte[] RecordStartReply(LinuxUnitName unit, string jobPath)
     {
-        if (!EvidenceNativeQualification.PendingStartRaceEnabled || unit is null
-            || !unit.Value.StartsWith("appsurface-evidence-worker-", StringComparison.Ordinal)
-            || !unit.Value.EndsWith(".service", StringComparison.Ordinal)
-            || string.IsNullOrEmpty(jobPath) || !jobPath.StartsWith(JobPrefix, StringComparison.Ordinal)
-            || jobPath.Length <= JobPrefix.Length || jobPath.Length > MaximumFrameBytes || jobPath.Any(char.IsControl)
-            || Interlocked.Exchange(ref _claimed, 1) != 0)
+        if (!EvidenceNativeQualification.PendingStartRaceEnabled)
+            throw LinuxSystemdBackend.InvalidControl();
+        RequireStartReply(unit, jobPath);
+        if (Interlocked.Exchange(ref _claimed, 1) != 0)
             throw LinuxSystemdBackend.InvalidControl();
         _unit = unit.Value;
         _jobPath = jobPath;
@@ -60,6 +58,18 @@ internal sealed class LinuxN10PendingStartCheckpoint
         });
         if (bytes.Length is 0 or > MaximumFrameBytes) throw LinuxSystemdBackend.InvalidControl();
         return bytes;
+    }
+
+    /// <summary>Checks the detached generated worker name and bounded systemd job path.</summary>
+    /// <param name="unit">The generated unit selected for the worker start.</param>
+    /// <param name="jobPath">The object path returned by systemd.</param>
+    /// <remarks>This validates data only. It neither claims the checkpoint nor issues a reply frame.</remarks>
+    internal static void RequireStartReply(LinuxUnitName? unit, string? jobPath)
+    {
+        if (unit is null || !unit.Value.StartsWith("appsurface-evidence-worker-", StringComparison.Ordinal)
+            || string.IsNullOrEmpty(jobPath) || !jobPath.StartsWith(JobPrefix, StringComparison.Ordinal)
+            || jobPath.Length <= JobPrefix.Length || jobPath.Length > MaximumFrameBytes || jobPath.Any(char.IsControl))
+            throw LinuxSystemdBackend.InvalidControl();
     }
 
     /// <summary>Encodes the original joined procedure facts without upgrading sticky failure or physical status.</summary>
@@ -83,12 +93,12 @@ internal sealed class LinuxN10PendingStartCheckpoint
         bool groupAfterPumps, SupervisionOutputReceipt output)
     {
         if (!EvidenceNativeQualification.PendingStartRaceEnabled || generation == Guid.Empty || unit is null
-            || pending is null || !Enum.IsDefined(pending.FirstFailure)
+            || pending is null
             || Volatile.Read(ref _claimed) != 1 || _unit != unit.Value || string.IsNullOrEmpty(_jobPath)
-            || !startupJoined || !startupFailed || !stopJoined
-            || !pending.StartReserved || pending.Started || !pending.StartJoined || !pending.Closed
-            || !pending.StopJoined || pending.FirstFailure != SupervisionPendingStartFailure.StartCancelled
-            || stopProcedureCalls != 2 || finalUnit is null || group is null || !groupAfterPumps || output is null)
+            || !startupJoined || !startupFailed || !stopJoined)
+            throw LinuxSystemdBackend.InvalidControl();
+        RequireJoinedCancelledStart(pending);
+        if (stopProcedureCalls != 2 || finalUnit is null || group is null || !groupAfterPumps || output is null)
             throw LinuxSystemdBackend.InvalidControl();
 
         var bytes = EvidenceCanonicalJson.Serialize(new
@@ -156,5 +166,15 @@ internal sealed class LinuxN10PendingStartCheckpoint
         });
         if (bytes.Length is 0 or > MaximumFrameBytes) throw LinuxSystemdBackend.InvalidControl();
         return bytes;
+    }
+
+    /// <summary>Checks that the detached pending-start snapshot records an actual joined cancellation.</summary>
+    /// <param name="pending">The pending-start coordinator's snapshot after both stop attempts.</param>
+    /// <remarks>The snapshot alone confers no physical exit, custody, or case authority.</remarks>
+    internal static void RequireJoinedCancelledStart(SupervisionPendingStartSnapshot pending)
+    {
+        if (!pending.StartReserved || pending.Started || !pending.StartJoined || !pending.Closed
+            || !pending.StopJoined || pending.FirstFailure != SupervisionPendingStartFailure.StartCancelled)
+            throw LinuxSystemdBackend.InvalidControl();
     }
 }

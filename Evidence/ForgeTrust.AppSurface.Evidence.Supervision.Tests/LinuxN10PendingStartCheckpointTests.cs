@@ -1,6 +1,7 @@
 #if EVIDENCE_PRIVATE_N10
 using System.Collections.Immutable;
 using System.Text.Json;
+#endif
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -10,6 +11,74 @@ public sealed class LinuxN10PendingStartCheckpointTests
 {
     private static readonly Guid Generation = Guid.Parse("11111111-2222-3333-4444-555555555555");
     private static LinuxUnitName Unit() => LinuxUnitName.Create(LinuxUnitRole.Worker, Generation);
+
+    [Fact]
+    public void DetachedStartReplyRequiresAWorkerUnit()
+    {
+        const string path = "/org/freedesktop/systemd1/job/17";
+        LinuxN10PendingStartCheckpoint.RequireStartReply(Unit(), path);
+        AssertClosed(() => LinuxN10PendingStartCheckpoint.RequireStartReply(null, path));
+        var owner = LinuxUnitName.Create(LinuxUnitRole.Owner, Generation);
+        AssertClosed(() => LinuxN10PendingStartCheckpoint.RequireStartReply(owner, path));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("/org/freedesktop/systemd1/unit/17")]
+    [InlineData("/org/freedesktop/systemd1/job/")]
+    [InlineData("/org/freedesktop/systemd1/job/17\nprivate-detail")]
+    public void DetachedStartReplyRejectsIncompleteOrForeignJobPaths(string? path) =>
+        AssertClosed(() => LinuxN10PendingStartCheckpoint.RequireStartReply(Unit(), path));
+
+    [Fact]
+    public void DetachedStartReplyRejectsAJobPathOverItsBound()
+    {
+        const string prefix = "/org/freedesktop/systemd1/job/";
+        var maximumPath = prefix + new string('1', LinuxN10PendingStartCheckpoint.MaximumFrameBytes - prefix.Length);
+        LinuxN10PendingStartCheckpoint.RequireStartReply(Unit(), maximumPath);
+        AssertClosed(() => LinuxN10PendingStartCheckpoint.RequireStartReply(Unit(), maximumPath + "1"));
+    }
+
+    [Fact]
+    public void DetachedJoinedSnapshotRequiresEveryOriginalJoinAndCancelledStart()
+    {
+        var joined = new SupervisionPendingStartSnapshot(StartReserved: true, Started: false,
+            StartJoined: true, Closed: true, StopJoined: true, SupervisionPendingStartFailure.StartCancelled);
+        LinuxN10PendingStartCheckpoint.RequireJoinedCancelledStart(joined);
+
+        var rejected = new[]
+        {
+            joined with { StartReserved = false },
+            joined with { Started = true },
+            joined with { StartJoined = false },
+            joined with { Closed = false },
+            joined with { StopJoined = false },
+            joined with { FirstFailure = SupervisionPendingStartFailure.None },
+            joined with { FirstFailure = (SupervisionPendingStartFailure)int.MaxValue },
+        };
+        Assert.All(rejected, snapshot =>
+            AssertClosed(() => LinuxN10PendingStartCheckpoint.RequireJoinedCancelledStart(snapshot)));
+    }
+
+#if !EVIDENCE_PRIVATE_N10
+    [Fact]
+    public void OrdinaryImageRejectsAValidPendingStartReply()
+    {
+        var checkpoint = new LinuxN10PendingStartCheckpoint();
+        AssertClosed(() => checkpoint.RecordStartReply(Unit(), "/org/freedesktop/systemd1/job/17"));
+    }
+#endif
+
+    private static void AssertClosed(Action action)
+    {
+        var error = Assert.Throws<EvidenceAdmissionException>(action);
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("private-detail", error.Message, StringComparison.Ordinal);
+    }
+
+#if EVIDENCE_PRIVATE_N10
     private static LinuxCgroupSample Group() => new(false, null, null, null, null, null);
     private static LinuxUnitProperties FinalUnit() => new(Unit().Value, "loaded", "inactive", "dead", string.Empty,
         0, 123, 1, 0, "4", "4", "exec", "control-group", true, 30_000_000, 5_000_000);
@@ -94,5 +163,5 @@ public sealed class LinuxN10PendingStartCheckpointTests
         Assert.Null(error.InnerException);
         Assert.False(error.Message.Contains("canary", StringComparison.Ordinal));
     }
-}
 #endif
+}
