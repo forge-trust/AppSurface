@@ -21,7 +21,10 @@ internal static partial class LinuxEmptyObservationExecution
         LinuxRunWorkspace? workspace = null;
         LinuxControlListener? listener = null;
         LinuxWorkerProcess? worker = null;
-        LinuxEmptyObservationControlServer? server = null;
+        // Capture the original owners after server creation and before dispatch. Track the server task separately.
+        (EvidenceProtectedLaunchInput Input, LinuxOwnerActivation Owner, LinuxRunAccounts Accounts,
+            LinuxRunWorkspace Workspace, LinuxWorkerProcess Worker, LinuxEmptyObservationControlServer Server)?
+            controlOwners = null;
         LinuxRunWorkspace.RootCustody? custody = null;
         CancellationTokenSource? job = null;
         CancellationTokenSource? serverLifetime = null;
@@ -35,7 +38,7 @@ internal static partial class LinuxEmptyObservationExecution
             {
                 failures.Capture(phase, error,
                 phase is EvidenceNativeObservationPhase.ServerRun or EvidenceNativeObservationPhase.ServerCompletion
-                    ? server?.FirstFailure : null,
+                    ? controlOwners?.Server.FirstFailure : null,
                 phase is EvidenceNativeObservationPhase.Custody or EvidenceNativeObservationPhase.CleanupCustody
                     or EvidenceNativeObservationPhase.FileVerification or EvidenceNativeObservationPhase.AccountsClose
                     ? workspace?.FirstCustodyFailure : null);
@@ -94,7 +97,8 @@ internal static partial class LinuxEmptyObservationExecution
             phase = EvidenceNativeObservationPhase.WorkerStart;
             await worker.StartAsync(job.Token).ConfigureAwait(false);
             phase = EvidenceNativeObservationPhase.ServerCreate;
-            server = LinuxEmptyObservationControlServer.Create(input, owner, accounts, workspace, listener, worker, job.Token);
+            var server = LinuxEmptyObservationControlServer.Create(input, owner, accounts, workspace, listener, worker, job.Token);
+            controlOwners = (input, owner, accounts, workspace, worker, server);
             phase = EvidenceNativeObservationPhase.ServerLifetime;
             serverLifetime = CancellationTokenSource.CreateLinkedTokenSource(job.Token);
             phase = EvidenceNativeObservationPhase.ServerRun;
@@ -161,57 +165,6 @@ internal static partial class LinuxEmptyObservationExecution
                         await Console.Error.WriteLineAsync(marker.AsMemory(), cleanupToken).ConfigureAwait(false);
                 }
                 catch (Exception error) when (Recoverable(error)) { } // The original failure and cleanup still own the outcome.
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
-            if ((failed || cleanupFailed) && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
-                try
-                {
-                    // The original holder checks physical group/monitor/pump and server joins before any fixture capture.
-                    var kernel = worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken);
-                    var caseId = EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.SymlinkWorkerOutputSlot ? "N06" : "N05";
-                    var joined = LinuxSlotNegativeObservation.EncodeJoinedOutput(caseId,
-                        worker.Output ?? throw Rejected());
-                    var inspection = workspace.CloseAndCaptureSlotNegativeFixture(cleanupToken);
-                    await WriteSlotObservationAsync([inspection, joined.Projection, kernel.Bytes, joined.Raw],
-                        owner, cleanupToken).ConfigureAwait(false);
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-#endif
-            if (EvidenceNativeQualification.ParentReplacementEnabled && failed && !cleanupFailed
-                && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
-                try
-                {
-                    var evidence = worker.CaptureFailureSettlement(input, owner, accounts, workspace, server, cleanupToken);
-#if EVIDENCE_PRIVATE_N07
-                    n07FailureProjectionWriteAttempted = true; // A partial strict write forbids a second large record.
-#endif
-                    await LinuxN07FailureEmitter.WriteAsync(evidence.Settlement, evidence.ReadyDescriptorSha256,
-                        server.N07ExecutionStatus, cleanupToken).ConfigureAwait(false);
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-#if EVIDENCE_PRIVATE_N07
-            // Earlier failed stop/monitor joins must not suppress the separate failure-only transfer.
-            // The original-holder guard still rejects missing actual joins or committed READY.
-            if (EvidenceNativeQualification.ParentReplacementEnabled && (failed || cleanupFailed)
-                && !n07FailureProjectionWriteAttempted
-                && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
-                try
-                {
-                    var observation = worker.CaptureN07RejectedFrameObservation(input, owner, accounts,
-                        workspace, server, cleanupToken);
-                    owner.RequireControlIdentity(cleanupToken);
-                    cleanupToken.ThrowIfCancellationRequested();
-                    n07FailureProjectionWriteAttempted = true;
-                    await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observation.Bytes).AsMemory(),
-                        cleanupToken).ConfigureAwait(false);
-                    await Console.Error.FlushAsync(cleanupToken).ConfigureAwait(false);
-                    owner.RequireControlIdentity(cleanupToken);
-                    cleanupToken.ThrowIfCancellationRequested();
-                }
-                catch (Exception error) when (Recoverable(error)) { } // Preserve the original first fault and sticky failure.
-#endif
 #if EVIDENCE_PRIVATE_N10
             // Emit only after the original worker lifetime returned from its joined two-stop/finalization path.
             // The record retains sticky cancellation and reports its physical-settlement projection verbatim.
@@ -229,146 +182,197 @@ internal static partial class LinuxEmptyObservationExecution
                 }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
 #endif
-#if EVIDENCE_PRIVATE_N16
-            // The negative private control exports only actual past authenticated writes and
-            // original joined task/kernel data. It never replaces the worker's nonzero failure.
-            if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled && failed && !cleanupFailed
-                && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
-                try
-                {
-                    var control = server.CaptureAcceptedBlockedWork(input, owner, accounts, workspace, worker, cleanupToken);
-                    var kernel = worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken);
-                    acceptedWorkResultsGid = accounts.RequireControlOwnedBy(owner, cleanupToken).ResultsGid;
-                    cleanupToken.ThrowIfCancellationRequested();
-                    acceptedWorkProjectionWriteAttempted = true;
-                    using (var stderr = Console.OpenStandardError())
+            if (controlOwners is { } run)
+            {
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+                if (failed || cleanupFailed)
+                    try
                     {
-                        foreach (var bytes in new[] { control, kernel.Bytes })
-                            await LinuxObservationDiagnosticOutput.WriteLineAsync(stderr, bytes, cleanupToken).ConfigureAwait(false);
-                        await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
+                        // The original holder checks physical group/monitor/pump and server joins before any fixture capture.
+                        var kernel = run.Worker.CaptureNegativeObservation(
+                            run.Input, run.Owner, run.Accounts, run.Workspace, run.Server, cleanupToken);
+                        var caseId = EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.SymlinkWorkerOutputSlot ? "N06" : "N05";
+                        var joined = LinuxSlotNegativeObservation.EncodeJoinedOutput(caseId,
+                            run.Worker.Output ?? throw Rejected());
+                        var inspection = run.Workspace.CloseAndCaptureSlotNegativeFixture(cleanupToken);
+                        await WriteSlotObservationAsync([inspection, joined.Projection, kernel.Bytes, joined.Raw],
+                            run.Owner, cleanupToken).ConfigureAwait(false);
                     }
-                    cleanupToken.ThrowIfCancellationRequested();
-                    owner.RequireControlIdentity(cleanupToken);
-                    acceptedWorkProjectionWritten = true;
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+                    catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+#endif
+                if (EvidenceNativeQualification.ParentReplacementEnabled && failed && !cleanupFailed)
+                    try
+                    {
+                        var evidence = run.Worker.CaptureFailureSettlement(
+                            run.Input, run.Owner, run.Accounts, run.Workspace, run.Server, cleanupToken);
+#if EVIDENCE_PRIVATE_N07
+                        n07FailureProjectionWriteAttempted = true; // A partial strict write forbids a second large record.
+#endif
+                        await LinuxN07FailureEmitter.WriteAsync(evidence.Settlement, evidence.ReadyDescriptorSha256,
+                            run.Server.N07ExecutionStatus, cleanupToken).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+#if EVIDENCE_PRIVATE_N07
+                // Earlier failed stop/monitor joins must not suppress the separate failure-only transfer.
+                // The original-holder guard still rejects missing actual joins or committed READY.
+                if (EvidenceNativeQualification.ParentReplacementEnabled && (failed || cleanupFailed)
+                    && !n07FailureProjectionWriteAttempted)
+                    try
+                    {
+                        var observation = run.Worker.CaptureN07RejectedFrameObservation(run.Input, run.Owner, run.Accounts,
+                            run.Workspace, run.Server, cleanupToken);
+                        run.Owner.RequireControlIdentity(cleanupToken);
+                        cleanupToken.ThrowIfCancellationRequested();
+                        n07FailureProjectionWriteAttempted = true;
+                        await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observation.Bytes).AsMemory(),
+                            cleanupToken).ConfigureAwait(false);
+                        await Console.Error.FlushAsync(cleanupToken).ConfigureAwait(false);
+                        run.Owner.RequireControlIdentity(cleanupToken);
+                        cleanupToken.ThrowIfCancellationRequested();
+                    }
+                    catch (Exception error) when (Recoverable(error)) { } // Preserve the original first fault and sticky failure.
 #endif
 #if EVIDENCE_PRIVATE_N16
-            // Retain one detached snapshot after the original server and worker joins. The CLI can
-            // attach it to the already-owned terminal error path without another cleanup-token write.
-            if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled && !token.IsCancellationRequested
-                && (failed || cleanupFailed)
-                && !acceptedWorkProjectionWriteAttempted && server is not null && serverTask?.IsCompleted == true)
-                try
-                {
-                    n16ProgressDiagnostic = server.CaptureN16ProgressDiagnostic() with
+                // The negative private control exports only actual past authenticated writes and
+                // original joined task/kernel data. It never replaces the worker's nonzero failure.
+                if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled && failed && !cleanupFailed)
+                    try
                     {
-                        Client = worker?.CaptureJoinedN16ClientProgress()
-                    };
-                }
-                catch (Exception error) when (Recoverable(error)) { } // Detached diagnostics never change the first fault or cleanup result.
+                        var control = run.Server.CaptureAcceptedBlockedWork(
+                            run.Input, run.Owner, run.Accounts, run.Workspace, run.Worker, cleanupToken);
+                        var kernel = run.Worker.CaptureNegativeObservation(
+                            run.Input, run.Owner, run.Accounts, run.Workspace, run.Server, cleanupToken);
+                        acceptedWorkResultsGid = run.Accounts.RequireControlOwnedBy(run.Owner, cleanupToken).ResultsGid;
+                        cleanupToken.ThrowIfCancellationRequested();
+                        acceptedWorkProjectionWriteAttempted = true;
+                        using (var stderr = Console.OpenStandardError())
+                        {
+                            foreach (var bytes in new[] { control, kernel.Bytes })
+                                await LinuxObservationDiagnosticOutput.WriteLineAsync(stderr, bytes, cleanupToken).ConfigureAwait(false);
+                            await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
+                        }
+                        cleanupToken.ThrowIfCancellationRequested();
+                        run.Owner.RequireControlIdentity(cleanupToken);
+                        acceptedWorkProjectionWritten = true;
+                    }
+                    catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
 #endif
-            // N11 and N04 are mutually exclusive. Both report from the original joined
-            // holders before custody and account closure, retaining their distinct record limits.
-            var recordStalledWorker = EvidenceNativeQualification.WorkerStallEnabled;
-            if ((recordStalledWorker || EvidenceNativeQualification.PeerReplacementEnabled)
-                && (failed || cleanupFailed) && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null && serverTask is not null)
-                try
-                {
-                    var (bytes, maximumBytes) = recordStalledWorker
-                        ? (worker.CaptureFailedSettlementObservation(input, owner, accounts, workspace, server, cleanupToken)
-                            .Bytes, LinuxFailedSettlementObservation.MaximumJsonBytes)
-                        : (worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken)
-                            .Bytes, LinuxNegativeKernelObservation.MaximumJsonBytes);
-                    if (bytes.Length == 0 || bytes.Length > maximumBytes) throw Rejected();
-                    cleanupToken.ThrowIfCancellationRequested();
-                    using (var stderr = Console.OpenStandardError())
-                        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, bytes, cleanupToken)
-                            .ConfigureAwait(false);
-                    cleanupToken.ThrowIfCancellationRequested();
-                    owner.RequireControlIdentity(cleanupToken);
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+#if EVIDENCE_PRIVATE_N16
+                // Retain one detached snapshot after the original server and worker joins. The CLI can
+                // attach it to the already-owned terminal error path without another cleanup-token write.
+                if (EvidenceNativeQualification.AcceptedBlockedWorkEnabled && !token.IsCancellationRequested
+                    && (failed || cleanupFailed)
+                    && !acceptedWorkProjectionWriteAttempted && serverTask?.IsCompleted == true)
+                    try
+                    {
+                        n16ProgressDiagnostic = run.Server.CaptureN16ProgressDiagnostic() with
+                        {
+                            Client = run.Worker.CaptureJoinedN16ClientProgress()
+                        };
+                    }
+                    catch (Exception error) when (Recoverable(error)) { } // Detached diagnostics never change the first fault or cleanup result.
+#endif
+                // N11 and N04 are mutually exclusive. Both report from the original joined
+                // holders before custody and account closure, retaining their distinct record limits.
+                var recordStalledWorker = EvidenceNativeQualification.WorkerStallEnabled;
+                if ((recordStalledWorker || EvidenceNativeQualification.PeerReplacementEnabled)
+                    && (failed || cleanupFailed) && serverTask is not null)
+                    try
+                    {
+                        var (bytes, maximumBytes) = recordStalledWorker
+                            ? (run.Worker.CaptureFailedSettlementObservation(
+                                run.Input, run.Owner, run.Accounts, run.Workspace, run.Server, cleanupToken).Bytes,
+                                LinuxFailedSettlementObservation.MaximumJsonBytes)
+                            : (run.Worker.CaptureNegativeObservation(
+                                run.Input, run.Owner, run.Accounts, run.Workspace, run.Server, cleanupToken).Bytes,
+                                LinuxNegativeKernelObservation.MaximumJsonBytes);
+                        if (bytes.Length == 0 || bytes.Length > maximumBytes) throw Rejected();
+                        cleanupToken.ThrowIfCancellationRequested();
+                        using (var stderr = Console.OpenStandardError())
+                            await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, bytes, cleanupToken)
+                                .ConfigureAwait(false);
+                        cleanupToken.ThrowIfCancellationRequested();
+                        run.Owner.RequireControlIdentity(cleanupToken);
+                    }
+                    catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
 #if EVIDENCE_PRIVATE_N09
-            // The actual workspace holder was acquired before the original SIGINT. After
-            // server/worker joins, recheck the empty slot and close both retained descriptors
-            // before root custody can release the generated accounts.
-            if (input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
+                // The actual workspace holder was acquired before the original SIGINT. After
+                // server/worker joins, recheck the empty slot and close both retained descriptors
+                // before root custody can release the generated accounts.
                 try
                 {
-                    var allocation = server.CaptureAndCloseN09AllocationSlot(
-                        input, owner, accounts, workspace, worker, cleanupToken);
+                    var allocation = run.Server.CaptureAndCloseN09AllocationSlot(
+                        run.Input, run.Owner, run.Accounts, run.Workspace, run.Worker, cleanupToken);
                     if (allocation is not null)
                     {
                         cleanupToken.ThrowIfCancellationRequested();
-                        owner.RequireControlIdentity(cleanupToken);
+                        run.Owner.RequireControlIdentity(cleanupToken);
                         using var stderr = Console.OpenStandardError();
                         await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, allocation, cleanupToken)
                             .ConfigureAwait(false);
-                        owner.RequireControlIdentity(cleanupToken);
+                        run.Owner.RequireControlIdentity(cleanupToken);
                     }
                 }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
 #endif
-            // Fixed private cancellation image: original holder projection after server/native/pump joins.
-            if (EvidenceNativeQualification.CancellationEnabled && failed && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
-                try
-                {
-                    // Teardown has closed work admission. The retained control owner still
-                    // authenticates cleanup identity without reopening account work access.
-                    cancellationResultsGid = accounts.RequireControlOwnedBy(owner, cleanupToken).ResultsGid;
-                    var observed = worker.CaptureCancellationJoinedObservation(input, owner, accounts, workspace, server,
-                        cleanupToken, ref cancellationProjectionStage);
-                    cancellationProjectionStage = LinuxCancellationProjectionStage.SignalProvenance;
-                    var signal = server.CaptureCancellationSignal(input, owner, accounts, workspace, worker, cleanupToken);
-                    // Even a faulted write may have emitted a partial line. Do not append another
-                    // potentially large projection once any original output write was attempted.
-                    cancellationProjectionWriteAttempted = true;
-                    cancellationProjectionStage = LinuxCancellationProjectionStage.SignalWrite;
-                    await Console.Error.WriteLineAsync(signal).ConfigureAwait(false);
-                    cancellationProjectionStage = LinuxCancellationProjectionStage.KernelWrite;
-                    await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observed.Kernel.Bytes)).ConfigureAwait(false);
-                    cancellationProjectionStage = LinuxCancellationProjectionStage.JoinedStreamWrite;
-                    cleanupToken.ThrowIfCancellationRequested();
-                    await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observed.JoinedStreams).AsMemory(),
-                        cleanupToken).ConfigureAwait(false);
-                    cancellationProjectionStage = LinuxCancellationProjectionStage.FinalBound;
-                    cleanupToken.ThrowIfCancellationRequested();
-                    cancellationProjectionWritten = true;
-                }
-                catch (Exception error) when (Recoverable(error))
-                {
-                    Record(error); cleanupFailed = true;
-                    // This separate, bounded checkpoint explains a later capture failure without
-                    // replacing the earlier server failure or any original settlement predicate.
-                    // A joined nonzero worker can lack the successful negative-kernel projection.
-                    // Retain the original post-pump unit/group and lifetime state if READY committed.
-                    // A pre-READY or otherwise unjoined failure keeps the existing pump-only fallback.
-                    // Neither diagnostic replaces the first fault or upgrades settlement/cleanup.
-                    await WriteCancellationFailureRecordsAsync(
-                        () => LinuxCancellationProjectionFailure.EncodeDetached(owner.RunId, cancellationProjectionStage, error),
-                        cancellationProjectionWriteAttempted ? [] :
-                        [
-                            () => worker.CaptureFailedSettlementObservation(input, owner, accounts,
-                                workspace, server, cleanupToken).Bytes,
-                            () => worker.CaptureJoinedOutputDiagnostic(owner.RunId),
-                        ],
-                        () => owner.RequireControlIdentity(cleanupToken), Record, Console.OpenStandardError, cleanupToken)
-                        .ConfigureAwait(false);
-                }
-            if (custody is null && input is not null && owner is not null && accounts is not null
-                && workspace is not null && worker is not null && server is not null)
-                try
-                {
-                    phase = EvidenceNativeObservationPhase.CleanupCustody;
-                    custody = await workspace.TakeRootCustodyAsync(input, owner, accounts, worker, server, cleanupToken)
-                        .ConfigureAwait(false);
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+                // Fixed private cancellation image: original holder projection after server/native/pump joins.
+                if (EvidenceNativeQualification.CancellationEnabled && failed)
+                    try
+                    {
+                        // Teardown has closed work admission. The retained control owner still
+                        // authenticates cleanup identity without reopening account work access.
+                        cancellationResultsGid = run.Accounts.RequireControlOwnedBy(run.Owner, cleanupToken).ResultsGid;
+                        var observed = run.Worker.CaptureCancellationJoinedObservation(
+                            run.Input, run.Owner, run.Accounts, run.Workspace, run.Server, cleanupToken,
+                            ref cancellationProjectionStage);
+                        cancellationProjectionStage = LinuxCancellationProjectionStage.SignalProvenance;
+                        var signal = run.Server.CaptureCancellationSignal(
+                            run.Input, run.Owner, run.Accounts, run.Workspace, run.Worker, cleanupToken);
+                        // Even a faulted write may have emitted a partial line. Do not append another
+                        // potentially large projection once any original output write was attempted.
+                        cancellationProjectionWriteAttempted = true;
+                        cancellationProjectionStage = LinuxCancellationProjectionStage.SignalWrite;
+                        await Console.Error.WriteLineAsync(signal).ConfigureAwait(false);
+                        cancellationProjectionStage = LinuxCancellationProjectionStage.KernelWrite;
+                        await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observed.Kernel.Bytes)).ConfigureAwait(false);
+                        cancellationProjectionStage = LinuxCancellationProjectionStage.JoinedStreamWrite;
+                        cleanupToken.ThrowIfCancellationRequested();
+                        await Console.Error.WriteLineAsync(System.Text.Encoding.UTF8.GetString(observed.JoinedStreams).AsMemory(),
+                            cleanupToken).ConfigureAwait(false);
+                        cancellationProjectionStage = LinuxCancellationProjectionStage.FinalBound;
+                        cleanupToken.ThrowIfCancellationRequested();
+                        cancellationProjectionWritten = true;
+                    }
+                    catch (Exception error) when (Recoverable(error))
+                    {
+                        Record(error); cleanupFailed = true;
+                        // This separate, bounded checkpoint explains a later capture failure without
+                        // replacing the earlier server failure or any original settlement predicate.
+                        // A joined nonzero worker can lack the successful negative-kernel projection.
+                        // Retain the original post-pump unit/group and lifetime state if READY committed.
+                        // A pre-READY or otherwise unjoined failure keeps the existing pump-only fallback.
+                        // Neither diagnostic replaces the first fault or upgrades settlement/cleanup.
+                        await WriteCancellationFailureRecordsAsync(
+                            () => LinuxCancellationProjectionFailure.EncodeDetached(run.Owner.RunId, cancellationProjectionStage, error),
+                            cancellationProjectionWriteAttempted ? [] :
+                            [
+                                () => run.Worker.CaptureFailedSettlementObservation(run.Input, run.Owner, run.Accounts,
+                                    run.Workspace, run.Server, cleanupToken).Bytes,
+                                () => run.Worker.CaptureJoinedOutputDiagnostic(run.Owner.RunId),
+                            ],
+                            () => run.Owner.RequireControlIdentity(cleanupToken), Record, Console.OpenStandardError, cleanupToken)
+                            .ConfigureAwait(false);
+                    }
+                if (custody is null)
+                    try
+                    {
+                        phase = EvidenceNativeObservationPhase.CleanupCustody;
+                        custody = await run.Workspace.TakeRootCustodyAsync(
+                            run.Input, run.Owner, run.Accounts, run.Worker, run.Server, cleanupToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            }
             if (custody is { } ownedCustody)
             {
                 if (await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
