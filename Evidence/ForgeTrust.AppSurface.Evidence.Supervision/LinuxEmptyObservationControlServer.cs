@@ -142,9 +142,7 @@ internal sealed class LinuxEmptyObservationControlServer
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker, CancellationToken token)
     {
         RequireCustodyOwner(input, owner, accounts, workspace, worker, token);
-        if (!CancellationSignalJoined || Volatile.Read(ref _signalClaimed) != 1
-            || !_worker.CancellationPhaseObserved.IsCompletedSuccessfully || Volatile.Read(ref _negativeReadyCommitted) != 1)
-            throw Rejected();
+        RequireJoinedCancellationSignal();
         return System.Text.Json.JsonSerializer.Serialize(new
         {
             schema = "issue779-cancellation-signal-v1",
@@ -159,6 +157,13 @@ internal sealed class LinuxEmptyObservationControlServer
         });
     }
 
+    private void RequireJoinedCancellationSignal()
+    {
+        if (!CancellationSignalJoined || Volatile.Read(ref _signalClaimed) != 1
+            || !_worker.CancellationPhaseObserved.IsCompletedSuccessfully || Volatile.Read(ref _negativeReadyCommitted) != 1)
+            throw Rejected();
+    }
+
 #if EVIDENCE_PRIVATE_N09
     /// <summary>Rechecks and closes the actual N09 allocation holder after original worker joins.</summary>
     /// <remarks>The bounded metadata record is consistency data only and cannot establish native acceptance.</remarks>
@@ -170,9 +175,7 @@ internal sealed class LinuxEmptyObservationControlServer
         {
             RequireCustodyOwner(input, owner, accounts, workspace, worker, token);
             worker.RequireCustodyOwner(input, owner, accounts, workspace, this, token);
-            if (!CancellationSignalJoined || Volatile.Read(ref _signalClaimed) != 1
-                || !_worker.CancellationPhaseObserved.IsCompletedSuccessfully
-                || Volatile.Read(ref _negativeReadyCommitted) != 1) throw Rejected();
+            RequireJoinedCancellationSignal();
             return workspace.CloseAndCaptureN09AllocationSlot(token);
         }
         catch (Exception error) when (Recoverable(error))
@@ -270,9 +273,7 @@ internal sealed class LinuxEmptyObservationControlServer
     internal void RequireCustodyOwner(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker, CancellationToken token)
     {
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
-            || !ReferenceEquals(worker, _worker)) throw Rejected();
+        RequireOriginalOwners(input, owner, accounts, workspace, worker);
         owner.RequireControlIdentity(token);
         lock (_executionGate)
             if (_execution?.IsCompleted != true || Volatile.Read(ref _ioJoined) == 0
@@ -280,6 +281,14 @@ internal sealed class LinuxEmptyObservationControlServer
                 || !_ledger.IsControlAdmissionClosed || _ledger.ActiveControls != 0
                 || !_ledger.IsWorkloadAdmissionClosed || _ledger.ActiveWorkloads != 0) throw Rejected();
         owner.RequireControlIdentity(token);
+    }
+
+    private void RequireOriginalOwners(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
+        LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker)
+    {
+        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
+            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
+            || !ReferenceEquals(worker, _worker)) throw Rejected();
     }
 
     /// <summary>Gets descriptor data only after an actual peer-bound READY write committed and handlers joined.</summary>
@@ -316,9 +325,7 @@ internal sealed class LinuxEmptyObservationControlServer
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
-            || !ReferenceEquals(worker, _worker)) throw Rejected();
+        RequireOriginalOwners(input, owner, accounts, workspace, worker);
         owner.RequireCleanupLaunchInput(input, token);
         lock (_executionGate)
             if (_execution?.IsCompleted != true || Volatile.Read(ref _n07OriginalTasksCompleted) != 1

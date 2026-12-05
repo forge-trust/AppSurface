@@ -112,8 +112,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     internal Task<byte[]> N07Precleanup(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace)
     {
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
+        if (!HasOriginalOwners(input, owner, accounts, workspace)
             || !_lifetime.StartJoined || _pipes is null) throw LinuxSystemdBackend.InvalidControl();
         return _pipes.N07Precleanup;
     }
@@ -125,8 +124,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         LinuxRunWorkspace workspace, LinuxEmptyObservationControlServer server, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
+        if (!HasOriginalOwners(input, owner, accounts, workspace)
             || !_lifetime.StopJoined || _pipes?.N07ObservationFailed != false)
             throw LinuxSystemdBackend.InvalidControl();
         owner.RequireCleanupLaunchInput(input, token);
@@ -161,8 +159,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     {
         token.ThrowIfCancellationRequested();
         if (!EvidenceNativeQualification.ParentReplacementEnabled
-            || !ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
+            || !HasOriginalOwners(input, owner, accounts, workspace)
             || token != owner.RootTeardownToken)
             throw LinuxSystemdBackend.InvalidControl();
         var descriptor = server.RequireN07FailedReadyDescriptor(input, owner, accounts, workspace, this, token);
@@ -198,13 +195,18 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             throw LinuxSystemdBackend.InvalidControl();
     }
 
+    // Compare only the retained references. Each caller still checks its own task and native state.
+    private bool HasOriginalOwners(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
+        LinuxRunAccounts accounts, LinuxRunWorkspace workspace) =>
+        ReferenceEquals(input, _input) && ReferenceEquals(owner, _owner)
+        && ReferenceEquals(accounts, _accounts) && ReferenceEquals(workspace, _workspace);
+
     /// <summary>Requires the actual server's original input, owner, accounts, workspace and listener references.</summary>
     /// <remarks>Equal descriptor fields do not establish this native binding or allow another server to adopt the worker.</remarks>
     internal void RequireServerOwner(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxControlListener listener, CancellationToken token)
     {
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
+        if (!HasOriginalOwners(input, owner, accounts, workspace)
             || !ReferenceEquals(listener, _listener)) throw LinuxSystemdBackend.InvalidControl();
         owner.RequireLaunchInput(input, token);
         accounts.RequireOwnedBy(owner, token);
@@ -239,8 +241,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxEmptyObservationControlServer server,
         CancellationToken token)
     {
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace))
+        if (!HasOriginalOwners(input, owner, accounts, workspace))
             throw LinuxSystemdBackend.InvalidControl();
         server.RequireCustodyOwner(input, owner, accounts, workspace, this, token);
         owner.RequireControlIdentity(token);
@@ -347,8 +348,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         LinuxEmptyObservationControlServer server, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!ReferenceEquals(input, _input) || !ReferenceEquals(owner, _owner)
-            || !ReferenceEquals(accounts, _accounts) || !ReferenceEquals(workspace, _workspace)
+        if (!HasOriginalOwners(input, owner, accounts, workspace)
             || token != owner.RootTeardownToken)
             throw LinuxSystemdBackend.InvalidControl();
         var descriptor = server.RequireNegativeReadyDescriptor(input, owner, accounts, workspace, this, token);
@@ -396,9 +396,8 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         LinuxOwnerActivation owner, LinuxRunAccounts accounts, LinuxRunWorkspace workspace, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!EvidenceNativeQualification.PendingStartRaceEnabled || !ReferenceEquals(input, _input)
-            || !ReferenceEquals(owner, _owner) || !ReferenceEquals(accounts, _accounts)
-            || !ReferenceEquals(workspace, _workspace) || token != owner.RootTeardownToken
+        if (!EvidenceNativeQualification.PendingStartRaceEnabled || !HasOriginalOwners(input, owner, accounts, workspace)
+            || token != owner.RootTeardownToken
             || !_lifetime.StartJoined || !_lifetime.StopJoined || Volatile.Read(ref _dispatchAttempted) != 1
             || _failedSettlementUnit is null || _failedSettlementGroup is null || !_failedSettlementGroupAfterPumps
             || _output is null || _recipe is null)
