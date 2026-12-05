@@ -130,13 +130,8 @@ internal sealed class LinuxFailedSettlementObservation
                 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes
                 || output.ReceivedBytes != checked(output.Stdout.ReceivedBytes + output.Stderr.ReceivedBytes))
                 throw Rejected();
-            var complete = output.Successful && output.DiscardedBytes == 0
-                && output.Stdout.DiscardedBytes == 0 && output.Stderr.DiscardedBytes == 0
-                && output.Stdout.EndOfStream && output.Stderr.EndOfStream
-                && output.Stdout.Failure == SupervisionOutputFailure.None
-                && output.Stderr.Failure == SupervisionOutputFailure.None
-                && output.Stdout.ReceivedBytes == output.Stdout.Prefix.Length
-                && output.Stderr.ReceivedBytes == output.Stderr.Prefix.Length
+            var complete = output.Successful
+                && output.Stdout.AllBytesRetained && output.Stderr.AllBytesRetained
                 && output.ReceivedBytes <= MaximumRawBytes;
             token.ThrowIfCancellationRequested();
             // Retain the old strict shape when neither optional N11 projection is supplied.

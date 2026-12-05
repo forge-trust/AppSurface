@@ -80,12 +80,10 @@ internal sealed class LinuxNegativeKernelObservation
                     || (terminal.ActiveState == "failed" && terminal.SubState == "failed"))) throw Rejected();
             if (!LinuxAccountUtility.GroupEmpty(group) || output.Stdout is null || output.Stderr is null
                 || !output.Successful
-                || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes)
-                throw Rejected();
-            RequireStream(output.Stdout);
-            RequireStream(output.Stderr);
-            if (output.DiscardedBytes != 0 || output.ReceivedBytes < 0
-                || output.ReceivedBytes != checked(output.Stdout.ReceivedBytes + output.Stderr.ReceivedBytes))
+                || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes
+                || !output.Stdout.AllBytesRetained || !output.Stderr.AllBytesRetained
+                || output.Stdout.ReceivedBytes > EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream
+                || output.Stderr.ReceivedBytes > EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream)
                 throw Rejected();
             token.ThrowIfCancellationRequested();
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -164,13 +162,10 @@ internal sealed class LinuxNegativeKernelObservation
         try
         {
             if (generation == Guid.Empty || output is null || output.Stdout is null || output.Stderr is null
-                || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes)
+                || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes
+                || !output.Stdout.AllBytesRetained || !output.Stderr.AllBytesRetained
+                || !output.Successful || output.ReceivedBytes > MaximumJoinedStreamBytes)
                 throw Rejected();
-            RequireStream(output.Stdout);
-            RequireStream(output.Stderr);
-            var received = checked(output.Stdout.ReceivedBytes + output.Stderr.ReceivedBytes);
-            if (!output.Successful || output.DiscardedBytes != 0 || output.ReceivedBytes != received
-                || received is < 0 or > MaximumJoinedStreamBytes) throw Rejected();
             token.ThrowIfCancellationRequested();
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -178,7 +173,7 @@ internal sealed class LinuxNegativeKernelObservation
                 generation = generation.ToString("N"),
                 stdout = JoinedStream(output.Stdout),
                 stderr = JoinedStream(output.Stderr),
-                received_bytes = received,
+                received_bytes = output.ReceivedBytes,
                 received_byte_limit = output.ReceivedByteLimit,
                 observation_only = true,
                 native_authority = false,
@@ -219,13 +214,6 @@ internal sealed class LinuxNegativeKernelObservation
         failure = "None",
         sha256 = Convert.ToHexStringLower(SHA256.HashData(value.Prefix.AsSpan())),
     };
-
-    private static void RequireStream(SupervisionOutputStreamReceipt value)
-    {
-        if (value is null || value.Prefix.IsDefault || value.ReceivedBytes < 0
-            || value.Prefix.Length > 1024 * 1024 || value.ReceivedBytes != value.Prefix.Length
-            || !value.EndOfStream || value.Failure != SupervisionOutputFailure.None) throw Rejected();
-    }
 
     private static bool IsDigest(string? value) => value is { Length: 64 }
         && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');

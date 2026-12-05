@@ -27,6 +27,10 @@ internal sealed record SupervisionOutputStreamReceipt(
     bool EndOfStream,
     SupervisionOutputFailure Failure)
 {
+    /// <summary>Whether the initialized prefix contains every received byte.</summary>
+    /// <remarks>Retention alone establishes neither EOF nor a successful or physically joined pump.</remarks>
+    internal bool AllBytesRetained => !Prefix.IsDefault && ReceivedBytes == Prefix.Length;
+
     /// <summary>Actual received bytes not retained, including rejected and late in-flight bytes.</summary>
     internal long DiscardedBytes => ReceivedBytes - Prefix.Length;
 }

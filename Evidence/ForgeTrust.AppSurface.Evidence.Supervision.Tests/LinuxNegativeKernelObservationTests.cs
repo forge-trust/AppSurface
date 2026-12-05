@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using Xunit;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -212,6 +213,38 @@ public sealed class LinuxNegativeKernelObservationTests
             _ => output with { Stdout = null! },
         };
         Reject(data with { Output = output });
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    [InlineData(false, 1)]
+    public void FullRetentionStillRequiresEachStreamToFitItsOwnBound(bool stdout, int bytesBeyondLimit)
+    {
+        var data = Valid();
+        var count = EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream + bytesBeyondLimit;
+        var full = new SupervisionOutputStreamReceipt(count, ImmutableArray.CreateRange(new byte[count]),
+            true, SupervisionOutputFailure.None);
+        var first = stdout ? full : data.Output.Stdout;
+        var second = stdout ? data.Output.Stderr : full;
+        data = data with
+        {
+            Output = data.Output with
+            {
+                Stdout = first,
+                Stderr = second,
+                ReceivedBytes = first.ReceivedBytes + second.ReceivedBytes,
+                ReceivedByteLimit = EvidenceRunBudgetLimits.MaximumProcessOutputBytes
+            }
+        };
+        Assert.True(data.Output.Successful);
+        Assert.True(full.AllBytesRetained);
+
+        if (bytesBeyondLimit == 0)
+            Assert.NotEmpty(Encode(data).Bytes);
+        else
+            Reject(data);
     }
 
     /// <summary>Empty-group data is strict, including absent/null and retained inode requirements.</summary>

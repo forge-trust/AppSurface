@@ -82,9 +82,9 @@ internal sealed class LinuxN07FailureSettlement
         if (output.Stdout is null || output.Stderr is null
             || !LinuxAccountUtility.GroupEmpty(group) || !output.Successful
             || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes
-            ) throw Rejected();
-        RequireStream(output.Stdout); RequireStream(output.Stderr);
-        if (output.Stdout.ReceivedBytes != 0 || output.Stderr.Prefix.Length > MaximumPrivateStderrBytes) throw Rejected();
+            || !output.Stdout.AllBytesRetained || !output.Stderr.AllBytesRetained
+            || output.Stdout.ReceivedBytes != 0 || output.Stderr.ReceivedBytes > MaximumPrivateStderrBytes)
+            throw Rejected();
         RequirePrecleanupPrefix(output.Stderr.Prefix.AsSpan());
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -198,11 +198,5 @@ internal sealed class LinuxN07FailureSettlement
         failure = "None",
         sha256 = Convert.ToHexStringLower(SHA256.HashData(stream.Prefix.AsSpan())),
     };
-    private static void RequireStream(SupervisionOutputStreamReceipt stream)
-    {
-        if (stream.Prefix.IsDefault || stream.Prefix.Length > 1024 * 1024 || stream.ReceivedBytes < 0
-            || stream.ReceivedBytes != stream.Prefix.Length || !stream.EndOfStream
-            || stream.Failure != SupervisionOutputFailure.None) throw Rejected();
-    }
     private static InvalidOperationException Rejected() => new("N07 failure settlement data rejected.");
 }

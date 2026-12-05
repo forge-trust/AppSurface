@@ -18,6 +18,8 @@ public sealed class SupervisionOutputCollectorTests
         Assert.True(result.Successful);
         Assert.True(result.Stdout.EndOfStream);
         Assert.True(result.Stderr.EndOfStream);
+        Assert.False(result.Stdout.AllBytesRetained);
+        Assert.False(result.Stderr.AllBytesRetained);
         Assert.Equal(7L, result.ReceivedBytes);
         Assert.Equal(4L, result.Stdout.ReceivedBytes);
         Assert.Equal(3L, result.Stderr.ReceivedBytes);
@@ -65,6 +67,7 @@ public sealed class SupervisionOutputCollectorTests
         Assert.Equal(bytes.Take(1024 * 1024), result.Stdout.Prefix);
         Assert.Equal(15L * 1024 * 1024, result.DiscardedBytes);
         Assert.Empty(result.Stderr.Prefix);
+        Assert.True(result.Stderr.AllBytesRetained);
     }
 
     [Fact]
