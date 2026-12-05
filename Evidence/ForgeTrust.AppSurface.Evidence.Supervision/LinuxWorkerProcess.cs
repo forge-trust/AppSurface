@@ -536,10 +536,16 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     internal void RequireSuccessfulCompletion()
     {
         if (!_lifetime.StopJoined || _lifetime.Failed || !PhysicallySettled || Volatile.Read(ref _failed) != 0
-            || _naturalTerminal is not { ExecMainCode: 1, ExecMainStatus: 0 } || _output is not { Successful: true })
+            || !HasSuccessfulTerminalAndOutput(_naturalTerminal, _output))
             throw LinuxSystemdBackend.InvalidControl();
         _owner.RequireCleanup(default);
     }
+
+    /// <summary>Requires the original natural zero exit and successful joined output as one success fact.</summary>
+    /// <remarks>This data predicate grants no worker, owner, settlement, or custody authority by itself.</remarks>
+    internal static bool HasSuccessfulTerminalAndOutput(LinuxUnitProperties? naturalTerminal,
+        SupervisionOutputReceipt? output) =>
+        naturalTerminal is { ExecMainCode: 1, ExecMainStatus: 0 } && output is { Successful: true };
 
     /// <summary>Shares actual worker settlement and listener/identity disposal; no paths or accounts are deleted.</summary>
     /// <remarks>The root server must first join all handler tasks; retained connection closes cannot substitute for handler joins.</remarks>
