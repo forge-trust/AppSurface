@@ -194,9 +194,8 @@ public sealed class LinuxEmptyObservationExecutionTests
         var cancelFailure = new AggregateException("The cancellation callback failed.", new IOException("callback"));
         var joinCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        closer.Close(EvidenceNativeObservationPhase.ServerCancel, () => throw cancelFailure);
-        var join = closer.CloseAsync(EvidenceNativeObservationPhase.WorkerJoin,
-            () => new ValueTask(joinCompletion.Task)).AsTask();
+        var join = closer.DrainServerAndWorkerAsync(() => throw cancelFailure,
+            listener: null, server: null, () => joinCompletion.Task).AsTask();
 
         var completedBeforeWorker = join.IsCompleted;
         joinCompletion.SetResult();
@@ -205,6 +204,87 @@ public sealed class LinuxEmptyObservationExecutionTests
         Assert.True(closer.Failed);
         Assert.Equal([EvidenceNativeObservationPhase.ServerCancel, EvidenceNativeObservationPhase.WorkerJoin], phases);
         Assert.Same(cancelFailure, Assert.Single(errors));
+    }
+
+    [Fact]
+    public async Task ControlDrainHandlesFailureBeforeAnyNativeTaskWasAcquired()
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, errors.Add);
+        var cancelCalls = 0;
+
+        var joined = await closer.DrainServerAndWorkerAsync(() => cancelCalls++, listener: null,
+            server: null, stopWorker: null);
+
+        Assert.True(joined);
+        Assert.False(closer.Failed);
+        Assert.Equal(1, cancelCalls);
+        Assert.Equal([EvidenceNativeObservationPhase.ServerCancel], phases);
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ControlDrainWaitsForTheListenerAndServerBeforeStoppingTheWorker(bool serverFails)
+    {
+        var wait = TimeSpan.FromSeconds(5);
+        var listenerClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverJoinStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<(EvidenceNativeObservationPhase Phase, Exception Error)>();
+        var serverFailure = new IOException("control server failed");
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phase =>
+        {
+            phases.Add(phase);
+            if (phase == EvidenceNativeObservationPhase.ServerJoin) serverJoinStarted.TrySetResult();
+        }, error => errors.Add((phases[^1], error)));
+        var cancelled = false;
+
+        var drain = closer.DrainServerAndWorkerAsync(() => cancelled = true,
+            new HeldListener(listenerClosed.Task), serverStopped.Task, () =>
+            {
+                workerStopStarted.TrySetResult();
+                return workerStopped.Task;
+            }).AsTask();
+
+        try
+        {
+            Assert.True(cancelled);
+            Assert.Equal([EvidenceNativeObservationPhase.ServerCancel, EvidenceNativeObservationPhase.ListenerClose], phases);
+            Assert.False(serverJoinStarted.Task.IsCompleted);
+            listenerClosed.SetResult();
+            await serverJoinStarted.Task.WaitAsync(wait);
+            Assert.False(workerStopStarted.Task.IsCompleted);
+
+            if (serverFails) serverStopped.SetException(serverFailure);
+            else serverStopped.SetResult();
+            await workerStopStarted.Task.WaitAsync(wait);
+            Assert.False(drain.IsCompleted);
+            workerStopped.SetResult();
+
+            Assert.Equal(!serverFails, await drain.WaitAsync(wait));
+            Assert.False(closer.Failed);
+            Assert.Equal(EvidenceNativeObservationPhase.WorkerJoin, phases[^1]);
+            if (serverFails) Assert.Equal((EvidenceNativeObservationPhase.ServerJoin, serverFailure), Assert.Single(errors));
+            else Assert.Empty(errors);
+        }
+        finally
+        {
+            listenerClosed.TrySetResult();
+            serverStopped.TrySetResult();
+            workerStopped.TrySetResult();
+            await drain.WaitAsync(wait);
+        }
+    }
+
+    private sealed class HeldListener(Task completion) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => new(completion);
     }
 
     private sealed class Clock : TimeProvider

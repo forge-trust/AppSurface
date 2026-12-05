@@ -144,16 +144,8 @@ internal static partial class LinuxEmptyObservationExecution
                 });
             }
             // Interrupt actual I/O before joining original tasks. This code runs outside every handler.
-            resourceCloser.Close(EvidenceNativeObservationPhase.ServerCancel, () => serverLifetime?.Cancel());
-            if (listener is not null)
-                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.ListenerClose,
-                    listener.DisposeAsync).ConfigureAwait(false);
-            if (serverTask is not null)
-                try { phase = EvidenceNativeObservationPhase.ServerJoin; await serverTask.ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { Record(error); failed = true; }
-            if (worker is not null)
-                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.WorkerJoin,
-                    () => new ValueTask(worker.StopAndJoinAsync())).ConfigureAwait(false);
+            failed |= !await resourceCloser.DrainServerAndWorkerAsync(() => serverLifetime?.Cancel(), listener,
+                serverTask, worker is null ? null : worker.StopAndJoinAsync).ConfigureAwait(false);
             cleanupFailed |= resourceCloser.Failed;
             if (failed && worker is not null && owner is not null
                 && (EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.None
@@ -570,6 +562,30 @@ internal static partial class LinuxEmptyObservationExecution
 
         /// <summary>Whether any recoverable resource close failed.</summary>
         internal bool Failed { get; private set; }
+
+        /// <summary>Interrupts control I/O and joins its original operations before stopping the worker.</summary>
+        /// <param name="cancelServer">Interrupts the original control server lifetime.</param>
+        /// <param name="listener">The original listener, when acquired.</param>
+        /// <param name="server">The original server task, when dispatched.</param>
+        /// <param name="stopWorker">The original worker's retained stop and join operation, when acquired.</param>
+        /// <returns>False on a recoverable server join failure. Resource close failures are recorded through <see cref="Failed"/>.</returns>
+        internal async ValueTask<bool> DrainServerAndWorkerAsync(Action cancelServer, IAsyncDisposable? listener,
+            Task? server, Func<Task>? stopWorker)
+        {
+            Close(EvidenceNativeObservationPhase.ServerCancel, cancelServer);
+            if (listener is not null)
+                await CloseAsync(EvidenceNativeObservationPhase.ListenerClose, listener.DisposeAsync).ConfigureAwait(false);
+            var serverJoined = true;
+            if (server is not null)
+            {
+                _setPhase(EvidenceNativeObservationPhase.ServerJoin);
+                try { await server.ConfigureAwait(false); }
+                catch (Exception error) when (Recoverable(error)) { _record(error); serverJoined = false; }
+            }
+            if (stopWorker is not null)
+                await CloseAsync(EvidenceNativeObservationPhase.WorkerJoin, () => new ValueTask(stopWorker())).ConfigureAwait(false);
+            return serverJoined;
+        }
 
         /// <summary>Closes one synchronous resource and records recoverable errors for later rejection.</summary>
         /// <param name="closePhase">The stage assigned before the close attempt.</param>
