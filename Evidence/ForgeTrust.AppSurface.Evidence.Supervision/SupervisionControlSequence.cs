@@ -163,6 +163,8 @@ internal sealed class SupervisionControlSequence
             if (reply is null || !(ReferenceEquals(reply, _readyReply) || ReferenceEquals(reply, _waitReply)
                 || ReferenceEquals(reply, _exitReply)) || !reply.TryComplete(this)) throw Rejected();
             if (!succeeded) { FailLocked(); throw Rejected(); }
+            // The original stop task, closed workload admission, drained count and prior write commits
+            // are irreversible once a positive WAIT or EXIT is claimed. A later failure can still revoke it.
             switch (reply.Operation)
             {
                 case EvidenceControlOperation.Ready:
@@ -170,12 +172,11 @@ internal sealed class SupervisionControlSequence
                     _readyAcknowledged = true;
                     break;
                 case EvidenceControlOperation.Wait:
-                    if (reply.Positive && (!JoinsCompleteLocked || FailedLocked)) { FailLocked(); throw Rejected(); }
+                    if (reply.Positive && FailedLocked) { FailLocked(); throw Rejected(); }
                     _positiveWaitAcknowledged = reply.Positive;
                     break;
                 case EvidenceControlOperation.Exit:
-                    if (!_readyAcknowledged || !_positiveWaitAcknowledged || !JoinsCompleteLocked || FailedLocked)
-                    { FailLocked(); throw Rejected(); }
+                    if (FailedLocked) { FailLocked(); throw Rejected(); }
                     _exitAcknowledged = true;
                     break;
                 default:

@@ -262,15 +262,42 @@ public sealed class SupervisionControlSequenceTests
         Reject(() => sequence.CompleteWrite(reply, true)); Reject(() => sequence.ClaimExit());
     }
 
-    [Fact]
-    public async Task FailureBetweenExitClaimAndWriteCommitRejectsThePreviouslyPositiveClaim()
+    [Theory]
+    [InlineData((int)EvidenceControlOperation.Ready, true)]
+    [InlineData((int)EvidenceControlOperation.Wait, true)]
+    [InlineData((int)EvidenceControlOperation.Exit, false)]
+    public async Task FailureBetweenClaimAndWriteCommitRejectsThePreviouslyPositiveReply(
+        int operationValue, bool failureFromLedger)
     {
-        var sequence = Create(); sequence.CompleteWrite(sequence.ClaimReady(), true);
-        await sequence.StopAsync(default).WaitAsync(Guard);
-        sequence.CompleteWrite(sequence.ClaimWait(), true);
-        var exit = sequence.ClaimExit(); sequence.RecordFailure();
-        Reject(() => sequence.CompleteWrite(exit, true));
-        Assert.False(sequence.ExitAcknowledged); Assert.True(sequence.Failed);
+        var operation = (EvidenceControlOperation)operationValue;
+        var ledger = new SupervisionWorkRegistry();
+        var sequence = new SupervisionControlSequence(ledger, _ => Task.FromResult(Joined()));
+        var reply = sequence.ClaimReady();
+        if (operation != EvidenceControlOperation.Ready)
+        {
+            sequence.CompleteWrite(reply, true);
+            await sequence.StopAsync(default).WaitAsync(Guard);
+            reply = sequence.ClaimWait();
+            if (operation == EvidenceControlOperation.Exit)
+            {
+                sequence.CompleteWrite(reply, true);
+                reply = sequence.ClaimExit();
+            }
+        }
+
+        Assert.Equal(operation, reply.Operation);
+        Assert.True(reply.Positive);
+        if (failureFromLedger)
+            ledger.RecordFailure(SupervisionWorkFailure.WorkloadFailed);
+        else
+            sequence.RecordFailure();
+
+        Reject(() => sequence.CompleteWrite(reply, true));
+        Assert.True(sequence.Failed);
+        Assert.False(sequence.ReadyAcknowledged);
+        Assert.False(sequence.PositiveWaitAcknowledged);
+        Assert.False(sequence.ExitAcknowledged);
+        Reject(() => sequence.CompleteWrite(reply, true));
     }
 
     [Fact]
