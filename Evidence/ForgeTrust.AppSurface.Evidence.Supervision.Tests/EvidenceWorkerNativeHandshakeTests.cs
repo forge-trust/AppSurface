@@ -40,6 +40,24 @@ public sealed class EvidenceWorkerNativeHandshakeTests
         Assert.False(socket.Listener.Poll(0, SelectMode.SelectRead));
     }
 
+    [Fact]
+    public async Task ConnectAsyncRejectsRelativeAndOversizedControlPaths()
+    {
+        var oversized = TestPathUtils.PathUnder(Path.GetTempPath(), new string('x', 101));
+        var diagnostic = OperatingSystem.IsLinux()
+            ? "ASEVD402: The protected control channel is invalid."
+            : "ASEVD402: Linux worker supervision is unavailable on this platform.";
+        foreach (var path in new[] { "relative.sock", oversized })
+        {
+            var rejection = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+                EvidenceLinuxWorkerSupervisor.ConnectAsync(path, default));
+
+            Assert.Equal("ASEVD402", rejection.Code);
+            Assert.StartsWith(diagnostic, rejection.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(path, rejection.Message, StringComparison.Ordinal);
+        }
+    }
+
     [LinuxUnprivilegedSocketFact]
     public async Task WorkerCommandReportsCallerCancellationBeforeOpeningTheProtectedChannel()
     {
