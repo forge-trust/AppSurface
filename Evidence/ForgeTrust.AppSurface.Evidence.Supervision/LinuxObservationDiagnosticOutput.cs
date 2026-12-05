@@ -10,6 +10,15 @@ internal static class LinuxObservationDiagnosticOutput
         await output.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), token).ConfigureAwait(false);
     }
 
+    /// <summary>Publishes the diagnostic, then holds the original operation until its existing token is cancelled.</summary>
+    /// <remarks>The caller owns the stream for the whole operation and no replacement deadline is started.</remarks>
+    internal static async Task WriteLineAndWaitForCancellationAsync(Stream output, ReadOnlyMemory<byte> record,
+        CancellationToken token)
+    {
+        await WriteLineAndFlushAsync(output, record, token).ConfigureAwait(false);
+        await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+    }
+
     /// <summary>Writes and flushes one record with the original operation token. The caller still owns the stream.</summary>
     internal static async ValueTask WriteLineAndFlushAsync(Stream output, ReadOnlyMemory<byte> record, CancellationToken token)
     {

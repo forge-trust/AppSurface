@@ -111,6 +111,20 @@ internal sealed partial class LinuxSystemdBackend
         CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        var frame = EncodeN15StartReply(unit, jobPath);
+        using var error = Console.OpenStandardError();
+        await LinuxObservationDiagnosticOutput.WriteLineAndWaitForCancellationAsync(error, frame, token)
+            .ConfigureAwait(false);
+    }
+#endif
+
+    /// <summary>Encodes the bounded N15 phase frame after the original validated systemd start reply.</summary>
+    /// <param name="unit">The generated worker unit selected by that start.</param>
+    /// <param name="jobPath">The original, already validated systemd reply path.</param>
+    /// <returns>One private diagnostic record without a line break.</returns>
+    /// <remarks>Encoding copies data and does not reserve a unit, dispatch a start, or establish admission.</remarks>
+    internal static byte[] EncodeN15StartReply(LinuxUnitName unit, string jobPath)
+    {
         var frame = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
         {
             case_name = "N15",
@@ -119,12 +133,8 @@ internal sealed partial class LinuxSystemdBackend
             job_path = jobPath,
         });
         if (frame.Length is 0 or > 8192) throw InvalidControl();
-
-        using var error = Console.OpenStandardError();
-        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(error, frame, token).ConfigureAwait(false);
-        await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+        return frame;
     }
-#endif
 
     /// <summary>Requests one fixed root account utility after pending ownership is retained.</summary>
     /// <remarks>Job reply alone proves no execution, account identity, cgroup exit or output EOF.</remarks>

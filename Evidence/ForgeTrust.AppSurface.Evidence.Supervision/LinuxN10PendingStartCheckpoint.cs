@@ -26,8 +26,8 @@ internal sealed class LinuxN10PendingStartCheckpoint
     {
         var frame = RecordStartReply(unit, jobPath);
         using var error = Console.OpenStandardError();
-        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(error, frame, startupToken).ConfigureAwait(false);
-        await Task.Delay(Timeout.InfiniteTimeSpan, startupToken).ConfigureAwait(false);
+        await LinuxObservationDiagnosticOutput.WriteLineAndWaitForCancellationAsync(error, frame, startupToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>Builds the bounded trigger from the real reply supplied by the original backend.</summary>
