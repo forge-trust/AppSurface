@@ -474,8 +474,10 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.Empty(writer.ToString());
     }
 
-    [Fact]
-    public async Task OriginalCancellationCheckpoint_ReportsOnlyAfterTheCancelledStageJoins()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OriginalCancellationCheckpoint_DistinguishesCallerCancellationFromAHostSelectedStop(bool callerCancelled)
     {
         var checkpoint = new EvidenceOriginalCancellationCheckpoint();
         var selectedPhase = EvidenceOriginalCancellationCheckpoint.SelectedPhase;
@@ -515,20 +517,25 @@ public sealed class EvidenceObservationQualificationCoverageTests
         }
         finally
         {
-            caller.Cancel();
+            if (callerCancelled)
+                caller.Cancel();
+            else
+                await execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.DeadlineExceeded).AsTask().WaitAsync(testGuard);
             await stage.WaitAsync(testGuard);
         }
 
-        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, (await stage).Outcome);
+        Assert.Equal(callerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.Failed,
+            (await stage).Outcome);
         var reports = new List<EvidenceOriginalCancellationObservation>();
         checkpoint.ReportJoined(execution, null);
         checkpoint.ReportJoined(execution, static _ => throw new IOException("diagnostic sink closed"));
         checkpoint.ReportJoined(execution, reports.Add);
         var report = Assert.Single(reports);
         Assert.True(report.OwnWorkStopped);
-        Assert.True(report.CallerTokenCancelled);
-        Assert.True(report.LifecycleCallerCancelled);
-        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+        Assert.Equal(callerCancelled, report.CallerTokenCancelled);
+        Assert.Equal(callerCancelled, report.LifecycleCallerCancelled);
+        Assert.Equal(callerCancelled ? EvidenceWorkerTerminalCode.CallerCancelled : EvidenceWorkerTerminalCode.DeadlineExceeded,
+            execution.TerminalCode);
 
         using var detached = JsonDocument.Parse(EvidenceOriginalCancellationCheckpoint.Encode(report));
         Assert.Equal("issue779-original-cancellation-v1", detached.RootElement.GetProperty("schema").GetString());
@@ -536,6 +543,23 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.False(detached.RootElement.GetProperty("nativeAuthority").GetBoolean());
         Assert.Throws<InvalidOperationException>(() =>
             EvidenceOriginalCancellationCheckpoint.Encode(report with { OwnWorkStopped = false }));
+        Assert.Throws<InvalidOperationException>(() =>
+            EvidenceOriginalCancellationCheckpoint.Encode(report with { Phase = otherPhase.ToString() }));
+        Assert.Throws<InvalidOperationException>(() =>
+            EvidenceOriginalCancellationCheckpoint.Encode(report with { Case = "N16" }));
+    }
+
+    [Fact]
+    public async Task OriginalCancellationCheckpoint_DoesNotReportAnUnclaimedPhaseAfterTheLifecycleJoins()
+    {
+        var execution = CreateExecution();
+        var checkpoint = new EvidenceOriginalCancellationCheckpoint();
+        Assert.True(await execution.StopAndDisposeAsync());
+
+        var reports = new List<EvidenceOriginalCancellationObservation>();
+        checkpoint.ReportJoined(execution, reports.Add);
+
+        Assert.Empty(reports);
     }
 
     [Fact]
