@@ -23,6 +23,25 @@ public sealed class DurableDoctorInstalledToolTests
     private static readonly TimeSpan DoctorTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan KillWaitTimeout = TimeSpan.FromSeconds(5);
 
+    [Fact]
+    public void FailureOutputRedactsShortDiagnostics()
+    {
+        Assert.Equal("Build failed: <redacted-password>", FormatFailureOutput("Build failed: " + ConnectionSecret));
+    }
+
+    [Fact]
+    public void FailureOutputKeepsRecentDiagnosticsAndRedactsBeforeTruncating()
+    {
+        const string truncationNotice = "[earlier output truncated]\n";
+        const string redactedPassword = "<redacted-password>";
+        const string finalDiagnostic = "\nFinal compiler diagnostic.";
+        var recentOutput = new string('x', 2_000 - truncationNotice.Length - redactedPassword.Length - finalDiagnostic.Length)
+            + finalDiagnostic;
+        var output = "Initial build progress that should be omitted.\n" + ConnectionSecret + recentOutput;
+
+        Assert.Equal(truncationNotice + redactedPassword + recentOutput, FormatFailureOutput(output));
+    }
+
     // Value: protects=installed doctor classifies independently bracketed ages and a synchronized live D04 observation;
     // fails_when=reported clock/age chooses its own expectation or a fresh live heartbeat is misclassified;
     // why_new=the two merged proofs cover distinct near-boundary and definitely-current child observations;
@@ -322,14 +341,15 @@ public sealed class DurableDoctorInstalledToolTests
             await RunProcessAsync(restore, RestoreTimeout, cancellationToken));
 
         var pack = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
+        // Build independent project references concurrently within the isolated artifacts directory.
         AddArguments(pack,
             "pack", cliProject,
             "--configuration", "Release",
             "--no-restore",
             "--artifacts-path", artifactsPath,
             "--output", feedPath,
-            "--verbosity", "quiet",
-            "-m:1", "-nr:false",
+            "--verbosity", "minimal",
+            "-m:2", "-nr:false",
             "-p:PackageVersion=" + candidateVersion,
             "-p:Version=" + candidateVersion,
             "-p:UseSharedCompilation=false");
@@ -1735,8 +1755,8 @@ public sealed class DurableDoctorInstalledToolTests
 
     private static void AssertProcessSucceeded(string description, ProcessResult result)
     {
-        Assert.False(result.TimedOut, $"The {description} child process exceeded its finite timeout and was terminated. Output: {TrimForFailure(result.StandardOutput)} Error: {TrimForFailure(result.StandardError)}");
-        Assert.True(result.ExitCode == 0, $"The {description} child process failed with exit code {result.ExitCode}. Output: {TrimForFailure(result.StandardOutput)} Error: {TrimForFailure(result.StandardError)}");
+        Assert.False(result.TimedOut, $"The {description} child process exceeded its finite timeout and was terminated. Output: {FormatFailureOutput(result.StandardOutput)} Error: {FormatFailureOutput(result.StandardError)}");
+        Assert.True(result.ExitCode == 0, $"The {description} child process failed with exit code {result.ExitCode}. Output: {FormatFailureOutput(result.StandardOutput)} Error: {FormatFailureOutput(result.StandardError)}");
     }
 
     private static ProcessStartInfo CreateDotnetStartInfo(string workingDirectory, IReadOnlyDictionary<string, string> environment)
@@ -1789,10 +1809,15 @@ public sealed class DurableDoctorInstalledToolTests
             ? $"{value.Ticks / TimeSpan.TicksPerSecond}s"
             : $"{value.TotalSeconds.ToString("0.#######", System.Globalization.CultureInfo.InvariantCulture)}s";
 
-    private static string TrimForFailure(string value)
+    /// <summary>Redacts the fixture credential and keeps the most recent diagnostics within the per-stream output limit.</summary>
+    internal static string FormatFailureOutput(string value)
     {
+        const int maximumCharacters = 2_000;
+        const string truncationNotice = "[earlier output truncated]\n";
         var sanitized = value.Replace(ConnectionSecret, "<redacted-password>", StringComparison.Ordinal);
-        return sanitized.Length <= 2000 ? sanitized : sanitized[..2000];
+        return sanitized.Length <= maximumCharacters
+            ? sanitized
+            : truncationNotice + sanitized[^(maximumCharacters - truncationNotice.Length)..];
     }
 
     private static void TryDeleteTemporaryDirectory(string path)

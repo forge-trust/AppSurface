@@ -32,6 +32,27 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json
 | `run` | Runs selected built-in `coverage`, [scoped coverage](#scoped-patch-coverage) and preview [`test`](#test-producer-preview) evidence one producer at a time, writes a canonical plan/manifest/summary, and writes a GitHub step summary when available. Once the new plan passes validation, the command deletes the earlier manifest, summary and the selected `test` and scoped coverage producers' artifact directories before starting producers, so a cancelled rerun cannot leave an old passing manifest or receipt behind. Consumer-owned browser/E2E or resource-backed producers run through the separate Aspire EvidenceHost package. |
 | `verify` | Recomputes binding and digest verification and checks every manifest-listed artifact on disk, without running any producer. See [Verifying evidence](#verifying-evidence). |
 
+The `explain` summary labels a profile as an `explicit no-evidence profile` only when it declares no resources, producers, or obligations. A profile with resources or producers and no obligations still lists those requirements and shows `Obligations: none`.
+
+### Named profile selector
+
+`explain` and `run` accept `--profile <id>` to select one declaration directly from the supplied trusted policy. The ID match is exact and case-sensitive, and the selected declaration is used as written. The selector does not read or infer a diff, evaluate path rules, apply fallback, or combine profiles. If `--profile` is absent, existing changed-path selection remains in effect.
+
+```bash
+appsurface evidence explain --policy .github/evidence.policy.json --profile full-suite --output "$EXPECTED_DIR"
+appsurface evidence run --policy .github/evidence.policy.json --profile full-suite --solution ForgeTrust.AppSurface.slnx --output "$RUN_DIR"
+```
+
+`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD220` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Blank or malformed IDs use `ASEVD121`. An unknown exact ID uses `ASEVD162`. A selected profile that requires patch-bound coverage, including [scoped patch coverage](#scoped-patch-coverage), fails as `ASEVD163` during planning. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
+
+Named planning validates the built-in `coverage` kind case-insensitively in every profile. Invalid execution options report `ASEVD129` through `ASEVD131`, and invalid artifact retention reports `ASEVD132`. Correct the policy before generating the expected plan or starting a run.
+
+The named `explain` summary shows overall thresholds for built-in `coverage` producers. Custom producers appear in the required producer list and a [consumer-owned EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) owns their execution.
+
+### Named-profile compatibility
+
+Upgrade the producer CLI, standalone verifiers, and prepared hosts to the same coordinated package version before enabling named runs. In the source CLI fixture, `0.2.0-preview.15` rejected a generated 1.2 bundle with `ASEVD203`, and the 1.1-capable verifier built at `48395083` rejected it with `ASEVD209`. Both exited nonzero with the adjacent plan and with an explicit `--plan`. The [packed compatibility proof](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof) exercises the same reader boundary with the installed candidate.
+
 Policy, plan, and manifest inputs use the shared [bounded JSON reader](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#bounded-json-input). The CLI counts up to 20 MiB per input before parsing and rejects malformed or ambiguous documents. Invalid or unreadable policy input reports `ASEVD205`. Invalid or unreadable plan and manifest input reports `ASEVD209`. These errors omit JSON content and raw reader messages. Missing or invalid input paths report `ASEVD204` for policy and `ASEVD208` for plans and manifests.
 
 The CLI also checks generated plans and manifests against the same 20 MiB verification limit before writing them. A plan can be larger than its policy because it contains both the selected profile and the policy snapshot. `explain` and `run` report `ASEVD217` if the plan exceeds the limit. `run` rejects an oversized plan before retiring earlier output or starting producers. It reports the same code if the resulting manifest exceeds the limit. Shorten descriptive policy text, changed-path inputs, or diagnostics and rerun.
@@ -428,6 +449,8 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json [--plan <
 | `--for-gate` | off | Require a gate-eligible claim in addition to checking integrity. |
 
 `verify` re-resolves the policy snapshot inside the plan, compares digests, and then runs the shared [artifact file check](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#retained-artifact-check) for every artifact a producer result lists. For a CLI coverage run with receipt custody, the default uses the [coverage custody layout](../../guides/evidence-reuse.md#coverage-report-custody) beside the manifest. Keep the whole run directory together when moving it. A manifest that lists no artifacts never touches the artifact root.
+
+In a protected named-profile gate, generate the expected plan independently from the producer output using the same captured trusted checkout, policy, and configured profile ID. Run `verify` with that plan and `--for-gate`. The expected plan binds the selected obligations. CI must separately bind the checkout SHA, workflow run, attempt, and exact uploaded artifact ID. A valid manifest for another profile, policy, or path-selected run does not satisfy that expected plan.
 
 | Code | Meaning | Next action |
 | --- | --- | --- |

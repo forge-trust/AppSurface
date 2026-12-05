@@ -72,7 +72,8 @@ public sealed record EvidenceHostOptions(
     /// <summary>Gets the exact captured patch bytes when the plan declares a patch coverage requirement.</summary>
     /// <remarks>Preparation copies supplied memory. Null means no snapshot was supplied and remains absent;
     /// it never becomes an empty snapshot. Reuse verifies a required patch's SHA-256 against the plan.
-    /// A normalized changed-path list cannot replace these bytes.</remarks>
+    /// A normalized changed-path list cannot replace these bytes. Named-profile plans have no patch binding and
+    /// reject any supplied value, including an empty snapshot.</remarks>
     public ReadOnlyMemory<byte>? CapturedPatch { get; init; }
 
     /// <summary>Gets the per-invocation environment reader used to verify protected contexts without global test mutation.</summary>

@@ -5,7 +5,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 namespace ForgeTrust.AppSurface.Evidence.Planner;
 
 /// <summary>
-/// Resolves a checked-in policy and normalized diff into one closed evidence plan.
+/// Resolves a checked-in policy by exact profile ID or normalized diff into one closed evidence plan.
 /// </summary>
 public sealed class EvidencePlanner
 {
@@ -17,6 +17,40 @@ public sealed class EvidencePlanner
     /// <returns>A hash-bound evidence plan.</returns>
     public EvidencePlan Resolve(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> changedPaths)
         => ResolveCore(policy, changedPaths, null);
+
+    /// <summary>Resolves one declared policy profile without examining changed paths.</summary>
+    /// <param name="policy">Consumer policy. All profiles and rules are validated before selecting the named profile.</param>
+    /// <param name="profileId">Exact, case-sensitive ID of a profile in the policy.</param>
+    /// <returns>A version 1.2 plan bound to the requested ID and the policy.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
+    /// <exception cref="EvidencePlanningException">
+    /// The policy or ID is invalid, the profile is unknown, or it requires a patch for a built-in coverage producer.
+    /// </exception>
+    /// <remarks>
+    /// Use named selection for a predetermined run such as a scheduled full suite. Use <see cref="ResolvePatch"/>
+    /// for changed-line coverage. Named selection does not apply rules, fallbacks, or profile combination.
+    /// Coverage producer kinds are compared case-insensitively when validating every profile's execution and retention settings.
+    /// </remarks>
+    public EvidencePlan ResolveProfile(EvidencePolicy policy, string profileId)
+    {
+        var profiles = ValidatePolicyAndIndexProfiles(policy, namedSelection: true);
+        RequireIdentifier(profileId, "requested profile id");
+
+        if (!profiles.TryGetValue(profileId, out var profile))
+        {
+            throw new EvidencePlanningException("ASEVD162", "The requested evidence profile is not declared in the policy.",
+                "Use the exact, case-sensitive ID of a profile in the supplied policy.");
+        }
+
+        if (profile.Producers.Any(static producer => producer.IsCoverageProducer()
+            && (producer.CoverageScope is not null || producer.CoverageGate?.RequiresPatch == true)))
+        {
+            throw new EvidencePlanningException("ASEVD163", "The requested evidence profile requires a patch for coverage.",
+                "Select an overall-only profile, or use changed-path selection with a captured unified diff.");
+        }
+
+        return BuildPlan(policy, profile, [], [], patchSha256: null, requestedProfileId: profileId);
+    }
 
     /// <summary>Resolves a plan that also binds the exact, strictly decoded UTF-8 patch captured by the caller.</summary>
     /// <remarks>Decoded patch paths must satisfy the normalized-path policy; filename characters are never discarded to select a different path.</remarks>
@@ -49,14 +83,14 @@ public sealed class EvidencePlanner
             Convert.ToHexStringLower(SHA256.HashData(snapshot)));
     }
 
-    /// <summary>Recomputes the selection and plan digest for a recorded plan.</summary>
-    /// <param name="policy">The recorded canonical policy snapshot.</param>
-    /// <param name="changedPaths">The recorded normalized changed paths.</param>
-    /// <param name="patchSha256">The recorded patch digest, or null for a path-only plan.</param>
-    /// <returns>The expected plan for comparison with the recorded plan.</returns>
-    /// <remarks>Callers validate the recorded binding separately. Replaying selection does not read the original patch.</remarks>
-    internal EvidencePlan ResolveRecordedPlan(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> changedPaths,
-        string? patchSha256) => ResolveCore(policy, changedPaths, patchSha256);
+    /// <summary>Replays selection from the recorded policy using the plan's validated selection inputs.</summary>
+    /// <param name="plan">The expected or frozen plan after checking its structure and digest binding.</param>
+    /// <returns>The canonical replay. The caller compares its digest with the supplied plan.</returns>
+    /// <remarks>Replay does not read the original patch or any policy or plan file from the run output.</remarks>
+    internal EvidencePlan ResolveRecordedPlan(EvidencePlan plan) =>
+        plan.RequestedProfileId is { } profileId
+            ? ResolveProfile(plan.PolicySnapshot!, profileId)
+            : ResolveCore(plan.PolicySnapshot!, plan.ChangedPaths, plan.PatchSha256);
 
     private static EvidencePlan ResolveCore(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> changedPaths,
         string? patchSha256)
@@ -64,7 +98,7 @@ public sealed class EvidencePlanner
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(changedPaths);
 
-        ValidatePolicy(policy);
+        var profiles = ValidatePolicyAndIndexProfiles(policy, namedSelection: false);
         if (changedPaths.Count == 0)
         {
             throw new EvidencePlanningException(
@@ -73,7 +107,6 @@ public sealed class EvidencePlanner
                 "Supply explicit --path input or a unified diff containing changed files.");
         }
 
-        var profiles = policy.Profiles.ToDictionary(static profile => profile.Id, StringComparer.Ordinal);
         var selected = new List<(EvidenceProfile Profile, string RuleId)>();
 
         foreach (var changedPath in changedPaths)
@@ -97,25 +130,34 @@ public sealed class EvidencePlanner
             : policy.CombineProfiles
                 ? CombineProfiles(distinctProfiles)
                 : profiles[policy.ConservativeProfileId];
-        var policyDigest = EvidenceDigest.CanonicalSha256(policy);
         var normalizedPaths = changedPaths
             .Select(NormalizePath)
             .OrderBy(static path => path.Path, StringComparer.Ordinal)
             .ThenBy(static path => path.PreviousPath, StringComparer.Ordinal)
             .ToArray();
-        var diffDigest = EvidenceDigest.CanonicalSha256(normalizedPaths);
         var matchedRuleIds = selected.Select(static result => result.RuleId);
         if (conservativeFallback)
         {
             matchedRuleIds = matchedRuleIds.Append($"conservative:{policy.ConservativeProfileId}");
         }
 
-        var declarationsRequireV11 = EvidenceContractVersions.RequiresVersion11(policy, profile);
+        return BuildPlan(policy, profile, normalizedPaths, matchedRuleIds, patchSha256);
+    }
+
+    /// <summary>Builds the canonical plan from a validated policy and resolved selection.</summary>
+    private static EvidencePlan BuildPlan(EvidencePolicy policy, EvidenceProfile profile,
+        IReadOnlyList<NormalizedDiffPath> normalizedPaths, IEnumerable<string> matchedRuleIds,
+        string? patchSha256, string? requestedProfileId = null)
+    {
+        var contractVersion = requestedProfileId is not null ? EvidenceContractVersions.V12
+            : EvidenceContractVersions.RequiresVersion11(policy, profile) ? EvidenceContractVersions.V11
+            : EvidencePlan.CurrentContractVersion;
+
         var draft = new EvidencePlan(
-            ContractVersion: declarationsRequireV11 ? EvidenceContractVersions.V11 : EvidencePlan.CurrentContractVersion,
+            ContractVersion: contractVersion,
             PolicyId: policy.Id,
-            PolicyDigest: policyDigest,
-            DiffDigest: diffDigest,
+            PolicyDigest: EvidenceDigest.CanonicalSha256(policy),
+            DiffDigest: EvidenceDigest.CanonicalSha256(normalizedPaths),
             Profile: profile,
             ChangedPaths: normalizedPaths,
             MatchedRuleIds: matchedRuleIds
@@ -124,7 +166,7 @@ public sealed class EvidencePlanner
                 .ToArray(),
             PlanDigest: string.Empty,
             PolicySnapshot: policy)
-        { PatchSha256 = patchSha256 };
+        { PatchSha256 = patchSha256, RequestedProfileId = requestedProfileId };
 
         return draft with { PlanDigest = EvidenceDigest.CanonicalSha256(draft) };
     }
@@ -142,7 +184,7 @@ public sealed class EvidencePlanner
         var obligations = MergeDeclarations(ordered.SelectMany(static profile => profile.Obligations), static value => value.Id, "obligation");
         var identity = EvidenceDigest.CanonicalSha256(ordered)[..16];
         var combined = new EvidenceProfile($"combined-{identity}", ordered[0].Scope, resources, producers, obligations);
-        ValidateProfile(combined);
+        ValidateProfile(combined, namedSelection: false);
         return combined;
     }
 
@@ -165,10 +207,17 @@ public sealed class EvidencePlanner
     }
 
     /// <summary>
-    /// Validates that a policy can yield a conservative and truthful v1 plan.
+    /// Validates a policy for changed-path selection.
     /// </summary>
     /// <param name="policy">Policy to validate.</param>
-    public static void ValidatePolicy(EvidencePolicy policy)
+    /// <remarks>Use <see cref="ResolveProfile"/> to validate and select a profile for a named run.</remarks>
+    public static void ValidatePolicy(EvidencePolicy policy) => ValidatePolicyAndIndexProfiles(policy, namedSelection: false);
+
+    /// <summary>Validates the complete policy and returns the exact-ID profile map used to check its references.</summary>
+    /// <param name="policy">Policy to validate.</param>
+    /// <param name="namedSelection">Whether to validate coverage kinds using the named-selection rules.</param>
+    /// <returns>The case-sensitive profile lookup used by the resolver after validation succeeds.</returns>
+    private static IReadOnlyDictionary<string, EvidenceProfile> ValidatePolicyAndIndexProfiles(EvidencePolicy policy, bool namedSelection)
     {
         ArgumentNullException.ThrowIfNull(policy);
         RequireIdentifier(policy.Id, "policy id");
@@ -191,7 +240,7 @@ public sealed class EvidencePlanner
             throw new EvidencePlanningException("ASEVD104", $"Conservative profile '{policy.ConservativeProfileId}' is not declared.", "Declare the conservative profile in the policy.");
         }
 
-        if (IsEmptyProfile(conservativeProfile))
+        if (conservativeProfile.IsEmpty())
         {
             throw new EvidencePlanningException("ASEVD105", "The conservative profile cannot be empty.", "Use a profile with explicit evidence requirements for unmatched paths.");
         }
@@ -199,7 +248,7 @@ public sealed class EvidencePlanner
         foreach (var profile in policy.Profiles)
         {
             RequireIdentifier(profile.Id, "profile id");
-            ValidateProfile(profile);
+            ValidateProfile(profile, namedSelection);
         }
 
         foreach (var rule in policy.Rules)
@@ -211,9 +260,11 @@ public sealed class EvidencePlanner
                 throw new EvidencePlanningException("ASEVD106", $"Rule '{rule.Id}' references unknown profile '{rule.ProfileId}'.", "Declare the profile or correct the rule.");
             }
         }
+
+        return profiles;
     }
 
-    private static void ValidateProfile(EvidenceProfile profile)
+    private static void ValidateProfile(EvidenceProfile profile, bool namedSelection)
     {
         if (EvidenceProfileLimits.ExceedsLimits(profile))
         {
@@ -265,14 +316,17 @@ public sealed class EvidencePlanner
         {
             RequireIdentifier(producer.Id, "producer id");
             RequireIdentifier(producer.Kind, "producer kind");
-            if (string.Equals(producer.Kind, "coverage", StringComparison.Ordinal))
+            // Named planning follows runtime dispatch. Changed-path planning and replay preserve the legacy exact comparison.
+            var isCoverageProducer = namedSelection
+                ? producer.IsCoverageProducer()
+                : string.Equals(producer.Kind, "coverage", StringComparison.Ordinal);
+            if (isCoverageProducer)
             {
                 ValidateCoverageExecution(producer.Id, producer.CoverageExecution);
-            }
-            if (string.Equals(producer.Kind, "coverage", StringComparison.Ordinal)
-                && producer.CoverageArtifactRetention is not ("managed" or "full"))
-            {
-                throw new EvidencePlanningException("ASEVD132", $"Coverage producer '{producer.Id}' has invalid coverageArtifactRetention.", "Use managed (the default) or full without changing coverage gate requirements.");
+                if (producer.CoverageArtifactRetention is not ("managed" or "full"))
+                {
+                    throw new EvidencePlanningException("ASEVD132", $"Coverage producer '{producer.Id}' has invalid coverageArtifactRetention.", "Use managed (the default) or full without changing coverage gate requirements.");
+                }
             }
             if (producer.TimeoutSeconds <= 0)
             {
@@ -372,7 +426,7 @@ public sealed class EvidencePlanner
             }
         }
 
-        if (IsEmptyProfile(profile) && profile.Scope != EvidenceProfileScope.Targeted)
+        if (profile.IsEmpty() && profile.Scope != EvidenceProfileScope.Targeted)
         {
             throw new EvidencePlanningException("ASEVD116", $"Release profile '{profile.Id}' cannot be empty.", "Use a targeted no-evidence profile only for explicit low-risk rules.");
         }
@@ -418,9 +472,6 @@ public sealed class EvidencePlanner
         return (profiles[best.Rule.ProfileId], best.Rule.Id);
     }
 
-    private static bool IsEmptyProfile(EvidenceProfile profile) =>
-        profile.Resources.Count == 0 && profile.Producers.Count == 0 && profile.Obligations.Count == 0;
-
     private static NormalizedDiffPath NormalizePath(NormalizedDiffPath path) => path with
     {
         Path = NormalizePathValue(path.Path),
@@ -455,9 +506,9 @@ public sealed class EvidencePlanner
         return normalized;
     }
 
-    private static void RequireIdentifier(string value, string description)
+    private static void RequireIdentifier(string? value, string description)
     {
-        if (string.IsNullOrWhiteSpace(value) || value.Length > 128)
+        if (!EvidencePolicy.IsValidIdentifier(value))
         {
             throw new EvidencePlanningException("ASEVD121", $"Evidence {description} is empty or exceeds 128 characters.", "Supply a stable identifier up to 128 characters.");
         }
