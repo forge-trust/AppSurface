@@ -294,13 +294,14 @@ public sealed class LinuxRunWorkspaceTests
         file.Write(payload);
         file.Flush();
         file.Position = 17;
-        var read = new byte[payload.Length];
 
-        Assert.Equal(4096, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, read.AsSpan(0, 4096), 0));
-        Assert.Equal(1, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, read.AsSpan(4096), 4096));
-        LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, payload.Length);
+        using var read = new MemoryStream();
+        var end = EvidenceLinuxFileSystem.ReadCountedChunks(file.SafeFileHandle, (ulong)payload.Length, new byte[4096],
+            () => { }, chunk => read.Write(chunk.Span), LinuxWorkspaceLayout.Invalid);
+        EvidenceLinuxFileSystem.RequireEndOfFile(file.SafeFileHandle, end, LinuxWorkspaceLayout.Invalid);
 
-        Assert.Equal(payload, read);
+        Assert.Equal(payload.Length, end);
+        Assert.Equal(payload, read.ToArray());
         Assert.Equal(17, file.Position);
     }
 
@@ -311,9 +312,38 @@ public sealed class LinuxRunWorkspaceTests
         file.SetLength(4097);
         var buffer = new byte[2];
 
-        Assert.Equal(1, LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, buffer, 4096));
-        Reject(() => LinuxRunWorkspace.ReadRequiredChunk(file.SafeFileHandle, buffer.AsSpan(1), 4097));
-        Reject(() => LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, 4096));
+        Assert.Equal(1, EvidenceLinuxFileSystem.ReadRequiredChunk(
+            file.SafeFileHandle, buffer, 4096, LinuxWorkspaceLayout.Invalid));
+        Reject(() => EvidenceLinuxFileSystem.ReadRequiredChunk(
+            file.SafeFileHandle, buffer.AsSpan(1), 4097, LinuxWorkspaceLayout.Invalid));
+        Reject(() => EvidenceLinuxFileSystem.RequireEndOfFile(file.SafeFileHandle, 4096, LinuxWorkspaceLayout.Invalid));
+    }
+
+    [Theory]
+    [InlineData(4096, 4096)]
+    [InlineData(4098, 4097)]
+    public void CountedStreamRejectsAFileResizedBetweenChunks(int changedLength, int deliveredBytes)
+    {
+        using var file = OpenFileSample();
+        const int expectedLength = 4097;
+        file.SetLength(expectedLength);
+        var rejection = LinuxProtectedDeployment.InvalidDeployment();
+        var reads = 0;
+        var bytes = 0;
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+        {
+            var end = EvidenceLinuxFileSystem.ReadCountedChunks(file.SafeFileHandle, expectedLength, new byte[4096],
+                () =>
+                {
+                    if (++reads == 2) file.SetLength(changedLength);
+                }, chunk => bytes += chunk.Length, () => rejection);
+            EvidenceLinuxFileSystem.RequireEndOfFile(file.SafeFileHandle, end, () => rejection);
+        });
+
+        Assert.Same(rejection, error);
+        Assert.Equal(2, reads);
+        Assert.Equal(deliveredBytes, bytes);
     }
 
     [Fact]
@@ -331,7 +361,7 @@ public sealed class LinuxRunWorkspaceTests
 
         var end = LinuxRunWorkspace.AppendCountedHash(file.SafeFileHandle, (ulong)payload.Length, hash,
             () => checks.Add("before"), () => checks.Add("after"));
-        LinuxRunWorkspace.RequireEndOfFile(file.SafeFileHandle, end);
+        EvidenceLinuxFileSystem.RequireEndOfFile(file.SafeFileHandle, end, LinuxWorkspaceLayout.Invalid);
 
         Assert.Equal(payload.Length, end);
         Assert.Equal(17, file.Position);

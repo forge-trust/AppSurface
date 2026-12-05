@@ -559,7 +559,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void CheckRead() => Check(token, purpose);
         var offset = AppendCountedHash(file, expected.Length, hash, CheckRead, CheckRead);
-        RequireEndOfFile(file, offset);
+        RequireEndOfFile(file, offset, LinuxWorkspaceLayout.Invalid);
         if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
         Check(token, purpose);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
@@ -574,39 +574,12 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     /// <returns>The offset at which the caller must separately verify EOF and retained metadata.</returns>
     /// <remarks>The caller retains handle ownership, initial and final identity checks, and the original deadline.</remarks>
     internal static long AppendCountedHash(SafeFileHandle file, ulong length, IncrementalHash hash,
-        Action beforeRead, Action? afterRead = null)
-    {
-        var buffer = new byte[4096];
-        long offset = 0;
-        while ((ulong)offset < length)
+        Action beforeRead, Action? afterRead = null) =>
+        ReadCountedChunks(file, length, new byte[4096], beforeRead, chunk =>
         {
-            beforeRead();
-            var count = ReadRequiredChunk(file, buffer.AsSpan(0,
-                (int)Math.Min((ulong)buffer.Length, length - (ulong)offset)), offset);
-            hash.AppendData(buffer.AsSpan(0, count));
-            offset += count;
+            hash.AppendData(chunk.Span);
             afterRead?.Invoke();
-        }
-
-        return offset;
-    }
-
-    /// <summary>Reads a nonempty positional chunk of a previously counted retained file.</summary>
-    /// <remarks>The caller supplies a nonempty window within the counted length and retains ownership and identity checks.</remarks>
-    internal static int ReadRequiredChunk(SafeFileHandle file, Span<byte> destination, long offset)
-    {
-        var count = RandomAccess.Read(file, destination, offset);
-        if (count == 0) throw LinuxWorkspaceLayout.Invalid();
-        return count;
-    }
-
-    /// <summary>Requires EOF at the counted offset of an already owned descriptor.</summary>
-    /// <remarks>The caller retains the original metadata and owner checks around the read.</remarks>
-    internal static void RequireEndOfFile(SafeFileHandle file, long offset)
-    {
-        Span<byte> probe = stackalloc byte[1];
-        if (RandomAccess.Read(file, probe, offset) != 0) throw LinuxWorkspaceLayout.Invalid();
-    }
+        }, LinuxWorkspaceLayout.Invalid);
 
     private void Check(CancellationToken token, InspectionPurpose purpose = InspectionPurpose.Work)
     {

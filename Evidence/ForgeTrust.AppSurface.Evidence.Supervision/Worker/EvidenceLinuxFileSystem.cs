@@ -80,6 +80,47 @@ internal static class EvidenceLinuxFileSystem
         }
     }
 
+    /// <summary>Streams the expected extent of a retained file through positional reads.</summary>
+    /// <param name="handle">The caller's original retained read handle.</param>
+    /// <param name="length">The expected length, already constrained by the caller's metadata policy.</param>
+    /// <param name="scratch">The nonempty reusable buffer that bounds each read.</param>
+    /// <param name="beforeRead">The caller's deadline or diagnostic check immediately before every read.</param>
+    /// <param name="receive">Consumes each chunk synchronously before the buffer is reused.</param>
+    /// <param name="rejectWrongLength">The caller's closed diagnostic for a truncated file.</param>
+    /// <returns>The offset at which the caller must check for EOF.</returns>
+    /// <remarks>The caller retains the handle and its identity checks. A zero-length expected extent has no chunks.</remarks>
+    internal static long ReadCountedChunks(SafeFileHandle handle, ulong length, byte[] scratch,
+        Action beforeRead, Action<ReadOnlyMemory<byte>> receive, Func<EvidenceAdmissionException> rejectWrongLength)
+    {
+        long offset = 0;
+        while ((ulong)offset < length)
+        {
+            beforeRead();
+            var available = (int)Math.Min((ulong)scratch.Length, length - (ulong)offset);
+            var count = ReadRequiredChunk(handle, scratch.AsSpan(0, available), offset, rejectWrongLength);
+            receive(scratch.AsMemory(0, count));
+            offset += count;
+        }
+        return offset;
+    }
+
+    /// <summary>Reads a nonempty positional chunk within the caller's retained count.</summary>
+    internal static int ReadRequiredChunk(SafeFileHandle handle, Span<byte> destination, long offset,
+        Func<EvidenceAdmissionException> rejectWrongLength)
+    {
+        var count = RandomAccess.Read(handle, destination, offset);
+        if (count == 0) throw rejectWrongLength();
+        return count;
+    }
+
+    /// <summary>Checks for growth at the counted offset of an already retained file.</summary>
+    internal static void RequireEndOfFile(SafeFileHandle handle, long offset,
+        Func<EvidenceAdmissionException> rejectWrongLength)
+    {
+        Span<byte> probe = stackalloc byte[1];
+        if (RandomAccess.Read(handle, probe, offset) != 0) throw rejectWrongLength();
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct OpenHow { internal ulong Flags; internal ulong Mode; internal ulong Resolve; }
 

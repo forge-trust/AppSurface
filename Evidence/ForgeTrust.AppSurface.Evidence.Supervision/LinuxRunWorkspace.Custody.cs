@@ -410,12 +410,12 @@ internal sealed partial class LinuxRunWorkspace
                     {
                         Check(token);
                         At(LinuxCustodyOperation.FileRead, kind);
-                        var count = LinuxRunWorkspace.ReadRequiredChunk(node.Handle,
-                            bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset);
+                        var count = ReadRequiredChunk(node.Handle,
+                            bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset, LinuxWorkspaceLayout.Invalid);
                         offset += count;
                     }
                     At(LinuxCustodyOperation.HashEof, kind);
-                    LinuxRunWorkspace.RequireEndOfFile(node.Handle, offset);
+                    RequireEndOfFile(node.Handle, offset, LinuxWorkspaceLayout.Invalid);
                     if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != node.Hash) throw LinuxWorkspaceLayout.Invalid();
                     RecheckTree(terminal: true, token);
                     return bytes;
@@ -517,7 +517,7 @@ internal sealed partial class LinuxRunWorkspace
                 At(LinuxCustodyOperation.HashRead, node.Kind);
             });
             At(LinuxCustodyOperation.HashEof, node.Kind);
-            LinuxRunWorkspace.RequireEndOfFile(node.Handle, offset);
+            RequireEndOfFile(node.Handle, offset, LinuxWorkspaceLayout.Invalid);
             if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
             RequireNamed(node, expected); Check(token);
             At(LinuxCustodyOperation.HashFinalize, node.Kind);
