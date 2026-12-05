@@ -806,20 +806,35 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
 
     private async Task DisposeCoreAsync(TaskCompletionSource completion)
     {
+        var closed = await CloseOwnedResourcesAsync(StopAndJoinAsync, _listener,
+            () => _worker?.Dispose(), () => [_jobDeadline, _outputDeadline, _cleanupDeadline]).ConfigureAwait(false);
+        if (!closed) { Fail(); completion.TrySetException(LinuxSystemdBackend.InvalidControl()); }
+        else completion.TrySetResult();
+    }
+
+    /// <summary>Joins the original stop and attempts every retained resource close in ownership order.</summary>
+    /// <param name="stopAndJoin">The original worker lifetime stop and finalization.</param>
+    /// <param name="listener">The original listener whose close follows the stop join.</param>
+    /// <param name="closeIdentity">Closes the process identity retained after the listener closes.</param>
+    /// <param name="getDeadlines">Reads the retained deadline sources after the identity close attempt.</param>
+    /// <returns>True only when every step succeeds. The caller still owns quarantine and terminal publication.</returns>
+    /// <remarks>Startup and finalization can publish retained resources. Read them after the original joins.</remarks>
+    internal static async Task<bool> CloseOwnedResourcesAsync(Func<Task> stopAndJoin, IAsyncDisposable listener,
+        Action closeIdentity, Func<CancellationTokenSource?[]> getDeadlines)
+    {
         var failed = false;
-        try { await StopAndJoinAsync().ConfigureAwait(false); }
+        try { await stopAndJoin().ConfigureAwait(false); }
         catch { failed = true; }
-        try { await _listener.DisposeAsync().ConfigureAwait(false); }
+        try { await listener.DisposeAsync().ConfigureAwait(false); }
         catch { failed = true; }
-        try { _worker?.Dispose(); }
+        try { closeIdentity(); }
         catch { failed = true; }
-        foreach (var source in new[] { _jobDeadline, _outputDeadline, _cleanupDeadline })
+        foreach (var source in getDeadlines())
         {
             try { source?.Dispose(); }
             catch { failed = true; }
         }
-        if (failed) { Fail(); completion.TrySetException(LinuxSystemdBackend.InvalidControl()); }
-        else completion.TrySetResult();
+        return !failed;
     }
 
     private EvidenceWorkerDescriptorData Descriptor(LinuxProcessIdentity worker, TimeSpan remaining) =>
