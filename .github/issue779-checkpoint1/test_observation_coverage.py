@@ -189,9 +189,11 @@ class ObservationCoverageTests(unittest.TestCase):
         for name, path in files.items():
             self.assertEqual(path.read_bytes(), (self.branch_diagnostics / name).read_bytes())
         manifest = binding.decode((self.branch_diagnostics / "manifest.json").read_bytes())
+        build_receipt = self.branch_diagnostics / "build-receipt.json"
+        self.assertEqual((self.evidence / "build.json").read_bytes(), build_receipt.read_bytes())
         self.assertEqual({
             "coverageReceiptSha256": binding.digest((self.artifact / "receipt.json").read_bytes()),
-            "pristineBuildReceiptSha256": binding.digest((self.evidence / "build.json").read_bytes()),
+            "preInstrumentationBuildReceiptSha256": binding.digest(build_receipt.read_bytes()),
             "reports": {name: binding.digest(path.read_bytes()) for name, path in files.items()},
         }, manifest)
         self.assertEqual({"receipt.json", "result.json", "coverage.cobertura.xml"},
@@ -225,7 +227,7 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertEqual(binding.digest(report), receipt["reportSha256"])
         self.assertEqual(binding.digest((self.replay / "result.json").read_bytes()), receipt["replayResultSha256"])
         coverage.preserve_branch_diagnostics()
-        self.assertEqual({"supervisor.json", "manifest.json"},
+        self.assertEqual({"supervisor.json", "manifest.json", "build-receipt.json"},
                          {path.name for path in self.branch_diagnostics.iterdir()})
         self.assertEqual((self.replay / "coverage.json").read_bytes(),
                          (self.branch_diagnostics / "supervisor.json").read_bytes())

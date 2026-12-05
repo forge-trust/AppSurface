@@ -231,12 +231,15 @@ def preserve_branch_diagnostics():
     build_raw = binding.read(evidence / "build.json", deadline=deadline)
     output = runner_temp / "observation-branch-diagnostics"
     output.mkdir(mode=0o700)
+    # Instrumented selector jobs publish a different build receipt from the pristine qualification jobs.
+    with (output / "build-receipt.json").open("xb") as stream:
+        stream.write(build_raw)
     for name, raw in raw_reports.items():
         with (output / name).open("xb") as stream:
             stream.write(raw)
     save(output / "manifest.json", {
         "coverageReceiptSha256": binding.digest(receipt_raw),
-        "pristineBuildReceiptSha256": binding.digest(build_raw),
+        "preInstrumentationBuildReceiptSha256": binding.digest(build_raw),
         "reports": {name: binding.digest(raw) for name, raw in raw_reports.items()},
     })
 
