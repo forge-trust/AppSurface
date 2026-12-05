@@ -104,22 +104,13 @@ internal sealed partial class EvidenceDoctorCommand(EvidenceCliWorkflow workflow
 /// Resolves a policy and explicit diff into a plan without starting resources or executing producers.
 /// </summary>
 [Command("evidence explain", Description = "Explain the selected profile, obligations, producers, resources, and optional read-only receipt candidates.")]
-internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer? coverageProducer = null) : EvidencePlanningCommandBase(workflow)
+internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer? coverageProducer = null) : EvidenceNamedPlanningCommandBase(workflow)
 {
     private readonly EvidenceReuseExecutionResolver? _reuseResolver = coverageProducer is null ? null : new EvidenceReuseExecutionResolver(coverageProducer);
 
     /// <summary>Gets or sets the output directory for plan and summary artifacts.</summary>
     [CommandOption("output", Description = "Evidence artifact directory. Defaults to TestResults/evidence.")]
     public string OutputDirectory { get; set; } = Path.Join("TestResults", "evidence");
-
-    /// <summary>Gets or sets the exact profile ID declared by the selected policy.</summary>
-    [CommandOption("profile", Description = "Exact, case-sensitive profile ID declared by --policy. Cannot be combined with --path or --diff-file.")]
-    public string? ProfileId
-    {
-        get => _profileId;
-        set => _profileId = value ?? string.Empty;
-    }
-    private string? _profileId;
 
     /// <summary>Gets or sets whether to inspect local receipt candidates without acquiring execution ownership.</summary>
     [CommandOption("reuse", Description = "Read-only candidate inspection. Does not create stores, acquire execution leases, update LRU, restore artifacts, or run producers.")]
@@ -204,18 +195,9 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
 /// Executes the selected built-in evidence producer and emits a truthful manifest.
 /// </summary>
 [Command("evidence run", Description = "Run selected built-in evidence and write a plan, manifest, and human summary.")]
-internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer coverageProducer) : EvidencePlanningCommandBase(workflow)
+internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer coverageProducer) : EvidenceNamedPlanningCommandBase(workflow)
 {
     private readonly CoverageEvidenceProducer _coverageProducer = coverageProducer ?? throw new ArgumentNullException(nameof(coverageProducer));
-
-    /// <summary>Gets or sets the exact profile ID declared by the selected policy.</summary>
-    [CommandOption("profile", Description = "Exact, case-sensitive profile ID declared by --policy. Cannot be combined with --path or --diff-file.")]
-    public string? ProfileId
-    {
-        get => _profileId;
-        set => _profileId = value ?? string.Empty;
-    }
-    private string? _profileId;
 
     /// <summary>Gets or sets the output directory for plan, manifest, and producer artifacts.</summary>
     [CommandOption("output", Description = "Evidence artifact directory. Defaults to TestResults/evidence.")]
@@ -617,4 +599,19 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     /// <remarks>Pass the nullable bound paths so an explicitly empty selector still conflicts with a named profile.</remarks>
     protected EvidencePlanningRequest CreatePlanningRequest(string? profileId = null) =>
         EvidencePlanningRequest.FromOptions(PolicyPath, _paths, DiffFile, profileId);
+}
+
+/// <summary>Shares named profile option binding between <c>evidence explain</c> and <c>evidence run</c>.</summary>
+internal abstract class EvidenceNamedPlanningCommandBase(EvidenceCliWorkflow workflow) : EvidencePlanningCommandBase(workflow)
+{
+    private string? _profileId;
+
+    /// <summary>Gets or sets the exact profile ID declared by the selected policy.</summary>
+    /// <remarks>Explicitly assigning null binds a blank option, which differs from omitting the option.</remarks>
+    [CommandOption("profile", Description = "Exact, case-sensitive profile ID declared by --policy. Cannot be combined with --path or --diff-file.")]
+    public string? ProfileId
+    {
+        get => _profileId;
+        set => _profileId = value ?? string.Empty;
+    }
 }

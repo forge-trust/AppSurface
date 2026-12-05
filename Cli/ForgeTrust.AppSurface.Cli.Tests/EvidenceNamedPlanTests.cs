@@ -383,6 +383,53 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
+    public void Version12PlanOnlyChangesForNamedProfileSelection()
+    {
+        using var version11 = ReadSchema("1.1");
+        using var version12 = ReadSchema("1.2");
+        var version11Plan = JsonNode.Parse(version11.RootElement.GetProperty("$defs").GetProperty("Plan").GetRawText())!.AsObject();
+        var version12Plan = JsonNode.Parse(version12.RootElement.GetProperty("$defs").GetProperty("Plan").GetRawText())!.AsObject();
+        var version11Properties = version11Plan["properties"]!.AsObject();
+        var version12Properties = version12Plan["properties"]!.AsObject();
+        var version11Required = version11Plan["required"]!.AsArray()
+            .Select(property => property!.GetValue<string>())
+            .ToArray();
+        var version12Required = version12Plan["required"]!.AsArray()
+            .Select(property => property!.GetValue<string>())
+            .ToArray();
+
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"const\":\"1.1\"}"), version11Properties["ContractVersion"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"const\":\"1.2\"}"), version12Properties["ContractVersion"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(
+                "{\"const\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}"),
+            version12Properties["DiffDigest"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"type\":\"array\",\"maxItems\":0}"),
+            version12Properties["ChangedPaths"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"type\":\"array\",\"maxItems\":0}"),
+            version12Properties["MatchedRuleIds"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"$ref\":\"#/$defs/Policy\"}"),
+            version12Properties["PolicySnapshot"]));
+        Assert.False(version12Properties.ContainsKey("PatchSha256"));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(
+                "{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"pattern\":\"\\\\S\"}"),
+            version12Properties["RequestedProfileId"]));
+        Assert.Equal(version11Required.Append("RequestedProfileId").OrderBy(name => name, StringComparer.Ordinal),
+            version12Required.OrderBy(name => name, StringComparer.Ordinal));
+
+        version12Properties["ContractVersion"] = version11Properties["ContractVersion"]!.DeepClone();
+        version12Properties["DiffDigest"] = version11Properties["DiffDigest"]!.DeepClone();
+        version12Properties["ChangedPaths"] = version11Properties["ChangedPaths"]!.DeepClone();
+        version12Properties["MatchedRuleIds"] = version11Properties["MatchedRuleIds"]!.DeepClone();
+        version12Properties["PolicySnapshot"] = version11Properties["PolicySnapshot"]!.DeepClone();
+        version12Properties.Remove("RequestedProfileId");
+        version12Properties["PatchSha256"] = version11Properties["PatchSha256"]!.DeepClone();
+        version12Plan["required"] = JsonNode.Parse(JsonSerializer.Serialize(version11Required));
+
+        Assert.True(JsonNode.DeepEquals(version11Plan, version12Plan),
+            "The 1.2 Plan differs from 1.1 beyond the named-profile contract changes.");
+    }
+
+    [Fact]
     public void NamedManifestStillRequiresAssertionsAndAReleaseEnvelope()
     {
         var plan = _planner.ResolveProfile(CreatePolicy(FullProfile() with { Scope = EvidenceProfileScope.Release }), "full");

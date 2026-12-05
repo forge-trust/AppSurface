@@ -80,6 +80,7 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
     public IReadOnlyList<string> RequiredResourceIds { get; }
 
     /// <summary>Gets the frozen original plan used for current obligations and digest binding.</summary>
+    /// <remarks>The selected profile and policy snapshot expose read-only declaration collections, including nested test and coverage lists.</remarks>
     public EvidencePlan Plan => _plan;
 
     /// <summary>Gets the resolved current invocation output root.</summary>
@@ -428,6 +429,10 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
             AssertionIds = Copy(producer.AssertionIds),
             ArtifactSlots = Copy(producer.ArtifactSlots),
             Inputs = producer.Inputs is { } inputs ? new(Copy(inputs.Include), Copy(inputs.Exclude)) : null,
+            Test = producer.Test is { } test ? test with { Projects = Copy(test.Projects) } : null,
+            CoverageScope = producer.CoverageScope is { } scope
+                ? scope with { Projects = Copy(scope.Projects), Sources = Copy(scope.Sources) }
+                : null,
         };
         static EvidenceProfile Profile(EvidenceProfile profile) => profile with
         {

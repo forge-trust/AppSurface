@@ -109,117 +109,150 @@ run first-named-explain "$cli" evidence explain --policy evidence.policy.json --
 grep -Fq 'overall-coverage-complete' "$output/logs/first-named-explain.log"
 quickstart_seconds=$(( $(date +%s) - quickstart ))
 
+prove_named_journey() {
+  local trigger="$1" comparison="$2" captured="$3" producer="$4" verifier="$5" expected="$6" bundle="$7"
+  local label="$trigger-$comparison"
+
+  (
+    cd "$verifier"
+    test "$(git rev-parse HEAD)" = "$captured"
+    run "$label-explain" "$cli" evidence explain --policy evidence.policy.json --profile full --output "$expected"
+  )
+  (
+    cd "$producer"
+    test "$(git rev-parse HEAD)" = "$captured"
+    run "$label-run" "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$bundle"
+    test "$(git rev-parse HEAD)" = "$captured"
+  )
+  (
+    cd "$verifier"
+    run "$label-gate" "$cli" evidence verify "$bundle/evidence-manifest.json" --plan "$expected/evidence-plan.json" --for-gate
+  )
+  cmp "$expected/evidence-plan.json" "$bundle/evidence-plan.json"
+  jq -e '.ContractVersion == "1.2" and .RequestedProfileId == "full" and .ChangedPaths == [] and
+    .MatchedRuleIds == [] and (has("PatchSha256") | not)' "$bundle/evidence-plan.json" > /dev/null
+  jq -e '.ContractVersion == "1.2" and .ClaimKind == "TargetedComplete" and
+    .ClosedObligationIds == ["full-tests-complete", "overall-coverage-complete"]' "$bundle/evidence-manifest.json" > /dev/null
+  jq -e '.passed and .thresholds.line == 50 and .thresholds.branch == 40 and
+    .thresholds.patchLine == null and .thresholds.patchBranch == null' "$bundle/coverage/coverage-gate.json" > /dev/null
+  jq -cn --arg trigger "$trigger" --arg comparison "$comparison" --arg sha "$captured" --arg bundle "$bundle" \
+    --slurpfile plan "$bundle/evidence-plan.json" --slurpfile manifest "$bundle/evidence-manifest.json" \
+    --slurpfile coverage "$bundle/coverage/coverage-gate.json" \
+    '{trigger:$trigger, comparison:$comparison, checkoutSha:$sha, bundle:$bundle,
+      fixtureRun:($trigger + "-" + $comparison), attempt:1,
+      planDigest:$plan[0].PlanDigest, policyDigest:$plan[0].PolicyDigest, profile:$plan[0].RequestedProfileId,
+      claim:$manifest[0].ClaimKind, coverage:{line:$coverage[0].line.percent, branch:$coverage[0].branch.percent}, gatePassed:true}' \
+    >> "$output/journeys.jsonl"
+}
+
+prove_retry() {
+  local producer="$1" verifier="$2" expected="$3" full="$4" retry_output="$5" captured="$6"
+  local attempt_check="$retry_output/attempt-check.sh"
+  local -a attempt_env=(GITHUB_SHA="$captured" GITHUB_RUN_ID=100 GITHUB_RUN_ATTEMPT=2 PRODUCER_SOURCE_SHA="$captured" PRODUCER_RUN_ID=100)
+
+  printf 'set -euo pipefail\n' > "$attempt_check"
+  git -C "$repository" show "$source_commit:guides/evidencehost-cookbook.md" | awk '
+    /^[[:space:]]*# BEGIN EVIDENCE_ATTEMPT_CHECK$/ { inside = 1; next }
+    /^[[:space:]]*# END EVIDENCE_ATTEMPT_CHECK$/ { inside = 0; closed++; next }
+    inside { print }
+    END { if (closed != 1) exit 1 }
+  ' >> "$attempt_check"
+  bash -n "$attempt_check"
+  mkdir "$retry_output/interrupted-attempt"
+
+  (
+    cd "$verifier"
+    refuse interrupted-gate ASEVD208 "$cli" evidence verify "$retry_output/interrupted-attempt/evidence-manifest.json" --plan "$expected" --for-gate
+    run previous-attempt-integrity "$cli" evidence verify "$full/evidence-manifest.json" --plan "$expected" --for-gate
+    refuse stale-attempt-admission 'Rerun all jobs.' env "${attempt_env[@]}" \
+      PRODUCER_ARTIFACT_ID=101 PRODUCER_ATTEMPT=1 bash "$attempt_check"
+  )
+  (
+    cd "$producer"
+    run fresh-attempt "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$retry_output/fresh-attempt"
+  )
+  (
+    cd "$verifier"
+    run fresh-attempt-admission env "${attempt_env[@]}" PRODUCER_ARTIFACT_ID=102 PRODUCER_ATTEMPT=2 bash "$attempt_check"
+    run fresh-attempt-gate "$cli" evidence verify "$retry_output/fresh-attempt/evidence-manifest.json" --plan "$expected" --for-gate
+  )
+}
+
 for trigger in schedule workflow_dispatch; do
   for comparison in empty docs-only; do
     label="$trigger-$comparison"
     captured="$empty"
     if [[ "$comparison" = docs-only ]]; then captured="$docs"; fi
-    git -C "$seed" worktree add --quiet --detach "$output/producer-$label" "$captured"
-    git -C "$seed" worktree add --quiet --detach "$output/verifier-$label" "$captured"
-    expected="$output/expected/$label"
-    bundle="$output/runs/$label"
-    cd "$output/verifier-$label"
-    test "$(git rev-parse HEAD)" = "$captured"
-    run "$label-explain" "$cli" evidence explain --policy evidence.policy.json --profile full --output "$expected"
-    cd "$output/producer-$label"
-    test "$(git rev-parse HEAD)" = "$captured"
-    run "$label-run" "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$bundle"
-    test "$(git rev-parse HEAD)" = "$captured"
-    cd "$output/verifier-$label"
-    run "$label-gate" "$cli" evidence verify "$bundle/evidence-manifest.json" --plan "$expected/evidence-plan.json" --for-gate
-    cmp "$expected/evidence-plan.json" "$bundle/evidence-plan.json"
-    jq -e '.ContractVersion == "1.2" and .RequestedProfileId == "full" and .ChangedPaths == [] and
-      .MatchedRuleIds == [] and (has("PatchSha256") | not)' "$bundle/evidence-plan.json" > /dev/null
-    jq -e '.ContractVersion == "1.2" and .ClaimKind == "TargetedComplete" and
-      .ClosedObligationIds == ["full-tests-complete", "overall-coverage-complete"]' "$bundle/evidence-manifest.json" > /dev/null
-    jq -e '.passed and .thresholds.line == 50 and .thresholds.branch == 40 and
-      .thresholds.patchLine == null and .thresholds.patchBranch == null' "$bundle/coverage/coverage-gate.json" > /dev/null
-    jq -cn --arg trigger "$trigger" --arg comparison "$comparison" --arg sha "$captured" --arg bundle "$bundle" \
-      --slurpfile plan "$bundle/evidence-plan.json" --slurpfile manifest "$bundle/evidence-manifest.json" \
-      --slurpfile coverage "$bundle/coverage/coverage-gate.json" \
-      '{trigger:$trigger, comparison:$comparison, checkoutSha:$sha, bundle:$bundle,
-        fixtureRun:($trigger + "-" + $comparison), attempt:1,
-        planDigest:$plan[0].PlanDigest, policyDigest:$plan[0].PolicyDigest, profile:$plan[0].RequestedProfileId,
-        claim:$manifest[0].ClaimKind, coverage:{line:$coverage[0].line.percent, branch:$coverage[0].branch.percent}, gatePassed:true}' \
-      >> "$output/journeys.jsonl"
+    producer="$output/producer-$label"
+    verifier="$output/verifier-$label"
+    git -C "$seed" worktree add --quiet --detach "$producer" "$captured"
+    git -C "$seed" worktree add --quiet --detach "$verifier" "$captured"
+    prove_named_journey "$trigger" "$comparison" "$captured" "$producer" "$verifier" "$output/expected/$label" "$output/runs/$label"
   done
 done
 
-# Keep the expected plan in its own checkout and directory through a failed and a fresh attempt.
-cd "$output/producer-schedule-docs-only"
+producer="$output/producer-schedule-docs-only"
+verifier="$output/verifier-schedule-docs-only"
 expected="$output/expected/schedule-docs-only/evidence-plan.json"
 full="$output/runs/schedule-docs-only"
-attempt_check="$output/attempt-check.sh"
-printf 'set -euo pipefail\n' > "$attempt_check"
-git -C "$repository" show "$source_commit:guides/evidencehost-cookbook.md" | awk '
-  /^[[:space:]]*# BEGIN EVIDENCE_ATTEMPT_CHECK$/ { inside = 1; next }
-  /^[[:space:]]*# END EVIDENCE_ATTEMPT_CHECK$/ { inside = 0; closed++; next }
-  inside { print }
-  END { if (closed != 1) exit 1 }
-' >> "$attempt_check"
-bash -n "$attempt_check"
-mkdir "$output/interrupted-attempt"
-refuse interrupted-gate ASEVD208 "$cli" evidence verify "$output/interrupted-attempt/evidence-manifest.json" --plan "$expected" --for-gate
-run previous-attempt-integrity "$cli" evidence verify "$full/evidence-manifest.json" --plan "$expected" --for-gate
-attempt_env=(GITHUB_SHA="$docs" GITHUB_RUN_ID=100 GITHUB_RUN_ATTEMPT=2 PRODUCER_SOURCE_SHA="$docs" PRODUCER_RUN_ID=100)
-refuse stale-attempt-admission 'Rerun all jobs.' env "${attempt_env[@]}" \
-  PRODUCER_ARTIFACT_ID=101 PRODUCER_ATTEMPT=1 bash "$attempt_check"
-run fresh-attempt "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$output/fresh-attempt"
-run fresh-attempt-admission env "${attempt_env[@]}" PRODUCER_ARTIFACT_ID=102 PRODUCER_ATTEMPT=2 bash "$attempt_check"
-run fresh-attempt-gate "$cli" evidence verify "$output/fresh-attempt/evidence-manifest.json" --plan "$expected" --for-gate
+# Reuse the verifier's independently generated plan for both attempts.
+prove_retry "$producer" "$verifier" "$expected" "$full" "$output" "$docs"
 
-refuse missing-selection ASEVD207 "$cli" evidence explain --policy evidence.policy.json --output "$output/invalid-plan"
-refuse mixed-selection ASEVD220 "$cli" evidence run --policy evidence.policy.json --profile full --path docs/readme.md --output "$output/invalid-plan"
-refuse unknown-profile ASEVD162 "$cli" evidence run --policy evidence.policy.json --profile FULL --output "$output/invalid-plan"
-refuse blank-profile ASEVD121 "$cli" evidence explain --policy evidence.policy.json --profile '' --output "$output/invalid-plan"
-jq '.rules[0].profileId = "missing"' evidence.policy.json > "$output/invalid-policy.json"
-refuse invalid-policy ASEVD106 "$cli" evidence explain --policy "$output/invalid-policy.json" --profile full --output "$output/invalid-plan"
-jq '(.profiles[] | select(.id == "full") | .producers[] | select(.kind == "coverage") |
-  .coverageGate.minPatchLinePercent) = 50' evidence.policy.json > "$output/patch-policy.json"
-refuse patch-profile ASEVD163 "$cli" evidence run --policy "$output/patch-policy.json" --profile full --output "$output/invalid-plan"
-test ! -e "$output/invalid-plan"
+(
+  cd "$producer"
+  refuse missing-selection ASEVD207 "$cli" evidence explain --policy evidence.policy.json --output "$output/invalid-plan"
+  refuse mixed-selection ASEVD220 "$cli" evidence run --policy evidence.policy.json --profile full --path docs/readme.md --output "$output/invalid-plan"
+  refuse unknown-profile ASEVD162 "$cli" evidence run --policy evidence.policy.json --profile FULL --output "$output/invalid-plan"
+  refuse blank-profile ASEVD121 "$cli" evidence explain --policy evidence.policy.json --profile '' --output "$output/invalid-plan"
+  jq '.rules[0].profileId = "missing"' evidence.policy.json > "$output/invalid-policy.json"
+  refuse invalid-policy ASEVD106 "$cli" evidence explain --policy "$output/invalid-policy.json" --profile full --output "$output/invalid-plan"
+  jq '(.profiles[] | select(.id == "full") | .producers[] | select(.kind == "coverage") |
+    .coverageGate.minPatchLinePercent) = 50' evidence.policy.json > "$output/patch-policy.json"
+  refuse patch-profile ASEVD163 "$cli" evidence run --policy "$output/patch-policy.json" --profile full --output "$output/invalid-plan"
+  test ! -e "$output/invalid-plan"
 
-run docs-path "$cli" evidence run --policy evidence.policy.json --path docs/readme.md --output "$output/docs-path"
-run docs-path-integrity "$cli" evidence verify "$output/docs-path/evidence-manifest.json"
-refuse docs-path-substitution ASEVD203 "$cli" evidence verify "$output/docs-path/evidence-manifest.json" --plan "$expected" --for-gate
+  run docs-path "$cli" evidence run --policy evidence.policy.json --path docs/readme.md --output "$output/docs-path"
+  run docs-path-integrity "$cli" evidence verify "$output/docs-path/evidence-manifest.json"
+  refuse docs-path-substitution ASEVD203 "$cli" evidence verify "$output/docs-path/evidence-manifest.json" --plan "$expected" --for-gate
 
-run scoped-path "$cli" evidence run --policy evidence.policy.json --path src/NamedProfile.Library/Decision.cs --output "$output/scoped-path"
-jq -e '.Profile.Id == "pull-request"' "$output/scoped-path/evidence-plan.json" > /dev/null
-run scoped-path-gate "$cli" evidence verify "$output/scoped-path/evidence-manifest.json" --for-gate
+  run scoped-path "$cli" evidence run --policy evidence.policy.json --path src/NamedProfile.Library/Decision.cs --output "$output/scoped-path"
+  jq -e '.Profile.Id == "pull-request"' "$output/scoped-path/evidence-plan.json" > /dev/null
+  run scoped-path-gate "$cli" evidence verify "$output/scoped-path/evidence-manifest.json" --for-gate
 
-run full-path "$cli" evidence run --policy evidence.policy.json --path force-full/request --solution NamedProfile.slnx --output "$output/full-path"
-run full-path-gate "$cli" evidence verify "$output/full-path/evidence-manifest.json" --for-gate
-refuse full-path-substitution ASEVD203 "$cli" evidence verify "$output/full-path/evidence-manifest.json" --plan "$expected" --for-gate
+  run full-path "$cli" evidence run --policy evidence.policy.json --path force-full/request --solution NamedProfile.slnx --output "$output/full-path"
+  run full-path-gate "$cli" evidence verify "$output/full-path/evidence-manifest.json" --for-gate
+  refuse full-path-substitution ASEVD203 "$cli" evidence verify "$output/full-path/evidence-manifest.json" --plan "$expected" --for-gate
 
-jq '.version = "alternate"' evidence.policy.json > "$output/alternate-policy.json"
-run alternate-policy "$cli" evidence run --policy "$output/alternate-policy.json" --profile full --solution NamedProfile.slnx --output "$output/alternate-run"
-run alternate-policy-gate "$cli" evidence verify "$output/alternate-run/evidence-manifest.json" --for-gate
-refuse alternate-policy-substitution ASEVD203 "$cli" evidence verify "$output/alternate-run/evidence-manifest.json" --plan "$expected" --for-gate
+  jq '.version = "alternate"' evidence.policy.json > "$output/alternate-policy.json"
+  run alternate-policy "$cli" evidence run --policy "$output/alternate-policy.json" --profile full --solution NamedProfile.slnx --output "$output/alternate-run"
+  run alternate-policy-gate "$cli" evidence verify "$output/alternate-run/evidence-manifest.json" --for-gate
+  refuse alternate-policy-substitution ASEVD203 "$cli" evidence verify "$output/alternate-run/evidence-manifest.json" --plan "$expected" --for-gate
 
-refuse incomplete-run ASEVD211 "$cli" evidence run --policy evidence.policy.json --profile full --output "$output/incomplete"
-run incomplete-integrity "$cli" evidence verify "$output/incomplete/evidence-manifest.json" --plan "$expected"
-refuse incomplete-gate ASEVD203 "$cli" evidence verify "$output/incomplete/evidence-manifest.json" --plan "$expected" --for-gate
+  refuse incomplete-run ASEVD211 "$cli" evidence run --policy evidence.policy.json --profile full --output "$output/incomplete"
+  run incomplete-integrity "$cli" evidence verify "$output/incomplete/evidence-manifest.json" --plan "$expected"
+  refuse incomplete-gate ASEVD203 "$cli" evidence verify "$output/incomplete/evidence-manifest.json" --plan "$expected" --for-gate
 
-jq '(.profiles[] | select(.id == "full") | .producers[] | select(.kind == "coverage") |
-  .coverageGate.minLinePercent) = 100' evidence.policy.json > "$output/failing-policy.json"
-refuse failed-threshold ASEVD211 "$cli" evidence run --policy "$output/failing-policy.json" --profile full \
-  --solution NamedProfile.slnx --output "$output/failing-coverage"
-jq -e '.passed == false and .thresholds.line == 100' "$output/failing-coverage/coverage/coverage-gate.json" > /dev/null
-run failed-threshold-integrity "$cli" evidence verify "$output/failing-coverage/evidence-manifest.json"
-refuse failed-threshold-gate ASEVD203 "$cli" evidence verify "$output/failing-coverage/evidence-manifest.json" --for-gate
+  jq '(.profiles[] | select(.id == "full") | .producers[] | select(.kind == "coverage") |
+    .coverageGate.minLinePercent) = 100' evidence.policy.json > "$output/failing-policy.json"
+  refuse failed-threshold ASEVD211 "$cli" evidence run --policy "$output/failing-policy.json" --profile full \
+    --solution NamedProfile.slnx --output "$output/failing-coverage"
+  jq -e '.passed == false and .thresholds.line == 100' "$output/failing-coverage/coverage/coverage-gate.json" > /dev/null
+  run failed-threshold-integrity "$cli" evidence verify "$output/failing-coverage/evidence-manifest.json"
+  refuse failed-threshold-gate ASEVD203 "$cli" evidence verify "$output/failing-coverage/evidence-manifest.json" --for-gate
 
-refuse failed-test ASEVD211 env APPSURFACE_NAMED_PROFILE_FAIL=1 "$cli" evidence run --policy evidence.policy.json --profile full \
-  --solution NamedProfile.slnx --output "$output/failing-test"
-jq -e 'any(.ProducerResults[]; .ProducerId == "tests-full" and .Outcome == "Failed")' "$output/failing-test/evidence-manifest.json" > /dev/null
-refuse failed-test-gate ASEVD203 "$cli" evidence verify "$output/failing-test/evidence-manifest.json" --plan "$expected" --for-gate
+  refuse failed-test ASEVD211 env APPSURFACE_NAMED_PROFILE_FAIL=1 "$cli" evidence run --policy evidence.policy.json --profile full \
+    --solution NamedProfile.slnx --output "$output/failing-test"
+  jq -e 'any(.ProducerResults[]; .ProducerId == "tests-full" and .Outcome == "Failed")' "$output/failing-test/evidence-manifest.json" > /dev/null
+  refuse failed-test-gate ASEVD203 "$cli" evidence verify "$output/failing-test/evidence-manifest.json" --plan "$expected" --for-gate
 
-jq '.RequestedProfileId = "docs"' "$expected" > "$output/forged-plan.json"
-refuse forged-selector ASEVD209 "$cli" evidence verify "$full/evidence-manifest.json" --plan "$output/forged-plan.json" --for-gate
-cp -R "$full" "$output/missing-artifact"
-receipt="$(jq -r '.ProducerResults[] | select(.ProducerId == "tests-full") | .Artifacts[0].RelativePath' "$full/evidence-manifest.json")"
-test "$receipt" = test/test-receipt.json
-mv "$output/missing-artifact/artifacts/tests-full/$receipt" "$output/removed-test-receipt.json"
-refuse missing-artifact ASEVD213 "$cli" evidence verify "$output/missing-artifact/evidence-manifest.json" --plan "$expected" --for-gate
+  jq '.RequestedProfileId = "docs"' "$expected" > "$output/forged-plan.json"
+  refuse forged-selector ASEVD209 "$cli" evidence verify "$full/evidence-manifest.json" --plan "$output/forged-plan.json" --for-gate
+  cp -R "$full" "$output/missing-artifact"
+  receipt="$(jq -r '.ProducerResults[] | select(.ProducerId == "tests-full") | .Artifacts[0].RelativePath' "$full/evidence-manifest.json")"
+  test "$receipt" = test/test-receipt.json
+  mv "$output/missing-artifact/artifacts/tests-full/$receipt" "$output/removed-test-receipt.json"
+  refuse missing-artifact ASEVD213 "$cli" evidence verify "$output/missing-artifact/evidence-manifest.json" --plan "$expected" --for-gate
+)
 
 preview_source="$output/preview-source"
 preview_archive="$preview_source/ForgeTrust.AppSurface.Cli.$preview_version.nupkg"

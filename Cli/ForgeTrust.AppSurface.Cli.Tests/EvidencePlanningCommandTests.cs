@@ -62,7 +62,7 @@ public sealed class EvidencePlanningCommandTests
         var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
         await File.WriteAllBytesAsync(policyPath, EvidenceCanonicalJson.Serialize(policy));
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
-        EvidencePlanningCommandBase command = run
+        EvidenceNamedPlanningCommandBase command = run
             ? new EvidenceRunCommand(workflow, CoverageEvidenceProducerTests.CreateUnusedProducer())
             {
                 PolicyPath = policyPath,

@@ -13,16 +13,18 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class EvidenceNamedProfileCliTests
 {
     [Fact]
-    public async Task ExplainAndRunHelp_ShouldDescribeTheNamedProfileOption()
+    public async Task PlanningHelp_ShouldDescribeTheNamedProfileOptionOnlyForExplainAndRun()
     {
         var explain = await InvokeCliAsync(["evidence", "explain", "--help"]);
         var run = await InvokeCliAsync(["evidence", "run", "--help"]);
+        var doctor = await InvokeCliAsync(["evidence", "doctor", "--help"]);
 
         Assert.Contains("--profile", explain.AllText, StringComparison.Ordinal);
         Assert.Contains("case-sensitive profile ID", explain.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--profile=", explain.AllText, StringComparison.Ordinal);
         Assert.Contains("--profile", run.AllText, StringComparison.Ordinal);
         Assert.Contains("case-sensitive profile ID", run.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--profile", doctor.AllText, StringComparison.Ordinal);
     }
 
     [Fact]

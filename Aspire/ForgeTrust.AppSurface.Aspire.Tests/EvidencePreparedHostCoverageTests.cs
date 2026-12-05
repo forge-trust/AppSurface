@@ -225,6 +225,70 @@ public sealed class EvidencePreparedHostCoverageTests
     }
 
     [Fact]
+    public async Task PreparedNamedPlan_FreezesDeclaredTestProjects()
+    {
+        using var fixture = new Fixture();
+        var test = new EvidenceTestDeclaration([new("tests/Fixture.Tests.csproj")]);
+        var declaration = new EvidenceProducerDeclaration("check", EvidenceTestProducerContract.Kind, "1", [],
+            [EvidenceTestProducerContract.AssertionId],
+            [new(EvidenceTestProducerContract.ReceiptSlotLogicalName, EvidenceTestProducerContract.ReceiptRelativeRoot,
+                EvidenceTestProducerContract.ReceiptMediaType, true, EvidenceTestProducerContract.GetMinimumReceiptBytes(test.Projects))],
+            30)
+        {
+            Test = test,
+        };
+        var profile = new EvidenceProfile("full", EvidenceProfileScope.Targeted, [], [declaration], []);
+        var plan = fixture.NamedPlan(profile);
+
+        await using var prepared = await fixture.PrepareAsync(new Producer(declaration.Id), plan);
+
+        foreach (var frozenProfile in new[] { prepared.Plan.Profile, Assert.Single(prepared.Plan.PolicySnapshot!.Profiles) })
+        {
+            var frozenTest = Assert.IsType<EvidenceTestDeclaration>(Assert.Single(frozenProfile.Producers).Test);
+            Assert.Equal(Assert.Single(test.Projects), Assert.Single(frozenTest.Projects));
+            AssertReadOnly(frozenTest.Projects, new EvidenceTestProject("tests/Other.Tests.csproj"));
+        }
+        Assert.Equal(EvidenceCanonicalJson.Serialize(plan), EvidenceCanonicalJson.Serialize(prepared.Plan));
+    }
+
+    [Fact]
+    public async Task PreparedChangedPathPlan_FreezesScopedCoverageProjectsAndSources()
+    {
+        using var fixture = new Fixture();
+        var scope = new EvidenceCoverageScope(["tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")], MinPatchLinePercent: 95);
+        var declaration = new EvidenceProducerDeclaration("check", EvidenceScopedCoverageContract.Kind, "1", [],
+            [EvidenceScopedCoverageContract.AssertionId],
+            [new(EvidenceScopedCoverageContract.ReceiptSlotLogicalName, EvidenceScopedCoverageContract.ReceiptRelativeRoot,
+                EvidenceScopedCoverageContract.ReceiptMediaType, true, EvidenceScopedCoverageContract.GetMinimumReceiptBytes(scope))],
+            30)
+        {
+            CoverageScope = scope,
+        };
+        var profile = new EvidenceProfile("local", EvidenceProfileScope.Targeted, [], [declaration], []);
+        var plan = fixture.Plan(profile);
+
+        await using var prepared = await fixture.PrepareAsync(new Producer(declaration.Id), plan);
+
+        foreach (var frozenProfile in new[] { prepared.Plan.Profile, Assert.Single(prepared.Plan.PolicySnapshot!.Profiles) })
+        {
+            var frozenScope = Assert.IsType<EvidenceCoverageScope>(Assert.Single(frozenProfile.Producers).CoverageScope);
+            Assert.Equal(Assert.Single(scope.Projects), Assert.Single(frozenScope.Projects));
+            Assert.Equal(Assert.Single(scope.Sources), Assert.Single(frozenScope.Sources));
+            AssertReadOnly(frozenScope.Projects, "tests/Other.Tests.csproj");
+            AssertReadOnly(frozenScope.Sources, new EvidenceCoverageScopeSource("other/**", "Other"));
+        }
+        Assert.Equal(EvidenceCanonicalJson.Serialize(plan), EvidenceCanonicalJson.Serialize(prepared.Plan));
+    }
+
+    private static void AssertReadOnly<T>(IReadOnlyList<T> items, T replacement)
+    {
+        if (items is IList<T> list)
+        {
+            Assert.Throws<NotSupportedException>(() => list[0] = replacement);
+        }
+    }
+
+    [Fact]
     public async Task PreparedNamedPlan_RejectsCapturedPatchBeforeConfiguration()
     {
         using var fixture = new Fixture();
