@@ -74,10 +74,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     private AppSurfaceDocsHarvestProgressSnapshot _snapshot = AppSurfaceDocsHarvestProgressSnapshot.Idle;
     private CancellationTokenSource? _ordinaryPublishCancellation;
     private CancellationTokenSource? _publicationRetryCancellation;
-    private ProgressPublication? _pendingPublicationRetry;
-    private ProgressPublication? _pendingBackgroundPublication;
-    private bool _pendingCompletionVisitRetry;
-    private bool _pendingBackgroundCompletionVisit;
+    private QueuedProgressPublication? _pendingPublicationRetry;
+    private QueuedProgressPublication? _pendingBackgroundPublication;
     private bool _backgroundPublicationInFlight;
     private bool _suppressNextCompletionVisit;
     private bool _recordQueuedRebuildForNextRun;
@@ -102,6 +100,10 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         AppSurfaceDocsHarvestProgressSnapshot Snapshot,
         long Generation,
         long Revision);
+
+    private readonly record struct QueuedProgressPublication(
+        ProgressPublication Publication,
+        bool PublishCompletionVisit);
 
     /// <summary>
     /// Initializes a new instance of the harvest progress reporter.
@@ -810,10 +812,11 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         return ValueTask.CompletedTask;
     }
 
-    private async ValueTask PublishAsync(
-        ProgressPublication publication,
-        bool publishCompletionVisit = false)
+    private async ValueTask PublishAsync(QueuedProgressPublication queuedPublication)
     {
+        var publication = queuedPublication.Publication;
+        var publishCompletionVisit = queuedPublication.PublishCompletionVisit;
+        var runId = publication.Snapshot.RunId;
         lock (_gate)
         {
             if (IsStopping)
@@ -826,10 +829,9 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             if (publicationIsSuperseded)
             {
                 if (_pendingPublicationRetry is { } pendingPublication
-                    && pendingPublication.Equals(publication))
+                    && pendingPublication.Publication.Equals(publication))
                 {
                     _pendingPublicationRetry = null;
-                    _pendingCompletionVisitRetry = false;
                 }
 
                 return;
@@ -838,10 +840,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             var publicationWasAlreadyDelivered = publication.Generation < _lastPublishedGeneration
                                                 || (publication.Generation == _lastPublishedGeneration
                                                     && publication.Revision <= _lastPublishedRevision);
-            var completionVisitStillPending = publishCompletionVisit
-                                              && string.Equals(_snapshot.RunId, publication.Snapshot.RunId, StringComparison.Ordinal)
-                                              && _snapshot.State == AppSurfaceDocsHarvestRunState.Completed
-                                              && !_completionVisitSuppressedRunIds.Contains(publication.Snapshot.RunId);
+            var completionVisitStillPending = publishCompletionVisit && CanPublishCompletionVisit_NoLock(runId);
             if (publicationWasAlreadyDelivered && !completionVisitStillPending)
             {
                 return;
@@ -864,7 +863,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                 message,
                 new RazorWireStreamPublishOptions { Replay = true });
 
-            if (publishCompletionVisit && !IsStopping && CanPublishCompletionVisit(publication.Snapshot.RunId))
+            // A queued rebuild or shutdown can change visit eligibility while the snapshot is being sent.
+            if (publishCompletionVisit && CanPublishCompletionVisit(runId))
             {
                 var visitMessage = new RazorWireStreamBuilder()
                     .Visit(CurrentPageVisitUrl, RazorWireVisitAction.Replace)
@@ -873,7 +873,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                     _channelName,
                     visitMessage,
                     new RazorWireStreamPublishOptions { Replay = false });
-                MarkCompletionVisitPublished(publication.Snapshot.RunId);
+                MarkCompletionVisitPublished(runId);
             }
 
             lock (_gate)
@@ -881,18 +881,19 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                 _lastPublishedGeneration = publication.Generation;
                 _lastPublishedRevision = publication.Revision;
                 if (_pendingPublicationRetry is { } pendingPublication
-                    && !IsPublicationNewer(pendingPublication, publication))
+                    && !IsPublicationNewer(pendingPublication.Publication, publication))
                 {
                     CancelPublicationRetry_NoLock();
                 }
             }
         }
-        catch (Exception ex) when (!IsFatalException(ex))
+        catch (Exception ex) when (!AppSurfaceDocsHarvestLifetime.IsProcessFatal(ex))
         {
-            _logger.LogWarning(ex, "AppSurface Docs harvest progress publish failed.");
+            AppSurfaceDocsHarvestLifetime.QueueWarning(_logger, ex, static (logger, error) =>
+                logger.LogWarning(error, "AppSurface Docs harvest progress publish failed."));
             lock (_gate)
             {
-                SchedulePublicationRetry_NoLock(publication, publishCompletionVisit);
+                SchedulePublicationRetry_NoLock(queuedPublication);
             }
         }
     }
@@ -900,6 +901,11 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     private void PublishInBackground(
         ProgressPublication publication,
         bool publishCompletionVisit = false)
+    {
+        PublishInBackground(new QueuedProgressPublication(publication, publishCompletionVisit));
+    }
+
+    private void PublishInBackground(QueuedProgressPublication queuedPublication)
     {
         lock (_gate)
         {
@@ -910,7 +916,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
             if (_backgroundPublicationInFlight)
             {
-                QueueBackgroundPublication_NoLock(publication, publishCompletionVisit);
+                _pendingBackgroundPublication = CoalescePendingPublication(_pendingBackgroundPublication, queuedPublication);
                 return;
             }
 
@@ -918,7 +924,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         }
 
         // A rejected admission means the runtime is stopping and will no longer consume this queue.
-        _ = TrySchedulePublication(Lifetime, () => PublishBackgroundQueueAsync(publication, publishCompletionVisit));
+        _ = TrySchedulePublication(Lifetime, () => PublishBackgroundQueueAsync(queuedPublication));
     }
 
     private static bool TrySchedulePublication(AppSurfaceDocsHarvestLifetime? lifetime, Func<Task> publish)
@@ -932,59 +938,43 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         return true;
     }
 
-    private async Task PublishBackgroundQueueAsync(
-        ProgressPublication publication,
-        bool publishCompletionVisit)
+    private async Task PublishBackgroundQueueAsync(QueuedProgressPublication queuedPublication)
     {
+        var ownsBackgroundPublicationClaim = true;
         try
         {
             while (true)
             {
-                await PublishAsync(publication, publishCompletionVisit);
+                await PublishAsync(queuedPublication);
 
                 lock (_gate)
                 {
                     if (IsStopping || _pendingBackgroundPublication is not { } pendingPublication)
                     {
                         _backgroundPublicationInFlight = false;
+                        ownsBackgroundPublicationClaim = false;
                         return;
                     }
 
-                    publication = pendingPublication;
-                    publishCompletionVisit = _pendingBackgroundCompletionVisit;
+                    queuedPublication = pendingPublication;
                     _pendingBackgroundPublication = null;
-                    _pendingBackgroundCompletionVisit = false;
                 }
             }
         }
-        catch (Exception ex) when (!IsFatalException(ex))
+        catch (Exception ex) when (!AppSurfaceDocsHarvestLifetime.IsProcessFatal(ex))
         {
-            _logger.LogWarning(ex, "AppSurface Docs harvest progress publication loop stopped.");
+            AppSurfaceDocsHarvestLifetime.QueueWarning(_logger, ex, static (logger, error) =>
+                logger.LogWarning(error, "AppSurface Docs harvest progress publication loop stopped."));
         }
         finally
         {
-            lock (_gate)
+            if (ownsBackgroundPublicationClaim)
             {
-                _backgroundPublicationInFlight = false;
+                lock (_gate)
+                {
+                    _backgroundPublicationInFlight = false;
+                }
             }
-        }
-    }
-
-    private void QueueBackgroundPublication_NoLock(
-        ProgressPublication publication,
-        bool publishCompletionVisit)
-    {
-        if (_pendingBackgroundPublication is null || IsPublicationNewer(publication, _pendingBackgroundPublication.Value))
-        {
-            _pendingBackgroundPublication = publication;
-            _pendingBackgroundCompletionVisit = publishCompletionVisit;
-            return;
-        }
-
-        if (publication.Generation == _pendingBackgroundPublication.Value.Generation
-            && publication.Revision == _pendingBackgroundPublication.Value.Revision)
-        {
-            _pendingBackgroundCompletionVisit |= publishCompletionVisit;
         }
     }
 
@@ -1067,6 +1057,29 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
     {
         return candidate.Generation > existing.Generation
                || (candidate.Generation == existing.Generation && candidate.Revision > existing.Revision);
+    }
+
+    private static QueuedProgressPublication CoalescePendingPublication(
+        QueuedProgressPublication? pendingPublication,
+        QueuedProgressPublication incomingPublication)
+    {
+        if (pendingPublication is not { } pending
+            || IsPublicationNewer(incomingPublication.Publication, pending.Publication))
+        {
+            return incomingPublication;
+        }
+
+        if (incomingPublication.Publication.Generation == pending.Publication.Generation
+            && incomingPublication.Publication.Revision == pending.Publication.Revision)
+        {
+            return pending with
+            {
+                PublishCompletionVisit = pending.PublishCompletionVisit
+                                         || incomingPublication.PublishCompletionVisit
+            };
+        }
+
+        return pending;
     }
 
     private AppSurfaceDocsHarvestProgressSnapshot RecordRateSample_NoLock(AppSurfaceDocsHarvestProgressSnapshot snapshot)
@@ -1206,23 +1219,14 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         cancellation?.Cancel();
     }
 
-    private void SchedulePublicationRetry_NoLock(ProgressPublication publication, bool publishCompletionVisit)
+    private void SchedulePublicationRetry_NoLock(QueuedProgressPublication queuedPublication)
     {
         if (IsStopping)
         {
             return;
         }
 
-        if (_pendingPublicationRetry is null || IsPublicationNewer(publication, _pendingPublicationRetry.Value))
-        {
-            _pendingPublicationRetry = publication;
-            _pendingCompletionVisitRetry = publishCompletionVisit;
-        }
-        else if (publication.Generation == _pendingPublicationRetry.Value.Generation
-                 && publication.Revision == _pendingPublicationRetry.Value.Revision)
-        {
-            _pendingCompletionVisitRetry |= publishCompletionVisit;
-        }
+        _pendingPublicationRetry = CoalescePendingPublication(_pendingPublicationRetry, queuedPublication);
 
         if (_publicationRetryCancellation is not null)
         {
@@ -1254,8 +1258,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         try
         {
             await Task.Delay(PublicationRetryInterval, _timeProvider, cancellation.Token);
-            ProgressPublication? publication = null;
-            var publishCompletionVisit = false;
+            QueuedProgressPublication? queuedPublication = null;
             lock (_gate)
             {
                 if (ReferenceEquals(_publicationRetryCancellation, cancellation))
@@ -1265,16 +1268,14 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
                 if (!cancellation.IsCancellationRequested)
                 {
-                    publication = _pendingPublicationRetry;
-                    publishCompletionVisit = _pendingCompletionVisitRetry;
+                    queuedPublication = _pendingPublicationRetry;
                     _pendingPublicationRetry = null;
-                    _pendingCompletionVisitRetry = false;
                 }
             }
 
-            if (publication is { } pendingPublication)
+            if (queuedPublication is { } pendingPublication)
             {
-                PublishInBackground(pendingPublication, publishCompletionVisit);
+                PublishInBackground(pendingPublication);
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -1289,7 +1290,6 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
                 {
                     _publicationRetryCancellation = null;
                     _pendingPublicationRetry = null;
-                    _pendingCompletionVisitRetry = false;
                 }
             }
         }
@@ -1300,7 +1300,6 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
         var cancellation = _publicationRetryCancellation;
         _publicationRetryCancellation = null;
         _pendingPublicationRetry = null;
-        _pendingCompletionVisitRetry = false;
         cancellation?.Cancel();
     }
 
@@ -1317,18 +1316,18 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
 
     private bool CanPublishCompletionVisit(string? runId)
     {
-        if (string.IsNullOrWhiteSpace(runId))
-        {
-            return false;
-        }
-
         lock (_gate)
         {
-            return string.Equals(_snapshot.RunId, runId, StringComparison.Ordinal)
-                   && _snapshot.State == AppSurfaceDocsHarvestRunState.Completed
-                   && !_completionVisitSuppressedRunIds.Contains(runId);
+            return CanPublishCompletionVisit_NoLock(runId);
         }
     }
+
+    private bool CanPublishCompletionVisit_NoLock(string? runId) =>
+        !IsStopping
+        && !string.IsNullOrWhiteSpace(runId)
+        && string.Equals(_snapshot.RunId, runId, StringComparison.Ordinal)
+        && _snapshot.State == AppSurfaceDocsHarvestRunState.Completed
+        && !_completionVisitSuppressedRunIds.Contains(runId);
 
     private void MarkCompletionVisitPublished(string? runId)
     {
@@ -1395,10 +1394,5 @@ public sealed class AppSurfaceDocsHarvestProgressReporter
             nameof(JavaScriptDocHarvester) => "JavaScript public API",
             _ => harvesterType
         };
-    }
-
-    private static bool IsFatalException(Exception exception)
-    {
-        return exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
     }
 }

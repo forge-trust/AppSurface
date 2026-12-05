@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -207,6 +208,110 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         Assert.False(visit.Task.IsCompleted);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task CommitProgressAndWarningFailures_PreserveCacheReadOutcome(
+        bool useCustomMemo,
+        bool throwDuringWrite)
+    {
+        using var source = new SourceDirectory();
+        await source.WriteAsync();
+        using var cache = new ObservedCache { ThrowOnCreateEntry = throwDuringWrite };
+        using var backingMemo = new Memo(cache);
+        IMemo memo = useCustomMemo ? A.Fake<IMemo>(options => options.Wrapping(backingMemo)) : backingMemo;
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var progressFailure = new InvalidOperationException("The progress clock failed during terminal reporting.");
+        var logger = A.Fake<ILogger<DocAggregator>>();
+        var commitWarning = A.CallTo(logger).Where(call =>
+            call.Method.Name == nameof(ILogger.Log)
+            && call.GetArgument<LogLevel>(0) == LogLevel.Warning
+            && ReferenceEquals(call.Arguments[3], progressFailure));
+        commitWarning.Throws(new InvalidOperationException("The warning provider failed."));
+        var reporter = new AppSurfaceDocsHarvestProgressReporter(
+            services,
+            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
+            new CommitProgressClock(() => cache.CreatedEntries != 0, progressFailure));
+        var aggregator = source.CreateAggregator(memo, reporter, logger: logger);
+        await using var owner = aggregator.HarvestLifetime;
+
+        var read = aggregator.GetMarkdownDownloadSourceAsync("guide").WaitAsync(TestTimeout);
+
+        if (throwDuringWrite)
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => read);
+            Assert.Equal("The observed cache rejected entry creation.", error.Message);
+        }
+        else
+        {
+            var download = Assert.IsType<MarkdownDownloadSource>(await read);
+            Assert.Equal(Source, System.Text.Encoding.UTF8.GetString(download.Bytes));
+        }
+
+        commitWarning.MustHaveHappenedOnceExactly();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SnapshotAssemblyFailure_PreservesOriginalExceptionAndAssemblyTerminalReason(
+        bool failTerminalReporting)
+    {
+        using var source = new SourceDirectory();
+        await source.WriteAsync();
+        using var cache = new ObservedCache();
+        using var memo = new Memo(cache);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var assemblyFailure = new InvalidOperationException("The snapshot assembly failed.");
+        var terminalReportingFailure = new InvalidOperationException("The terminal progress clock failed.");
+        var terminalReportingEnabled = 0;
+        var logger = A.Fake<ILogger<DocAggregator>>();
+        var reportingWarning = A.CallTo(logger).Where(call =>
+            call.Method.Name == nameof(ILogger.Log)
+            && call.GetArgument<LogLevel>(0) == LogLevel.Warning
+            && ReferenceEquals(call.Arguments[3], terminalReportingFailure));
+        reportingWarning.Throws(new InvalidOperationException("The warning provider failed."));
+        var reporter = new AppSurfaceDocsHarvestProgressReporter(
+            services,
+            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
+            new CommitProgressClock(
+                () => failTerminalReporting && Volatile.Read(ref terminalReportingEnabled) != 0,
+                terminalReportingFailure));
+        var aggregator = source.CreateAggregator(
+            memo,
+            reporter,
+            logger: logger,
+            utcNow: () =>
+            {
+                Volatile.Write(ref terminalReportingEnabled, 1);
+                throw assemblyFailure;
+            });
+        await using var owner = aggregator.HarvestLifetime;
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => aggregator.GetMarkdownDownloadSourceAsync("guide").WaitAsync(TestTimeout));
+
+        Assert.Same(assemblyFailure, error);
+        if (failTerminalReporting)
+        {
+            reportingWarning.MustHaveHappenedOnceExactly();
+            Assert.Equal(AppSurfaceDocsHarvestRunState.Running, reporter.CurrentSnapshot.State);
+        }
+        else
+        {
+            reportingWarning.MustNotHaveHappened();
+            Assert.Equal(AppSurfaceDocsHarvestRunState.Failed, reporter.CurrentSnapshot.State);
+            Assert.Contains(
+                reporter.CurrentSnapshot.Diagnostics,
+                diagnostic => diagnostic.Problem == "AppSurface Docs could not finish building the harvest snapshot.");
+            Assert.DoesNotContain(
+                reporter.CurrentSnapshot.Diagnostics,
+                diagnostic => diagnostic.Problem == "AppSurface Docs could not commit the harvest snapshot.");
+        }
+    }
+
     [Fact]
     public async Task CustomMemo_UsesAbsolutePolicyAndPublishesItsForegroundFactoryResult()
     {
@@ -371,7 +476,9 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         internal DocAggregator CreateAggregator(
             IMemo memo,
             AppSurfaceDocsHarvestProgressReporter reporter,
-            Func<TimeSpan, CancellationToken, Task>? delay = null)
+            Func<TimeSpan, CancellationToken, Task>? delay = null,
+            ILogger<DocAggregator>? logger = null,
+            Func<DateTimeOffset>? utcNow = null)
         {
             var options = new AppSurfaceDocsOptions
             {
@@ -392,9 +499,10 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
                 A.Fake<IWebHostEnvironment>(),
                 memo,
                 new AppSurfaceDocsHtmlSanitizer(),
-                NullLogger<DocAggregator>.Instance,
+                logger ?? NullLogger<DocAggregator>.Instance,
                 resolveGitLastUpdatedUtcAsync: null,
                 harvestProgress: reporter,
+                utcNow: utcNow,
                 testingPreHarvesterDelayAsync: delay);
         }
 
@@ -532,6 +640,15 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         public void Dispose()
         {
         }
+    }
+
+    private sealed class CommitProgressClock(Func<bool> failureEnabled, Exception failure) : TimeProvider
+    {
+        public override long GetTimestamp() => failureEnabled() ? throw failure : base.GetTimestamp();
+
+        // Leave the ordinary progress flush dormant so only terminal reporting sees the clock failure.
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => A.Fake<ITimer>();
     }
 
     private sealed class ControlledMemoClock : TimeProvider, Microsoft.Extensions.Internal.ISystemClock

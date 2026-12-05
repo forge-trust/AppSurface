@@ -432,13 +432,15 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         string HarvestRunId,
         long Sequence)
     {
-        private readonly TaskCompletionSource<bool> _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _downloadSourcePublication =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task<bool> Publication => _publication.Task;
+        public Task<bool> DownloadSourcePublication => _downloadSourcePublication.Task;
 
-        public bool HasPublished => Publication.IsCompletedSuccessfully && Publication.Result;
+        public bool HasPublishedDownloadSources =>
+            DownloadSourcePublication.IsCompletedSuccessfully && DownloadSourcePublication.Result;
 
-        public void CompletePublication(bool published) => _publication.TrySetResult(published);
+        public void CompleteDownloadSourcePublication(bool published) => _downloadSourcePublication.TrySetResult(published);
     }
 
     /// <summary>Connects the snapshot produced by a scoped read to the commit outcome returned by Memo.</summary>
@@ -462,7 +464,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             }
             else
             {
-                snapshot.CompletePublication(false);
+                snapshot.CompleteDownloadSourcePublication(false);
             }
 
             return snapshot;
@@ -504,11 +506,11 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             }
             catch (Exception ex) when (!IsFatalException(ex))
             {
-                aggregator._logger.LogWarning(ex, "AppSurface Docs could not report the snapshot commit outcome.");
+                aggregator.LogSnapshotCommitReportingFailure(ex);
             }
             finally
             {
-                snapshot.CompletePublication(false);
+                snapshot.CompleteDownloadSourcePublication(false);
             }
 
             return snapshot;
@@ -1004,8 +1006,8 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             return null;
         }
 
-        var snapshot = await GetCachedDocsSnapshotAsync(waitForFreshPublication: true).WaitAsync(cancellationToken);
-        if (!snapshot.HasPublished)
+        var snapshot = await GetCachedDocsSnapshotAsync(waitForFreshDownloadSources: true).WaitAsync(cancellationToken);
+        if (!snapshot.HasPublishedDownloadSources)
         {
             return null;
         }
@@ -1231,10 +1233,10 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     /// <see cref="AppSurfaceDocsOptions.CacheExpirationMinutes"/>.
     /// </remarks>
     /// <returns>A cached snapshot containing both docs and search-index payload.</returns>
-    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshPublication = false) =>
-        HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshPublication));
+    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshDownloadSources = false) =>
+        HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshDownloadSources));
 
-    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForFreshPublication)
+    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForFreshDownloadSources)
     {
         var generation = Interlocked.Read(ref _cacheGeneration);
         var inputs = new SnapshotHarvestInputs(
@@ -1247,7 +1249,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             HarvestLifetime.RunAsync(() => BuildDocsSnapshotAsync(inputs, HarvestLifetime.Token));
 
         return HarvestLifetime.ScopedMemo is { } memo
-            ? ReadScopedSnapshotAsync(memo, generation, BuildSnapshotAsync, waitForFreshPublication)
+            ? ReadScopedSnapshotAsync(memo, generation, BuildSnapshotAsync, waitForFreshDownloadSources)
             : ReadCustomMemoSnapshotAsync(generation, BuildSnapshotAsync);
     }
 
@@ -1358,7 +1360,16 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         }
         catch (Exception ex) when (_harvestProgress is not null && !HarvestLifetime.IsStopping && !IsFatalException(ex))
         {
-            await _harvestProgress.FailRunAsync(runId);
+            try
+            {
+                await _harvestProgress.FailRunAsync(runId, cacheCommitFailed: false);
+            }
+            catch (Exception reportingException) when (!IsFatalException(reportingException))
+            {
+                AppSurfaceDocsHarvestLifetime.LogSafely(() =>
+                    _logger.LogWarning(reportingException, "AppSurface Docs could not report the snapshot assembly failure."));
+            }
+
             throw;
         }
     }
@@ -1514,7 +1525,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         Memo memo,
         long generation,
         Func<Task<CachedDocsSnapshot>> build,
-        bool waitForFreshPublication)
+        bool waitForFreshDownloadSources)
     {
         var publication = new ScopedSnapshotPublication(this, generation);
         MemoScopedRead<CachedDocsSnapshot> read;
@@ -1540,11 +1551,11 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         }
 
         await publication.ReadCompletedAsync(read);
-        if (waitForFreshPublication && read.CommitReceipt is null)
+        if (waitForFreshDownloadSources && read.CommitReceipt is null)
         {
             // A fresh hit can see the cache entry before its producer has confirmed the write.
-            // Stale reads carry a refresh receipt and keep serving the previous publication immediately.
-            await read.Value.Publication;
+            // Stale reads carry a refresh receipt and keep serving the previous download sources immediately.
+            await read.Value.DownloadSourcePublication;
         }
 
         return read.Value;
@@ -1552,13 +1563,13 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
     private ValueTask ReportSnapshotCommitFailureAsync(CachedDocsSnapshot snapshot)
     {
-        snapshot.CompletePublication(false);
-        return _harvestProgress?.FailRunAsync(snapshot.HarvestRunId, cacheCommitFailed: true) ?? ValueTask.CompletedTask;
+        snapshot.CompleteDownloadSourcePublication(false);
+        return ReportSnapshotCommitProgressAsync(snapshot, committed: false);
     }
 
     private async ValueTask PublishSnapshotAsync(long generation, CachedDocsSnapshot snapshot)
     {
-        if (snapshot.HasPublished)
+        if (snapshot.HasPublishedDownloadSources)
         {
             return;
         }
@@ -1566,19 +1577,47 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         var published = HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot));
         if (!published)
         {
-            snapshot.CompletePublication(false);
+            snapshot.CompleteDownloadSourcePublication(false);
         }
-        else if (_harvestProgress is not null)
+        else
         {
-            await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
+            await ReportSnapshotCommitProgressAsync(snapshot, committed: true);
         }
     }
+
+    private async ValueTask ReportSnapshotCommitProgressAsync(CachedDocsSnapshot snapshot, bool committed)
+    {
+        if (_harvestProgress is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (committed)
+            {
+                await _harvestProgress.CompleteRunAsync(snapshot.HarvestRunId, snapshot.HarvestHealth);
+            }
+            else
+            {
+                await _harvestProgress.FailRunAsync(snapshot.HarvestRunId, cacheCommitFailed: true);
+            }
+        }
+        catch (Exception ex) when (!IsFatalException(ex))
+        {
+            LogSnapshotCommitReportingFailure(ex);
+        }
+    }
+
+    private void LogSnapshotCommitReportingFailure(Exception exception) =>
+        AppSurfaceDocsHarvestLifetime.LogSafely(() =>
+            _logger.LogWarning(exception, "AppSurface Docs could not report the snapshot commit outcome."));
 
     private bool PublishMarkdownDownloadSources(long generation, CachedDocsSnapshot snapshot)
     {
         lock (_markdownDownloadSourcesGate)
         {
-            if (snapshot.HasPublished)
+            if (snapshot.HasPublishedDownloadSources)
             {
                 return false;
             }
@@ -1594,7 +1633,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             // active map before moving to a new generation.
             _activeMarkdownDownloadSources = snapshot.MarkdownDownloadSources;
             _lastPublishedSnapshotSequence = snapshot.Sequence;
-            snapshot.CompletePublication(true);
+            snapshot.CompleteDownloadSourcePublication(true);
             return true;
         }
     }
@@ -2007,10 +2046,8 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
     private static bool IsFatalException(Exception exception)
     {
-        return exception is OutOfMemoryException
-            or StackOverflowException
-            or AccessViolationException
-            or AppDomainUnloadedException
+        return AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception)
+            || exception is AppDomainUnloadedException
             or BadImageFormatException
             or CannotUnloadAppDomainException
             or InvalidProgramException;

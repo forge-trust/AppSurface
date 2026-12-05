@@ -113,9 +113,10 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             {
                 // Shutdown cancellation is expected for admitted background work.
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+            catch (Exception ex) when (!IsProcessFatal(ex))
             {
-                _logger.LogWarning(ex, "AppSurface Docs background work failed.");
+                QueueWarning(_logger, ex, static (logger, error) =>
+                    logger.LogWarning(error, "AppSurface Docs background work failed."));
             }
             finally
             {
@@ -165,8 +166,7 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
 
     /// <summary>Waits for queued Memo refreshes in this runtime's scope without closing admission.</summary>
     /// <remarks>Shutdown closes admission and joins admitted work before calling this method.</remarks>
-    internal Task DrainMemoRefreshesAsync() =>
-        ScopedMemo?.DrainScopedBackgroundRefreshesAsync(MemoScope) ?? Task.CompletedTask;
+    internal Task DrainMemoRefreshesAsync() => MemoScope.DrainBackgroundRefreshesAsync();
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
@@ -174,21 +174,24 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     {
         BeginStop();
         TaskCompletionSource disposal;
-        IDisposable[] resources;
+        IDisposable[]? resources = null;
         lock (_gate)
         {
-            if (_disposal is not null)
+            if (_disposal is null)
             {
-                return new ValueTask(WaitWithinDeadlineAsync(_disposal.Task, CancellationToken.None));
+                _disposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                resources = _resources.ToArray();
+                _resources.Clear();
             }
 
-            disposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _disposal = disposal;
-            resources = _resources.ToArray();
-            _resources.Clear();
+            disposal = _disposal;
         }
 
-        _ = ReleaseAsync(resources, disposal);
+        if (resources is not null)
+        {
+            _ = ReleaseAsync(resources, disposal);
+        }
+
         return new ValueTask(WaitWithinDeadlineAsync(disposal.Task, CancellationToken.None));
     }
 
@@ -225,15 +228,16 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             {
                 await _cancellation.CancelAsync().ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+            catch (Exception ex) when (!IsProcessFatal(ex))
             {
-                _logger.LogWarning(ex, "An AppSurface Docs shutdown cancellation callback failed.");
+                QueueWarning(_logger, ex, static (logger, error) =>
+                    logger.LogWarning(error, "An AppSurface Docs shutdown cancellation callback failed."));
             }
 
             await Task.WhenAll(work).ConfigureAwait(false);
             await DrainMemoRefreshesAsync().ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+        catch (Exception ex) when (!IsProcessFatal(ex))
         {
             ReportIncompleteDrain(ex);
         }
@@ -253,9 +257,10 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
             {
                 resource.Dispose();
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+            catch (Exception ex) when (!IsProcessFatal(ex))
             {
-                _logger.LogWarning(ex, "An AppSurface Docs shutdown resource could not be disposed.");
+                QueueWarning(_logger, ex, static (logger, error) =>
+                    logger.LogWarning(error, "An AppSurface Docs shutdown resource could not be disposed."));
             }
         }
 
@@ -292,7 +297,41 @@ internal sealed class AppSurfaceDocsHarvestLifetime : IDisposable, IAsyncDisposa
     {
         if (Interlocked.Exchange(ref _incompleteDrainReported, 1) == 0)
         {
-            _logger.LogWarning(error, "AppSurface Docs shutdown did not confirm that all runtime work finished.");
+            QueueWarning(_logger, error, static (logger, failure) =>
+                logger.LogWarning(failure, "AppSurface Docs shutdown did not confirm that all runtime work finished."));
         }
     }
+
+    /// <summary>Queues a best-effort warning independently of work completion and cleanup.</summary>
+    /// <param name="logger">The logger that receives the warning.</param>
+    /// <param name="error">The exception associated with the warning, if any.</param>
+    /// <param name="writeWarning">The warning to write. Use a static callback to avoid retaining the work owner.</param>
+    internal static void QueueWarning(ILogger logger, Exception? error, Action<ILogger, Exception?> writeWarning)
+    {
+        // Keep deferred diagnostics independent of the caller's ambient context.
+        using var flow = ExecutionContext.IsFlowSuppressed()
+            ? (AsyncFlowControl?)null
+            : ExecutionContext.SuppressFlow();
+        _ = Task.Run(() => LogSafely(() => writeWarning(logger, error)));
+    }
+
+    /// <summary>Writes a lifecycle diagnostic without allowing a nonfatal logging failure to interrupt the operation.</summary>
+    /// <param name="log">The diagnostic to write, with its original exception and logging template.</param>
+    internal static void LogSafely(Action log)
+    {
+        try
+        {
+            log();
+        }
+        catch (Exception ex) when (!IsProcessFatal(ex))
+        {
+            // Logging is best effort when handling a lifecycle failure.
+        }
+    }
+
+    /// <summary>Classifies process-level failures that bypass harvest recovery throughout the runtime.</summary>
+    /// <param name="exception">The failure observed by the harvest operation.</param>
+    /// <returns>Whether the failure represents a process-level error.</returns>
+    internal static bool IsProcessFatal(Exception exception) =>
+        exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
 }

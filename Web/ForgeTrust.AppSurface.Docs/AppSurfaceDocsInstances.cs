@@ -163,8 +163,8 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         DocAggregator aggregator,
         AppSurfaceDocsHarvestCoordinator? harvestCoordinator,
         AppSurfaceDocsAssetVersioner assetVersioner,
-        AppSurfaceDocsPublishedTreeHandler? publishedTreeHandler = null,
-        bool ownsHarvestLifetime = false)
+        bool ownsHarvestLifetime,
+        AppSurfaceDocsPublishedTreeHandler? publishedTreeHandler = null)
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         Options = options ?? throw new ArgumentNullException(nameof(options));
@@ -249,15 +249,31 @@ internal sealed class AppSurfaceDocsInstanceDeclaration
     private IEndpointRouteBuilder? _mappedEndpoints;
     private bool _finalized;
 
-    public AppSurfaceDocsInstanceDeclaration(string name, IConfigurationSection configurationSection)
+    /// <summary>Declares one named Docs runtime and its optional controlled harvest inputs.</summary>
+    /// <param name="name">The name normalized for routing and lookup.</param>
+    /// <param name="configurationSection">The configuration used to build this runtime.</param>
+    /// <param name="harvestTestInputs">Optional inputs used only when creating this declaration's runtime.</param>
+    public AppSurfaceDocsInstanceDeclaration(
+        string name,
+        IConfigurationSection configurationSection,
+        HarvestTestInputs? harvestTestInputs = null)
     {
         Name = NormalizeName(name);
         ConfigurationSection = configurationSection ?? throw new ArgumentNullException(nameof(configurationSection));
+        TestInputs = harvestTestInputs;
     }
 
     public string Name { get; }
 
     public IConfigurationSection ConfigurationSection { get; }
+
+    /// <summary>Gets the controlled harvest inputs for this runtime, if supplied by a test.</summary>
+    internal HarvestTestInputs? TestInputs { get; }
+
+    /// <summary>Supplies controllable inputs to the normal factory for one named Docs runtime.</summary>
+    /// <param name="Harvesters">Harvesters whose work the test controls.</param>
+    /// <param name="CacheTimeProvider">Optional clock shared by the runtime's Memo and memory cache.</param>
+    internal sealed record HarvestTestInputs(IReadOnlyList<IDocHarvester> Harvesters, TimeProvider? CacheTimeProvider = null);
 
     public IEndpointConventionBuilder Map(IEndpointRouteBuilder endpoints)
     {
@@ -410,11 +426,6 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     private int _disposed;
     private TaskCompletionSource? _disposal;
 
-    /// <summary>Supplies controllable harvest inputs to the normal named runtime factory in shutdown tests.</summary>
-    /// <param name="Harvesters">Harvesters whose work the test controls.</param>
-    /// <param name="CacheTimeProvider">Optional clock shared by the runtime's Memo and memory cache.</param>
-    internal sealed record HarvestTestInputs(IReadOnlyList<IDocHarvester> Harvesters, TimeProvider? CacheTimeProvider = null);
-
     private sealed class MemoryCacheClock(TimeProvider timeProvider) : ISystemClock
     {
         public DateTimeOffset UtcNow => timeProvider.GetUtcNow();
@@ -445,11 +456,9 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     /// <summary>Builds the named runtimes and publishes their endpoints.</summary>
     /// <param name="endpoints">The builder used to map the registered instances.</param>
     /// <param name="onRuntimeBuilt">Optional test callback after a runtime is registered for rollback.</param>
-    /// <param name="harvestTestInputs">Optional test inputs for the named runtimes built by this call.</param>
     public void FinalizeMappings(
         IEndpointRouteBuilder endpoints,
-        Action<AppSurfaceDocsRuntime>? onRuntimeBuilt = null,
-        HarvestTestInputs? harvestTestInputs = null)
+        Action<AppSurfaceDocsRuntime>? onRuntimeBuilt = null)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
@@ -516,7 +525,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
 
             try
             {
-                BuildRuntimes(endpoints.ServiceProvider, runtimes, onRuntimeBuilt, harvestTestInputs);
+                BuildRuntimes(endpoints.ServiceProvider, runtimes, onRuntimeBuilt);
                 ThrowIfFinalizationClosed();
                 ValidateRuntimeOwnership(runtimes.Values);
                 PublishNamedEndpoints(endpoints, runtimes);
@@ -642,33 +651,39 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         }
     }
 
-    internal void BeginStop() => BeginStop(CloseFinalizationAndSnapshotNamedRuntimes());
+    internal void BeginStop() => BeginStop(CloseFinalizationAndSnapshotOwnedLifetimes());
 
     internal Task StopAsync(CancellationToken cancellationToken)
     {
-        var runtimes = CloseFinalizationAndSnapshotNamedRuntimes();
-        BeginStop(runtimes);
+        var lifetimes = CloseFinalizationAndSnapshotOwnedLifetimes();
+        BeginStop(lifetimes);
 
-        return Task.WhenAll(runtimes.Select(runtime =>
-            runtime.OwnedHarvestLifetime?.StopAsync(cancellationToken) ?? Task.CompletedTask));
+        return Task.WhenAll(lifetimes.Select(lifetime => lifetime.StopAsync(cancellationToken)));
     }
 
-    private static void BeginStop(AppSurfaceDocsRuntime[] runtimes)
+    private static void BeginStop(AppSurfaceDocsHarvestLifetime[] lifetimes)
     {
-        foreach (var runtime in runtimes)
+        foreach (var lifetime in lifetimes)
         {
-            runtime.OwnedHarvestLifetime?.BeginStop();
+            lifetime.BeginStop();
         }
     }
 
-    private AppSurfaceDocsRuntime[] CloseFinalizationAndSnapshotNamedRuntimes()
+    private AppSurfaceDocsHarvestLifetime[] CloseFinalizationAndSnapshotOwnedLifetimes()
     {
         lock (_gate)
         {
             _stopping = true;
-            return _hasLegacyDefault ? [] : _runtimes?.Values.ToArray() ?? [];
+            return SnapshotOwnedLifetimes_NoLock();
         }
     }
+
+    /// <summary>Returns the finalized lifetimes owned by this registry. Call while holding the registry gate.</summary>
+    private AppSurfaceDocsHarvestLifetime[] SnapshotOwnedLifetimes_NoLock() =>
+        _runtimes?.Values
+            .Select(runtime => runtime.OwnedHarvestLifetime)
+            .OfType<AppSurfaceDocsHarvestLifetime>()
+            .ToArray() ?? [];
 
     private void ThrowIfFinalizationClosed()
     {
@@ -683,7 +698,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
 
     public ValueTask DisposeAsync()
     {
-        AppSurfaceDocsRuntime[] runtimes;
+        AppSurfaceDocsHarvestLifetime[] lifetimes;
         TaskCompletionSource completion;
         lock (_gate)
         {
@@ -695,19 +710,21 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
             Volatile.Write(ref _disposed, 1);
             completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _disposal = completion;
-            runtimes = _hasLegacyDefault ? [] : _runtimes?.Values.ToArray() ?? [];
+            lifetimes = SnapshotOwnedLifetimes_NoLock();
         }
 
-        _ = DisposeRuntimesAsync(runtimes, completion);
+        _ = DisposeOwnedLifetimesAsync(lifetimes, completion);
         return new ValueTask(completion.Task);
     }
 
-    private static async Task DisposeRuntimesAsync(AppSurfaceDocsRuntime[] runtimes, TaskCompletionSource completion)
+    private static async Task DisposeOwnedLifetimesAsync(
+        AppSurfaceDocsHarvestLifetime[] lifetimes,
+        TaskCompletionSource completion)
     {
         try
         {
-            BeginStop(runtimes);
-            await Task.WhenAll(runtimes.Select(runtime => runtime.DisposeAsync().AsTask())).ConfigureAwait(false);
+            BeginStop(lifetimes);
+            await Task.WhenAll(lifetimes.Select(lifetime => lifetime.DisposeAsync().AsTask())).ConfigureAwait(false);
             completion.SetResult();
         }
         catch (Exception ex)
@@ -719,8 +736,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
     private void BuildRuntimes(
         IServiceProvider services,
         Dictionary<string, AppSurfaceDocsRuntime> runtimes,
-        Action<AppSurfaceDocsRuntime>? onRuntimeBuilt,
-        HarvestTestInputs? harvestTestInputs)
+        Action<AppSurfaceDocsRuntime>? onRuntimeBuilt)
     {
         foreach (var declaration in _declarations)
         {
@@ -739,7 +755,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 throw new OptionsValidationException(declaration.Name, typeof(AppSurfaceDocsOptions), validation.Failures);
             }
 
-            var runtime = CreateNamedRuntime(declaration.Name, options, services, harvestTestInputs);
+            var runtime = CreateNamedRuntime(declaration, options, services);
             runtimes[declaration.Name] = runtime;
             onRuntimeBuilt?.Invoke(runtime);
         }
@@ -769,15 +785,17 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
             services.GetRequiredService<AppSurfaceDocsHarvestProgressReporter>(),
             services.GetRequiredService<DocAggregator>(),
             services.GetService<AppSurfaceDocsHarvestCoordinator>(),
-            services.GetRequiredService<AppSurfaceDocsAssetVersioner>());
+            services.GetRequiredService<AppSurfaceDocsAssetVersioner>(),
+            ownsHarvestLifetime: false);
     }
 
     private static AppSurfaceDocsRuntime CreateNamedRuntime(
-        string name,
+        AppSurfaceDocsInstanceDeclaration declaration,
         AppSurfaceDocsOptions options,
-        IServiceProvider services,
-        HarvestTestInputs? harvestTestInputs)
+        IServiceProvider services)
     {
+        var name = declaration.Name;
+        var harvestTestInputs = declaration.TestInputs;
         var loggerFactory = services.GetRequiredService<ILoggerFactory>();
         var environment = services.GetRequiredService<IWebHostEnvironment>();
         var sanitizer = services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>();
@@ -802,7 +820,9 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         {
             Clock = timeProvider is null ? null : new MemoryCacheClock(timeProvider)
         }));
-        var memo = timeProvider is null ? new Memo(cache) : new Memo(cache, TimeSpan.FromSeconds(2), timeProvider);
+        var memo = timeProvider is null
+            ? new Memo(cache)
+            : new Memo(cache, failureCacheDuration: null, timeProvider: timeProvider);
         var lifetime = new AppSurfaceDocsHarvestLifetime(memo, aggregatorLogger);
         try
         {
@@ -868,8 +888,8 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 aggregator,
                 new AppSurfaceDocsHarvestCoordinator(aggregator, progress),
                 assetVersioner,
-                publishedTree,
-                ownsHarvestLifetime: true);
+                ownsHarvestLifetime: true,
+                publishedTreeHandler: publishedTree);
         }
         catch
         {

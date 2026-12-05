@@ -40,6 +40,22 @@ public sealed class MemoRefreshScope
         Interlocked.Exchange(ref _closed, 1);
     }
 
+    /// <summary>Joins a snapshot of this scope's registered background refreshes across Memo instances.</summary>
+    /// <param name="cancellationToken">Cancels only this wait. Original refreshes continue independently.</param>
+    /// <returns>A task completing after each captured refresh reaches a terminal state.</returns>
+    /// <exception cref="OperationCanceledException">The caller cancels its wait.</exception>
+    /// <remarks>
+    /// For shutdown, stop new reads, close the scope, and join already accepted reads before draining.
+    /// The snapshot includes only refreshes registered when the drain begins.
+    /// The snapshot can include successful, faulted, and canceled refreshes. The scope can still drain
+    /// after any participating <see cref="Memo"/> has been disposed.
+    /// </remarks>
+    public Task DrainBackgroundRefreshesAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return JoinBackgroundRefreshSnapshotAsync(SnapshotBackgroundRefreshes(), cancellationToken);
+    }
+
     internal bool TryAdmitFactory()
     {
         return Volatile.Read(ref _closed) == 0;
@@ -53,26 +69,16 @@ public sealed class MemoRefreshScope
         }
     }
 
-    internal void TrackBackgroundRefresh(Task refresh)
+    /// <summary>Registers a Memo-owned refresh in the scope before Memo attaches its completion observer.</summary>
+    internal void RegisterBackgroundRefresh(Task refresh)
     {
         lock (_refreshGate)
         {
             _backgroundRefreshes.Add(refresh);
         }
-
-        _ = refresh.ContinueWith(
-            static (completed, state) =>
-            {
-                _ = completed.Exception;
-                ((MemoRefreshScope)state!).RemoveBackgroundRefresh(completed);
-            },
-            this,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
     }
 
-    internal Task[] SnapshotBackgroundRefreshes()
+    private Task[] SnapshotBackgroundRefreshes()
     {
         lock (_refreshGate)
         {
@@ -80,7 +86,19 @@ public sealed class MemoRefreshScope
         }
     }
 
-    private void RemoveBackgroundRefresh(Task refresh)
+    /// <summary>Observes each original refresh outcome even if the caller cancels the join.</summary>
+    internal static Task JoinBackgroundRefreshSnapshotAsync(IEnumerable<Task> refreshes, CancellationToken cancellationToken)
+    {
+        var pending = refreshes.Select(static refresh => refresh.ContinueWith(
+            static completed => { _ = completed.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default)).ToArray();
+        return Task.WhenAll(pending).WaitAsync(cancellationToken);
+    }
+
+    /// <summary>Removes a refresh after its owning Memo observes completion.</summary>
+    internal void RemoveBackgroundRefresh(Task refresh)
     {
         lock (_refreshGate)
         {

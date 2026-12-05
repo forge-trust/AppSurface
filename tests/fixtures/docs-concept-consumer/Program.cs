@@ -60,7 +60,7 @@ if (ungroupedValue != "consumer" || grouped.Value != "consumer"
 }
 
 refreshScope.Close();
-await memo.DrainScopedBackgroundRefreshesAsync(refreshScope);
+await refreshScope.DrainBackgroundRefreshesAsync();
 await memo.DrainBackgroundRefreshesAsync();
 
 Console.WriteLine($"Loaded {typeof(AppSurfaceDocsOptions).Assembly.GetName().Name} and "

@@ -197,20 +197,34 @@ public sealed class Memo : IMemo, IDisposable
     {
     }
 
-    /// <summary>Initializes memoization with an explicit clock for absolute freshness and stale-window comparisons.</summary>
+    /// <summary>Initializes memoization with an explicit clock and failure-cache duration.</summary>
     /// <param name="cache">The borrowed cache; its expiration clock must use the same time source.</param>
     /// <param name="failureCacheDuration">The positive duration for caching a failed caller refresh.</param>
     /// <param name="timeProvider">The clock used when storing and reading stale-while-revalidate timestamps.</param>
     /// <exception cref="ArgumentNullException">The cache or clock is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The failure duration is not positive.</exception>
+    /// <remarks>Configure the backing cache to use the same clock for expiration.</remarks>
+    public Memo(IMemoryCache cache, TimeSpan failureCacheDuration, TimeProvider timeProvider)
+        : this(cache, (TimeSpan?)failureCacheDuration, timeProvider)
+    {
+    }
+
+    /// <summary>Initializes memoization with an explicit clock and an optional override of the failure-cache duration.</summary>
+    /// <param name="cache">The borrowed cache; its expiration clock must use the same time source.</param>
+    /// <param name="failureCacheDuration">
+    /// The positive duration for caching a failed caller refresh, or <see langword="null"/> for Memo's default.
+    /// </param>
+    /// <param name="timeProvider">The clock used when storing and reading stale-while-revalidate timestamps.</param>
+    /// <exception cref="ArgumentNullException">The cache or clock is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">An explicit failure duration is not positive.</exception>
     /// <remarks>
-    /// Existing constructors use <see cref="TimeProvider.System"/>. This overload does not replace the
+    /// Constructors without an explicit clock use <see cref="TimeProvider.System"/>. This overload does not replace the
     /// underlying cache's expiration clock, create timers, or change any cache policy or cancellation token.
     /// A custom clock must advance monotonically and be shared with the underlying cache. Use it for
     /// deterministic fresh/stale/expired transitions, rather than relying on wall-clock scheduling delays.
     /// </remarks>
-    public Memo(IMemoryCache cache, TimeSpan failureCacheDuration, TimeProvider timeProvider)
-        : this(cache, failureCacheDuration, GetUtcNow(cache, timeProvider), nameof(timeProvider))
+    public Memo(IMemoryCache cache, TimeSpan? failureCacheDuration, TimeProvider timeProvider)
+        : this(cache, failureCacheDuration ?? DefaultFailureCacheDuration, GetUtcNow(cache, timeProvider), nameof(timeProvider))
     {
     }
 
@@ -880,6 +894,7 @@ public sealed class Memo : IMemo, IDisposable
     /// Scope reference identity is part of the cache key. A stale hit returns immediately and shares its
     /// replacement receipt with concurrent stale readers. Detached refreshes receive a non-cancelable token,
     /// so capture an owner-controlled token in <paramref name="factory"/> when background work needs cancellation.
+    /// If a foreground factory observes caller cancellation, a later reader can produce the same key immediately.
     /// </remarks>
     public Task<MemoScopedRead<TResult>> GetScopedAsync<TState, TResult>(
         MemoRefreshScope scope,
@@ -1075,8 +1090,7 @@ public sealed class Memo : IMemo, IDisposable
         if (receiptToStart is not null)
         {
             var refresh = Task.Run(() => RefreshScopedStaleEntryAsync(context, staleEntry, receiptToStart));
-            context.Scope.TrackBackgroundRefresh(refresh);
-            ObserveBackgroundRefresh(refresh);
+            TrackBackgroundRefresh(refresh, context.Scope);
         }
 
         read = new MemoScopedRead<TResult>(value, receipt);
@@ -1098,7 +1112,8 @@ public sealed class Memo : IMemo, IDisposable
             result = await context.Factory(context.State, cancellationToken);
             ThrowIfDisposed();
         }
-        catch (Exception exception) when (exception is not ObjectDisposedException)
+        catch (Exception exception) when (exception is not ObjectDisposedException
+                                           && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
         {
             TryStoreScopedFailure(context, exception);
             throw;
@@ -1308,7 +1323,7 @@ public sealed class Memo : IMemo, IDisposable
 
         if (shouldRefresh)
         {
-            ObserveBackgroundRefresh(RefreshStaleEntryAsync(key, staleEntry, state, factory, policy));
+            TrackBackgroundRefresh(RefreshStaleEntryAsync(key, staleEntry, state, factory, policy));
         }
 
         return true;
@@ -1428,7 +1443,7 @@ public sealed class Memo : IMemo, IDisposable
     {
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
-        return JoinBackgroundRefreshSnapshotAsync(_backgroundRefreshes.Keys, cancellationToken);
+        return MemoRefreshScope.JoinBackgroundRefreshSnapshotAsync(_backgroundRefreshes.Keys, cancellationToken);
     }
 
     /// <summary>Joins a snapshot of background refreshes registered with the supplied scope across Memo instances.</summary>
@@ -1439,39 +1454,30 @@ public sealed class Memo : IMemo, IDisposable
     /// <exception cref="OperationCanceledException">The caller cancels its wait.</exception>
     /// <remarks>
     /// Stop new reads, close the scope, and join already accepted read calls before draining it.
-    /// The scope owns the refresh registrations across Memo instances. This method snapshots its
-    /// registrations even after the receiving Memo has been disposed. Its cancellation token cancels only the wait.
+    /// Forwards to <see cref="MemoRefreshScope.DrainBackgroundRefreshesAsync"/>. The scope owns its registrations
+    /// across Memo instances, so the forwarding method works even after this Memo has been disposed.
     /// </remarks>
     public Task DrainScopedBackgroundRefreshesAsync(
         MemoRefreshScope scope,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        cancellationToken.ThrowIfCancellationRequested();
-        return JoinBackgroundRefreshSnapshotAsync(scope.SnapshotBackgroundRefreshes(), cancellationToken);
+        return scope.DrainBackgroundRefreshesAsync(cancellationToken);
     }
 
-    /// <summary>Observes every original refresh outcome while allowing the caller to cancel only the join.</summary>
-    private static Task JoinBackgroundRefreshSnapshotAsync(IEnumerable<Task> refreshes, CancellationToken cancellationToken)
-    {
-        var pending = refreshes.Select(static refresh => refresh.ContinueWith(
-            static completed => { _ = completed.Exception; },
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default)).ToArray();
-        return Task.WhenAll(pending).WaitAsync(cancellationToken);
-    }
-
-    private void ObserveBackgroundRefresh(Task refreshTask)
+    private void TrackBackgroundRefresh(Task refreshTask, MemoRefreshScope? scope = null)
     {
         _backgroundRefreshes.TryAdd(refreshTask, 0);
+        scope?.RegisterBackgroundRefresh(refreshTask);
         _ = refreshTask.ContinueWith(
             static (task, state) =>
             {
+                var (refreshes, refreshScope) = ((ConcurrentDictionary<Task, byte>, MemoRefreshScope?))state!;
                 _ = task.Exception;
-                ((ConcurrentDictionary<Task, byte>)state!).TryRemove(task, out _);
+                refreshes.TryRemove(task, out _);
+                refreshScope?.RemoveBackgroundRefresh(task);
             },
-            _backgroundRefreshes,
+            (_backgroundRefreshes, scope),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);

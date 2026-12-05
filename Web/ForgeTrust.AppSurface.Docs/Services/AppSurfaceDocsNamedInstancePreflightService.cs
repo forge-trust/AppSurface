@@ -76,17 +76,15 @@ internal sealed class AppSurfaceDocsNamedInstancePreflightService : IHostedLifec
                         _loggerFactory.CreateLogger<AppSurfaceDocsOperatorReadPolicyWarningService>(),
                         AppSurfaceDocsStreamAuthorization.GetHarvestProgressChannel(runtime.Name))
                     .StartAsync(cancellationToken);
-                await new AppSurfaceDocsHarvestFailurePreflightService(
-                        runtime.Options,
-                        runtime.Aggregator,
-                        _loggerFactory.CreateLogger<AppSurfaceDocsHarvestFailurePreflightService>(),
-                        runtime.HarvestCoordinator)
-                    .StartAsync(cancellationToken);
+                await AppSurfaceDocsHarvestFailurePreflightService.RunStartupAsync(
+                    runtime.Options,
+                    runtime.Aggregator,
+                    _loggerFactory.CreateLogger<AppSurfaceDocsHarvestFailurePreflightService>(),
+                    runtime.HarvestCoordinator,
+                    cancellationToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException
-                                              and not OutOfMemoryException
-                                              and not StackOverflowException
-                                              and not AccessViolationException)
+                                              && !AppSurfaceDocsHarvestLifetime.IsProcessFatal(exception))
             {
                 throw new InvalidOperationException(
                     $"AppSurface Docs instance '{runtime.Name}' failed startup preflight. {exception.Message}",

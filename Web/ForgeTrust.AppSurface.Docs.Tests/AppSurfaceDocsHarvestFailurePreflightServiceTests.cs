@@ -274,15 +274,19 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task StartAsync_ShouldThrowRedactedException_WhenStrictModeIsEnabledAndHarvestFailed(bool includeCoordinator)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StartAsync_ShouldThrowRedactedException_WhenStrictModeIsEnabledAndHarvestFailed(
+        bool includeCoordinator,
+        bool throwOnCritical)
     {
         var harvester = A.Fake<IDocHarvester>();
         A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
             .Throws(new InvalidOperationException("raw failure"));
         var aggregator = CreateAggregator([harvester], repositoryRoot: "/tmp/private-repo");
-        var service = CreateService(aggregator, failOnFailure: true, includeCoordinator: includeCoordinator);
+        var logger = new RecordingLogger<AppSurfaceDocsHarvestFailurePreflightService>(throwOnCritical);
+        var service = CreateService(aggregator, failOnFailure: true, includeCoordinator: includeCoordinator, logger: logger);
 
         var exception = await Assert.ThrowsAsync<AppSurfaceDocsHarvestFailedException>(
             async () => await service.StartAsync(CancellationToken.None));
@@ -296,7 +300,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         Assert.Contains(DocHarvestDiagnosticCodes.HarvesterFailed, exception.Message, StringComparison.Ordinal);
         Assert.Contains(DocHarvestDiagnosticCodes.AllFailed, exception.Message, StringComparison.Ordinal);
         Assert.All(exception.Summary.Diagnostics, diagnostic => Assert.False(string.IsNullOrWhiteSpace(diagnostic.Fix)));
-        AssertCriticalLogIncludesException(_preflightLogger, exception);
+        AssertCriticalLogIncludesException(logger, exception);
     }
 
     [Fact]
@@ -428,7 +432,8 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         DocAggregator aggregator,
         bool failOnFailure,
         AppSurfaceDocsHarvestStartupMode startupMode = AppSurfaceDocsHarvestStartupMode.Disabled,
-        bool includeCoordinator = true)
+        bool includeCoordinator = true,
+        ILogger<AppSurfaceDocsHarvestFailurePreflightService>? logger = null)
     {
         return new AppSurfaceDocsHarvestFailurePreflightService(
             new AppSurfaceDocsOptions
@@ -440,7 +445,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
                 }
             },
             aggregator,
-            _preflightLogger,
+            logger ?? _preflightLogger,
             includeCoordinator ? CreateCoordinator(aggregator) : null);
     }
 
@@ -480,7 +485,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
                     StringComparison.Ordinal) ?? false));
     }
 
-    private sealed class RecordingLogger<T> : ILogger<T>
+    private sealed class RecordingLogger<T>(bool throwOnCritical = false) : ILogger<T>
     {
         private readonly List<LogEntry> _entries = [];
 
@@ -505,6 +510,10 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
             Func<TState, Exception?, string> formatter)
         {
             _entries.Add(new LogEntry(logLevel, formatter(state, exception), exception));
+            if (throwOnCritical && logLevel == LogLevel.Critical)
+            {
+                throw new InvalidOperationException("The logger failed to write a critical error.");
+            }
         }
 
         public sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);

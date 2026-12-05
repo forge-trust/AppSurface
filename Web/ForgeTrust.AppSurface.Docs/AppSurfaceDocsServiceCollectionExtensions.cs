@@ -226,7 +226,20 @@ public static class AppSurfaceDocsServiceCollectionExtensions
     public static AppSurfaceDocsInstance AddAppSurfaceDocs(
         this IServiceCollection services,
         string name,
-        IConfigurationSection configurationSection)
+        IConfigurationSection configurationSection) =>
+        AddAppSurfaceDocs(services, name, configurationSection, harvestTestInputs: null);
+
+    /// <summary>Registers one named Docs runtime with optional controlled inputs for composition tests.</summary>
+    /// <param name="services">The host services to register the instance with.</param>
+    /// <param name="name">The instance name used for routing and lookup.</param>
+    /// <param name="configurationSection">Configuration for this instance.</param>
+    /// <param name="harvestTestInputs">Inputs scoped to this instance. A null value uses the regular factory inputs.</param>
+    /// <returns>A handle for mapping the instance before normal endpoint finalization.</returns>
+    internal static AppSurfaceDocsInstance AddAppSurfaceDocs(
+        this IServiceCollection services,
+        string name,
+        IConfigurationSection configurationSection,
+        AppSurfaceDocsInstanceDeclaration.HarvestTestInputs? harvestTestInputs)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configurationSection);
@@ -238,7 +251,7 @@ public static class AppSurfaceDocsServiceCollectionExtensions
                 + "or AppSurfaceDocsWebModule. Use either one legacy default Docs surface or named composition, never both.");
         }
 
-        var declaration = new AppSurfaceDocsInstanceDeclaration(name, configurationSection);
+        var declaration = new AppSurfaceDocsInstanceDeclaration(name, configurationSection, harvestTestInputs);
         if (services
             .Where(descriptor => descriptor.ServiceType == typeof(AppSurfaceDocsInstanceDeclaration))
             .Select(descriptor => descriptor.ImplementationInstance as AppSurfaceDocsInstanceDeclaration)

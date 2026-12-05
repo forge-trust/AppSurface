@@ -66,6 +66,33 @@ public sealed class AppSurfaceDocsInstancesTests
     }
 
     [Fact]
+    public void NamedInstances_ShouldScopeControlledHarvestInputsToOneDeclaration()
+    {
+        var services = new ServiceCollection();
+        var controlled = BuildConfiguration(("Routing:DocsRootPath", "/controlled")).GetSection("Docs");
+        var regular = BuildConfiguration(("Routing:DocsRootPath", "/regular")).GetSection("Docs");
+        var harvestInputs = new AppSurfaceDocsInstanceDeclaration.HarvestTestInputs([]);
+
+        services.AddAppSurfaceDocs("Controlled", controlled, harvestInputs);
+        services.AddAppSurfaceDocs("Regular", regular);
+        using var provider = services.BuildServiceProvider();
+        var declarations = provider.GetServices<AppSurfaceDocsInstanceDeclaration>();
+
+        Assert.Collection(
+            declarations,
+            declaration =>
+            {
+                Assert.Equal("Controlled", declaration.Name);
+                Assert.Same(harvestInputs, declaration.TestInputs);
+            },
+            declaration =>
+            {
+                Assert.Equal("Regular", declaration.Name);
+                Assert.Null(declaration.TestInputs);
+            });
+    }
+
+    [Fact]
     public void NamedInstanceAndRequestRuntimeAccessor_ShouldRejectNullDependencies()
     {
         using var fixture = BuildApp(("Public", "/docs"));
@@ -403,6 +430,12 @@ public sealed class AppSurfaceDocsInstancesTests
         var exception = Assert.Throws<InvalidOperationException>(
             () => registry.FinalizeMappings((IEndpointRouteBuilder)app));
         Assert.Contains("legacy AddAppSurfaceDocs", exception.Message, StringComparison.OrdinalIgnoreCase);
+
+        await registry.StopAsync(CancellationToken.None);
+        Assert.False(runtime.Aggregator.HarvestLifetime.IsStopping);
+
+        await registry.DisposeAsync();
+        Assert.False(runtime.Aggregator.HarvestLifetime.IsStopping);
     }
 
     [Fact]
@@ -1731,7 +1764,8 @@ public sealed class AppSurfaceDocsInstancesTests
                 HarvestProgressReporter!,
                 Aggregator!,
                 HarvestCoordinator!,
-                AssetVersioner!);
+                AssetVersioner!,
+                ownsHarvestLifetime: false);
         }
     }
 

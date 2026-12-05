@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Threading.Channels;
+using FakeItEasy;
 using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
@@ -23,6 +25,9 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 public sealed class AppSurfaceDocsHarvestShutdownTests
 {
     private static readonly TimeSpan SignalTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan StaleRefreshFreshWindow = TimeSpan.FromSeconds(1);
+    private static readonly string StaleRefreshFreshWindowMinutes =
+        StaleRefreshFreshWindow.TotalMinutes.ToString("R", CultureInfo.InvariantCulture);
 
     [Fact]
     public async Task DirectoryCleanup_WaitsForSuccessfulHostDisposal()
@@ -352,7 +357,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         {
             [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = Path.GetTempPath(),
             [$"{AppSurfaceDocsOptions.SectionName}:Routing:DocsRootPath"] = "/docs",
-            [$"{AppSurfaceDocsOptions.SectionName}:CacheExpirationMinutes"] = "0.016666666666666666"
+            [$"{AppSurfaceDocsOptions.SectionName}:CacheExpirationMinutes"] = StaleRefreshFreshWindowMinutes
         });
         builder.Services.Add(ServiceDescriptor.Describe(typeof(IMemo), _ =>
         {
@@ -378,13 +383,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
         try
         {
-            var firstRead = await aggregator.GetDocsAsync();
-            Assert.Equal("Old", Assert.Single(firstRead).Title);
-
-            clock.Advance(TimeSpan.FromMilliseconds(1_100));
-            var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-            Assert.Equal("Old", Assert.Single(staleRead).Title);
-            await staleRefresh.RefreshEntered.WaitAsync(SignalTimeout);
+            await staleRefresh.StartAsync(aggregator, clock);
             var concurrentStaleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
             Assert.Equal("Old", Assert.Single(concurrentStaleRead).Title);
             Assert.Equal(2, harvester.CallCount);
@@ -436,13 +435,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
         try
         {
-            var firstRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-            Assert.Equal("Old", Assert.Single(firstRead).Title);
-
-            clock.Advance(TimeSpan.FromMilliseconds(1_100));
-            var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
-            Assert.Equal("Old", Assert.Single(staleRead).Title);
-            await staleRefresh.RefreshEntered.WaitAsync(SignalTimeout);
+            await staleRefresh.StartAsync(aggregator, clock);
 
             if (completeRefreshBeforeStop)
             {
@@ -593,11 +586,72 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     }
 
     [Fact]
+    public async Task StopAndDispose_WhenDeadlineWarningBlocks_LeaveResourceReleaseWithTheActiveWork()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        var callerContext = new AsyncLocal<string?> { Value = "shutdown caller" };
+        var warningEntered = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var warningExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseWarning = new ManualResetEventSlim();
+        var logger = new RecordingLogger(onWarning: _ =>
+        {
+            warningEntered.TrySetResult(callerContext.Value);
+            try
+            {
+                releaseWarning.Wait();
+            }
+            finally
+            {
+                warningExited.TrySetResult();
+            }
+        });
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
+        var resource = new CountingDisposable();
+        lifetime.Own([resource]);
+        lifetime.SetShutdownTimeout(TimeSpan.Zero);
+
+        var releaseWork = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = lifetime.RunAsync(() => releaseWork.Task);
+        var stop = Task.Run(() => lifetime.StopAsync(CancellationToken.None));
+        try
+        {
+            var warningContext = await warningEntered.Task.WaitAsync(SignalTimeout);
+            await stop.WaitAsync(SignalTimeout);
+            Assert.Null(warningContext);
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            Assert.False(work.IsCompleted);
+            Assert.Equal(0, resource.DisposeCount);
+
+            releaseWork.TrySetResult(true);
+            await work.WaitAsync(SignalTimeout);
+            await resource.Disposed.Task.WaitAsync(SignalTimeout);
+            Assert.Equal(1, resource.DisposeCount);
+            Assert.False(warningExited.Task.IsCompleted);
+            Assert.Equal(LogLevel.Warning, Assert.Single(logger.Entries).Level);
+        }
+        finally
+        {
+            releaseWarning.Set();
+            releaseWork.TrySetResult(true);
+            await stop.WaitAsync(SignalTimeout);
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            await resource.Disposed.Task.WaitAsync(SignalTimeout);
+            if (warningEntered.Task.IsCompleted)
+            {
+                await warningExited.Task.WaitAsync(SignalTimeout);
+            }
+        }
+    }
+
+    [Fact]
     public async Task DisposeAsync_WhenDrainHasCompleted_BoundsWaitForSynchronousResourceDisposal()
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
         using var memo = new Memo(cache);
-        var logger = new RecordingLogger();
+        var warningLogged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logger = new RecordingLogger(onWarning: _ => warningLogged.TrySetResult());
         var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
         var resourceDisposalStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseResource = new ManualResetEventSlim();
@@ -621,6 +675,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             await resourceDisposalStarted.Task.WaitAsync(SignalTimeout);
             await disposal.WaitAsync(SignalTimeout);
             Assert.False(resource.Disposed.Task.IsCompleted);
+            await warningLogged.Task.WaitAsync(SignalTimeout);
             Assert.Equal(LogLevel.Warning, Assert.Single(logger.Entries).Level);
 
             await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
@@ -703,7 +758,17 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
         using var memo = new Memo(cache);
-        var logger = new RecordingLogger();
+        var cancellationWarning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backgroundWarning = new HeldWarning("background work failed");
+        var logger = new RecordingLogger(onWarning: message =>
+        {
+            if (message.Contains("cancellation callback failed", StringComparison.Ordinal))
+            {
+                cancellationWarning.TrySetResult();
+            }
+
+            backgroundWarning.Hold(message);
+        });
         await using var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
         var resource = new CountingDisposable();
         lifetime.Own([resource]);
@@ -711,11 +776,144 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             () => throw new InvalidOperationException("The cancellation callback failed."));
         Assert.True(lifetime.TryStart(() => Task.FromException(new InvalidOperationException("The background work failed."))));
 
-        await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+        var disposal = lifetime.DisposeAsync().AsTask();
+        try
+        {
+            await backgroundWarning.Entered.Task.WaitAsync(SignalTimeout);
+            await disposal.WaitAsync(SignalTimeout);
+            await cancellationWarning.Task.WaitAsync(SignalTimeout);
 
-        Assert.Equal(1, resource.DisposeCount);
+            Assert.Equal(1, resource.DisposeCount);
+            Assert.False(backgroundWarning.Exited.Task.IsCompleted);
+            Assert.Contains(logger.Entries, entry => entry.Message.Contains("cancellation callback failed", StringComparison.Ordinal));
+            Assert.Contains(logger.Entries, entry => entry.Message.Contains("background work failed", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await backgroundWarning.ReleaseAsync();
+            await disposal.WaitAsync(SignalTimeout);
+        }
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenBackgroundWarmupWarningBlocks_StillReleasesOwnedResources()
+    {
+        var sanitizer = A.Fake<IAppSurfaceDocsHtmlSanitizer>();
+        A.CallTo(() => sanitizer.Sanitize(A<string>._)).Throws(new InvalidOperationException("Snapshot assembly failed."));
+        var harvester = new DelegateHarvester(static (_, _) =>
+            Task.FromResult<IReadOnlyList<DocNode>>([new DocNode("Guide", "guide.md", "<p>Guide</p>")]));
+        await using var fixture = new DocsFixture(harvester, sanitizer);
+        fixture.Options.Harvest.StartupMode = AppSurfaceDocsHarvestStartupMode.Background;
+        var lifetime = fixture.Aggregator.HarvestLifetime;
+        var resource = new CountingDisposable();
+        lifetime.Own([resource]);
+        var warning = new HeldWarning("background harvest warmup failed");
+        var logger = new RecordingLogger(onWarning: warning.Hold);
+        var preflight = new AppSurfaceDocsHarvestFailurePreflightService(fixture.Options, fixture.Aggregator, logger);
+
+        try
+        {
+            await preflight.StartAsync(CancellationToken.None);
+            await warning.Entered.Task.WaitAsync(SignalTimeout);
+            await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            Assert.Equal(1, resource.DisposeCount);
+            Assert.False(warning.Exited.Task.IsCompleted);
+        }
+        finally
+        {
+            await warning.ReleaseAsync();
+        }
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenWarningLoggerThrows_StillReleasesOwnedResources()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        var warningsLogged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var warningCount = 0;
+        var logger = new RecordingLogger(throwOnWarning: true, onWarning: _ =>
+        {
+            if (Interlocked.Increment(ref warningCount) == 2)
+            {
+                warningsLogged.TrySetResult();
+            }
+        });
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
+        var failedResource = new CountingDisposable(
+            () => throw new InvalidOperationException("The resource disposal failed."));
+        var remainingResource = new CountingDisposable();
+        lifetime.Own([failedResource, remainingResource]);
+        using var registration = lifetime.Token.Register(
+            () => throw new InvalidOperationException("The cancellation callback failed."));
+
+        await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+        await warningsLogged.Task.WaitAsync(SignalTimeout);
+
+        Assert.Equal(1, failedResource.DisposeCount);
+        Assert.Equal(1, remainingResource.DisposeCount);
         Assert.Contains(logger.Entries, entry => entry.Message.Contains("cancellation callback failed", StringComparison.Ordinal));
-        Assert.Contains(logger.Entries, entry => entry.Message.Contains("background work failed", StringComparison.Ordinal));
+        Assert.Contains(logger.Entries, entry => entry.Message.Contains("could not be disposed", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true, "shutdown cancellation callback failed")]
+    [InlineData(false, "shutdown resource could not be disposed")]
+    public async Task DisposeAsync_WhenCleanupWarningBlocks_StillReleasesOwnedResources(
+        bool cancellationCallbackFails,
+        string expectedWarning)
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        using var releaseWarning = new ManualResetEventSlim();
+        var warningEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var warningExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logger = new RecordingLogger(onWarning: message =>
+        {
+            if (message.Contains(expectedWarning, StringComparison.Ordinal))
+            {
+                warningEntered.TrySetResult();
+                try
+                {
+                    releaseWarning.Wait();
+                }
+                finally
+                {
+                    warningExited.TrySetResult();
+                }
+            }
+        });
+        var lifetime = new AppSurfaceDocsHarvestLifetime(memo, logger);
+        var remainingResource = new CountingDisposable();
+        if (!cancellationCallbackFails)
+        {
+            lifetime.Own([new CountingDisposable(
+                () => throw new InvalidOperationException("The resource disposal failed."))]);
+        }
+
+        lifetime.Own([remainingResource]);
+        using var registration = cancellationCallbackFails
+            ? lifetime.Token.Register(() => throw new InvalidOperationException("The cancellation callback failed."))
+            : default;
+        var disposal = lifetime.DisposeAsync().AsTask();
+
+        try
+        {
+            await warningEntered.Task.WaitAsync(SignalTimeout);
+            await remainingResource.Disposed.Task.WaitAsync(SignalTimeout);
+            await disposal.WaitAsync(SignalTimeout);
+            Assert.Equal(1, remainingResource.DisposeCount);
+            Assert.False(warningExited.Task.IsCompleted);
+        }
+        finally
+        {
+            releaseWarning.Set();
+            await disposal.WaitAsync(SignalTimeout);
+            if (warningEntered.Task.IsCompleted)
+            {
+                await warningExited.Task.WaitAsync(SignalTimeout);
+            }
+        }
     }
 
     [Fact]
@@ -762,9 +960,12 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         using var provider = services.BuildServiceProvider();
         await using var fixture = new DocsFixture();
         var lifetime = fixture.Aggregator.HarvestLifetime;
+        var resource = new CountingDisposable();
+        lifetime.Own([resource]);
+        var warning = new HeldWarning("harvest progress publish failed");
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+            new RecordingLogger(onWarning: warning.Hold));
         _ = new AppSurfaceDocsHarvestCoordinator(fixture.Aggregator, reporter);
 
         Task? stop = null;
@@ -776,15 +977,19 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
             Assert.False(stop.IsCompleted);
             hub.Release.TrySetResult();
+            await warning.Entered.Task.WaitAsync(SignalTimeout);
             await stop.WaitAsync(SignalTimeout);
 
             Assert.Equal(1, hub.PublishCount);
             await lifetime.DisposeAsync().AsTask().WaitAsync(SignalTimeout);
+            Assert.Equal(1, resource.DisposeCount);
+            Assert.False(warning.Exited.Task.IsCompleted);
             Assert.Equal(1, hub.PublishCount);
         }
         finally
         {
             hub.Release.TrySetResult();
+            await warning.ReleaseAsync();
             if (stop is not null)
             {
                 await stop.WaitAsync(SignalTimeout);
@@ -797,7 +1002,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         private readonly MemoryCache _cache;
         private readonly Memo _memo;
 
-        public DocsFixture(IDocHarvester? harvester = null)
+        public DocsFixture(IDocHarvester? harvester = null, IAppSurfaceDocsHtmlSanitizer? sanitizer = null)
         {
             Options = new AppSurfaceDocsOptions();
             _cache = new MemoryCache(new MemoryCacheOptions());
@@ -807,7 +1012,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 Options,
                 new TestWebHostEnvironment(),
                 _memo,
-                new AppSurfaceDocsHtmlSanitizer(),
+                sanitizer ?? new AppSurfaceDocsHtmlSanitizer(),
                 new DocsUrlBuilder(Options),
                 NullLogger<DocAggregator>.Instance,
                 resolveGitLastUpdatedUtcAsync: null);
@@ -851,7 +1056,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                     ["Docs:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled),
                     ["Docs:CacheExpirationMinutes"] = clock is null
                         ? "5"
-                        : "0.016666666666666666"
+                        : StaleRefreshFreshWindowMinutes
                 })
                 .Build();
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -859,27 +1064,24 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 EnvironmentName = Environments.Development
             });
             builder.WebHost.UseTestServer();
-            var instance = builder.Services.AddAppSurfaceDocs("Public", configuration.GetSection("Docs"));
+            var instance = builder.Services.AddAppSurfaceDocs(
+                "Public",
+                configuration.GetSection("Docs"),
+                harvester is null ? null : new AppSurfaceDocsInstanceDeclaration.HarvestTestInputs([harvester], clock));
             var app = builder.Build();
             try
             {
                 var endpoints = (IEndpointRouteBuilder)app;
                 instance.MapEndpoints(endpoints);
+                endpoints.FinalizeAppSurfaceDocsInstances();
                 var registry = app.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+                var runtime = Assert.Single(registry.GetFinalizedRuntimes());
                 var resource = new CountingDisposable();
-                if (harvester is null)
+                if (harvester is not null)
                 {
-                    endpoints.FinalizeAppSurfaceDocsInstances();
-                }
-                else
-                {
-                    registry.FinalizeMappings(
-                        endpoints,
-                        runtime => Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]),
-                        new AppSurfaceDocsInstanceRegistry.HarvestTestInputs([harvester], clock));
+                    Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]);
                 }
 
-                var runtime = Assert.Single(registry.GetFinalizedRuntimes());
                 await app.StartAsync().WaitAsync(SignalTimeout);
                 return new NamedRuntimeFixture(app, repositoryRoot, runtime, resource);
             }
@@ -969,8 +1171,6 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         private readonly TaskCompletionSource _refreshExited =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task RefreshEntered => _refreshEntered.Task;
-
         public Task CancellationObserved => _cancellationObserved.Task;
 
         public Task RefreshExited => _refreshExited.Task;
@@ -978,6 +1178,17 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         public DelegateHarvester Harvester { get; }
 
         public void ReleaseRefresh() => _releaseRefresh.TrySetResult();
+
+        public async Task StartAsync(DocAggregator aggregator, CacheClock clock)
+        {
+            var firstRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+            Assert.Equal("Old", Assert.Single(firstRead).Title);
+
+            clock.Advance(StaleRefreshFreshWindow + TimeSpan.FromMilliseconds(100));
+            var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
+            Assert.Equal("Old", Assert.Single(staleRead).Title);
+            await _refreshEntered.Task.WaitAsync(SignalTimeout);
+        }
 
         public ControlledStaleRefreshHarvester()
         {
@@ -1026,7 +1237,44 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
     }
 
-    private sealed class RecordingLogger : ILogger
+    private sealed class HeldWarning(string expectedWarning)
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Exited { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Hold(string message)
+        {
+            if (!message.Contains(expectedWarning, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            Entered.TrySetResult();
+            try
+            {
+                _release.Task.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                Exited.TrySetResult();
+            }
+        }
+
+        public async Task ReleaseAsync()
+        {
+            _release.TrySetResult();
+            if (Entered.Task.IsCompleted)
+            {
+                await Exited.Task.WaitAsync(SignalTimeout);
+            }
+        }
+    }
+
+    private sealed class RecordingLogger(bool throwOnWarning = false, Action<string>? onWarning = null) :
+        ILogger<AppSurfaceDocsHarvestFailurePreflightService>, ILogger<AppSurfaceDocsHarvestProgressReporter>
     {
         private readonly ConcurrentQueue<LogEntry> _entries = new();
 
@@ -1047,7 +1295,16 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            _entries.Enqueue(new LogEntry(logLevel, formatter(state, exception), exception));
+            var message = formatter(state, exception);
+            _entries.Enqueue(new LogEntry(logLevel, message, exception));
+            if (logLevel == LogLevel.Warning)
+            {
+                onWarning?.Invoke(message);
+                if (throwOnWarning)
+                {
+                    throw new InvalidOperationException("The logger failed to write a warning.");
+                }
+            }
         }
 
         public sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);

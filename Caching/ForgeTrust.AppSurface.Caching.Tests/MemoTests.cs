@@ -23,6 +23,29 @@ public class MemoTests : IDisposable
     }
 
     [Fact]
+    public async Task ExplicitClockWithoutFailureDurationUsesTheDefaultFailureWindow()
+    {
+        var defaultDuration = await GetStoredFailureDurationAsync(cache => new Memo(cache));
+        var explicitClockDuration = await GetStoredFailureDurationAsync(
+            cache => new Memo(cache, failureCacheDuration: null, timeProvider: new MemoClock()));
+
+        Assert.True(defaultDuration > TimeSpan.Zero);
+        Assert.Equal(defaultDuration, explicitClockDuration);
+
+        static async Task<TimeSpan?> GetStoredFailureDurationAsync(Func<IMemoryCache, Memo> createMemo)
+        {
+            var cache = A.Fake<IMemoryCache>();
+            var entry = A.Fake<ICacheEntry>();
+            A.CallTo(() => cache.CreateEntry(A<object>._)).Returns(entry);
+            using var memo = createMemo(cache);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => memo.GetAsync<int>(
+                () => Task.FromException<int>(new InvalidOperationException()),
+                CachePolicy.Absolute(TimeSpan.FromMinutes(1))));
+            return entry.AbsoluteExpirationRelativeToNow;
+        }
+    }
+
+    [Fact]
     public async Task DrainingJoinsTheOriginalRefreshAndCallerCancellationDoesNotCancelIt()
     {
         var clock = new MemoClock();
@@ -400,6 +423,81 @@ public class MemoTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Read(2, stalePolicy));
         Assert.Equal(0, memo.ActiveLockCount);
         Assert.Equal(0, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetScopedAsync_CancelledForegroundFactoryAllowsAnotherCallerToCommit(bool useStalePolicy)
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
+        var scope = new MemoRefreshScope();
+        using var firstCaller = new CancellationTokenSource();
+        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var freshFor = TimeSpan.FromMinutes(1);
+        var policy = useStalePolicy
+            ? CachePolicy.AbsoluteWithStaleWhileRevalidate(freshFor, freshFor)
+            : CachePolicy.Absolute(freshFor);
+        var timeout = TimeSpan.FromSeconds(5);
+
+        async Task<int> ProduceAsync(int key, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                factoryStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
+            return key;
+        }
+
+        Task<MemoScopedRead<int>> Read(CancellationToken cancellationToken) =>
+            memo.GetScopedAsync(scope, 42, ProduceAsync, policy, cancellationToken);
+
+        var firstRead = Read(firstCaller.Token);
+        try
+        {
+            await factoryStarted.Task.WaitAsync(timeout);
+            firstCaller.Cancel();
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => firstRead.WaitAsync(timeout));
+            Assert.Equal(firstCaller.Token, canceled.CancellationToken);
+
+            var secondRead = await Read(CancellationToken.None).WaitAsync(timeout);
+            Assert.Equal(42, secondRead.Value);
+            Assert.NotNull(secondRead.CommitReceipt);
+            Assert.Equal((true, 42), await secondRead.CommitReceipt.WaitAsync(timeout));
+            Assert.Equal(2, calls);
+        }
+        finally
+        {
+            firstCaller.Cancel();
+        }
+    }
+
+    [Fact]
+    public async Task GetScopedAsync_FactoryCancellationWithLiveCallerTokenUsesFailureCache()
+    {
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
+        var scope = new MemoRefreshScope();
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
+        var failure = new OperationCanceledException("The factory canceled independently of the reader.");
+        var calls = 0;
+
+        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(scope, 42, (int _, CancellationToken _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromException<int>(failure);
+        }, policy);
+
+        Assert.Same(failure, await Assert.ThrowsAnyAsync<OperationCanceledException>(Read));
+        Assert.Same(failure, await Assert.ThrowsAnyAsync<OperationCanceledException>(Read));
+        Assert.Equal(1, calls);
     }
 
     [Fact]
@@ -911,7 +1009,7 @@ public class MemoTests : IDisposable
             scope.Close();
             backgroundRelease.SetResult(2);
             Assert.Equal((false, 0), await stale.CommitReceipt!);
-            await memo.DrainScopedBackgroundRefreshesAsync(scope).WaitAsync(TimeSpan.FromSeconds(5));
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(2, calls);
         }
         finally
@@ -979,14 +1077,14 @@ public class MemoTests : IDisposable
             Assert.Same(stale.CommitReceipt, staleReader.CommitReceipt);
             ownerCancellation.Cancel();
             Assert.Equal((false, 0), await stale.CommitReceipt!);
-            await memo.DrainScopedBackgroundRefreshesAsync(scope).WaitAsync(TimeSpan.FromSeconds(5));
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
             var faulted = await Read();
             Assert.Equal(1, faulted.Value);
             Assert.NotNull(faulted.CommitReceipt);
             await faultedRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal((false, 0), await faulted.CommitReceipt!);
-            await memo.DrainScopedBackgroundRefreshesAsync(scope).WaitAsync(TimeSpan.FromSeconds(5));
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(3, calls);
         }
         finally
@@ -1068,7 +1166,7 @@ public class MemoTests : IDisposable
         finally
         {
             backgroundRelease.TrySetResult(11);
-            await memo.DrainScopedBackgroundRefreshesAsync(scope).WaitAsync(timeout);
+            await scope.DrainBackgroundRefreshesAsync().WaitAsync(timeout);
         }
 
         clock.Advance(TimeSpan.FromSeconds(2));
@@ -1078,7 +1176,7 @@ public class MemoTests : IDisposable
     }
 
     [Fact]
-    public async Task MemoGlobalDrainJoinsItsGroupedRefreshesAndDisposedMemoCanDrainAcrossMemos()
+    public async Task ScopeDrainJoinsRefreshesAcrossMemosAndCancelsOnlyItsWait()
     {
         var clock = new MemoClock();
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
@@ -1148,20 +1246,33 @@ public class MemoTests : IDisposable
             Assert.Same(staleB.CommitReceipt, staleBAgain.CommitReceipt);
             await Task.WhenAll(startedA.Task, startedB.Task).WaitAsync(TimeSpan.FromSeconds(5));
 
+            using var waitCancellation = new CancellationTokenSource();
+            var cancelledScopeWait = scope.DrainBackgroundRefreshesAsync(waitCancellation.Token);
+            Assert.False(cancelledScopeWait.IsCompleted);
+            waitCancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledScopeWait);
+            Assert.Throws<OperationCanceledException>(
+                () => { _ = scope.DrainBackgroundRefreshesAsync(waitCancellation.Token); });
+            Assert.False(staleA.CommitReceipt.IsCompleted);
+            Assert.False(staleB.CommitReceipt.IsCompleted);
+
             memoDrain = memoA.DrainBackgroundRefreshesAsync();
             drainReceiver.Dispose();
-            scopeDrain = drainReceiver.DrainScopedBackgroundRefreshesAsync(scope);
+            var forwardedScopeDrain = drainReceiver.DrainScopedBackgroundRefreshesAsync(scope);
+            scopeDrain = scope.DrainBackgroundRefreshesAsync();
             Assert.False(memoDrain.IsCompleted);
+            Assert.False(forwardedScopeDrain.IsCompleted);
             Assert.False(scopeDrain.IsCompleted);
 
             releaseA.SetResult(12);
             Assert.Equal((true, 12), await staleA.CommitReceipt!);
             await memoDrain.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(forwardedScopeDrain.IsCompleted);
             Assert.False(scopeDrain.IsCompleted);
 
             releaseB.SetResult(23);
             Assert.Equal((true, 23), await staleB.CommitReceipt!);
-            await scopeDrain.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(scopeDrain, forwardedScopeDrain).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(2, callsA);
             Assert.Equal(2, callsB);
         }
