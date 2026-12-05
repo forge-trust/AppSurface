@@ -125,7 +125,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 7,
+                schema = 8,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -213,11 +213,13 @@ internal static class LocalEvidenceInputFingerprint
     private static async Task HashInputsAsync(IEnumerable<InputEntry> inputs,
         IDictionary<string, string> files, long remainingBytes, bool includeExecutePermissions, CancellationToken token)
     {
+        // Package managers can expose the same resolved file through several logical paths.
+        var hashedFiles = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var input in inputs)
         {
             token.ThrowIfCancellationRequested();
             var digest = "directory";
-            if (!input.IsDirectory)
+            if (!input.IsDirectory && !hashedFiles.TryGetValue(input.PhysicalPath, out digest))
             {
                 try
                 {
@@ -230,6 +232,7 @@ internal static class LocalEvidenceInputFingerprint
                     if (includeExecutePermissions && executeBits is { } bits)
                         digest += $" {(int)bits:x}";
                     remainingBytes -= stream.Position;
+                    hashedFiles.Add(input.PhysicalPath, digest);
                 }
                 catch (InvalidDataException exception)
                 {

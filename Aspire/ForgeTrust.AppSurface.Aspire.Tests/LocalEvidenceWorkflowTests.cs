@@ -607,6 +607,41 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task ManagedOutput_HashesAnIgnoredPackageOnceAndTracksAliasTargets()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nnode_modules/\n");
+        var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
+        var first = CreatePackage("first");
+        var second = CreatePackage("second");
+        var alias = TestPathUtils.PathUnder(modules, "package");
+        Directory.CreateSymbolicLink(alias, first);
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "another-alias"), first);
+
+        var options = Options(fixture, "local", "coverage");
+        options.Remove("--output");
+        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+
+        Directory.Delete(alias);
+        Directory.CreateSymbolicLink(alias, second);
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        await AssertReusedRunAsync(workflow, options);
+
+        string CreatePackage(string name)
+        {
+            var directory = Directory.CreateDirectory(TestPathUtils.PathUnder(modules, ".pnpm", name)).FullName;
+            using var file = File.Create(TestPathUtils.PathUnder(directory, "large-dependency"));
+            file.SetLength(40 * 1024 * 1024);
+            return directory;
+        }
+    }
+
+    [Fact]
     public async Task ManagedOutput_UnsupportedIgnoredDirectoryRunsFreshAndReportsRepositoryRelativePath()
     {
         var fixture = await CreateFixtureAsync();
