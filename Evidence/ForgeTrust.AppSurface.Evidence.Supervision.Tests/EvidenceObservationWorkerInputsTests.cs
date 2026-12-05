@@ -150,6 +150,107 @@ public sealed class EvidenceObservationWorkerInputsTests
         Assert.Equal("ASEVD403", error.Code);
     }
 
+    [Fact]
+    public void AdmissionSnapshotRetainsItsOwnCopyOfTheBoundPlan()
+    {
+        using var files = new PrivateWorkerInputs();
+        var paths = new List<NormalizedDiffPath> { new("docs/A.md") };
+        var plan = new EvidencePlanner().Resolve(Policy(), paths) with { ChangedPaths = paths };
+
+        var snapshot = EvidenceAdmissionResult.SnapshotObservationPlan(plan, AdmissionDescriptor(files));
+        paths[0] = new("docs/changed.md");
+
+        Assert.Equal("docs/A.md", Assert.Single(snapshot.ChangedPaths).Path);
+        Assert.Equal(plan.PlanDigest, snapshot.PlanDigest);
+        Assert.NotSame(plan.PolicySnapshot, snapshot.PolicySnapshot);
+    }
+
+    [Theory]
+    [InlineData("missing policy")]
+    [InlineData("changed policy")]
+    [InlineData("changed paths")]
+    [InlineData("changed plan")]
+    public void AdmissionSnapshotRejectsUnboundPlanData(string change)
+    {
+        using var files = new PrivateWorkerInputs();
+        var plan = new EvidencePlanner().Resolve(Policy(), [new("docs/A.md")]);
+        var changed = change switch
+        {
+            "missing policy" => plan with { PolicySnapshot = null },
+            "changed policy" => plan with { PolicySnapshot = Policy() with { Id = "CANARY" } },
+            "changed paths" => plan with { ChangedPaths = [new("docs/CANARY.md")] },
+            "changed plan" => plan with { MatchedRuleIds = ["CANARY"] },
+            _ => throw new ArgumentOutOfRangeException(nameof(change)),
+        };
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceAdmissionResult.SnapshotObservationPlan(changed, AdmissionDescriptor(files)));
+
+        Assert.Equal("ASEVD403", error.Code);
+        Assert.DoesNotContain("CANARY", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("scope")]
+    [InlineData("conservative profile")]
+    [InlineData("resources")]
+    [InlineData("producers")]
+    [InlineData("obligations")]
+    public void AdmissionSnapshotRejectsRehashedPlansOutsideTheEmptyProfile(string change)
+    {
+        using var files = new PrivateWorkerInputs();
+        var plan = new EvidencePlanner().Resolve(Policy(), [new("docs/A.md")]);
+        var profile = plan.Profile;
+        var changedProfile = change switch
+        {
+            "scope" => profile with { Scope = EvidenceProfileScope.Release },
+            "conservative profile" => profile with { Id = "conservative" },
+            "resources" => profile with { Resources = [new("resource", "completion", 1, [])] },
+            "producers" => profile with { Producers = [new("producer", "ordinary", "1", [], ["assertion"], [], 1)] },
+            "obligations" => profile with { Obligations = [new("obligation", "risk", "reason", ["producer"], "assertion")] },
+            _ => throw new ArgumentOutOfRangeException(nameof(change)),
+        };
+        var changed = plan with { Profile = changedProfile, PlanDigest = string.Empty };
+        changed = changed with { PlanDigest = EvidenceDigest.CanonicalSha256(changed) };
+        var descriptor = AdmissionDescriptor(files) with { ObservationProfileIds = [changedProfile.Id] };
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceAdmissionResult.SnapshotObservationPlan(changed, descriptor));
+
+        Assert.Equal("ASEVD406", error.Code);
+    }
+
+    [Theory]
+    [InlineData("mode")]
+    [InlineData("proof digest")]
+    [InlineData("producer selection")]
+    [InlineData("solution")]
+    [InlineData("profile selection")]
+    public void AdmissionSnapshotRejectsIncompatibleDescriptorData(string change)
+    {
+        using var files = new PrivateWorkerInputs();
+        var plan = new EvidencePlanner().Resolve(Policy(), [new("docs/A.md")]);
+        var descriptor = AdmissionDescriptor(files);
+        var changed = change switch
+        {
+            "mode" => descriptor with { Mode = "CANARY" },
+            "proof digest" => descriptor with { ProofDigest = new string('f', 64) },
+            "producer selection" => descriptor with { ObservationProducerIds = ["CANARY"] },
+            "solution" => descriptor with { Solution = TestPathUtils.PathUnder(files.Root, "CANARY.sln") },
+            "profile selection" => descriptor with { ObservationProfileIds = ["CANARY"] },
+            _ => throw new ArgumentOutOfRangeException(nameof(change)),
+        };
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceAdmissionResult.SnapshotObservationPlan(plan, changed));
+
+        Assert.Equal("ASEVD406", error.Code);
+        Assert.DoesNotContain("CANARY", error.Message, StringComparison.Ordinal);
+    }
+
+    private static EvidenceLinuxWorkerDescriptor AdmissionDescriptor(PrivateWorkerInputs files) =>
+        Descriptor(files, TestPathUtils.PathUnder(files.ToolRoot, "policy.json"), []) with { ProofDigest = string.Empty };
+
     private static EvidenceLinuxWorkerDescriptor Descriptor(
         PrivateWorkerInputs files,
         string policyFile,

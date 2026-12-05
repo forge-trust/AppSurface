@@ -33,6 +33,18 @@ internal sealed class EvidenceAdmissionResult
         if (!worker.IsArmed || string.IsNullOrWhiteSpace(descriptor.RunId))
             throw new EvidenceAdmissionException("ASEVD402", "Matching independent supervision is not armed.");
 
+        var snapshot = SnapshotObservationPlan(plan, descriptor);
+        cancellationToken.ThrowIfCancellationRequested();
+        return new EvidenceAdmissionResult(snapshot);
+    }
+
+    /// <summary>Copies the plan and verifies its digests and empty profile against the descriptor data.</summary>
+    /// <param name="plan">The resolved Observation plan, including its policy snapshot.</param>
+    /// <param name="descriptor">The worker descriptor data used to select the permitted profile.</param>
+    /// <returns>A detached plan snapshot for the authenticated caller to retain.</returns>
+    /// <remarks>Only <see cref="AdmitObservation"/> checks the live worker and issues the admission capability.</remarks>
+    internal static EvidencePlan SnapshotObservationPlan(EvidencePlan plan, EvidenceLinuxWorkerDescriptor descriptor)
+    {
         var snapshot = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
         if (snapshot.PolicySnapshot is null
             || snapshot.PolicyDigest != EvidenceDigest.CanonicalSha256(snapshot.PolicySnapshot)
@@ -48,8 +60,7 @@ internal sealed class EvidenceAdmissionResult
             || !descriptor.ObservationProfileIds.Contains(profile.Id, StringComparer.Ordinal))
             throw new EvidenceAdmissionException("ASEVD406", "The protected worker requires a declared empty Observation profile.");
 
-        cancellationToken.ThrowIfCancellationRequested();
-        return new EvidenceAdmissionResult(snapshot);
+        return snapshot;
     }
 
     /// <summary>Activates once after exclusive output allocation binds the actual retained handle identity.</summary>
