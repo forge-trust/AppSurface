@@ -1,12 +1,42 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
+using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 /// <summary>Endpoint data controls and unprivileged local socket regressions; never root custody acceptance.</summary>
 public sealed class LinuxOwnedUnixEndPointTests
 {
+    [UnixSocketFact]
+    public void BoundEndpointCheckRequiresTheExactUnixSocketPath()
+    {
+        var directory = FreshDirectory();
+        var socketPath = TestPathUtils.PathUnder(directory, "control.sock");
+        var otherPath = TestPathUtils.PathUnder(directory, "other.sock");
+        try
+        {
+            using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            RejectEndpoint(listener, socketPath);
+            listener.Bind(new LinuxOwnedUnixEndPoint(socketPath));
+            LinuxControlListenerPolicy.RequireBoundSocketPath(listener, socketPath);
+            RejectEndpoint(listener, otherPath);
+
+            using var internetSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            internetSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            RejectEndpoint(internetSocket, socketPath);
+        }
+        finally
+        {
+            File.Delete(socketPath);
+            Directory.Delete(directory);
+        }
+
+        static void RejectEndpoint(Socket socket, string expectedPath) => Assert.Equal("ASEVD402",
+            Assert.Throws<EvidenceAdmissionException>(() => LinuxControlListenerPolicy.RequireBoundSocketPath(socket, expectedPath)).Code);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]

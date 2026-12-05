@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -23,6 +24,14 @@ public sealed class LinuxControlListenerTests
     private const uint WorkerGid = 65011;
     private static readonly LinuxProtectedMetadata Created = new(0, 41, 91, 0, 0, 0xc1ff, 1, 0, 10, 20, 11, 21);
     private static readonly LinuxProtectedMetadata Sealed = Created with { Gid = WorkerGid, Mode = 0xc1b0 };
+
+    [Theory]
+    [InlineData(SocketError.OperationAborted, true)]
+    [InlineData(SocketError.Interrupted, true)]
+    [InlineData(SocketError.WouldBlock, false)]
+    [InlineData(SocketError.ConnectionAborted, false)]
+    public void InterruptedAcceptClassificationRecognizesOnlyTheClosedSocketErrors(SocketError error, bool expected) =>
+        Assert.Equal(expected, LinuxControlListenerPolicy.IsInterruptedAccept(error));
 
     [Fact]
     public void FreshRootSocketMayHaveAnyUmaskButCannotAlreadyCarryAnotherOwnerOrLink()

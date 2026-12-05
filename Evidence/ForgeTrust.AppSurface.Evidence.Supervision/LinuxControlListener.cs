@@ -36,6 +36,19 @@ internal static class LinuxControlListenerPolicy
         if (value != expected) throw Invalid();
     }
 
+    /// <summary>Requires a bound Unix endpoint with the caller's exact retained socket pathname.</summary>
+    /// <remarks>The caller holds its listener gate and independently checks the retained name, metadata and owner.</remarks>
+    internal static void RequireBoundSocketPath(Socket socket, string expectedPath)
+    {
+        if (!socket.IsBound || socket.LocalEndPoint is not UnixDomainSocketEndPoint endpoint
+            || endpoint.ToString() != expectedPath) throw Invalid();
+    }
+
+    /// <summary>Recognizes the socket errors that can denote an interrupted accept after the owner closes its listener.</summary>
+    /// <remarks>The caller must separately observe the original close before treating the error as expected.</remarks>
+    internal static bool IsInterruptedAccept(SocketError error) =>
+        error is SocketError.OperationAborted or SocketError.Interrupted;
+
     /// <summary>Checks selected worker data against this owner's generation and independently selected account IDs.</summary>
     /// <remarks>Only the private native factory's retained process object establishes actual kernel continuity.</remarks>
     internal static void RequireWorkerSelection(Guid generation, uint pid, uint uid, uint gid,
@@ -75,7 +88,7 @@ internal static class LinuxControlListenerPolicy
 /// retained until ReleaseAsync or disposal actually closes them. These checks establish transport ownership,
 /// never worker admission, procedure selection, workload exit or artifact custody.
 ///
-/// The server must register handler ownership before awaiting AcceptAsync and join handler I/O separately.
+/// The server retains the registered accept task before dispatch and joins handler I/O separately.
 /// CloseAcceptAdmissionAsync is the pre-EXIT-ACK barrier: it closes only listening admission, joins the
 /// pending accept/late close and keeps published connections plus named handles alive. The server must join
 /// its EXIT and other handlers before full disposal on this orderly path. An actually returned late socket
@@ -217,21 +230,12 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         }
     }
 
-    /// <summary>Accepts one connection for the same actual worker, after sealed descriptor publication.</summary>
-    /// <remarks>
-    /// Only one pending accept is allowed, with at most 32 retained connections. Cancellation closes the actual
-    /// listening socket, joins the actual pending accept and disposes any late connection before rejecting.
-    /// The caller retains the process identity until every accepted connection and handler has joined.
-    /// </remarks>
-    internal Task<LinuxControlConnection> AcceptAsync(LinuxProcessIdentity worker, CancellationToken token)
-    {
-        var registered = RegisterAccept(worker, token);
-        registered.Dispatch();
-        return registered.Task;
-    }
-
     /// <summary>Atomically checks the worker and reserves its accept, without dispatching under caller locks.</summary>
-    /// <remarks>The server releases its execution gate before dispatch; the retained native checks remain unchanged.</remarks>
+    /// <remarks>
+    /// The server releases its execution gate before dispatch. One accept can be pending after sealed descriptor
+    /// publication, with at most 32 retained connections. Cancellation closes the listener and joins the actual
+    /// accept before rejecting. The server retains the worker identity through all connection and handler joins.
+    /// </remarks>
     internal SupervisionAcceptOwnership<LinuxControlConnection>.RegisteredAccept RegisterAccept(
         LinuxProcessIdentity worker, CancellationToken token)
     {
@@ -366,7 +370,7 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             catch (ObjectDisposedException) when (Volatile.Read(ref _socketClosed) != 0)
             { throw new SupervisionAcceptShutdownException(); }
             catch (SocketException error) when (Volatile.Read(ref _socketClosed) != 0
-                && error.SocketErrorCode is SocketError.OperationAborted or SocketError.Interrupted)
+                && LinuxControlListenerPolicy.IsInterruptedAccept(error.SocketErrorCode))
             { throw new SupervisionAcceptShutdownException(); }
         }
     }
@@ -397,10 +401,7 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         RequireNamed(_parent, _socketMetadata);
         stage = LinuxControlFailureStage.ListenerEndpoint;
         if (Volatile.Read(ref _socketClosed) == 0)
-        {
-            if (!_socket.IsBound || _socket.LocalEndPoint is not UnixDomainSocketEndPoint endpoint
-                || endpoint.ToString() != SocketPath) throw LinuxControlListenerPolicy.Invalid();
-        }
+            LinuxControlListenerPolicy.RequireBoundSocketPath(_socket, SocketPath);
         else if (!allowClosedListener) throw LinuxControlListenerPolicy.Invalid();
         stage = LinuxControlFailureStage.ListenerCancellation;
         token.ThrowIfCancellationRequested();
