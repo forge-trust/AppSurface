@@ -94,6 +94,33 @@ public sealed class SupervisionPreparationFramingTests
         Assert.True(stream.Finished.Task.IsCompletedSuccessfully);
     }
 
+    [Fact]
+    public async Task AdmissionStartCannotOvertakeTheOriginalPreparationWrite()
+    {
+        var stream = new HeldWriteStream();
+        await using var framing = new SupervisionControlLineFraming(stream);
+        await framing.ReadRequestAsync(default);
+        var wait = TimeSpan.FromSeconds(5);
+        var prepare = framing.WritePreparationAsync(120000, default);
+        try
+        {
+            await stream.Entered.Task.WaitAsync(wait);
+
+            var error = await Assert.ThrowsAsync<ControlLineException>(() => framing.WriteAdmissionStartAsync(default)).WaitAsync(wait);
+
+            Assert.Equal(ControlLineFailure.InvalidSequence, error.Failure);
+            Assert.False(prepare.IsCompleted);
+        }
+        finally
+        {
+            stream.Release.TrySetResult();
+            await Assert.ThrowsAsync<ControlLineException>(() => prepare.WaitAsync(wait));
+        }
+
+        Assert.True(stream.Finished.Task.IsCompleted);
+        Assert.Equal(Request, stream.ToArray());
+    }
+
     private sealed class HeldWriteStream : MemoryStream
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

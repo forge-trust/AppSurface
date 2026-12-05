@@ -9,6 +9,20 @@ public sealed class LinuxControlConnectionTests
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
     private static readonly byte[] Ready = Encoding.UTF8.GetBytes("{\"op\":\"ready\"}\n");
 
+    [Theory]
+    [InlineData("readAsync")]
+    [InlineData("writeAsync")]
+    [InlineData("close")]
+    public void FramingRequiresTheCompleteOwnedTransport(string missing)
+    {
+        var failure = Assert.Throws<ArgumentNullException>(() => new SupervisionControlLineFraming(
+            missing == "readAsync" ? null! : (_, _) => ValueTask.FromResult(0),
+            missing == "writeAsync" ? null! : (_, _) => ValueTask.CompletedTask,
+            missing == "close" ? null! : () => { }));
+
+        Assert.Equal(missing, failure.ParamName);
+    }
+
     [Fact]
     public async Task ValidFrameUsesExistingCodecAndAllowsExactlyOneReply()
     {

@@ -52,6 +52,7 @@ internal sealed partial class LinuxControlConnection : IDisposable, IAsyncDispos
     private readonly int _pid;
     private readonly uint _uid;
     private readonly uint _gid;
+    private readonly NetworkStream _stream;
     private readonly SupervisionControlLineFraming _framing;
     private int _socketDisposed;
 
@@ -64,7 +65,8 @@ internal sealed partial class LinuxControlConnection : IDisposable, IAsyncDispos
         _uid = worker.Uid;
         _gid = worker.Gid;
         RequirePeer();
-        _framing = new(new AuthenticatedStream(this));
+        _stream = new(socket, ownsSocket: false);
+        _framing = new(ReadAuthenticatedAsync, WriteAuthenticatedAsync, CloseTransport);
     }
 
     /// <summary>Takes ownership of an actual accepted socket, authenticating before any stream is exposed.</summary>
@@ -143,6 +145,24 @@ internal sealed partial class LinuxControlConnection : IDisposable, IAsyncDispos
     /// <remarks>Outstanding ReadRequestAsync/WriteResponseAsync tasks must also be joined by their owner.</remarks>
     public ValueTask DisposeAsync() => _framing.DisposeAsync();
 
+    private ValueTask<int> ReadAuthenticatedAsync(Memory<byte> buffer, CancellationToken token)
+    {
+        RequirePeer(token);
+        return _stream.ReadAsync(buffer, token);
+    }
+
+    private ValueTask WriteAuthenticatedAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        RequirePeer(token);
+        return _stream.WriteAsync(buffer, token);
+    }
+
+    private void CloseTransport()
+    {
+        try { _stream.Dispose(); }
+        finally { DisposeSocket(); }
+    }
+
     private void DisposeSocket()
     {
         if (Interlocked.Exchange(ref _socketDisposed, 1) == 0) _socket.Dispose();
@@ -186,49 +206,6 @@ internal sealed partial class LinuxControlConnection : IDisposable, IAsyncDispos
     [LibraryImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
     private static partial int GetPeerCredentials(SafeSocketHandle socket, int level, int option,
         out PeerCredentials credentials, ref uint length);
-
-    private sealed class AuthenticatedStream : Stream
-    {
-        private readonly LinuxControlConnection _owner;
-        private readonly NetworkStream _stream;
-        private int _disposed;
-
-        internal AuthenticatedStream(LinuxControlConnection owner)
-        {
-            _owner = owner;
-            _stream = new(owner._socket, ownsSocket: false);
-        }
-
-        public override bool CanRead => true;
-        public override bool CanWrite => true;
-        public override bool CanSeek => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            _owner.RequirePeer(cancellationToken);
-            return _stream.ReadAsync(buffer, cancellationToken);
-        }
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            _owner.RequirePeer(cancellationToken);
-            return _stream.WriteAsync(buffer, cancellationToken);
-        }
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
-            {
-                try { _stream.Dispose(); }
-                finally { _owner.DisposeSocket(); }
-            }
-            base.Dispose(disposing);
-        }
-        public override void Flush() => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-    }
 }
 
 /// <summary>Counted single-attempt JSON-line framing over an owned stream, without peer authentication.</summary>
@@ -247,7 +224,9 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
     /// <summary>Checkpoint-one response line bound including LF; larger artifact replies are not yet supported.</summary>
     internal const int MaximumResponseLineBytes = 64 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private readonly Stream _stream;
+    private readonly Func<Memory<byte>, CancellationToken, ValueTask<int>> _readAsync;
+    private readonly Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> _writeAsync;
+    private readonly Action _close;
     private int _readAttempt;
     private int _writeAttempt;
     private int _preparationPhase;
@@ -266,8 +245,21 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
     /// <summary>Takes ownership of a stream for framing data controls, without credentials or admission.</summary>
     /// <param name="stream">Actual readable/writable stream; disposed on failure, cancellation or completed response.</param>
     internal SupervisionControlLineFraming(Stream stream)
+        : this((stream ?? throw new ArgumentNullException(nameof(stream))).ReadAsync, stream.WriteAsync, stream.Dispose)
     {
-        _stream = stream ?? throw new ArgumentNullException(nameof(stream));
+    }
+
+    /// <summary>Takes ownership of the asynchronous framing operations and their close.</summary>
+    /// <param name="readAsync">Reads from the original owned connection or controlled stream.</param>
+    /// <param name="writeAsync">Writes to the same original connection or controlled stream.</param>
+    /// <param name="close">Closes the resource once through the framing lifetime.</param>
+    /// <remarks>The protected connection supplies its own peer checks before invoking network I/O.</remarks>
+    internal SupervisionControlLineFraming(Func<Memory<byte>, CancellationToken, ValueTask<int>> readAsync,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> writeAsync, Action close)
+    {
+        _readAsync = readAsync ?? throw new ArgumentNullException(nameof(readAsync));
+        _writeAsync = writeAsync ?? throw new ArgumentNullException(nameof(writeAsync));
+        _close = close ?? throw new ArgumentNullException(nameof(close));
     }
 
     /// <summary>Consumes at most one bounded LF request and returns detached codec data.</summary>
@@ -286,7 +278,7 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
                 cancellationToken.ThrowIfCancellationRequested();
                 EnsureOpen();
                 var capacity = Math.Min(4096, frame.Length - used);
-                var count = await _stream.ReadAsync(frame.AsMemory(used, capacity), cancellationToken).ConfigureAwait(false);
+                var count = await _readAsync(frame.AsMemory(used, capacity), cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 EnsureOpen();
                 if (count <= 0 || count > capacity) throw Reject(ControlLineFailure.InvalidFrame);
@@ -358,10 +350,10 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
             token.ThrowIfCancellationRequested(); EnsureOpen();
             var bytes = EvidenceCanonicalJson.Serialize(new { ok = true, phase = "work-accepted", body_blocked = true });
             var frame = new byte[bytes.Length + 1]; bytes.CopyTo(frame, 0); frame[^1] = (byte)'\n';
-            await _stream.WriteAsync(frame.AsMemory(), token).ConfigureAwait(false);
+            await _writeAsync(frame.AsMemory(), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested(); EnsureOpen();
-            if (Interlocked.CompareExchange(ref _acceptedWorkWritePhase, 2, 1) != 1)
-                throw Reject(ControlLineFailure.InvalidSequence);
+            // Only the writer that reserved phase 1 may publish completion.
+            Volatile.Write(ref _acceptedWorkWritePhase, 2);
         }
         catch (Exception error) when (token.IsCancellationRequested && Recoverable(error))
         {
@@ -391,10 +383,10 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
                 ? EvidenceCanonicalJson.Serialize(new { ok = true, phase = "pre-admission", remaining_job_ms = milliseconds!.Value })
                 : EvidenceCanonicalJson.Serialize(new { ok = true, phase = "admission-start" });
             var frame = new byte[bytes.Length + 1]; bytes.CopyTo(frame, 0); frame[^1] = (byte)'\n';
-            await _stream.WriteAsync(frame.AsMemory(), token).ConfigureAwait(false);
+            await _writeAsync(frame.AsMemory(), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested(); EnsureOpen();
-            if (Interlocked.CompareExchange(ref _preparationPhase, expectedPhase + 2, expectedPhase + 1) != expectedPhase + 1)
-                throw Reject(ControlLineFailure.InvalidSequence);
+            // The two reservations accept only even states. No other writer can change this odd state.
+            Volatile.Write(ref _preparationPhase, expectedPhase + 2);
         }
         catch (Exception error) when (token.IsCancellationRequested && Recoverable(error))
         {
@@ -442,7 +434,7 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
             using (var json = JsonDocument.Parse(frame.AsMemory(0, utf8Json.Length), new JsonDocumentOptions { MaxDepth = 8 }))
                 if (json.RootElement.ValueKind != JsonValueKind.Object) throw Reject(ControlLineFailure.InvalidJson);
             frame[^1] = (byte)'\n';
-            await _stream.WriteAsync(frame.AsMemory(), cancellationToken).ConfigureAwait(false);
+            await _writeAsync(frame.AsMemory(), cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             EnsureOpen();
             await DisposeAsync().ConfigureAwait(false);
@@ -466,7 +458,7 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
 
     /// <summary>Initiates the actual owned close exactly once; repeated callers do not establish its completion.</summary>
     /// <remarks>
-    /// The first caller may block in Stream.Dispose. No lock is held. Concurrent callers must await DisposeAsync
+    /// The first caller may block while closing. No lock is held. Concurrent callers must await DisposeAsync
     /// before treating close as settled. Read/write failure paths independently join this completion before returning.
     /// </remarks>
     public void Dispose()
@@ -475,7 +467,7 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
         Volatile.Write(ref _disposeFailed, 1);
         try
         {
-            _stream.Dispose();
+            _close();
             Volatile.Write(ref _disposeFailed, 0);
         }
         catch (Exception error) when (Recoverable(error)) { /* Preserve the closed failure flag without raw text. */ }
