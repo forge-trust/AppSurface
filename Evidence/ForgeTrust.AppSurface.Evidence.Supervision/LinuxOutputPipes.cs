@@ -140,6 +140,10 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     /// <remarks>Stop the owned unit/descendants first when cancellation or a stalled writer prevents completion.</remarks>
     internal Task<SupervisionOutputReceipt> JoinAsync() => _ownership.JoinAsync();
 
+    /// <summary>Joins and reports the original worker output before closing its read handles.</summary>
+    internal Task<(bool Closed, bool Failed)> FinalizeWorkerOutputAsync(Action<SupervisionOutputReceipt> observeJoined) =>
+        _ownership.FinalizeWorkerOutputAsync(observeJoined);
+
     /// <summary>Closes local writes, joins the original collector, then closes both reads exactly once.</summary>
     /// <remarks>
     /// Join the actual start and stop externally owned writers first. This can block while inherited writers
@@ -320,6 +324,31 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
             if (_fatalWriteCloseFailure is { } fatalWriteClose) ExceptionDispatchInfo.Throw(fatalWriteClose);
             if (_writeCloseFailed) throw Rejected(SupervisionOutputPipeFailure.CloseFailed);
         }
+    }
+
+    /// <summary>Finalizes worker output after the original writer containment and start join.</summary>
+    /// <param name="observeJoined">Retains the original receipt before disposal, including a failed receipt.</param>
+    /// <returns>Whether disposal succeeded and whether any output operation failed.</returns>
+    /// <remarks>Every later operation is attempted even when a local writer close or collector join fails.
+    /// The worker owner combines these results with its native unit and monitor checks before publishing settlement.</remarks>
+    internal async Task<(bool Closed, bool Failed)> FinalizeWorkerOutputAsync(Action<SupervisionOutputReceipt> observeJoined)
+    {
+        var failed = false;
+        try { CloseWriteCopies(); }
+        catch { failed = true; }
+        try
+        {
+            var output = await JoinAsync().ConfigureAwait(false);
+            observeJoined(output);
+            if (!output.Successful) failed = true;
+        }
+        catch { failed = true; }
+        try
+        {
+            await DisposeAsync().ConfigureAwait(false);
+            return (true, failed);
+        }
+        catch { return (false, true); }
     }
 
     /// <summary>Registers disposal once, joins output before read closure, and repeats the same failed task.</summary>

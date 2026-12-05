@@ -294,6 +294,76 @@ public sealed class LinuxOutputPipesTests
         Assert.Equal(1, writes.Second.CloseCount);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task WorkerFinalizerReportsOriginalReceiptBeforeClosingReads(
+        bool failRead, bool failWriterClose, bool failReaderClose)
+    {
+        var stdout = new CloseBarrierStream(fail: failReaderClose);
+        var stderr = new GatedReadStream(failRead: failRead);
+        var first = new CountedWriteCloser(fail: failWriterClose);
+        var second = new CountedWriteCloser();
+        var owner = new SupervisionOutputPipeOwnership(stdout, stderr, first, second);
+        var collection = owner.BeginCollectAsync(default);
+        var observations = new List<SupervisionOutputReceipt>();
+        var finalization = owner.FinalizeWorkerOutputAsync(observations.Add);
+        try
+        {
+            await Task.WhenAll(stdout.Entered.Task, stderr.Entered.Task).WaitAsync(Guard);
+            Assert.False(finalization.IsCompleted);
+
+            stdout.ReleaseEof();
+            stderr.ReleaseEof();
+            await stdout.CloseEntered.Task.WaitAsync(Guard);
+            var collected = await collection.WaitAsync(Guard);
+
+            Assert.False(finalization.IsCompleted);
+            Assert.Same(collected, Assert.Single(observations));
+            Assert.Equal(failRead ? SupervisionOutputFailure.ReadFailed : SupervisionOutputFailure.None, collected.Failure);
+            Assert.Equal(0, stdout.DisposeCount);
+            Assert.Equal(0, stderr.DisposeCount);
+        }
+        finally
+        {
+            stdout.ReleaseEof();
+            stderr.ReleaseEof();
+            stdout.ReleaseClose();
+            await finalization.WaitAsync(Guard);
+        }
+
+        // A local writer close failure stays latched through disposal, even after both readers close.
+        Assert.Equal((!failWriterClose && !failReaderClose, failRead || failWriterClose || failReaderClose),
+            await finalization.WaitAsync(Guard));
+        Assert.Equal(1, stdout.DisposeCount);
+        Assert.Equal(1, stderr.DisposeCount);
+        Assert.Equal(1, first.CloseCount);
+        Assert.Equal(1, second.CloseCount);
+    }
+
+    [Fact]
+    public async Task WorkerFinalizerWithoutCollectionStillClosesResourcesAndReportsFailure()
+    {
+        var stdout = new GatedReadStream();
+        var stderr = new GatedReadStream();
+        var writes = Writes();
+        var owner = new SupervisionOutputPipeOwnership(stdout, stderr, writes.First, writes.Second);
+        var observationCount = 0;
+
+        var result = await owner.FinalizeWorkerOutputAsync(_ => observationCount++).WaitAsync(Guard);
+
+        Assert.Equal((true, true), result);
+        Assert.Equal(0, observationCount);
+        Assert.Equal(0, stdout.ReadCount);
+        Assert.Equal(0, stderr.ReadCount);
+        Assert.Equal(1, stdout.DisposeCount);
+        Assert.Equal(1, stderr.DisposeCount);
+        Assert.Equal(1, writes.First.CloseCount);
+        Assert.Equal(1, writes.Second.CloseCount);
+    }
+
     [Fact]
     public async Task LoweredSharedBudgetCountsOverflowWithoutDetachedSiblingOrRaisedLimits()
     {

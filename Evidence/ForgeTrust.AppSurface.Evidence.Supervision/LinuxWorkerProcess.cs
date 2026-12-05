@@ -731,17 +731,13 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         }
         if (_pipes is not null)
         {
-            try { _pipes.CloseWriteCopies(); }
-            catch { failed = true; }
-            try
+            var outputClose = await _pipes.FinalizeWorkerOutputAsync(output =>
             {
-                _output = await _pipes.JoinAsync().ConfigureAwait(false);
+                _output = output;
                 _stopTiming?.Observe(LinuxWorkerStopMilestone.PumpsJoined);
-                if (!_output.Successful) failed = true;
-            }
-            catch { failed = true; }
-            try { await _pipes.DisposeAsync().ConfigureAwait(false); pipesClosed = true; }
-            catch { failed = true; }
+            }).ConfigureAwait(false);
+            pipesClosed = outputClose.Closed;
+            failed |= outputClose.Failed;
         }
         try { _observations?.Dispose(); }
         catch { failed = true; unitJoined = false; }
