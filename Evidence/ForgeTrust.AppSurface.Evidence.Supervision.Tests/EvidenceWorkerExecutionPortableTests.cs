@@ -534,6 +534,40 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_PropagatesFatalRuntimeExceptionsWithoutConvertingTheStage()
+    {
+        // Supply managed exception objects through the callback task to exercise their classification.
+        foreach (var fatal in new Exception[]
+        {
+            new OutOfMemoryException("synthetic fatal runtime outcome"),
+            new StackOverflowException("synthetic fatal runtime outcome"),
+            new AccessViolationException("synthetic fatal runtime outcome"),
+        })
+        {
+            var supervisor = new FakeSupervisor();
+            var execution = new EvidenceWorkerExecution(
+                supervisor,
+                new ManualClock(),
+                JobAllowance,
+                CleanupAllowance,
+                StoppingAllowance);
+
+            var escaped = await Assert.ThrowsAnyAsync<Exception>(() => execution.ExecuteAsync(
+                EvidenceRunStage.Resource,
+                TimeSpan.FromSeconds(2),
+                _ => ValueTask.FromException<string>(fatal))
+                .AsTask()
+                .WaitAsync(TestGuard));
+
+            Assert.Same(fatal, escaped);
+            Assert.Equal(EvidenceWorkerTerminalCode.None, execution.TerminalCode);
+            Assert.False(execution.IsAdmissionClosed);
+            Assert.Equal(0, supervisor.RequestStopCalls);
+            Assert.Equal(0, supervisor.WaitForOwnedExitCalls);
+        }
+    }
+
+    [Fact]
     public async Task RequestTerminalStopAsyncRequiresACauseAndJoinedCleanupGuardTracksThePhase()
     {
         var execution = CreateExecution();
