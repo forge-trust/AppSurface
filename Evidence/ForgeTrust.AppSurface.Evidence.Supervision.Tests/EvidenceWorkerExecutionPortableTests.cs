@@ -211,6 +211,52 @@ public sealed class EvidenceWorkerExecutionPortableTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ExecuteAsync_RejectsCompletedStageWhenCallerCancelsAtTheDeadlineCheck(bool deadlineAlsoExpired)
+    {
+        var supervisor = new FakeSupervisor();
+        var clock = new ManualClock();
+        var execution = CreateExecution(supervisor, clock);
+        var deadline = TimeSpan.FromSeconds(2);
+        using var caller = new CancellationTokenSource();
+        var releaseCallback = Signal();
+        var stage = execution.ExecuteAsync(EvidenceRunStage.Resource, deadline, async _ =>
+        {
+            await releaseCallback.Task;
+            return "unpublished stage value";
+        }, caller.Token).AsTask();
+
+        try
+        {
+            await clock.WaitForNewTimerAsync(0).WaitAsync(TestGuard);
+            clock.OnNextTimestamp(() =>
+            {
+                if (deadlineAlsoExpired) clock.ElapseWithoutDeliveringTimers(deadline);
+                caller.Cancel();
+            });
+        }
+        finally { releaseCallback.TrySetResult(); }
+
+        var result = await stage.WaitAsync(TestGuard);
+        Assert.Null(result.Value);
+        if (deadlineAlsoExpired)
+        {
+            Assert.Equal(EvidenceWorkerStageOutcome.TimedOut, result.Outcome);
+            Assert.Equal(EvidenceWorkerTerminalCode.DeadlineExceeded, execution.TerminalCode);
+            Assert.IsType<TimeoutException>(execution.TerminalException);
+        }
+        else
+        {
+            Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+            Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+            Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+        }
+        Assert.True(execution.OwnWorkStopped);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task ExecuteAsync_RejectsStageValueWhenInterruptedDuringTheFinalLeaseCheck(bool cancelCaller)
     {
         var supervisor = new FakeSupervisor();

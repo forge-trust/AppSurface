@@ -577,8 +577,7 @@ internal sealed class EvidenceWorkerExecution
             throw _fatalTermination("Owned Evidence callback or write remained active after its bounded grace.");
         }
 
-        try { await callbackJoins.ConfigureAwait(false); }
-        catch (Exception ex) when (IsRecoverableException(ex)) { Latch(EvidenceWorkerTerminalCode.CleanupFailed, ex); }
+        await callbackJoins.ConfigureAwait(false);
 
         if (!await WaitWithinStopDeadlineAsync(exitTask, stopStartedAt, grace).ConfigureAwait(false))
         {
