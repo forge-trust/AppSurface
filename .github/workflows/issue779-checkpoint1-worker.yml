@@ -258,6 +258,20 @@ jobs:
           path: ${{ runner.temp }}/observation-coverage
           retention-days: 1
           if-no-files-found: error
+      - name: Stage raw coverage branch diagnostics
+        id: branch-diagnostics
+        if: ${{ success() && (matrix.selector == 'None' || matrix.instrumented) }}
+        continue-on-error: true
+        run: python3 -B .github/issue779-checkpoint1/observation-coverage.py branch-diagnostics
+      - name: Preserve raw coverage branch diagnostics
+        if: ${{ success() && steps.branch-diagnostics.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: observation-branch-diagnostics-${{ matrix.selector }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/observation-branch-diagnostics
+          retention-days: 1
+          if-no-files-found: ignore
 
   aggregate:
     name: Reconcile all sixteen current worker controls

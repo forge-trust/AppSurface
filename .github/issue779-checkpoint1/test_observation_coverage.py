@@ -74,6 +74,7 @@ class ObservationCoverageTests(unittest.TestCase):
         (self.evidence / "native" / "retained").mkdir(parents=True)
         self.replay = self.inputs / "coverage-replay"
         self.artifact = self.root / "observation-coverage"
+        self.branch_diagnostics = self.root / "observation-branch-diagnostics"
         self.commit = "a" * 40
         self.tree = "b" * 40
         self.build = {"sdk_version": "10.0.402", "tool": {
@@ -101,8 +102,18 @@ class ObservationCoverageTests(unittest.TestCase):
         if args[-2] == "retain-completed-fixture":
             self.assertEqual(binding.digest(b"joined pristine fixture"), args[-1])
             return
-        artifact = Path(args[args.index("--output") + 1])
+        destination = args[args.index("--output") + 1]
         selector = os.environ["C1_SELECTOR"]
+        formats = [args[index + 1] for index, arg in enumerate(args) if arg == "--format"]
+        artifact = Path(destination)
+        if destination.endswith("/"):
+            self.assertEqual(["cobertura", "json"], formats)
+            role = "combined" if artifact.name == "worker" else "supervisor"
+            (artifact / "coverage.json").write_bytes(binding.canonical({"raw-branch-report": role}))
+            artifact /= "coverage.cobertura.xml"
+        else:
+            self.assertEqual(["json"], formats)
+            self.assertEqual("supervisor.json", artifact.name)
         worker = artifact.parent.name == "worker"
         self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
         includes = [args[index + 1] for index, arg in enumerate(args) if arg == "--include"]
@@ -165,6 +176,27 @@ class ObservationCoverageTests(unittest.TestCase):
             "replayResultSha256": binding.digest(replay),
         })
 
+    def test_branch_diagnostics_bind_raw_reports_to_the_existing_coverage_receipt(self):
+        with (patch.object(binding, "verify_build"),
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=self.fake_coverlet)):
+            coverage.capture()
+        coverage.preserve_branch_diagnostics()
+
+        files = {"supervisor.json": self.replay / "supervisor.json",
+                 "combined.json": self.replay / "worker" / "coverage.json"}
+        self.assertNotEqual(files["supervisor.json"].read_bytes(), files["combined.json"].read_bytes())
+        for name, path in files.items():
+            self.assertEqual(path.read_bytes(), (self.branch_diagnostics / name).read_bytes())
+        manifest = binding.decode((self.branch_diagnostics / "manifest.json").read_bytes())
+        self.assertEqual({
+            "coverageReceiptSha256": binding.digest((self.artifact / "receipt.json").read_bytes()),
+            "pristineBuildReceiptSha256": binding.digest((self.evidence / "build.json").read_bytes()),
+            "reports": {name: binding.digest(path.read_bytes()) for name, path in files.items()},
+        }, manifest)
+        self.assertEqual({"receipt.json", "result.json", "coverage.cobertura.xml"},
+                         {path.name for path in self.artifact.iterdir()})
+
     def capture_negative_selector(self, selector, flushed, *, completed_selector=None):
         def run(args, **kwargs):
             self.fake_coverlet(args, **kwargs)
@@ -192,6 +224,11 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertEqual(NEGATIVE_SUPERVISOR_REPORT, report)
         self.assertEqual(binding.digest(report), receipt["reportSha256"])
         self.assertEqual(binding.digest((self.replay / "result.json").read_bytes()), receipt["replayResultSha256"])
+        coverage.preserve_branch_diagnostics()
+        self.assertEqual({"supervisor.json", "manifest.json"},
+                         {path.name for path in self.branch_diagnostics.iterdir()})
+        self.assertEqual((self.replay / "coverage.json").read_bytes(),
+                         (self.branch_diagnostics / "supervisor.json").read_bytes())
 
     def test_n12_binds_the_joined_worker_launch_to_the_existing_supervision_report(self):
         with (patch.dict(os.environ, {"C1_SELECTOR": "N12"}),
@@ -220,6 +257,8 @@ class ObservationCoverageTests(unittest.TestCase):
         receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
         self.assertIsNone(receipt["reportSha256"])
         self.assertEqual({"receipt.json", "result.json"}, {path.name for path in self.artifact.iterdir()})
+        coverage.preserve_branch_diagnostics()
+        self.assertFalse(self.branch_diagnostics.exists())
 
     def test_missing_flush_on_other_selectors_fails_closed(self):
         with self.assertRaisesRegex(binding.Rejected, "coverage-supervisor-flush"):

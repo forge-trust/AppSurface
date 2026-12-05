@@ -195,9 +195,14 @@ def measure_worker_replay(inputs, supervisor_report, selector):
 
 def measure(inputs, role, format_name, report, temp, namespace, types, *options,
             additional_includes=(), additional_excluded_files=()):
+    formats, destination = ["--format", format_name], str(report)
+    if format_name == "cobertura":
+        # A directory lets Coverlet name both reports from the same measurement.
+        formats += ["--format", "json"]
+        destination = str(report.parent) + "/"
     command = [str(inputs / "coverage-tool" / "coverlet"), str(inputs / "tool" / ENTRY),
                "--target", "/usr/bin/python3", "--targetargs", f"-B {SCRIPT} replay {role}",
-               "--format", format_name, "--output", str(report), *options]
+               *formats, "--output", destination, *options]
     for pattern in (*REPLAY_EXCLUDED_FILES, *additional_excluded_files):
         command.extend(("--exclude-by-file", pattern))
     for name in types:
@@ -206,6 +211,34 @@ def measure(inputs, role, format_name, report, temp, namespace, types, *options,
         command.extend(("--include", pattern))
     subprocess.run(command, check=True, timeout=1200, env={**os.environ, "TMPDIR": str(temp)},
                    stdin=subprocess.DEVNULL)
+
+
+def preserve_branch_diagnostics():
+    """Retain raw branch identities alongside a completed replay for offline comparison."""
+    _, evidence, work = paths()
+    deadline = time.monotonic() + 10
+    runner_temp = Path(os.environ["RUNNER_TEMP"])
+    receipt_raw = binding.read(runner_temp / "observation-coverage" / "receipt.json", 4096, deadline=deadline)
+    receipt = binding.decode(receipt_raw)
+    if receipt["reportSha256"] is None:
+        return
+
+    if receipt["selector"] in worker_hits.WORKER_REPLAY_MODULES:
+        reports = {"supervisor.json": work / "supervisor.json", "combined.json": work / "worker" / "coverage.json"}
+    else:
+        reports = {"supervisor.json": work / "coverage.json"}
+    raw_reports = {name: binding.read(path, MAX_REPORT, deadline=deadline) for name, path in reports.items()}
+    build_raw = binding.read(evidence / "build.json", deadline=deadline)
+    output = runner_temp / "observation-branch-diagnostics"
+    output.mkdir(mode=0o700)
+    for name, raw in raw_reports.items():
+        with (output / name).open("xb") as stream:
+            stream.write(raw)
+    save(output / "manifest.json", {
+        "coverageReceiptSha256": binding.digest(receipt_raw),
+        "pristineBuildReceiptSha256": binding.digest(build_raw),
+        "reports": {name: binding.digest(raw) for name, raw in raw_reports.items()},
+    })
 
 
 def verify_replay(work, pristine, selector):
@@ -468,6 +501,8 @@ def main():
     command, *args = sys.argv[1:]
     if command == "capture" and not args:
         capture()
+    elif command == "branch-diagnostics" and not args:
+        preserve_branch_diagnostics()
     elif command == "replay" and args in (["supervisor"], ["worker"]):
         replay(args[0])
     elif command == "return-hits" and (len(args) == 4 or (len(args) == 6 and args[4] != "None")):
