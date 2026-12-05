@@ -43,7 +43,6 @@ internal sealed class LinuxEmptyObservationControlServer
     private readonly ControlFailureRecorder _failureRecorder;
     private int _ioJoined;
     private int _localOwnersClosed;
-    private int _connectionCloseFailed;
     private readonly LinuxControlFailureLatch _failures = new();
     private readonly TaskCompletionSource _cancellationReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _cancellationFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -289,7 +288,7 @@ internal sealed class LinuxEmptyObservationControlServer
         owner.RequireControlIdentity(token);
         lock (_executionGate)
             if (_execution?.IsCompleted != true || Volatile.Read(ref _ioJoined) == 0
-                || Volatile.Read(ref _localOwnersClosed) == 0 || Volatile.Read(ref _connectionCloseFailed) != 0
+                || Volatile.Read(ref _localOwnersClosed) == 0 || _failureRecorder.ConnectionCloseFailed
                 || !_ledger.IsControlAdmissionClosed || _ledger.ActiveControls != 0
                 || !_ledger.IsWorkloadAdmissionClosed || _ledger.ActiveWorkloads != 0) throw Rejected();
         owner.RequireControlIdentity(token);
@@ -522,7 +521,7 @@ internal sealed class LinuxEmptyObservationControlServer
                 if (_n07 is not null && (pending is null || pending.IsCompleted)
                     && handlers.All(task => task.IsCompleted) && _ledger.ActiveControls == 0)
                     Interlocked.Exchange(ref _n07OriginalTasksCompleted, 1);
-                if (ioJoined && Volatile.Read(ref _connectionCloseFailed) == 0)
+                if (ioJoined && !_failureRecorder.ConnectionCloseFailed)
                     Interlocked.Exchange(ref _ioJoined, 1);
             }
             stage = LinuxControlFailureStage.FinalCancellation;
@@ -799,19 +798,10 @@ internal sealed class LinuxEmptyObservationControlServer
             }
             finally
             {
-                if (!released)
-                {
-                    stage = LinuxControlFailureStage.ConnectionRelease;
-                    try { await _listener.ReleaseAsync(connection).ConfigureAwait(false); }
-                    catch (Exception error) when (Recoverable(error))
-                    { _failures.Capture(stage, operation, error); Interlocked.Exchange(ref _connectionCloseFailed, 1); _sequence.RecordFailure(); }
-                }
-                stage = LinuxControlFailureStage.ReplyGateRelease;
-                if (heldReplyOrder) _replyOrder.Release();
-                stage = LinuxControlFailureStage.ControlRelease;
-                control.Dispose();
-                stage = LinuxControlFailureStage.CleanupRegistrationClose;
-                cleanupCancellation.Dispose();
+                await _failureRecorder.ReleaseHandlerResourcesAsync(
+                    released ? null : () => _listener.ReleaseAsync(connection),
+                    heldReplyOrder ? _replyOrder : null, control, cleanupCancellation, operation,
+                    currentStage => stage = currentStage).ConfigureAwait(false);
                 stage = LinuxControlFailureStage.ExitCommit;
                 if (committedExit)
                 {
@@ -936,11 +926,12 @@ internal sealed class LinuxEmptyObservationControlServer
         token.ThrowIfCancellationRequested();
     }
 
-    /// <summary>Records failures from the original server's request handlers and drain operations.</summary>
+    /// <summary>Records handler and drain failures and joins the original handler resource release.</summary>
     internal sealed class ControlFailureRecorder
     {
         private readonly LinuxControlFailureLatch _failures;
         private readonly SupervisionControlSequence _sequence;
+        private int _connectionCloseFailed;
 
         /// <summary>Uses the server's original first-failure latch and control sequence.</summary>
         internal ControlFailureRecorder(LinuxControlFailureLatch failures, SupervisionControlSequence sequence)
@@ -950,6 +941,9 @@ internal sealed class LinuxEmptyObservationControlServer
             _failures = failures;
             _sequence = sequence;
         }
+
+        /// <summary>Whether any original connection failed to close. Such a failure blocks joined I/O and custody.</summary>
+        internal bool ConnectionCloseFailed => Volatile.Read(ref _connectionCloseFailed) != 0;
 
         /// <summary>Closes the control sequence after a handler failure and preserves the original diagnostic.</summary>
         /// <param name="stage">The fixed server stage active when the request failed.</param>
@@ -972,6 +966,37 @@ internal sealed class LinuxEmptyObservationControlServer
             }
 
             _sequence.RecordFailure();
+        }
+
+        /// <summary>Joins any remaining connection release before returning the handler's other resources.</summary>
+        /// <param name="releaseConnection">The listener's original release operation, if still owned.</param>
+        /// <param name="heldReplyOrder">The original reply semaphore, when this handler holds it.</param>
+        /// <param name="control">The handler's original registered control scope.</param>
+        /// <param name="cleanupCancellation">The cleanup callback registration owned by the handler.</param>
+        /// <param name="operation">The parsed control operation, when available.</param>
+        /// <param name="atStage">Updates the handler's active diagnostic stage before each release.</param>
+        /// <remarks>Recoverable connection close failures stay latched while the handler returns its remaining resources.</remarks>
+        internal async ValueTask ReleaseHandlerResourcesAsync(Func<Task>? releaseConnection, SemaphoreSlim? heldReplyOrder,
+            SupervisionWorkRegistry.Control control, CancellationTokenRegistration cleanupCancellation,
+            EvidenceControlOperation? operation, Action<LinuxControlFailureStage> atStage)
+        {
+            if (releaseConnection is not null)
+            {
+                atStage(LinuxControlFailureStage.ConnectionRelease);
+                try { await releaseConnection().ConfigureAwait(false); }
+                catch (Exception error) when (Recoverable(error))
+                {
+                    _failures.Capture(LinuxControlFailureStage.ConnectionRelease, operation, error);
+                    Interlocked.Exchange(ref _connectionCloseFailed, 1);
+                    _sequence.RecordFailure();
+                }
+            }
+            atStage(LinuxControlFailureStage.ReplyGateRelease);
+            heldReplyOrder?.Release();
+            atStage(LinuxControlFailureStage.ControlRelease);
+            control.Dispose();
+            atStage(LinuxControlFailureStage.CleanupRegistrationClose);
+            cleanupCancellation.Dispose();
         }
 
         /// <summary>Awaits the supplied original operation and records a caught drain failure.</summary>
