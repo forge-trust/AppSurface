@@ -764,9 +764,9 @@ internal static partial class LinuxRunAccountNss
     private static unsafe LinuxRunAccountUser? User(string name, uint? number)
     {
         var encoded = NameBytes(name);
-        for (var size = 1024; size <= MaximumBufferBytes; size *= 2)
+        return ReadWithBoundedLookupBuffer<LinuxRunAccountUser>(buffer =>
         {
-            var buffer = new byte[size];
+            var size = buffer.Length;
             fixed (byte* namePointer = encoded)
             fixed (byte* bufferPointer = buffer)
             {
@@ -775,21 +775,20 @@ internal static partial class LinuxRunAccountNss
                 var code = number.HasValue
                     ? GetPwUid(number.Value, out entry, bufferPointer, (nuint)size, out result)
                     : GetPwName(namePointer, out entry, bufferPointer, (nuint)size, out result);
-                if (MustRetryLookup(code)) continue; // Never treat ERANGE as absence.
-                if (result == 0) return null;
-                return LinuxRunAccountUser.Parse(Text(entry.Name, bufferPointer, size, 32), entry.Uid, entry.Gid,
-                    Text(entry.Directory, bufferPointer, size, 4096), Text(entry.Shell, bufferPointer, size, 128));
+                if (MustRetryLookup(code)) return (true, null);
+                if (result == 0) return (false, null);
+                return (false, LinuxRunAccountUser.Parse(Text(entry.Name, bufferPointer, size, 32), entry.Uid, entry.Gid,
+                    Text(entry.Directory, bufferPointer, size, 4096), Text(entry.Shell, bufferPointer, size, 128)));
             }
-        }
-        throw NssFailed();
+        });
     }
 
     private static unsafe LinuxRunAccountGroup? Group(string name, uint? number)
     {
         var encoded = NameBytes(name);
-        for (var size = 1024; size <= MaximumBufferBytes; size *= 2)
+        return ReadWithBoundedLookupBuffer<LinuxRunAccountGroup>(buffer =>
         {
-            var buffer = new byte[size];
+            var size = buffer.Length;
             fixed (byte* namePointer = encoded)
             fixed (byte* bufferPointer = buffer)
             {
@@ -798,13 +797,27 @@ internal static partial class LinuxRunAccountNss
                 var code = number.HasValue
                     ? GetGrGid(number.Value, out entry, bufferPointer, (nuint)size, out result)
                     : GetGrName(namePointer, out entry, bufferPointer, (nuint)size, out result);
-                if (MustRetryLookup(code)) continue;
-                if (result == 0) return null;
+                if (MustRetryLookup(code)) return (true, null);
+                if (result == 0) return (false, null);
                 // These are new private groups; even a single registered supplementary member rejects.
                 if (entry.Members == 0 || !ContainsBufferField((nuint)bufferPointer, size, (nuint)entry.Members, sizeof(nint))
                     || *(nint*)entry.Members != 0) throw Mismatch();
-                return LinuxRunAccountGroup.Parse(Text(entry.Name, bufferPointer, size, 32), entry.Gid, []);
+                return (false, LinuxRunAccountGroup.Parse(Text(entry.Name, bufferPointer, size, 32), entry.Gid, []));
             }
+        });
+    }
+
+    /// <summary>Retries a user or group lookup with a larger buffer up to the fixed NSS limit.</summary>
+    /// <typeparam name="T">The detached account data returned by the lookup.</typeparam>
+    /// <param name="attempt">A lookup that requests a retry only after the native range error.</param>
+    /// <returns>The copied lookup value, or null after a successful lookup reports absence.</returns>
+    /// <remarks>Exhausting the buffer limit produces an NSS failure. The caller owns native access and validation.</remarks>
+    internal static T? ReadWithBoundedLookupBuffer<T>(Func<byte[], (bool Retry, T? Value)> attempt) where T : class
+    {
+        for (var size = 1024; size <= MaximumBufferBytes; size *= 2)
+        {
+            var (retry, value) = attempt(new byte[size]);
+            if (!retry) return value;
         }
         throw NssFailed();
     }

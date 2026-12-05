@@ -284,6 +284,52 @@ public sealed class LinuxRunAccountsTests
         AssertNssFailed(() => LinuxRunAccountNss.MustRetryLookup(5));
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NssLookupGrowsTheBufferUntilSuccessOrObservedAbsence(bool found)
+    {
+        var expected = found ? Data().Worker : null;
+        var sizes = new List<int>();
+
+        var result = LinuxRunAccountNss.ReadWithBoundedLookupBuffer<LinuxRunAccountUser>(buffer =>
+        {
+            sizes.Add(buffer.Length);
+            return buffer.Length == 4096
+                ? (LinuxRunAccountNss.MustRetryLookup(0), expected)
+                : (LinuxRunAccountNss.MustRetryLookup(34), null);
+        });
+
+        Assert.Equal([1024, 2048, 4096], sizes);
+        Assert.Same(expected, result);
+    }
+
+    [Fact]
+    public void NssLookupExhaustsItsBoundWithFailureInsteadOfAbsence()
+    {
+        var sizes = new List<int>();
+        AssertNssFailed(() => LinuxRunAccountNss.ReadWithBoundedLookupBuffer<LinuxRunAccountGroup>(buffer =>
+        {
+            sizes.Add(buffer.Length);
+            return (LinuxRunAccountNss.MustRetryLookup(34), null);
+        }));
+
+        Assert.Equal([1024, 2048, 4096, 8192, 16_384, 32_768, 65_536], sizes);
+    }
+
+    [Fact]
+    public void NssLookupStopsAtTheFirstNonRetryableError()
+    {
+        var sizes = new List<int>();
+        AssertNssFailed(() => LinuxRunAccountNss.ReadWithBoundedLookupBuffer<LinuxRunAccountGroup>(buffer =>
+        {
+            sizes.Add(buffer.Length);
+            return (LinuxRunAccountNss.MustRetryLookup(sizes.Count == 1 ? 34 : 5), null);
+        }));
+
+        Assert.Equal([1024, 2048], sizes);
+    }
+
+    [Theory]
     [InlineData(100, 1, true)]
     [InlineData(108, 8, true)]
     [InlineData(115, 1, true)]
