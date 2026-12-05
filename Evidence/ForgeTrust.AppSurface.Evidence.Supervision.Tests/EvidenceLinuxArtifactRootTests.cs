@@ -350,6 +350,55 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
+    public async Task AllocationRejectsALinkedParentEvenWithTheTargetsIdentity()
+    {
+        const int tooManySymbolicLinks = 40;
+        using var staging = new ParentDirectory();
+        using var target = new ParentDirectory();
+        var link = TestPathUtils.PathUnder(staging.ParentPath, "linked-parent");
+        Directory.CreateSymbolicLink(link, target.ParentPath);
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await using var unexpected = EvidenceLinuxArtifactRoot.Allocate(
+                link, target.Identity, "artifacts", target.Identity.Uid, target.Identity.Gid, out operation);
+        });
+
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.OpenParent, operation);
+        Assert.Equal(tooManySymbolicLinks, Assert.IsType<Win32Exception>(error.InnerException).NativeErrorCode);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(target.ParentPath));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task ReplacingTheRootNamePreventsWritesAndVerificationUntilTheOriginalIsRestored()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        const string fileName = "retained.bin";
+        byte[] contents = [10, 2, 5];
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+        var rootPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts");
+        var renamedRootPath = TestPathUtils.PathUnder(parent.ParentPath, "original-root");
+        Directory.Move(rootPath, renamedRootPath);
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        Directory.CreateDirectory(rootPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var writeError = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.WriteAsync("new.bin", contents, CancellationToken.None));
+        var verifyError = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None));
+
+        Assert.Equal("Artifact root name was replaced or unlinked.", writeError.Message);
+        Assert.Equal(writeError.Message, verifyError.Message);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(rootPath));
+        Assert.Equal(contents, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(renamedRootPath, fileName)));
+        Directory.Delete(rootPath);
+        Directory.Move(renamedRootPath, rootPath);
+        await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
     public async Task InvalidPathsPreCanceledWritesAndDisposedRootsFailClosed()
     {
         using var parent = new ParentDirectory();
