@@ -119,16 +119,18 @@ public sealed class CoverageEvidenceReceiptInventoryTests
     }
 
     [Theory]
-    [InlineData("no-cooperative-contract")]
-    [InlineData("missing-inputs")]
-    [InlineData("oversized-inventory")]
-    [InlineData("oversized-standard-report")]
-    [InlineData("more-than-128-files")]
-    [InlineData("ordinary-storage-cap")]
-    [InlineData("gate-failed")]
-    [InlineData("promotion-conflict")]
-    [InlineData("failed-gate-promotion-conflict")]
-    public async Task ReuseFreshFallbackPreservesCompleteReportsAtFinalRunRoot(string scenario)
+    [InlineData("no-cooperative-contract", 1, null, null)]
+    [InlineData("missing-inputs", 1, null, null)]
+    [InlineData("oversized-inventory", 1, null, "reuse.inventory-slot-ineligible")]
+    [InlineData("oversized-standard-report", 1, null, null)]
+    [InlineData("receipt-file-limit", CoverageEvidenceInventory.MaximumFiles + 1, null, "reuse.inventory-file-limit")]
+    // A smaller history cap exercises exhaustion without creating 10,001 attachments.
+    [InlineData("ordinary-storage-cap", CoverageEvidenceInventory.MaximumFiles + 1, 1, "reuse.inventory-file-limit")]
+    [InlineData("gate-failed", 1, null, null)]
+    [InlineData("promotion-conflict", 1, null, null)]
+    [InlineData("failed-gate-promotion-conflict", 1, null, null)]
+    public async Task ReuseFreshFallbackPreservesCompleteReportsAtFinalRunRoot(string scenario, int attachmentCount,
+        int? historyFileLimit, string? expectedReceiptReason)
     {
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
@@ -152,10 +154,6 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         var cooperative = scenario != "no-cooperative-contract";
         var failedGate = scenario is "gate-failed" or "failed-gate-promotion-conflict";
         var promotionConflict = scenario is "promotion-conflict" or "failed-gate-promotion-conflict";
-        var exceedsHistoryLimit = scenario == "ordinary-storage-cap";
-        var expectedAttachments = scenario == "more-than-128-files" || exceedsHistoryLimit ? 129 : 1;
-        // Cross the history and receipt limits without requiring 10,001 native file promotions in one test.
-        var historyFileLimit = exceedsHistoryLimit ? 64 : CoverageArtifactLimits.MaximumFiles;
         var declaration = original with
         {
             Inputs = hasInputs
@@ -188,10 +186,11 @@ public sealed class CoverageEvidenceReceiptInventoryTests
             await File.WriteAllTextAsync(Path.Join(runRoot, "coverage", "coverage-gate.md"), "occupied by other bytes");
         }
         var runner = new Runner(solutionProjectPath: solutionProjectPath,
-            attachmentCount: expectedAttachments);
+            attachmentCount: attachmentCount);
         var producer = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(
             new CoverageRunWorkflow(runner, new Generator(scenario == "oversized-standard-report"
-                ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System), historyFileLimit));
+                ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System),
+            maximumHistoryFiles: historyFileLimit ?? CoverageArtifactLimits.MaximumFiles));
         using var errors = new StringWriter();
         var result = await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null, solution, runRoot,
             verifyReuse: false, observationOnly: false, storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1),
@@ -203,18 +202,14 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         Assert.Equal(failedGate || promotionConflict ? EvidenceExecutionVerdict.Incomplete : EvidenceExecutionVerdict.Passed,
             result.Manifest.ExecutionVerdict);
         Assert.Null(producerResult.Artifacts);
-        Assert.Equal("suppressed", Assert.Single(result.Decisions).Publication);
+        var receiptDecision = Assert.Single(result.Decisions);
+        Assert.Equal("suppressed", receiptDecision.Publication);
+        if (expectedReceiptReason is not null)
+            Assert.Equal(expectedReceiptReason, receiptDecision.Reason);
         var roots = EvidenceReuseExecutionResolver.GetProducerRoots(runRoot, declaration.Id, useInvocationArtifactRoot: true);
         var executionRoot = roots.Execution;
         var finalCoverageRoot = Path.Join(roots.Artifacts, "coverage");
         var stagedCoverageRoot = Path.Join(executionRoot, "coverage");
-        if (exceedsHistoryLimit)
-        {
-            var diagnostics = errors.ToString();
-            Assert.DoesNotContain("ASCOV201 storage:", diagnostics, StringComparison.Ordinal);
-            Assert.Contains("ASCOV201 inventory: Storage operation failed (IOException)", diagnostics, StringComparison.Ordinal);
-            Assert.False(File.Exists(TestPathUtils.PathUnder(stagedCoverageRoot, CoverageArtifactSession.SidecarName)));
-        }
         Assert.DoesNotContain("IOException", producerResult.Diagnostic ?? string.Empty, StringComparison.Ordinal);
         if (failedGate)
         {
@@ -241,7 +236,15 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         }
         Assert.Single(Directory.GetFiles(finalCoverageRoot, CoverageProjectManifest.FileName, SearchOption.AllDirectories));
         var attachments = Directory.GetFiles(finalCoverageRoot, "attachment*.txt", SearchOption.AllDirectories);
-        Assert.Equal(expectedAttachments, attachments.Length);
+        Assert.Equal(attachmentCount, attachments.Length);
+        if (historyFileLimit.HasValue)
+        {
+            var diagnostics = errors.ToString();
+            Assert.DoesNotContain("ASCOV201 storage:", diagnostics, StringComparison.Ordinal);
+            Assert.Contains("ASCOV201 inventory: Storage operation failed (IOException)", diagnostics, StringComparison.Ordinal);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(stagedCoverageRoot, CoverageArtifactSession.SidecarName)));
+            Assert.False(File.Exists(TestPathUtils.PathUnder(finalCoverageRoot, CoverageArtifactSession.SidecarName)));
+        }
         Assert.Single(Directory.GetFiles(finalCoverageRoot, "junit-coverage-*.xml", SearchOption.AllDirectories));
         Assert.Empty(Directory.GetFiles(finalCoverageRoot, "unrelated.txt", SearchOption.AllDirectories));
         AssertTimingReportPathsResolve(roots.Artifacts);
@@ -257,9 +260,6 @@ public sealed class CoverageEvidenceReceiptInventoryTests
             Path.Join(finalCoverageRoot, "coverage-gate.json")))
         using (var gate = JsonDocument.Parse(gateStream))
             Assert.Equal(!failedGate, gate.RootElement.GetProperty("passed").GetBoolean());
-
-        if (scenario == "oversized-inventory")
-            Assert.Equal("reuse.inventory-slot-ineligible", Assert.Single(result.Decisions).Reason);
     }
 
     [Fact]

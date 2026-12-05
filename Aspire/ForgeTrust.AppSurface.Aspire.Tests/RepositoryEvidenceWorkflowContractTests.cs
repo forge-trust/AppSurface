@@ -106,16 +106,19 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         using var global = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(repository, "global.json")));
         var sdk = global.RootElement.GetProperty("sdk");
-        Assert.Equal("10.0.402", sdk.GetProperty("version").GetString());
+        var pinnedSdk = sdk.GetProperty("version").GetString();
+        Assert.Equal("10.0.402", pinnedSdk);
         Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
 
         var setups = 0;
         foreach (var path in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml"))
         {
-            var workflow = LoadWorkflow(repository, Path.GetFileName(path));
-            foreach (var job in workflow["jobs"].AsMapping().Children.Values.OfType<YamlMappingNode>())
+            var workflowName = Path.GetFileName(path);
+            var workflow = LoadWorkflow(repository, workflowName);
+            foreach (var (jobId, jobNode) in workflow["jobs"].AsMapping().Children)
             {
+                var job = jobNode.AsMapping();
                 if (!job.Children.TryGetValue(new YamlScalarNode("steps"), out var steps))
                     continue;
                 foreach (var step in steps.AsSequence().Children.Cast<YamlMappingNode>())
@@ -126,13 +129,119 @@ public sealed class RepositoryEvidenceWorkflowContractTests
                     setups++;
                     var inputs = step["with"].AsMapping();
                     Assert.Equal("${{ runner.temp }}/appsurface-dotnet", step["env"].AsMapping()["DOTNET_INSTALL_DIR"].AsScalar());
-                    Assert.Contains(inputs["dotnet-version"].AsScalar().Trim(), new[] { "10.0.402", "${{ env.COVERAGE_SDK_VERSION }}" });
-                    if (inputs["dotnet-version"].AsScalar().Trim() == "${{ env.COVERAGE_SDK_VERSION }}")
-                        Assert.Equal("10.0.402", workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar());
+                    var binding = inputs["dotnet-version"].AsScalar().Trim();
+                    Assert.Equal(pinnedSdk, ResolveWorkerSdk(repository, workflowName, workflow, jobId.AsScalar(), step, binding));
                 }
             }
         }
         Assert.True(setups > 0);
+    }
+
+    [Theory]
+    [InlineData("untimed")]
+    [InlineData("pairs")]
+    [InlineData("first")]
+    [InlineData("second")]
+    public void StudySdkContractRejectsMiswiredInputs(string jobId)
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var study = LoadWorkflow(repository, "evidence-profile-study.yml");
+        var pair = LoadWorkflow(repository, "evidence-profile-study-pair.yml");
+        var arm = LoadWorkflow(repository, "evidence-profile-study-arm.yml");
+        var workflow = jobId is "untimed" or "pairs" ? study : pair;
+        var inputs = workflow["jobs"].AsMapping()[jobId].AsMapping()["with"].AsMapping();
+        inputs.Children[new YamlScalarNode("sdk-version")] = new YamlScalarNode("${{ inputs.node-version }}");
+
+        Assert.Throws<Xunit.Sdk.EqualException>(() => AssertStudySdkForwarding(study, pair, arm));
+    }
+
+    private static string? ResolveWorkerSdk(
+        string repository, string workflowName, YamlMappingNode workflow, string jobId, YamlMappingNode setup, string binding)
+    {
+        if (binding == "${{ env.COVERAGE_SDK_VERSION }}")
+            return workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar();
+
+        switch (workflowName, jobId, binding)
+        {
+            case ("evidence-profile-study.yml", "seed", "${{ steps.config.outputs.sdk }}"):
+                AssertStudySdkSeed(workflow, setup);
+                break;
+            case ("evidence-profile-study-arm.yml", "sample", "${{ inputs.sdk-version }}"):
+                AssertStudySdkForwarding(
+                    LoadWorkflow(repository, "evidence-profile-study.yml"),
+                    LoadWorkflow(repository, "evidence-profile-study-pair.yml"),
+                    workflow);
+                break;
+            default:
+                return binding;
+        }
+
+        using var definition = JsonDocument.Parse(File.ReadAllText(
+            TestPathUtils.PathUnder(repository, ".github", "studies", "issue-780", "definition.json")));
+        return definition.RootElement.GetProperty("runner").GetProperty("sdk").GetString();
+    }
+
+    private static void AssertStudySdkSeed(YamlMappingNode study, YamlMappingNode setup)
+    {
+        var seed = study["jobs"].AsMapping()["seed"].AsMapping();
+        Assert.Equal("${{ steps.config.outputs.sdk }}", seed["outputs"].AsMapping()["sdk"].AsScalar());
+        var steps = seed["steps"].AsSequence();
+        var configure = FindStep(steps, "Prepare study configuration");
+        Assert.Equal("config", configure["id"].AsScalar());
+        Assert.Equal("control/.github/studies/issue-780/arm.sh configure", configure["run"].AsScalar());
+        Assert.True(IndexOf(steps, configure) < IndexOf(steps, setup));
+    }
+
+    [Fact]
+    public void StudySeedChecksTimingWithFixtureHistoryBeforeUploadingTheWarmArchive()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var study = LoadWorkflow(repository, "evidence-profile-study.yml");
+        var steps = study["jobs"].AsMapping()["seed"].AsMapping()["steps"].AsSequence();
+        var fixture = FindStep(steps, "Checkout pinned fixture");
+        var inputs = fixture["with"].AsMapping();
+        Assert.Equal("${{ steps.config.outputs.fixture }}", inputs["ref"].AsScalar());
+        Assert.Equal("0", inputs["fetch-depth"].AsScalar());
+
+        var freeze = FindStep(steps, "Freeze prewarmed restore cache");
+        var smoke = FindStep(steps, "Verify timing instrumentation contract");
+        var upload = FindStep(steps, "Upload warm input");
+        Assert.Equal("bash control/.github/studies/issue-780/verify-timing.sh subject", smoke["run"].AsScalar());
+        Assert.True(IndexOf(steps, fixture) < IndexOf(steps, freeze));
+        Assert.True(IndexOf(steps, freeze) < IndexOf(steps, smoke));
+        Assert.True(IndexOf(steps, smoke) < IndexOf(steps, upload));
+    }
+
+    private static void AssertStudySdkForwarding(YamlMappingNode study, YamlMappingNode pair, YamlMappingNode arm)
+    {
+        var studyJobs = study["jobs"].AsMapping();
+        Assert.Equal("${{ steps.config.outputs.sdk }}", studyJobs["seed"].AsMapping()["outputs"].AsMapping()["sdk"].AsScalar());
+        var untimed = studyJobs["untimed"].AsMapping();
+        Assert.Equal("seed", untimed["needs"].AsScalar());
+        AssertStudySdkBinding(untimed, "evidence-profile-study-arm.yml", "${{ needs.seed.outputs.sdk }}");
+        var pairs = studyJobs["pairs"].AsMapping();
+        Assert.Contains(pairs["needs"].AsSequence().Children, dependency => dependency.AsScalar() == "seed");
+        AssertStudySdkBinding(pairs, "evidence-profile-study-pair.yml", "${{ needs.seed.outputs.sdk }}");
+
+        AssertRequiredSdkInput(pair);
+        AssertRequiredSdkInput(arm);
+        var pairJobs = pair["jobs"].AsMapping();
+        foreach (var job in new[] { "first", "second" })
+            AssertStudySdkBinding(pairJobs[job].AsMapping(), "evidence-profile-study-arm.yml", "${{ inputs.sdk-version }}");
+    }
+
+    private static void AssertRequiredSdkInput(YamlMappingNode workflow)
+    {
+        var inputs = workflow["on"].AsMapping()["workflow_call"].AsMapping()["inputs"].AsMapping();
+        var input = inputs["sdk-version"].AsMapping();
+        Assert.Equal("true", input["required"].AsScalar());
+        Assert.Equal("string", input["type"].AsScalar());
+    }
+
+    private static void AssertStudySdkBinding(YamlMappingNode job, string workflow, string binding)
+    {
+        Assert.Equal($"./.github/workflows/{workflow}", job["uses"].AsScalar());
+        Assert.Equal(binding, job["with"].AsMapping()["sdk-version"].AsScalar());
     }
 
     [Fact]

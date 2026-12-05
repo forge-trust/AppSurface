@@ -61,15 +61,15 @@ internal sealed class CoverageExecutionException : Exception
 /// <summary>
 /// Runs coverage collection and gate evaluation in their required order for first-party Evidence.
 /// </summary>
-/// <param name="runWorkflow">Coverage collection workflow.</param>
-/// <param name="historyFileLimit">Optional tighter file limit for the owned session's private history inventory.</param>
+/// <param name="runWorkflow">Coverage collection engine.</param>
+/// <param name="maximumHistoryFiles">Optional smaller history limit for tests. Applies only to sessions this workflow opens.</param>
 internal sealed class CoverageEvidenceExecutionWorkflow(CoverageRunWorkflow runWorkflow,
-    int historyFileLimit = CoverageArtifactLimits.MaximumFiles)
+    int maximumHistoryFiles = CoverageArtifactLimits.MaximumFiles)
 {
     /// <summary>Clones the private run engine while preserving its injected generator, clock and test seams.</summary>
     /// <remarks>The decorator applies only to this execution workflow; other invocations keep their original runner.</remarks>
     internal CoverageEvidenceExecutionWorkflow WithProcessRunner(Func<ICoverageRunProcessRunner, ICoverageRunProcessRunner> decorate) =>
-        new(runWorkflow.WithProcessRunner(decorate), historyFileLimit);
+        new(runWorkflow.WithProcessRunner(decorate), maximumHistoryFiles);
 
     /// <summary>
     /// Runs collection, then evaluates and writes the supplied gate only after a successful collection.
@@ -100,7 +100,8 @@ internal sealed class CoverageEvidenceExecutionWorkflow(CoverageRunWorkflow runW
             if (session is null)
             {
                 session = await CoverageArtifactSession.BeginAsync(Path.GetFullPath(runRequest.OutputDirectory), root,
-                    runRequest.Clean, writers, TimeProvider.System, token, historyFileLimit: historyFileLimit).ConfigureAwait(false);
+                    runRequest.Clean, writers, TimeProvider.System, token, maximumHistoryFiles: maximumHistoryFiles)
+                    .ConfigureAwait(false);
             }
             if (captureOrdinaryPublications) session.Inventory.EnableOrdinaryCapture();
             return session;

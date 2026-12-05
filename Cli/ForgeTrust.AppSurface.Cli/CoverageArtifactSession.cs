@@ -25,7 +25,7 @@ internal sealed class CoverageArtifactSession : IDisposable
 
     private CoverageArtifactSession(CoverageArtifactOperationLease operation, CoverageArtifactStore? store,
         string output, string repository, string repositoryIdentity, CoverageTextWriters writers, TimeProvider clock,
-        int historyFileLimit)
+        int maximumHistoryFiles)
     {
         _operation = operation;
         _store = store;
@@ -34,7 +34,7 @@ internal sealed class CoverageArtifactSession : IDisposable
         _repository = repository;
         _repositoryIdentity = repositoryIdentity;
         _created = clock.GetUtcNow();
-        Inventory = new(output, clock, historyFileLimit: historyFileLimit);
+        Inventory = new(output, clock, maximumHistoryFiles: maximumHistoryFiles);
         Warnings = new(repository, store, clock, writers.Error);
     }
 
@@ -52,11 +52,11 @@ internal sealed class CoverageArtifactSession : IDisposable
     /// <param name="clock">Shared monotonic clock.</param>
     /// <param name="token">Original cancellation token.</param>
     /// <param name="operationLease">Optional exclusive output lease acquired with other roots in deterministic identity order.</param>
-    /// <param name="historyFileLimit">Optional tighter file limit for the private history inventory.</param>
+    /// <param name="maximumHistoryFiles">Optional smaller history limit for tests. Ordinary report capture is independent of this limit.</param>
     /// <returns>A required run-long lease plus best-effort optional storage.</returns>
     internal static async Task<CoverageArtifactSession> BeginAsync(string output, string repository, bool clean,
         CoverageTextWriters writers, TimeProvider clock, CancellationToken token,
-        CoverageArtifactOperationLease? operationLease = null, int historyFileLimit = CoverageArtifactLimits.MaximumFiles)
+        CoverageArtifactOperationLease? operationLease = null, int maximumHistoryFiles = CoverageArtifactLimits.MaximumFiles)
     {
         token.ThrowIfCancellationRequested();
         using (var directory = CoverageRunOutputLease.AcquireArtifactDirectory(output, true, false)) { }
@@ -76,7 +76,7 @@ internal sealed class CoverageArtifactSession : IDisposable
                 await WriteDiagnosticSafelyAsync(CoverageArtifactDiagnostic.Failure("ASCOV201", "storage", exception), writers.Error);
             }
             var session = new CoverageArtifactSession(operation, store, output, repository,
-                repositoryDirectory.ArtifactDirectoryIdentity, writers, clock, historyFileLimit);
+                repositoryDirectory.ArtifactDirectoryIdentity, writers, clock, maximumHistoryFiles);
             await session.Warnings.ObserveAsync(terminal: false, inventory: null, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (store is not null)

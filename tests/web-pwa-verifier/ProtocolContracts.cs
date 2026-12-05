@@ -128,6 +128,19 @@ internal static class ProtocolContracts
 
         const string previous = "previous-evidence-preserved";
         await File.WriteAllTextAsync(evidence, previous);
+        // The child's exit may arrive while the harness cancellation token is still active.
+        int[] interruptStatuses = OperatingSystem.IsWindows() ? [130, unchecked((int)0xC000013A)] : [130];
+        foreach (var status in interruptStatuses)
+        {
+            var port = TestHost.FreePort();
+            var cancelled = await RunFixtureRunner(fixtureRoot, port, evidence, string.Empty, status);
+            TestHost.Check(cancelled.ExitCode == 130 && await File.ReadAllTextAsync(evidence) == previous
+                && cancelled.StandardError.Contains("PWA-CANCELLED", StringComparison.Ordinal),
+                $"Interrupted child returned {cancelled.ExitCode} or changed prior evidence. {cancelled.StandardError}");
+            AssertNoTemporaryReports(evidenceDirectory);
+            AssertPortReusable(port);
+        }
+
         var incomplete = JsonNode.Parse(failedReport)!.AsObject();
         incomplete.Remove("origin");
         foreach (var invalidReport in new[] { "not-json", incomplete.ToJsonString() })

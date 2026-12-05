@@ -3,3 +3,10 @@ Web/ForgeTrust.AppSurface.Web.Tailwind/tailwind.release.json text eol=lf
 Durable/ForgeTrust.AppSurface.Durable.Templates/content/** text eol=lf
 
 Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun.Tests/Fixtures/ExecutionEvidence/v1/** text eol=lf
+
+# Study reference fixtures are verified by their byte digests.
+.github/studies/issue-780/ordinary-reference.json text eol=lf
+.github/studies/issue-780/pr-960-reviewed-quality.json text eol=lf
+.github/studies/issue-780/pr-960-job-steps.json text eol=lf
+.github/studies/issue-780/untimed-replay-parity.json text eol=lf
+.github/workflows/evidence-profile-replay.yml text eol=lf

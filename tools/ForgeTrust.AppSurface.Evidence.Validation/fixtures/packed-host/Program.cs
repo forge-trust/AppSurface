@@ -116,7 +116,7 @@ static void CheckHostRun(bool condition, string reason, EvidencePreparedRun prep
 {
     if (condition) return;
 
-    Console.Error.WriteLine($"packed-host: verdict={manifest.ExecutionVerdict} claim={manifest.ClaimKind} eligibility={manifest.Eligibility}");
+    Console.Error.WriteLine($"packed-host: assertion '{reason}' failed. verdict={manifest.ExecutionVerdict} claim={manifest.ClaimKind} eligibility={manifest.Eligibility}");
     foreach (var decision in prepared.Decisions)
         Console.Error.WriteLine($"packed-host: reuse {decision.ProducerId} {decision.Status} {decision.Reason}: {decision.Diagnostic}");
     foreach (var result in manifest.ProducerResults)
