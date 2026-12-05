@@ -223,9 +223,8 @@ internal static partial class LinuxEmptyObservationExecution
                     var observation = worker.CaptureN10PendingStartObservation(input, owner, accounts,
                         workspace, cleanupToken);
                     using var stderr = Console.OpenStandardError();
-                    await stderr.WriteAsync(observation.AsMemory(), cleanupToken).ConfigureAwait(false);
-                    await stderr.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), cleanupToken).ConfigureAwait(false);
-                    await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
+                    await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, observation, cleanupToken)
+                        .ConfigureAwait(false);
                     owner.RequireControlIdentity(cleanupToken);
                 }
                 catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
@@ -246,10 +245,7 @@ internal static partial class LinuxEmptyObservationExecution
                     using (var stderr = Console.OpenStandardError())
                     {
                         foreach (var bytes in new[] { control, kernel.Bytes })
-                        {
-                            await stderr.WriteAsync(bytes.AsMemory(), cleanupToken).ConfigureAwait(false);
-                            await stderr.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                        }
+                            await LinuxObservationDiagnosticOutput.WriteLineAsync(stderr, bytes, cleanupToken).ConfigureAwait(false);
                         await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
                     }
                     cleanupToken.ThrowIfCancellationRequested();
@@ -286,11 +282,8 @@ internal static partial class LinuxEmptyObservationExecution
                     if (bytes.Length is 0 or > LinuxFailedSettlementObservation.MaximumJsonBytes) throw Rejected();
                     cleanupToken.ThrowIfCancellationRequested();
                     using (var stderr = Console.OpenStandardError())
-                    {
-                        await stderr.WriteAsync(bytes.AsMemory(), cleanupToken).ConfigureAwait(false);
-                        await stderr.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                        await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
-                    }
+                        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, bytes, cleanupToken)
+                            .ConfigureAwait(false);
                     cleanupToken.ThrowIfCancellationRequested();
                     owner.RequireControlIdentity(cleanupToken);
                 }
@@ -306,11 +299,8 @@ internal static partial class LinuxEmptyObservationExecution
                     if (bytes.Length is 0 or > LinuxNegativeKernelObservation.MaximumJsonBytes) throw Rejected();
                     cleanupToken.ThrowIfCancellationRequested();
                     using (var stderr = Console.OpenStandardError())
-                    {
-                        await stderr.WriteAsync(bytes.AsMemory(), cleanupToken).ConfigureAwait(false);
-                        await stderr.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                        await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
-                    }
+                        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, bytes, cleanupToken)
+                            .ConfigureAwait(false);
                     cleanupToken.ThrowIfCancellationRequested();
                     owner.RequireControlIdentity(cleanupToken);
                 }
@@ -330,9 +320,8 @@ internal static partial class LinuxEmptyObservationExecution
                         cleanupToken.ThrowIfCancellationRequested();
                         owner.RequireControlIdentity(cleanupToken);
                         using var stderr = Console.OpenStandardError();
-                        await stderr.WriteAsync(allocation.AsMemory(), cleanupToken).ConfigureAwait(false);
-                        await stderr.WriteAsync(new byte[] { (byte)'\n' }, cleanupToken).ConfigureAwait(false);
-                        await stderr.FlushAsync(cleanupToken).ConfigureAwait(false);
+                        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(stderr, allocation, cleanupToken)
+                            .ConfigureAwait(false);
                         owner.RequireControlIdentity(cleanupToken);
                     }
                 }
@@ -490,9 +479,7 @@ internal static partial class LinuxEmptyObservationExecution
                 var bytes = capture();
                 writeAttempted = true;
                 using var error = openError();
-                await error.WriteAsync(bytes.AsMemory(), token).ConfigureAwait(false);
-                await error.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), token).ConfigureAwait(false);
-                await error.FlushAsync(token).ConfigureAwait(false);
+                await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(error, bytes, token).ConfigureAwait(false);
                 requireCurrentOwner();
             }
             catch (Exception error) when (Recoverable(error)) { recordFailure(error); }
@@ -508,8 +495,7 @@ internal static partial class LinuxEmptyObservationExecution
         foreach (var record in records)
         {
             token.ThrowIfCancellationRequested();
-            await stderr.WriteAsync(record.AsMemory(), token).ConfigureAwait(false);
-            await stderr.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), token).ConfigureAwait(false);
+            await LinuxObservationDiagnosticOutput.WriteLineAsync(stderr, record, token).ConfigureAwait(false);
         }
         await stderr.FlushAsync(token).ConfigureAwait(false);
         owner.RequireControlIdentity(token);

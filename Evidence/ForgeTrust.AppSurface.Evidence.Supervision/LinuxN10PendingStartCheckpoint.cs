@@ -26,9 +26,7 @@ internal sealed class LinuxN10PendingStartCheckpoint
     {
         var frame = RecordStartReply(unit, jobPath);
         using var error = Console.OpenStandardError();
-        await error.WriteAsync(frame.AsMemory(), startupToken).ConfigureAwait(false);
-        await error.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), startupToken).ConfigureAwait(false);
-        await error.FlushAsync(startupToken).ConfigureAwait(false);
+        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(error, frame, startupToken).ConfigureAwait(false);
         await Task.Delay(Timeout.InfiniteTimeSpan, startupToken).ConfigureAwait(false);
     }
 

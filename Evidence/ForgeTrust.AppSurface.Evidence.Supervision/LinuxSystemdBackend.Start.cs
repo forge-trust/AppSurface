@@ -117,9 +117,7 @@ internal sealed partial class LinuxSystemdBackend
         if (frame.Length is 0 or > 8192) throw InvalidControl();
 
         using var error = Console.OpenStandardError();
-        await error.WriteAsync(frame.AsMemory(), token).ConfigureAwait(false);
-        await error.WriteAsync(new byte[] { (byte)'\n' }.AsMemory(), token).ConfigureAwait(false);
-        await error.FlushAsync(token).ConfigureAwait(false);
+        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(error, frame, token).ConfigureAwait(false);
         await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
     }
 #endif

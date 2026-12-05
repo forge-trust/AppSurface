@@ -161,6 +161,58 @@ public sealed class LinuxCancellationProjectionFailureTests
         Assert.Equal("diagnostic\n", Encoding.UTF8.GetString(diagnostic.ToArray()));
     }
 
+    [Fact]
+    public async Task DiagnosticOutputPreservesRecordBoundariesAndFlushesOnRequest()
+    {
+        using var lifetime = new CancellationTokenSource();
+        using var output = new ObservedDiagnosticStream(lifetime.Token);
+
+        await LinuxObservationDiagnosticOutput.WriteLineAsync(output, "first"u8.ToArray(), lifetime.Token);
+        Assert.Equal(0, output.FlushCount);
+        await LinuxObservationDiagnosticOutput.WriteLineAndFlushAsync(output, "second"u8.ToArray(), lifetime.Token);
+
+        Assert.Equal("first\nsecond\n", Encoding.UTF8.GetString(output.ToArray()));
+        Assert.Equal(1, output.FlushCount);
+        Assert.True(output.CanWrite);
+    }
+
+    [Fact]
+    public async Task DiagnosticOutputDoesNotFlushAfterTheLineTerminatorFails()
+    {
+        using var lifetime = new CancellationTokenSource();
+        var failure = new IOException("Could not write line terminator.");
+        using var output = new ObservedDiagnosticStream(lifetime.Token, failure);
+
+        var actual = await Assert.ThrowsAsync<IOException>(() => LinuxObservationDiagnosticOutput
+            .WriteLineAndFlushAsync(output, "record"u8.ToArray(), lifetime.Token).AsTask());
+
+        Assert.Same(failure, actual);
+        Assert.Equal("record", Encoding.UTF8.GetString(output.ToArray()));
+        Assert.Equal(0, output.FlushCount);
+        Assert.True(output.CanWrite);
+    }
+
+    private sealed class ObservedDiagnosticStream(CancellationToken expectedToken, IOException? terminatorFailure = null)
+        : MemoryStream
+    {
+        internal int FlushCount { get; private set; }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Assert.Equal(expectedToken, cancellationToken);
+            if (terminatorFailure is not null && buffer.Span.SequenceEqual("\n"u8))
+                return ValueTask.FromException(terminatorFailure);
+            return base.WriteAsync(buffer, cancellationToken);
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            Assert.Equal(expectedToken, cancellationToken);
+            FlushCount++;
+            return base.FlushAsync(cancellationToken);
+        }
+    }
+
     private sealed class PartialWriteStream(IOException error) : MemoryStream
     {
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
