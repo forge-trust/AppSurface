@@ -54,7 +54,7 @@ internal static partial class LinuxEmptyObservationExecution
         var cancellationProjectionWritten = false;
         var cancellationProjectionWriteAttempted = false;
         var cancellationProjectionStage = LinuxCancellationProjectionStage.Unknown;
-        var accountsClosedUnderCustody = false;
+        bool accountsClosedUnderCustody;
         uint cancellationResultsGid = 0;
 #if EVIDENCE_PRIVATE_N16
         var acceptedWorkProjectionWritten = false;
@@ -63,8 +63,6 @@ internal static partial class LinuxEmptyObservationExecution
         LinuxN16ProgressDiagnostic.Snapshot? n16ProgressDiagnostic = null;
 #endif
         var cleanupToken = CancellationToken.None;
-        long finalCloseStarted = 0;
-        TimeSpan finalCloseAllowance = TimeSpan.Zero;
         try
         {
             phase = EvidenceNativeObservationPhase.CallerCancellation;
@@ -365,44 +363,17 @@ internal static partial class LinuxEmptyObservationExecution
                     }
                     catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
             }
-            if (custody is { } ownedCustody)
+            accountsClosedUnderCustody = await resourceCloser.CloseWorkspaceResourcesAsync(
+                custody is { } ownedCustody ? () => ownedCustody.CloseAccountsAsync(cleanupToken) : null,
+                accounts is { } ownedAccounts ? () => ownedAccounts.CloseAsync(cleanupToken) : null,
+                worker, custody, workspace).ConfigureAwait(false);
+            var clock = TimeProvider.System;
+            resourceCloser.CloseExecutionResources(clock, owner is null ? null : () =>
             {
-                if (await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
-                    () => new ValueTask(ownedCustody.CloseAccountsAsync(cleanupToken))).ConfigureAwait(false))
-                    accountsClosedUnderCustody = true;
-            }
-            else if (accounts is { } ownedAccounts)
-                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
-                    () => new ValueTask(ownedAccounts.CloseAsync(cleanupToken))).ConfigureAwait(false);
-            // Transfer already closes original owners. Rejoining their same tasks is harmless and ensures
-            // earlier setup failures also attempt every local close, without bypassing account custody.
-            if (worker is { } ownedWorker)
-                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.WorkerClose,
-                    ownedWorker.DisposeAsync).ConfigureAwait(false);
-            resourceCloser.Close(EvidenceNativeObservationPhase.CustodyClose, () => custody?.Dispose());
-            resourceCloser.Close(EvidenceNativeObservationPhase.WorkspaceClose, () => workspace?.Dispose());
-            if (owner is not null)
-                try
-                {
-                    phase = EvidenceNativeObservationPhase.OwnerFinalCheck;
-                    cleanupToken.ThrowIfCancellationRequested();
-                    owner.RequireControlIdentity(cleanupToken);
-                    finalCloseStarted = TimeProvider.System.GetTimestamp();
-                    finalCloseAllowance = owner.CleanupRemaining;
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
-            resourceCloser.Close(EvidenceNativeObservationPhase.ServerLifetimeClose, () => serverLifetime?.Dispose());
-            resourceCloser.Close(EvidenceNativeObservationPhase.JobClose, () => job?.Dispose());
-            resourceCloser.Close(EvidenceNativeObservationPhase.OwnerClose, () => owner?.Dispose());
-            resourceCloser.Close(EvidenceNativeObservationPhase.InputClose, () => input?.Dispose());
-            resourceCloser.Close(EvidenceNativeObservationPhase.BackendClose, () => backend?.Dispose());
-            // Native owners are now closed, so bind the final publication check to the remaining
-            // monotonic interval captured immediately before their closes; no new allowance is created.
-            // Disposing the owner deliberately cancels borrowers; that expected cancellation is not
-            // evidence of expiry. Check only the independent captured interval after those closes.
-            if (owner is not null)
-                try { phase = EvidenceNativeObservationPhase.FinalDeadline; RequireFinalClose(TimeProvider.System, finalCloseStarted, finalCloseAllowance); }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+                cleanupToken.ThrowIfCancellationRequested();
+                owner.RequireControlIdentity(cleanupToken);
+                return (clock.GetTimestamp(), owner.CleanupRemaining);
+            }, serverLifetime, job, owner, input, backend);
         }
         if (cleanupFailed || resourceCloser.Failed)
         {
@@ -585,6 +556,57 @@ internal static partial class LinuxEmptyObservationExecution
             if (stopWorker is not null)
                 await CloseAsync(EvidenceNativeObservationPhase.WorkerJoin, () => new ValueTask(stopWorker())).ConfigureAwait(false);
             return serverJoined;
+        }
+
+        /// <summary>Closes accounts through their acquired custody, then the original worker and workspace owners.</summary>
+        /// <param name="closeCustodyAccounts">The original custody-owned account close, when custody was acquired.</param>
+        /// <param name="closeAccounts">The original direct account close for setup that did not acquire custody.</param>
+        /// <param name="worker">The original worker, whose stop task may already have joined.</param>
+        /// <param name="custody">The retained workspace custody, when acquired.</param>
+        /// <param name="workspace">The original workspace, when acquired.</param>
+        /// <returns>Whether accounts closed successfully through custody.</returns>
+        /// <remarks>A failed custody close still drains the remaining owners. Direct account close is reserved for setup without custody.</remarks>
+        internal async ValueTask<bool> CloseWorkspaceResourcesAsync(Func<Task>? closeCustodyAccounts,
+            Func<Task>? closeAccounts, IAsyncDisposable? worker, IDisposable? custody, IDisposable? workspace)
+        {
+            var accountsClosedUnderCustody = false;
+            if (closeCustodyAccounts is not null)
+                accountsClosedUnderCustody = await CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
+                    () => new ValueTask(closeCustodyAccounts())).ConfigureAwait(false);
+            else if (closeAccounts is not null)
+                await CloseAsync(EvidenceNativeObservationPhase.AccountsClose,
+                    () => new ValueTask(closeAccounts())).ConfigureAwait(false);
+            // Transfer can close these same owners first. The original disposers remain responsible for those joins.
+            if (worker is not null)
+                await CloseAsync(EvidenceNativeObservationPhase.WorkerClose, worker.DisposeAsync).ConfigureAwait(false);
+            Close(EvidenceNativeObservationPhase.CustodyClose, () => custody?.Dispose());
+            Close(EvidenceNativeObservationPhase.WorkspaceClose, () => workspace?.Dispose());
+            return accountsClosedUnderCustody;
+        }
+
+        /// <summary>Closes the original execution owners and checks the captured deadline before publication.</summary>
+        /// <param name="clock">The original monotonic clock used by <paramref name="sampleFinalCloseBudget"/>.</param>
+        /// <param name="sampleFinalCloseBudget">The retained owner's original validation and deadline sample, when acquired.</param>
+        /// <param name="serverLifetime">The original server lifetime, when created.</param>
+        /// <param name="job">The original job lifetime, when created.</param>
+        /// <param name="owner">The original native owner, when acquired.</param>
+        /// <param name="input">The original protected launch input, when opened.</param>
+        /// <param name="backend">The original backend, when connected.</param>
+        /// <remarks>Expected cancellation from closing the owner does not replace the captured monotonic deadline.</remarks>
+        internal void CloseExecutionResources(TimeProvider clock, Func<(long StartedAt, TimeSpan Remaining)>? sampleFinalCloseBudget,
+            CancellationTokenSource? serverLifetime, CancellationTokenSource? job,
+            IDisposable? owner, IDisposable? input, IDisposable? backend)
+        {
+            (long StartedAt, TimeSpan Remaining) budget = default;
+            if (sampleFinalCloseBudget is not null)
+                Close(EvidenceNativeObservationPhase.OwnerFinalCheck, () => budget = sampleFinalCloseBudget());
+            Close(EvidenceNativeObservationPhase.ServerLifetimeClose, () => serverLifetime?.Dispose());
+            Close(EvidenceNativeObservationPhase.JobClose, () => job?.Dispose());
+            Close(EvidenceNativeObservationPhase.OwnerClose, () => owner?.Dispose());
+            Close(EvidenceNativeObservationPhase.InputClose, () => input?.Dispose());
+            Close(EvidenceNativeObservationPhase.BackendClose, () => backend?.Dispose());
+            if (sampleFinalCloseBudget is not null)
+                Close(EvidenceNativeObservationPhase.FinalDeadline, () => RequireFinalClose(clock, budget.StartedAt, budget.Remaining));
         }
 
         /// <summary>Closes one synchronous resource and records recoverable errors for later rejection.</summary>

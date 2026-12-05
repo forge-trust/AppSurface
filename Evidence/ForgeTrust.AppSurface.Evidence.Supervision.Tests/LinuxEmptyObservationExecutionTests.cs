@@ -2,7 +2,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Final timing data controls only; no native owner, custody, account or execution is fabricated.</summary>
+/// <summary>Exercises the timing and ordering of the original cleanup operations.</summary>
 public sealed class LinuxEmptyObservationExecutionTests
 {
     [Fact]
@@ -246,7 +246,7 @@ public sealed class LinuxEmptyObservationExecutionTests
         var cancelled = false;
 
         var drain = closer.DrainServerAndWorkerAsync(() => cancelled = true,
-            new HeldListener(listenerClosed.Task), serverStopped.Task, () =>
+            new HeldClose(listenerClosed.Task), serverStopped.Task, () =>
             {
                 workerStopStarted.TrySetResult();
                 return workerStopped.Task;
@@ -282,9 +282,192 @@ public sealed class LinuxEmptyObservationExecutionTests
         }
     }
 
-    private sealed class HeldListener(Task completion) : IAsyncDisposable
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task WorkspaceCleanupJoinsTheSelectedAccountCloseBeforeDisposingOtherResources(
+        bool hasCustody, bool accountCloseFails)
     {
-        public ValueTask DisposeAsync() => new(completion);
+        var wait = TimeSpan.FromSeconds(5);
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<(EvidenceNativeObservationPhase, Exception)>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, error => errors.Add((phases[^1], error)));
+        var accountClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accountFailure = new IOException("accounts");
+        var custodyCalls = 0;
+        var directCalls = 0;
+        var custodyClosed = false;
+        var workspaceClosed = false;
+        Task CloseCustodyAccounts()
+        {
+            custodyCalls++;
+            return accountClose.Task;
+        }
+        Task CloseAccounts()
+        {
+            directCalls++;
+            return accountClose.Task;
+        }
+
+        var cleanup = closer.CloseWorkspaceResourcesAsync(
+            hasCustody ? CloseCustodyAccounts : null, CloseAccounts, new HeldClose(workerClose.Task, workerStarted),
+            hasCustody ? new CloseProbe(() => custodyClosed = true) : null,
+            new CloseProbe(() => workspaceClosed = true)).AsTask();
+
+        try
+        {
+            Assert.Equal(hasCustody ? 1 : 0, custodyCalls);
+            Assert.Equal(hasCustody ? 0 : 1, directCalls);
+            Assert.Equal([EvidenceNativeObservationPhase.AccountsClose], phases);
+            Assert.False(workerStarted.Task.IsCompleted);
+
+            if (accountCloseFails) accountClose.SetException(accountFailure);
+            else accountClose.SetResult();
+            await workerStarted.Task.WaitAsync(wait);
+
+            Assert.Equal([EvidenceNativeObservationPhase.AccountsClose, EvidenceNativeObservationPhase.WorkerClose], phases);
+            Assert.False(custodyClosed);
+            Assert.False(workspaceClosed);
+            Assert.False(cleanup.IsCompleted);
+            workerClose.SetResult();
+
+            Assert.Equal(hasCustody && !accountCloseFails, await cleanup.WaitAsync(wait));
+            Assert.Equal(hasCustody, custodyClosed);
+            Assert.True(workspaceClosed);
+            Assert.Equal([EvidenceNativeObservationPhase.AccountsClose, EvidenceNativeObservationPhase.WorkerClose,
+                EvidenceNativeObservationPhase.CustodyClose, EvidenceNativeObservationPhase.WorkspaceClose], phases);
+            Assert.Equal(accountCloseFails, closer.Failed);
+            if (accountCloseFails) Assert.Equal((EvidenceNativeObservationPhase.AccountsClose, accountFailure), Assert.Single(errors));
+            else Assert.Empty(errors);
+        }
+        finally
+        {
+            accountClose.TrySetResult();
+            workerClose.TrySetResult();
+            await cleanup.WaitAsync(wait);
+        }
+    }
+
+    [Fact]
+    public async Task WorkspaceCleanupWithNoAcquiredOwnersDoesNotReportCustody()
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, errors.Add);
+
+        Assert.False(await closer.CloseWorkspaceResourcesAsync(null, null, null, null, null));
+
+        Assert.Equal([EvidenceNativeObservationPhase.CustodyClose, EvidenceNativeObservationPhase.WorkspaceClose], phases);
+        Assert.False(closer.Failed);
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(3, true)]
+    public void ExecutionCleanupUsesTheOriginalBudgetThroughTheLastClose(int secondsElapsed, bool expired)
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<(EvidenceNativeObservationPhase, Exception)>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, error => errors.Add((phases[^1], error)));
+        var clock = new Clock();
+        using var lifetime = new CancellationTokenSource();
+        using var job = new CancellationTokenSource();
+        using var teardown = new CancellationTokenSource();
+        var ownerToken = teardown.Token;
+        var owner = new CloseProbe(() =>
+        {
+            Assert.Throws<ObjectDisposedException>(() => lifetime.Token);
+            Assert.Throws<ObjectDisposedException>(() => job.Token);
+            teardown.Cancel();
+        });
+        var input = new CloseProbe(() => Assert.True(ownerToken.IsCancellationRequested));
+        var backend = new CloseProbe(() => clock.Advance(secondsElapsed));
+
+        closer.CloseExecutionResources(clock, () =>
+        {
+            Assert.False(ownerToken.IsCancellationRequested);
+            return (clock.GetTimestamp(), TimeSpan.FromSeconds(3));
+        }, lifetime, job, owner, input, backend);
+
+        Assert.Equal([EvidenceNativeObservationPhase.OwnerFinalCheck, EvidenceNativeObservationPhase.ServerLifetimeClose,
+            EvidenceNativeObservationPhase.JobClose, EvidenceNativeObservationPhase.OwnerClose,
+            EvidenceNativeObservationPhase.InputClose, EvidenceNativeObservationPhase.BackendClose,
+            EvidenceNativeObservationPhase.FinalDeadline], phases);
+        Assert.Equal(expired, closer.Failed);
+        if (expired)
+        {
+            var (at, failure) = Assert.Single(errors);
+            Assert.Equal(EvidenceNativeObservationPhase.FinalDeadline, at);
+            Assert.Equal("ASEVD410", Assert.IsType<EvidenceAdmissionException>(failure).Code);
+        }
+        else Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void FailedOwnerRecheckAndInputCloseStillDisposeTheOriginalOwners()
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<(EvidenceNativeObservationPhase, Exception)>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, error => errors.Add((phases[^1], error)));
+        var recheckFailure = new IOException("owner recheck");
+        var inputFailure = new IOException("input close");
+        var ownerClosed = false;
+        var backendClosed = false;
+
+        closer.CloseExecutionResources(new Clock(), () => throw recheckFailure, null, null,
+            new CloseProbe(() => ownerClosed = true), new CloseProbe(() => throw inputFailure),
+            new CloseProbe(() => backendClosed = true));
+
+        Assert.True(ownerClosed);
+        Assert.True(backendClosed);
+        Assert.True(closer.Failed);
+        Assert.Equal(3, errors.Count);
+        Assert.Equal((EvidenceNativeObservationPhase.OwnerFinalCheck, recheckFailure), errors[0]);
+        Assert.Equal((EvidenceNativeObservationPhase.InputClose, inputFailure), errors[1]);
+        Assert.Equal(EvidenceNativeObservationPhase.FinalDeadline, errors[2].Item1);
+        Assert.IsType<EvidenceAdmissionException>(errors[2].Item2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExecutionCleanupBeforeOwnerAcquisitionClosesOnlyAcquiredResources(bool inputAndBackendOpened)
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, errors.Add);
+        var closed = new List<EvidenceNativeObservationPhase>();
+
+        closer.CloseExecutionResources(new Clock(), null, null, null, null,
+            inputAndBackendOpened ? new CloseProbe(() => closed.Add(phases[^1])) : null,
+            inputAndBackendOpened ? new CloseProbe(() => closed.Add(phases[^1])) : null);
+
+        if (inputAndBackendOpened)
+            Assert.Equal([EvidenceNativeObservationPhase.InputClose, EvidenceNativeObservationPhase.BackendClose], closed);
+        else Assert.Empty(closed);
+        Assert.DoesNotContain(EvidenceNativeObservationPhase.OwnerFinalCheck, phases);
+        Assert.DoesNotContain(EvidenceNativeObservationPhase.FinalDeadline, phases);
+        Assert.False(closer.Failed);
+        Assert.Empty(errors);
+    }
+
+    private sealed class HeldClose(Task completion, TaskCompletionSource? started = null) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            started?.SetResult();
+            return new(completion);
+        }
+    }
+
+    private sealed class CloseProbe(Action close) : IDisposable
+    {
+        public void Dispose() => close();
     }
 
     private sealed class Clock : TimeProvider
