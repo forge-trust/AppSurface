@@ -214,6 +214,48 @@ public sealed class EvidenceObservationQualificationCoverageTests
     }
 
     [Fact]
+    public async Task ReportJoinedWorkerFailureUsesTheLatchedCauseAndIgnoresSinkFailure()
+    {
+        var execution = CreateExecution();
+        var original = new IOException("unpublished worker detail");
+        var outer = new PlatformNotSupportedException("unpublished outer detail");
+        var phase = LinuxObservationWorkerPhase.Allocate;
+        using var output = new StringWriter();
+
+        await EvidenceObservationWorkerExecution.ReportJoinedWorkerFailureAsync(execution, phase, outer, output);
+        Assert.Empty(output.ToString());
+
+        var stage = await execution.ExecuteAsync(EvidenceRunStage.Resource, TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromException<int>(original));
+        Assert.Equal(EvidenceWorkerStageOutcome.Failed, stage.Outcome);
+        await execution.StopAndDisposeAsync();
+
+        var closedOutput = new StringWriter();
+        closedOutput.Dispose();
+        await EvidenceObservationWorkerExecution.ReportJoinedWorkerFailureAsync(execution, phase, outer, closedOutput);
+        await EvidenceObservationWorkerExecution.ReportJoinedWorkerFailureAsync(execution, phase, outer, output);
+
+        Assert.Same(original, execution.TerminalException);
+        Assert.Equal(LinuxObservationWorkerFailure.Mark(phase, EvidenceNativeObservationErrorKind.Io) + Environment.NewLine,
+            output.ToString());
+    }
+
+    [Fact]
+    public async Task ReportJoinedWorkerFailureUsesTheOuterCauseWhenNoStageLatchedAFailure()
+    {
+        var execution = CreateExecution();
+        await execution.StopAndDisposeAsync();
+        var phase = LinuxObservationWorkerPhase.Allocate;
+        using var output = new StringWriter();
+
+        await EvidenceObservationWorkerExecution.ReportJoinedWorkerFailureAsync(execution, phase,
+            new PlatformNotSupportedException("unpublished outer detail"), output);
+
+        Assert.Equal(LinuxObservationWorkerFailure.Mark(phase, EvidenceNativeObservationErrorKind.Unsupported) + Environment.NewLine,
+            output.ToString());
+    }
+
+    [Fact]
     public async Task FixedInputFactory_RegistersOneDisposerAndWritesMarkersAtTheirLifecyclePoints()
     {
         var execution = CreateExecution();

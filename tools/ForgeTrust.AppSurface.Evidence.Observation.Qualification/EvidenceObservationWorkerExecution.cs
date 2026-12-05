@@ -182,16 +182,7 @@ internal static partial class EvidenceObservationWorkerExecution
         {
             admission?.LatchFailure();
             await execution.StopAndDisposeAsync().ConfigureAwait(false);
-            if (execution.OwnWorkStopped && (EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.None
-                || EvidenceNativeQualification.DescendantEnabled))
-                try
-                {
-                    var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.Unknown,
-                        execution.TerminalException ?? error);
-                    await Console.Error.WriteLineAsync(LinuxObservationWorkerFailure.Mark(workerPhase, failure.ErrorKind))
-                        .ConfigureAwait(false);
-                }
-                catch (Exception) { } // Preserve the original worker failure.
+            await ReportJoinedWorkerFailureAsync(execution, workerPhase, error).ConfigureAwait(false);
             throw;
         }
         finally
@@ -200,6 +191,23 @@ internal static partial class EvidenceObservationWorkerExecution
             if (root is not null && execution.OwnWorkStopped) await root.DisposeAsync().ConfigureAwait(false);
             if (execution.OwnWorkStopped) privateError?.Dispose(); // Never close a writer while its original callback remains live.
         }
+    }
+
+    /// <summary>Reports the first closed worker failure marker only after the original work has joined.</summary>
+    /// <remarks>Only the ordinary and descendant qualification paths write this marker. A sink failure cannot replace the original worker failure.</remarks>
+    internal static async ValueTask ReportJoinedWorkerFailureAsync(EvidenceWorkerExecution execution,
+        LinuxObservationWorkerPhase phase, Exception error, TextWriter? output = null)
+    {
+        if (!execution.OwnWorkStopped || (EvidenceNativeQualification.Current != EvidenceNativeQualificationKind.None
+            && !EvidenceNativeQualification.DescendantEnabled)) return;
+        try
+        {
+            var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.Unknown,
+                execution.TerminalException ?? error);
+            await (output ?? Console.Error).WriteLineAsync(LinuxObservationWorkerFailure.Mark(phase, failure.ErrorKind))
+                .ConfigureAwait(false);
+        }
+        catch (Exception) { } // Preserve the original worker failure.
     }
 
     /// <summary>Reports only a failed allocation stage after owned exit; any optional sink failure is ignored.</summary>
