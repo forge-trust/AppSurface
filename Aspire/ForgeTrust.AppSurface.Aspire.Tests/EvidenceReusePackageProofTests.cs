@@ -1075,6 +1075,9 @@ public sealed class EvidenceReusePackageProofTests
                 await File.WriteAllTextAsync(probe.StopPath, "stop");
                 await fixture.WaitForSettlementAsync(run, ownedProcess?.WaitForExitAsync(), TimeSpan.FromSeconds(10));
             }
+
+            if (rejectTreeKill && !rejectRootKill)
+                fixture.DeleteSettledWindowsProbeExecutable(probe.ExecutablePath);
         }
 
         Assert.False(fixture.Retain, "The proof task and its owned SDK probe must both be joined.");
@@ -1518,11 +1521,24 @@ public sealed class EvidenceReusePackageProofTests
                 => await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
+        /// <summary>Clears read-only state and deletes the staged executable after a forced Windows probe exit.</summary>
+        /// <param name="executablePath">The path to the executable staged for this probe.</param>
+        /// <remarks>Call after settlement and disposal of the process handle. A failed deletion retains scratch and propagates the original error.</remarks>
+        internal void DeleteSettledWindowsProbeExecutable(string executablePath)
+        {
+            if (Retain || !OperatingSystem.IsWindows()) return;
+
+            Retain = true;
+            CoverageLeaseProbeStager.DeleteAfterExit(executablePath);
+            if (_stagedAppHostPath == executablePath) _stagedAppHostPath = null;
+            Retain = false;
+        }
+
         public void Dispose()
         {
             if (Retain)
             {
-                global::System.Console.Error.WriteLine($"Retained probe diagnostics in {Root} because settlement could not be confirmed.");
+                global::System.Console.Error.WriteLine($"Retained probe diagnostics in {Root} because cleanup did not complete.");
                 return;
             }
 

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using CliFx;
 using CliFx.Infrastructure;
@@ -201,9 +202,8 @@ public sealed class TestEvidenceProducerProcessTests
         WriteFixtureProject(repository);
 
         var passing = await RunAsync(repository, output, "FullyQualifiedName~Fixture.Tests.Sample.Pass|FullyQualifiedName~Hidden_marker_case", minimumTests: 3);
-        Assert.True(
-            passing.Result.Outcome == EvidenceProducerOutcome.Passed,
-            $"{passing.Projects[0].Reason}/{passing.Projects[0].SubReason} at {passing.Projects[0].Phase}: {passing.Projects[0].Detail}");
+        AssertReason(TestRunReason.Complete, passing);
+        Assert.Equal(EvidenceProducerOutcome.Passed, passing.Result.Outcome);
         Assert.Equal([EvidenceTestProducerContract.AssertionId], passing.Result.SatisfiedAssertionIds);
         Assert.Equal(new TestRunCounts(4, 4, 4, 0, 0), passing.Projects[0].Counts);
         Assert.Equal("1 project(s), 4 discovered, 4 executed. No coverage claim was made.", passing.Result.Diagnostic);
@@ -223,17 +223,17 @@ public sealed class TestEvidenceProducerProcessTests
         Assert.False(Directory.Exists(passing.Scratch));
 
         var whole = await RunAsync(repository, output, filter: null, minimumTests: null);
+        AssertReason(TestRunReason.TestsFailed, whole);
         Assert.Equal(EvidenceProducerOutcome.Failed, whole.Result.Outcome);
-        Assert.Equal(TestRunReason.TestsFailed, whole.Projects[0].Reason);
         Assert.Equal(new TestRunCounts(6, 5, 4, 1, 1), whole.Projects[0].Counts);
         Assert.Empty(whole.Result.SatisfiedAssertionIds);
 
         var skipped = await RunAsync(repository, output, "FullyQualifiedName~Skipped_case", minimumTests: null);
-        Assert.Equal(TestRunReason.TestsSkipped, skipped.Projects[0].Reason);
+        AssertReason(TestRunReason.TestsSkipped, skipped);
 
         var none = await RunAsync(repository, output, "FullyQualifiedName~No.Such.Test", minimumTests: null);
+        AssertReason(TestRunReason.EmptyDiscovery, none);
         Assert.Equal(EvidenceProducerOutcome.Failed, none.Result.Outcome);
-        Assert.Equal(TestRunReason.EmptyDiscovery, none.Projects[0].Reason);
         Assert.Equal("discover", none.Projects[0].Phase);
     }
 
@@ -349,7 +349,32 @@ public sealed class TestEvidenceProducerProcessTests
         Assert.Equal(lockBytes, await File.ReadAllBytesAsync(lockFilePath));
     }
 
-    private static async Task<(EvidenceProducerResult Result, IReadOnlyList<TestProjectOutcome> Projects, string Progress, string Scratch)> RunAsync(
+    [Fact]
+    public async Task FixtureBuildFailureReportsTheDiagnosticCodeWithoutChildOutput()
+    {
+        using var directory = TestDirectory.Create();
+        var repository = directory.CreateDirectory("repo");
+        var output = directory.CreateDirectory("output");
+        WriteFixtureProject(repository);
+        directory.WriteFile("repo/tests/Fixture.Tests/CompileFailure.cs", "#error private fixture message");
+
+        var failed = await RunAsync(repository, output, filter: null, minimumTests: null);
+
+        AssertReason(TestRunReason.BuildFailed, failed);
+        Assert.Equal("build", Assert.Single(failed.Projects).Phase);
+        Assert.Contains("dotnet build exit 1 (CS1029)", failed.ToolchainDiagnostics, StringComparison.Ordinal);
+        Assert.DoesNotContain("private fixture message", failed.ToolchainDiagnostics, StringComparison.Ordinal);
+    }
+
+    private static void AssertReason(TestRunReason expected, FixtureRun run)
+    {
+        var project = Assert.Single(run.Projects);
+        Assert.True(
+            project.Reason == expected,
+            $"Expected {expected}, got {project.Reason}/{project.SubReason} at {project.Phase}: {project.Detail}. {run.ToolchainDiagnostics}");
+    }
+
+    private static async Task<FixtureRun> RunAsync(
         string repository,
         string output,
         string? filter,
@@ -357,13 +382,16 @@ public sealed class TestEvidenceProducerProcessTests
     {
         var scratch = Path.Join(Path.GetDirectoryName(repository)!, "scratch-" + Guid.NewGuid().ToString("N"));
         var progress = new StringWriter();
-        var producer = new TestEvidenceProducer("fixture-tests", new TestEvidenceProducerOptions(repository)
+        var options = new TestEvidenceProducerOptions(repository)
         {
             ScratchRoot = scratch,
             DotnetPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : "dotnet",
             DiagnosticsDirectory = Path.Join(output, "diagnostics"),
             Progress = progress,
-        });
+        };
+        var runner = new FixtureToolchainRunner();
+        var source = new DotnetCliTestRunSource(runner, options.DotnetPath, options.Configuration, options.LockedMode);
+        var producer = new TestEvidenceProducer("fixture-tests", options, source);
         if (Directory.Exists(Path.Join(output, "artifacts")))
         {
             Directory.Delete(Path.Join(output, "artifacts"), recursive: true);
@@ -372,7 +400,41 @@ public sealed class TestEvidenceProducerProcessTests
         var result = await producer.ProduceAsync(
             Context(repository, output, new EvidenceTestProject("tests/Fixture.Tests/Fixture.Tests.csproj") { Filter = filter, MinimumTests = minimumTests }),
             CancellationToken.None);
-        return (result, producer.LastProjects, progress.ToString(), scratch);
+        return new FixtureRun(result, producer.LastProjects, progress.ToString(), scratch, runner.Diagnostics);
+    }
+
+    private sealed record FixtureRun(
+        EvidenceProducerResult Result, IReadOnlyList<TestProjectOutcome> Projects, string Progress, string Scratch, string ToolchainDiagnostics);
+
+    private sealed class FixtureToolchainRunner : IChildProcessRunner
+    {
+        private static readonly Regex ErrorCode = new(@"\berror\s+((?:CS|MSB|NETSDK|NU)[0-9]{4})\b", RegexOptions.CultureInvariant);
+        private readonly BoundedChildProcessRunner _runner = new();
+        private readonly List<string> _steps = [];
+
+        public string Diagnostics => string.Join(", ", _steps);
+
+        public async Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
+        {
+            var result = await _runner.RunAsync(request, cancellationToken);
+            var command = request.Arguments[0];
+            if (command is "msbuild" or "restore" or "build")
+            {
+                // Keep only toolchain metadata in assertion failures. Child logs can contain private fixture names.
+                var error = ErrorCode.Match(result.StandardError);
+                if (!error.Success)
+                {
+                    error = ErrorCode.Match(result.StandardOutput);
+                }
+
+                var status = result.Started ? $"exit {result.ExitCode}" : "did not start";
+                var code = error.Success ? $" ({error.Groups[1].Value})" : string.Empty;
+                var truncated = result.OutputTruncated ? " (output truncated)" : string.Empty;
+                _steps.Add($"dotnet {command} {status}{code}{truncated}");
+            }
+
+            return result;
+        }
     }
 
     private static EvidenceProducerContext Context(string repository, string output, EvidenceTestProject project)

@@ -4,14 +4,17 @@ namespace ForgeTrust.AppSurface.Testing.Tests;
 
 public sealed class CoverageLeaseProbeStagerTests
 {
-    [Fact]
-    public void DeleteAfterExitRemovesAnUnlockedAppHost()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DeleteAfterExitRemovesAnUnlockedAppHost(bool readOnly)
     {
         var root = Directory.CreateTempSubdirectory("appsurface-probe-delete-");
+        var appHost = TestPathUtils.PathUnder(root.FullName, "probe.exe");
         try
         {
-            var appHost = TestPathUtils.PathUnder(root.FullName, "probe.exe");
             File.WriteAllText(appHost, "fixture");
+            if (readOnly) File.SetAttributes(appHost, File.GetAttributes(appHost) | FileAttributes.ReadOnly);
 
             CoverageLeaseProbeStager.DeleteAfterExit(appHost);
 
@@ -19,6 +22,7 @@ public sealed class CoverageLeaseProbeStagerTests
         }
         finally
         {
+            if (File.Exists(appHost)) File.SetAttributes(appHost, FileAttributes.Normal);
             root.Delete(recursive: true);
         }
     }

@@ -13,10 +13,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     private const string BuildLockedValidatorInvocation = "./.github/scripts/build-locked-validator.ps1";
     private const string NativeCoverageCollectionRoot = "${{ steps.native-coverage-paths.outputs.collection-root }}";
     private const string CoverageReuseFeed = "${{ steps.native-coverage-paths.outputs.reuse-feed }}";
-    private const string CoverageReuseDiagnostics = "${{ steps.native-coverage-paths.outputs.reuse-diagnostics }}";
+    private const string CoverageReuseDiagnostics = "${{ steps.packed-reuse-diagnostics.outputs.path }}";
     private const string NativeNeutralFeed = "${{ steps.native-evidence-paths.outputs.neutral-feed }}";
     private const string NativeNeutralProof = "${{ steps.native-evidence-paths.outputs.neutral-proof }}";
-    private const string NativeReuseProof = "${{ steps.native-evidence-paths.outputs.reuse-proof }}";
+    private const string NativeReuseProof = "${{ steps.reuse-package-proof.outputs.proof-path }}";
 
     private static readonly string[] ExpectedSharedCliSelectors =
     [
@@ -61,6 +61,14 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicySemanticRuleTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryGitChangesTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryPathPolicyTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceOutputTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceCommandRunnerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowContractTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PackageChecksProducerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeProducerCleanupTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
     ];
 
     private readonly YamlMappingNode _workflow;
@@ -352,19 +360,19 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("$captureName = \"coverage-native-$env:COVERAGE_NATIVE_RUNNER-$env:COVERAGE_RUN_ID-$env:COVERAGE_RUN_ATTEMPT\"", pathCommand);
         Assert.Contains("$capturePath = Join-Path $env:APPSURFACE_NATIVE_SCRATCH $captureName", pathCommand);
         Assert.Contains("$reuseFeed = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'packed-reuse-journey-feed'", pathCommand);
-        Assert.Contains("$reuseDiagnostics = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'packed-reuse-diagnostics'", pathCommand);
         Assert.Contains("\"collection-root=$collectionRoot\"", pathCommand);
         Assert.Contains("\"capture-path=$capturePath\"", pathCommand);
         Assert.Contains("\"reuse-feed=$reuseFeed\"", pathCommand);
-        Assert.Contains("\"reuse-diagnostics=$reuseDiagnostics\"", pathCommand);
         Assert.Contains("| Add-Content -LiteralPath $env:GITHUB_OUTPUT", pathCommand);
 
         var collector = FindStep(coverage, "Run coverage security contracts");
         Assert.True(IndexOf(coverage, paths) < IndexOf(coverage, FindStep(coverage, "Prepare packed reuse journey feed")));
         var collectorEnvironment = collector["env"].AsMapping();
         Assert.Equal(CoverageReuseDiagnostics, collectorEnvironment["APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS"].AsScalar());
-        Assert.Contains("New-Item -ItemType Directory -Force -Path $env:APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS",
-            collector["run"].AsScalar(), StringComparison.Ordinal);
+        var packedDiagnostics = FindStep(coverage, "Create packed reuse diagnostics directory");
+        Assert.Equal("packed-reuse-diagnostics", packedDiagnostics["id"].AsScalar());
+        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", packedDiagnostics["run"].AsScalar(), StringComparison.Ordinal);
+        Assert.True(IndexOf(coverage, packedDiagnostics) < IndexOf(coverage, collector));
 
         var coverageUpload = FindStep(coverage, "Upload coverage security diagnostics");
         Assert.Equal("${{ always() && steps.native-coverage-paths.outcome == 'success' }}", coverageUpload["if"].AsScalar());
@@ -374,16 +382,17 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(new[]
         {
             NativeCoverageCollectionRoot,
-            CoverageReuseFeed + "/pack-logs/pack-*.log",
-            CoverageReuseDiagnostics + "/**/pack-*.log",
-            CoverageReuseDiagnostics + "/**/source.log",
-            CoverageReuseDiagnostics + "/**/proof/proof.json",
-            CoverageReuseDiagnostics + "/**/proof/*.log",
-            CoverageReuseDiagnostics + "/**/proof/packed-progress.jsonl",
-            CoverageReuseDiagnostics + "/**/fixture-progress.jsonl"
+            CoverageReuseFeed + "/pack-logs/pack-*.log"
         }, uploadWith["path"].AsScalar().Split('\n', StringSplitOptions.RemoveEmptyEntries));
         Assert.Equal("warn", uploadWith["if-no-files-found"].AsScalar());
         Assert.Equal("7", uploadWith["retention-days"].AsScalar());
+
+        var packedUpload = FindStep(coverage, "Upload packed reuse journey diagnostics");
+        Assert.Equal("${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}", packedUpload["if"].AsScalar());
+        var packedPaths = packedUpload["with"].AsMapping()["path"].AsScalar()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.All(packedPaths, path => Assert.StartsWith(CoverageReuseDiagnostics + "/", path, StringComparison.Ordinal));
+        Assert.Equal(1, packedPaths.Count(path => path.EndsWith("/fixture-progress.jsonl", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -399,12 +408,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("$evidenceRoot = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'evidence'", pathCommand);
         Assert.Contains("$neutralFeed = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'native-coverage-library-feed'", pathCommand);
         Assert.Contains("$neutralProof = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'native-coverage-library-proof'", pathCommand);
-        Assert.Contains("$reuseProof = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'native-evidence-reuse-package-proof'", pathCommand);
         Assert.Contains("\"EVIDENCE_ROOT=$evidenceRoot\" | Out-File -FilePath $env:GITHUB_ENV", pathCommand);
         Assert.Contains("\"evidence-root=$evidenceRoot\"", pathCommand);
         Assert.Contains("\"neutral-feed=$neutralFeed\"", pathCommand);
         Assert.Contains("\"neutral-proof=$neutralProof\"", pathCommand);
-        Assert.Contains("\"reuse-proof=$reuseProof\"", pathCommand);
         Assert.Contains("| Add-Content -LiteralPath $env:GITHUB_OUTPUT", pathCommand);
 
         var upload = FindStep(steps, "Preserve evidence inputs, plan, proof, and artifacts");
@@ -417,18 +424,6 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             NativeNeutralProof + "/proof.json",
             NativeNeutralProof + "/*.log",
             NativeNeutralProof + "/direct/runs/**",
-            NativeReuseProof + "/proof.json",
-            NativeReuseProof + "/packed-progress.jsonl",
-            NativeReuseProof + "/*.log",
-            NativeReuseProof + "/cli-fresh/**",
-            NativeReuseProof + "/cli-warm/**",
-            NativeReuseProof + "/cli-audit/**",
-            NativeReuseProof + "/host-built-proof/**",
-            NativeReuseProof + "/host-published-proof/**",
-            NativeReuseProof + "/restored-reader-reports/**",
-            NativeReuseProof + "/host-app/obj/project.assets.json",
-            NativeReuseProof + "/host-app/packages.lock.json",
-            NativeReuseProof + "/host-published/PackedHost.deps.json",
             NativeNeutralProof + "/published-proof/runs/**"
         }, uploadWith["path"].AsScalar().Split('\n', StringSplitOptions.RemoveEmptyEntries));
         Assert.Equal("warn", uploadWith["if-no-files-found"].AsScalar());
@@ -453,7 +448,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             .ToArray();
 
         Assert.Equal(expected, selectors);
-        Assert.Equal(1848, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
+        Assert.Equal(2518, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
         var lockedRestore = FindStep(securitySteps, "Restore coverage security tests (locked)")["run"].AsScalar();
         const string loadProjects = "$projects = @(Get-Content -LiteralPath '.github/workflows/native-coverage-test-projects.txt')";
         Assert.Contains(loadProjects, lockedRestore);
@@ -497,7 +492,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     [Fact]
     public void NativeLanesRetainBothSuitesWithTheirBoundedExecutionAllowances()
     {
-        AssertRunnerTimeouts(NativeJob, ("ubuntu-latest", "25"), ("windows-latest", "45"), ("macos-latest", "40"));
+        AssertRunnerTimeouts(NativeJob, ("ubuntu-latest", "25"), ("windows-latest", "45"), ("macos-latest", "45"));
         var command = FindStep(NativeJob["steps"].AsSequence(), "Test native lifecycle contracts for selected producers")["run"].AsScalar();
         Assert.Contains("dotnet test Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj", command);
         Assert.Contains("dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj", command);
@@ -751,6 +746,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("ignore", failureArtifact["if-no-files-found"].AsScalar());
         Assert.Contains("capture-path=$env:COVERAGE_DOGFOOD_OUTPUT", capture);
         Assert.DoesNotContain("python", capture, StringComparison.OrdinalIgnoreCase);
+        var packedDiagnosticsUpload = FindStep(securitySteps, "Upload packed reuse journey diagnostics");
+        Assert.Equal(
+            "packed-reuse-journey-diagnostics-${{ matrix.os }}-${{ github.run_attempt }}",
+            packedDiagnosticsUpload["with"].AsMapping()["name"].AsScalar());
 
         var build = jobs["build"].AsMapping();
         Assert.Contains("coverage-security-platform", build["needs"].AsSequence().Select(node => node.AsScalar()));
@@ -979,6 +978,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         AssertCommandOption(neutralProofCommand, "--output", "$env:NATIVE_PACKAGE_PROOF");
 
         var reuseCommand = reuseProof["run"].AsScalar();
+        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", reuseCommand, StringComparison.Ordinal);
+        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"proof-path=$proof\"", reuseCommand, StringComparison.Ordinal);
+        Assert.Contains("$validation = $env:VALIDATOR_DLL", reuseCommand, StringComparison.Ordinal);
         var extendFeedCommand = FindDotnetInvocation(reuseCommand, "--operation", "pack-candidate-feed");
         AssertCommandOption(extendFeedCommand, "--mode", "extend-neutral");
         AssertCommandOption(extendFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
@@ -990,15 +992,47 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         AssertCommandOption(reuseProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
         AssertCommandOption(reuseProofCommand, "--source-commit", "$env:SOURCE_COMMIT");
         AssertCommandOption(reuseProofCommand, "--dotnet", "(Get-Command dotnet).Source");
-        AssertCommandOption(reuseProofCommand, "--output", "$env:NATIVE_PACKAGE_PROOF");
+        AssertCommandOption(reuseProofCommand, "--output", "$proof");
         Assert.True(reuseCommand.IndexOf(extendFeedCommand, StringComparison.Ordinal) < reuseCommand.IndexOf(reuseProofCommand, StringComparison.Ordinal));
         Assert.Equal("${{ steps.diff.outputs.source_commit }}", reuseProof["env"].AsMapping()["SOURCE_COMMIT"].AsScalar());
-        Assert.Equal(NativeReuseProof, reuseProof["env"].AsMapping()["NATIVE_PACKAGE_PROOF"].AsScalar());
         Assert.Contains("$LASTEXITCODE -eq 0 -or (Test-Path $output)", rejection["run"].AsScalar());
         Assert.Contains("<repository type='git' commit='$candidateCommit'/>", rejection["run"].AsScalar());
         Assert.Contains("coverage.private-dependency-invalid", rejection["run"].AsScalar());
         var lifecycle = FindStep(steps, "Test native lifecycle contracts for selected producers")["run"].AsScalar();
         Assert.Contains("FullyQualifiedName~EvidenceReusePackageProofTests", lifecycle);
+        var upload = FindStep(steps, "Preserve evidence inputs, plan, proof, and artifacts")["with"].AsMapping()["path"].AsScalar();
+        Assert.Contains("${{ steps.native-evidence-paths.outputs.neutral-feed }}/pack-logs/pack-*.log", upload);
+        Assert.Contains("${{ steps.native-evidence-paths.outputs.neutral-proof }}/proof.json", upload);
+        Assert.DoesNotContain(NativeReuseProof, upload, StringComparison.Ordinal);
+        var packedUpload = FindStep(steps, "Preserve packed reuse acceptance proof");
+        Assert.Equal("${{ always() && steps.reuse-package-proof.outputs.proof-path != '' }}", packedUpload["if"].AsScalar());
+        var packedPaths = packedUpload["with"].AsMapping()["path"].AsScalar()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        const string packedRoot = "${{ steps.reuse-package-proof.outputs.proof-path }}/";
+        Assert.All(packedPaths, path => Assert.StartsWith(packedRoot, path, StringComparison.Ordinal));
+        Assert.Contains(packedRoot + "packed-progress.jsonl", packedPaths);
+        Assert.Contains(packedRoot + "proof.json", packedPaths);
+        Assert.Contains(packedRoot + "*.log", packedPaths);
+    }
+
+    [Fact]
+    public void NativeLaneSummaryLinksAvailableEvidenceArtifacts()
+    {
+        var steps = NativeJob["steps"].AsSequence();
+        Assert.Equal("upload-packed-reuse", FindStep(steps, "Preserve packed reuse acceptance proof")["id"].AsScalar());
+        var summary = FindStep(steps, "Write lane summary");
+        var environment = summary["env"].AsMapping();
+        Assert.Equal("${{ steps.upload.outputs.artifact-url }}", environment["ARTIFACT_URL"].AsScalar());
+        Assert.Equal("${{ steps.upload-packed-reuse.outputs.artifact-url }}", environment["PACKED_REUSE_ARTIFACT_URL"].AsScalar());
+        var script = summary["run"].AsScalar();
+        var artifactUrls = new[] { "ARTIFACT_URL", "PACKED_REUSE_ARTIFACT_URL" }
+            .Select(variable => Regex.Escape($"$env:{variable}"));
+        foreach (var url in artifactUrls)
+        {
+            Assert.Matches(
+                $$"""(?im)^[ \t]*if\s*\(\s*{{url}}\s*\)\s*\{\s*\$lines\.Add\s*\(\s*"[^"]*{{url}}(?!\w)[^"]*"\s*\)\s*\}""",
+                script);
+        }
     }
 
     [Fact]

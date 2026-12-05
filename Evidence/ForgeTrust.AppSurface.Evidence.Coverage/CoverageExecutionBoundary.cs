@@ -79,12 +79,23 @@ internal sealed class CoverageEvidenceExecutionWorkflow(CoverageRunWorkflow runW
     /// <param name="writers">Caller-owned diagnostic streams.</param>
     /// <param name="cancellationToken">Invocation cancellation.</param>
     /// <param name="captureOrdinaryPublications">Capture the managed session's closed publications for ordinary report promotion independently of receipt custody limits.</param>
+    /// <param name="readWhileOwned">
+    /// Optional read of the run's reports, invoked once after the gate reports are written and recorded, while the
+    /// session still holds the exclusive output lease and after its binding is verified. Use it for anything that must
+    /// read the reports this run wrote: once this method returns, a session it opened is disposed and a compatible run
+    /// or storage operation can replace or remove them. Skipped when collection fails. Its exceptions propagate.
+    /// </param>
+    /// <remarks>
+    /// A caller-supplied <see cref="CoverageRunRequest.ArtifactSession"/> stays open after return, so its owner can read
+    /// later instead; <paramref name="readWhileOwned"/> is for callers that let this workflow open the session.
+    /// </remarks>
     public async Task<CoverageEvidenceExecutionResult> RunAndGateAsync(
         CoverageRunRequest runRequest,
         CoverageGateRequest gateRequest,
         CoverageTextWriters writers,
         CancellationToken cancellationToken,
-        bool captureOrdinaryPublications = false)
+        bool captureOrdinaryPublications = false,
+        Func<CancellationToken, Task>? readWhileOwned = null)
     {
         ArgumentNullException.ThrowIfNull(runRequest);
         ArgumentNullException.ThrowIfNull(gateRequest);
@@ -127,6 +138,12 @@ internal sealed class CoverageEvidenceExecutionWorkflow(CoverageRunWorkflow runW
                     runRequest.CoverageDriver.ToString(), runRequest.Configuration, runRequest.TestProjects,
                     runRequest.IncludeFilter, runRequest.ExcludeFilter)).ConfigureAwait(false);
             }
+            if (readWhileOwned is not null)
+            {
+                session.VerifyBinding();
+                await readWhileOwned(cancellationToken).ConfigureAwait(false);
+            }
+
             var result = new CoverageEvidenceExecutionResult(runResult, gateResult);
             if (!captureOrdinaryPublications) return result;
 

@@ -1,5 +1,6 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Evidence.Planner;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
 
@@ -13,6 +14,14 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// <param name="ChildLifetime">Optional explicitly cooperative child coordinator.</param>
 /// <param name="FinalReportRoot">Optional destination for ordinary current-run reports.</param>
 /// <param name="BeforeCustodyForTests">Optional scheduling seam after required report delivery and before custody.</param>
+/// <param name="RepositoryRoot">
+/// Repository root that a scoped producer's declared project paths and the patch paths are relative to. Null resolves
+/// the Git repository containing the current directory. Only a scoped producer reads it.
+/// </param>
+/// <param name="AfterScopedReportReadForTests">
+/// Optional seam a scoped producer invokes after reading the merged report and before classification, while the run
+/// still holds the exclusive output lease. Tests use it to observe the lease or expire the deadline at that point.
+/// </param>
 internal sealed record CoverageEvidenceProducerRequest(
     EvidenceProducerDeclaration Producer,
     string? SolutionPath,
@@ -22,7 +31,9 @@ internal sealed record CoverageEvidenceProducerRequest(
     EvidenceArtifactWriter? ArtifactWriter = null,
     EvidenceChildLifetimeSession? ChildLifetime = null,
     string? FinalReportRoot = null,
-    Action? BeforeCustodyForTests = null);
+    Action? BeforeCustodyForTests = null,
+    string? RepositoryRoot = null,
+    Action? AfterScopedReportReadForTests = null);
 
 /// <summary>
 /// Runs the private AppSurface coverage engine for the first-party Evidence workflow.
@@ -112,6 +123,10 @@ internal sealed class CoverageEvidenceProducer
     /// reuse.child_lifetime_required. An opted-in custody request also requires the coordinator's session.
     /// This result makes no SDK child-settlement claim; the coordinator closes enrollment after the whole producer,
     /// joins actual child settlement and applies publication admission. It must not close enrollment per command.
+    /// A declaration with <see cref="EvidenceProducerDeclaration.CoverageScope"/> takes the scoped branch instead: it
+    /// runs only the declared projects, scores the scoped claim, writes its receipt through
+    /// <see cref="CoverageEvidenceProducerRequest.ArtifactWriter"/> for every outcome, and never publishes receipt
+    /// custody, so its result is always ineligible for reuse.
     /// </remarks>
     /// <param name="request">Named execution paths, producer inputs, and optional custody settings.</param>
     /// <param name="cancellationToken">Cancels the entire producer, including report delivery.</param>
@@ -139,6 +154,12 @@ internal sealed class CoverageEvidenceProducer
         if (!producer.IsCoverageProducer())
         {
             return Finish(new EvidenceProducerResult(producer.Id, EvidenceProducerOutcome.Unavailable, [], $"Producer kind '{producer.Kind}' requires an explicit consumer EvidenceHost registration."));
+        }
+
+        if (IsScopedProducer(producer))
+        {
+            var scoped = await RunScopedAsync(request, producer.CoverageScope!, cancellationToken).ConfigureAwait(false);
+            return new(scoped, "scoped-coverage-not-reusable");
         }
 
         if (string.IsNullOrWhiteSpace(solutionPath))
@@ -328,6 +349,177 @@ internal sealed class CoverageEvidenceProducer
         }
     }
 
+    /// <summary>
+    /// Runs the declared test projects, scores the scoped patch claim, and writes its receipt for every outcome.
+    /// </summary>
+    /// <remarks>
+    /// Order: solution check (<see cref="ScopedCoverageReason.SolutionUnavailable"/>), diff check
+    /// (<see cref="ScopedCoverageReason.DiffUnavailable"/>), then one coverage run of the declared projects into
+    /// <c>coverage-scoped/&lt;producer id&gt;</c>, so two scoped producers never share report files and none can
+    /// collide with the reserved children of the repository-wide producer's <c>coverage</c> directory. The run is followed by the
+    /// existing gate with zero overall thresholds and no patch thresholds: its verdict is ignored, and it runs only so
+    /// <c>coverage-patch-targets.json</c> and <c>.md</c> hold per-line detail beside the merged report. That detail is
+    /// the repository-wide evaluator's: it includes out-of-scope files and merges hits from every package, so for a file
+    /// compiled into two assemblies it can show a line as covered that the scoped score counts uncovered. The merged report
+    /// is read by package while the run still holds the exclusive output lease, so a compatible run cannot replace it
+    /// between the gate and the read, and is then classified by <see cref="ScopedPatchClassifier"/>. Expiry of
+    /// <c>timeoutSeconds</c>, including during classification, writes a <see cref="ScopedCoverageReason.DeadlineExceeded"/>
+    /// receipt from the timeout handler; caller cancellation propagates and writes nothing.
+    /// </remarks>
+    /// <param name="request">The execution request; this branch reads its producer, solution, execution root, diff,
+    /// writers, artifact writer and repository root.</param>
+    /// <param name="scope">The producer's declared scope.</param>
+    /// <param name="cancellationToken">Caller cancellation; it propagates and writes no receipt.</param>
+    private async Task<EvidenceProducerResult> RunScopedAsync(
+        CoverageEvidenceProducerRequest request,
+        EvidenceCoverageScope scope,
+        CancellationToken cancellationToken)
+    {
+        var producer = request.Producer;
+        var solutionPath = request.SolutionPath;
+        var outputDirectory = request.ExecutionRoot;
+        var diffSnapshot = request.DiffSnapshot;
+
+        // Every exit before classification reports the same unverified receipt, so only its reason and detail vary.
+        Task<EvidenceProducerResult> FinishUnclassifiedAsync(ScopedCoverageReason reason, string detail) =>
+            FinishScopedAsync(producer, scope, ScopedPatchClassification.Unclassified(scope, reason), detail, request.ArtifactWriter);
+
+        if (string.IsNullOrWhiteSpace(solutionPath))
+        {
+            return await FinishUnclassifiedAsync(ScopedCoverageReason.SolutionUnavailable,
+                "The scoped coverage producer requires --solution, as the repository-wide coverage producer does.").ConfigureAwait(false);
+        }
+
+        if (diffSnapshot is null)
+        {
+            return await FinishUnclassifiedAsync(ScopedCoverageReason.DiffUnavailable,
+                "The scoped coverage producer requires --diff-file so the plan and the scored lines come from the same diff.").ConfigureAwait(false);
+        }
+
+        var coverageDirectory = Path.Join(outputDirectory, ScopedCoverageRootName, producer.Id);
+        var deadlineToken = CancellationToken.None;
+        try
+        {
+            var root = request.RepositoryRoot ?? GitRepositoryRootResolver.FindRepositoryRoot(Directory.GetCurrentDirectory());
+            var timeout = TimeSpan.FromSeconds(producer.TimeoutSeconds);
+            var producerDeadline = new CoverageProducerDeadline(_clock, _clock.GetTimestamp(), timeout);
+            using var deadline = new CancellationTokenSource(timeout, _clock);
+            deadlineToken = deadline.Token;
+            using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadlineToken);
+            var runRequest = CreateRunRequest(solutionPath, outputDirectory, new(producer.CoverageExecution)) with
+            {
+                TestProjects = [.. scope.Projects.Select(project => Path.GetFullPath(Path.Join(root, project)))],
+                OutputDirectory = coverageDirectory,
+                ProducerDeadline = producerDeadline,
+                ArtifactRetention = producer.CoverageArtifactRetention,
+            };
+            var patchRequest = new CoveragePatchRequest(
+                root,
+                PatchDiffSource.ForSnapshot(diffSnapshot.Bytes.ToArray(), diffSnapshot.Label, EvidencePlan.MaximumCapturedPatchBytes, diffSnapshot.Sha256),
+                MinPatchLinePercent: null,
+                MinPatchBranchPercent: null,
+                EvidencePatchLineMode.Parse(scope.PatchLineMode));
+            var coveragePath = Path.Join(coverageDirectory, "coverage.cobertura.xml");
+            var gateRequest = new CoverageGateRequest(coveragePath, coverageDirectory, 0, 0, patchRequest, scope.TolerancePercent);
+            CoberturaPackageCoverage? report = null;
+            var execution = await _executionWorkflow.RunAndGateAsync(runRequest, gateRequest, request.Writers, executionCancellation.Token,
+                readWhileOwned: async token =>
+                {
+                    // Read before the workflow disposes its session: after that, a compatible run can replace the report.
+                    report = await PatchCoverageEvaluator.ReadPackageCoverageAsync(coveragePath, root, token).ConfigureAwait(false);
+                    request.AfterScopedReportReadForTests?.Invoke();
+                }).ConfigureAwait(false);
+            if (!execution.Run.Success)
+            {
+                return await FinishUnclassifiedAsync(ScopedCoverageReason.RunFailed,
+                    "The coverage run of the declared projects reported a failed test, merge, or artifact step.").ConfigureAwait(false);
+            }
+
+            var diffText = diffSnapshot.Text;
+            var changedFiles = string.IsNullOrWhiteSpace(diffText) ? [] : EvidenceUnifiedDiffReader.Read(diffText);
+            var changedLines = PatchCoverageEvaluator.ParseChangedLines(diffText);
+            // A successful run always invoked the read above.
+            var classification = ScopedPatchClassifier.Classify(scope, changedFiles, changedLines, report!);
+            // Parsing and classification take no token, so observe a deadline or caller cancellation that arrived
+            // during them before publishing a verdict.
+            executionCancellation.Token.ThrowIfCancellationRequested();
+            var detail = execution.Gate?.PatchTargetsJsonPath is { } targets ? $"Per-line detail: {targets}." : null;
+            return await FinishScopedAsync(producer, scope, classification, detail, request.ArtifactWriter).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (deadlineToken.IsCancellationRequested)
+        {
+            return await FinishUnclassifiedAsync(ScopedCoverageReason.DeadlineExceeded,
+                "The coverage run of the declared projects exceeded the producer's timeoutSeconds.").ConfigureAwait(false);
+        }
+        catch (Exception exception) when (EvidenceExceptionPolicy.IsNonFatalException(exception))
+        {
+            var code = exception is CoverageExecutionException { Code: { } ascov } ? ascov : exception.GetType().Name;
+            return await FinishUnclassifiedAsync(ScopedCoverageReason.RunFailed, $"The scoped coverage run failed with {code}.").ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Writes the receipt and builds the result; a receipt that cannot be written withholds the assertion.</summary>
+    private static async Task<EvidenceProducerResult> FinishScopedAsync(
+        EvidenceProducerDeclaration producer,
+        EvidenceCoverageScope scope,
+        ScopedPatchClassification classification,
+        string? detail,
+        EvidenceArtifactWriter? artifactWriter)
+    {
+        var outcome = ScopedCoverageReceipt.ToOutcome(classification.Reason);
+        var diagnostic = ScopedCoverageReceipt.FormatDiagnostic(scope, classification, detail);
+        IReadOnlyList<EvidenceArtifactResult>? artifacts = null;
+        if (artifactWriter is not null)
+        {
+            try
+            {
+                // Not cancellable: a timed-out or failed run still needs its receipt.
+                artifacts =
+                [
+                    await artifactWriter.WriteAsync(
+                        EvidenceScopedCoverageContract.ReceiptSlotLogicalName,
+                        ScopedCoverageReceipt.ReceiptRelativePath,
+                        ScopedCoverageReceipt.Serialize(scope, classification),
+                        CancellationToken.None).ConfigureAwait(false),
+                ];
+            }
+            catch (Exception exception) when (EvidenceExceptionPolicy.IsNonFatalException(exception))
+            {
+                diagnostic += $" The receipt could not be written ({exception.GetType().Name}).";
+                if (outcome == EvidenceProducerOutcome.Passed)
+                {
+                    outcome = EvidenceProducerOutcome.Failed;
+                }
+            }
+        }
+
+        return new EvidenceProducerResult(
+            producer.Id,
+            outcome,
+            outcome == EvidenceProducerOutcome.Passed ? producer.AssertionIds : [],
+            diagnostic)
+        {
+            Artifacts = artifacts,
+        };
+    }
+
+    /// <summary>Returns whether a declaration is a scoped coverage producer.</summary>
+    /// <remarks>
+    /// This is the one definition the CLI routes on, the reuse refusal checks, the artifact retirement reads and this
+    /// producer dispatches on, so they cannot disagree about which producers take the scoped branch.
+    /// </remarks>
+    /// <param name="producer">The declaration.</param>
+    /// <returns>True when it is a built-in <c>coverage</c> producer with a <c>coverageScope</c> block.</returns>
+    internal static bool IsScopedProducer(EvidenceProducerDeclaration producer) =>
+        producer.IsCoverageProducer() && producer.CoverageScope is not null;
+
+    /// <summary>The output child that holds one <c>&lt;producer id&gt;</c> directory per scoped coverage producer.</summary>
+    internal const string ScopedCoverageRootName = "coverage-scoped";
+
     /// <summary>Builds the coverage engine request for the resolved built-in settings.</summary>
     /// <param name="solutionPath">Solution submitted to the engine.</param>
     /// <param name="outputDirectory">Invocation root containing the coverage directory.</param>
@@ -385,9 +577,7 @@ internal sealed class CoverageEvidenceProducer
                     EvidencePlan.MaximumCapturedPatchBytes, diffSnapshot.Sha256),
                 requirements.MinPatchLinePercent,
                 requirements.MinPatchBranchPercent,
-                string.Equals(requirements.PatchLineMode, "codecov", StringComparison.OrdinalIgnoreCase)
-                    ? PatchLineMode.Codecov
-                    : PatchLineMode.Measurable);
+                EvidencePatchLineMode.Parse(requirements.PatchLineMode));
         return new CoverageGateRequest(
             Path.Join(coverageOutputDirectory, "coverage.cobertura.xml"),
             coverageOutputDirectory,

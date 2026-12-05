@@ -1,9 +1,11 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
@@ -21,7 +23,7 @@ internal sealed class RepositoryGitChanges
     private const long MaximumPathPolicyMaterializedBytes = 512L * 1024 * 1024;
     private const int MaximumCatFileHeaderBytes = 256;
     private const int GitDeadlineSeconds = 30;
-    private static readonly TimeSpan GitCleanupTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan GitShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     /// <summary>
@@ -234,12 +236,28 @@ internal sealed class RepositoryGitChanges
     private static Task MaterializePathPolicyBlobsAsync(string repository, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationToken ct) =>
         RunGitAsync(repository, ["--no-replace-objects", "cat-file", "--batch"], ct,
-            async (stream, cancellationToken) =>
-            {
-                await ReadCatFileObjectsAsync(stream, blobs, staging, cancellationToken);
-                return [];
-            },
+            (stream, command, captureToken) => CaptureBatchOutputAsync(stream, blobs, staging, command, captureToken),
             (process, cancellationToken) => WriteCatFileRequestsAsync(process, blobs, cancellationToken));
+
+    private static async Task<GitOutput> CaptureBatchOutputAsync(Stream stream, IReadOnlyList<PathPolicyBlob> blobs,
+        string staging, CancellationTokenSource command, CancellationToken captureToken)
+    {
+        using var buffered = new BufferedStream(stream, 32768);
+        ExceptionDispatchInfo? parseFailure = null;
+        try
+        {
+            await ReadCatFileObjectsAsync(buffered, blobs, staging, command.Token);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+        {
+            parseFailure = ExceptionDispatchInfo.Capture(exception);
+            command.Cancel();
+        }
+
+        // Parsing may stop before the pipe closes. Observe EOF so shutdown can confirm capture.
+        await buffered.CopyToAsync(Stream.Null, captureToken);
+        return new GitOutput([], parseFailure);
+    }
 
     private static async Task WriteCatFileRequestsAsync(Process process, IReadOnlyList<PathPolicyBlob> blobs,
         CancellationToken cancellationToken)
@@ -267,7 +285,7 @@ internal sealed class RepositoryGitChanges
     }
 
     /// <summary>Validates and writes raw Git batch-object responses for the requested blobs.</summary>
-    /// <param name="output">The cat-file batch response stream.</param>
+    /// <param name="output">The caller-owned cat-file batch response stream.</param>
     /// <param name="blobs">The ordered blob identities and destination details expected in the response.</param>
     /// <param name="staging">The empty workspace root that receives validated blob bytes.</param>
     /// <param name="cancellationToken">Cancels reads and writes for this batch.</param>
@@ -278,7 +296,6 @@ internal sealed class RepositoryGitChanges
     internal static async Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationToken cancellationToken)
     {
-        using var buffered = new BufferedStream(output, 32768);
         var header = new char[MaximumCatFileHeaderBytes];
         var singleByte = new byte[1];
         var buffer = ArrayPool<byte>.Shared.Rent(32768);
@@ -287,7 +304,7 @@ internal sealed class RepositoryGitChanges
         {
             foreach (var blob in blobs)
             {
-                var headerLength = await ReadCatFileHeaderAsync(buffered, header, singleByte, cancellationToken);
+                var headerLength = await ReadCatFileHeaderAsync(output, header, singleByte, cancellationToken);
                 var fields = new string(header, 0, headerLength).Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (fields.Length != 3 || !fields[0].Equals(blob.ObjectId, StringComparison.OrdinalIgnoreCase) || fields[1] != "blob" ||
                     !long.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var blobLength))
@@ -309,7 +326,7 @@ internal sealed class RepositoryGitChanges
                     while (remaining > 0)
                     {
                         var wanted = (int)Math.Min(buffer.Length, remaining);
-                        var read = await buffered.ReadAsync(buffer.AsMemory(0, wanted), cancellationToken);
+                        var read = await output.ReadAsync(buffer.AsMemory(0, wanted), cancellationToken);
                         if (read == 0) throw new EndOfStreamException($"Git object data ended early for '{blob.Path}'.");
                         hash.AppendData(buffer.AsSpan(0, read));
                         await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
@@ -320,7 +337,7 @@ internal sealed class RepositoryGitChanges
 
                 if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(blob.ObjectId, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException($"Git object bytes do not match the pinned blob identity for '{blob.Path}'.");
-                if (await buffered.ReadAsync(singleByte, cancellationToken) != 1 || singleByte[0] != (byte)'\n')
+                if (await output.ReadAsync(singleByte, cancellationToken) != 1 || singleByte[0] != (byte)'\n')
                     throw new InvalidDataException($"Git object response is truncated after '{blob.Path}'.");
 
                 if (blob.IsExecutable && !OperatingSystem.IsWindows())
@@ -542,19 +559,22 @@ internal sealed class RepositoryGitChanges
     private static List<string> ParsePathList(ReadOnlySpan<byte> data) => ParseFields(data).Select(ValidatePath).ToList();
     private static async Task<string> GitText(string root, CancellationToken ct, params string[] args) => StrictUtf8.GetString(await GitBytes(root, ct, args)).Trim();
     private static Task<byte[]> GitBytes(string root, CancellationToken ct, params string[] args) =>
-        RunGitAsync(root, args, ct, (stream, cancellationToken) => ReadBounded(stream, MaximumOutputBytes, cancellationToken));
+        RunGitAsync(root, args, ct, async (stream, command, captureToken) =>
+            new GitOutput(await ReadBoundedAsync(stream, MaximumOutputBytes, command, captureToken)));
 
     private static async Task<byte[]> RunGitAsync(string root, string[] args, CancellationToken ct,
-        Func<Stream, CancellationToken, Task<byte[]>> readOutput,
+        Func<Stream, CancellationTokenSource, CancellationToken, Task<GitOutput>> readOutput,
         Func<Process, CancellationToken, Task>? writeBatchRequests = null)
     {
         ct.ThrowIfCancellationRequested();
         using var process = CreateGitProcess(root, args);
         if (!process.Start()) throw new InvalidOperationException("Could not start Git.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var captureCancellation = new CancellationTokenSource();
         timeout.CancelAfter(TimeSpan.FromSeconds(GitDeadlineSeconds));
-        var output = readOutput(process.StandardOutput.BaseStream, timeout.Token);
-        var error = ReadBounded(process.StandardError.BaseStream, MaximumErrorBytes, timeout.Token);
+        // Keep observing output until shutdown confirms closure, even after the command is canceled.
+        var output = readOutput(process.StandardOutput.BaseStream, timeout, captureCancellation.Token);
+        var error = ReadBoundedAsync(process.StandardError.BaseStream, MaximumErrorBytes, timeout, captureCancellation.Token);
         var input = writeBatchRequests?.Invoke(process, timeout.Token) ?? Task.CompletedTask;
         var completion = Task.WhenAll(
             CancelOnPipeFailureAsync(output, timeout),
@@ -566,37 +586,53 @@ internal sealed class RepositoryGitChanges
             if (writeBatchRequests is null) process.StandardInput.Close();
 
             await completion.WaitAsync(timeout.Token);
+            var captured = await output;
+            captured.ParseFailure?.Throw();
+            var (bytes, stderr) = RequireCompleteOutput(captured.Bytes, await error);
             if (process.ExitCode != 0)
             {
                 var command = writeBatchRequests is null ? "command" : "cat-file";
-                throw new InvalidOperationException($"Git {command} failed: " + StrictUtf8.GetString(await error));
+                throw new InvalidOperationException($"Git {command} failed: " + StrictUtf8.GetString(stderr));
             }
-            return await output;
+            return bytes;
         }
         catch (Exception failure)
         {
-            var deadlineExpired = timeout.IsCancellationRequested;
-            try { await StopGitProcessAsync(process, timeout); }
-            catch (TimeoutException)
-            {
-                // Preserve caller cancellation and original pipe or command faults.
-            }
-            try { await completion.WaitAsync(GitCleanupTimeout); }
+            var commandCanceled = timeout.IsCancellationRequested;
+            timeout.Cancel();
+            // Shutdown confirms both reader tasks have completed before their results are consumed.
+            await EvidenceProcessShutdown.ConfirmAsync(process, [output, error], GitShutdownTimeout);
+            try { await completion.WaitAsync(GitShutdownTimeout); }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
-                // Observe all pipes before picking the original fault over cleanup cancellation.
+                // Observe the pipe tasks before surfacing the original command or parsing failure.
             }
             ct.ThrowIfCancellationRequested();
-            if (output.IsFaulted) await output;
+            var captured = await output;
+            if (captured.ParseFailure?.SourceException is not OperationCanceledException)
+                captured.ParseFailure?.Throw();
             if (input.IsFaulted) await input;
-            if (error.IsFaulted) await error;
-            if (failure is OperationCanceledException && deadlineExpired)
+            RequireCompleteOutput(captured.Bytes, await error);
+            if (failure is OperationCanceledException && commandCanceled)
             {
                 var operation = writeBatchRequests is null ? "collection" : "object materialization";
                 throw new TimeoutException($"Git {operation} exceeded its {GitDeadlineSeconds}-second deadline.", failure);
             }
             throw;
         }
+        finally
+        {
+            captureCancellation.Cancel();
+        }
+    }
+
+    private sealed record GitOutput(byte[]? Bytes, ExceptionDispatchInfo? ParseFailure = null);
+
+    private static (byte[] Output, byte[] Error) RequireCompleteOutput(byte[]? output, byte[]? error)
+    {
+        if (output is null || error is null)
+            throw new InvalidOperationException("Git output exceeded its configured size limit.");
+        return (output, error);
     }
 
     private static async Task CancelOnPipeFailureAsync(Task pipe, CancellationTokenSource lifetime)
@@ -611,27 +647,6 @@ internal sealed class RepositoryGitChanges
             if (!lifetime.IsCancellationRequested) lifetime.Cancel();
             throw;
         }
-    }
-
-    private static Task StopGitProcessAsync(Process process, CancellationTokenSource lifetime)
-    {
-        lifetime.Cancel();
-        if (!process.HasExited)
-        {
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) when (process.HasExited)
-            {
-                // The owned process exited between HasExited and Kill.
-            }
-        }
-
-        try { process.StandardInput.Close(); }
-        catch (IOException)
-        {
-            // Git may close the pipe during shutdown. Continue waiting for the process to exit.
-        }
-        // Reap the process even when the caller or process lifetime has been cancelled.
-        return process.WaitForExitAsync(CancellationToken.None).WaitAsync(GitCleanupTimeout);
     }
 
     private static Process CreateGitProcess(string root, params string[] args)
@@ -668,20 +683,40 @@ internal sealed class RepositoryGitChanges
         process.StartInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
         return process;
     }
-    private static async Task<byte[]> ReadBounded(Stream stream, int maximumBytes, CancellationToken cancellationToken)
+
+    /// <summary>Captures bounded Git output, continuing to discard excess bytes until end-of-stream.</summary>
+    /// <param name="stream">The redirected Git output stream.</param>
+    /// <param name="maximumBytes">Maximum accepted payload size.</param>
+    /// <param name="commandLifetime">Command deadline canceled when reading fails.</param>
+    /// <param name="captureCancellationToken">Independent capture cancellation after cleanup is checked.</param>
+    /// <returns>The captured bytes, or null when the limit was exceeded and the pipe has closed.</returns>
+    internal static async Task<byte[]?> ReadBoundedAsync(Stream stream, int maximumBytes,
+        CancellationTokenSource commandLifetime, CancellationToken captureCancellationToken)
     {
         using var bytes = new MemoryStream();
         var buffer = ArrayPool<byte>.Shared.Rent(8192);
+        var limitExceeded = false;
         try
         {
             while (true)
             {
-                var length = Math.Min(buffer.Length, maximumBytes + 1 - (int)bytes.Length);
-                var read = await stream.ReadAsync(buffer.AsMemory(0, length), cancellationToken);
-                if (read == 0) return bytes.ToArray();
-                if (bytes.Length + read > maximumBytes) throw new InvalidOperationException("Git output exceeded its configured size limit.");
+                var read = await stream.ReadAsync(buffer.AsMemory(), captureCancellationToken);
+                if (read == 0) return limitExceeded ? null : bytes.ToArray();
+                if (limitExceeded) continue;
+                if (bytes.Length + read > maximumBytes)
+                {
+                    // Preserve the overflow failure while leaving the reader alive to observe closure.
+                    limitExceeded = true;
+                    commandLifetime.Cancel();
+                    continue;
+                }
                 bytes.Write(buffer, 0, read);
             }
+        }
+        catch when (!captureCancellationToken.IsCancellationRequested)
+        {
+            commandLifetime.Cancel();
+            throw;
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }

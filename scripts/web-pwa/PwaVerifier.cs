@@ -13,8 +13,8 @@ internal static class PwaVerifier
     private const string IdentityPath = "/_appsurface/verify/instance";
     private const string IdentityVariable = "APPSURFACE_PWA_VERIFY_INSTANCE";
     private const int HarnessFailure = 1;
-    private const int Cancelled = 130;
-    private const int WindowsControlCExit = unchecked((int)0xC000013A);
+    private const int InterruptedExitCode = 130;
+    private const int WindowsControlCExitCode = unchecked((int)0xC000013A);
     private static readonly JsonSerializerOptions ReportOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -74,8 +74,8 @@ internal static class PwaVerifier
             var verifier = Start(Dotnet(repositoryRoot, arguments), report);
             Console.Error.WriteLine($"PWA verifier running public CLI (PID {verifier.Id}).");
             var exit = await verifier.WaitAsync(cancellationToken);
-            // The interrupt can reach the child before the verifier's own cancellation callback.
-            if (exit == Cancelled || (OperatingSystem.IsWindows() && exit == WindowsControlCExit))
+            // A terminal interrupts both processes. The public CLI can exit before the verifier sees its own cancellation.
+            if (exit == InterruptedExitCode || (OperatingSystem.IsWindows() && exit == WindowsControlCExitCode))
             {
                 result = ReportCancellation();
             }
@@ -184,7 +184,7 @@ internal static class PwaVerifier
         static int ReportCancellation()
         {
             Console.Error.WriteLine("PWA-CANCELLED: Verification cancelled.");
-            return Cancelled;
+            return InterruptedExitCode;
         }
 
         OwnedProcess Start(ProcessStartInfo info, Stream stdout)
@@ -304,24 +304,27 @@ internal static class PwaVerifier
         token.ThrowIfCancellationRequested();
         // Validate even the bytes in unrecognized fields before publishing the original file.
         using var reader = new StreamReader(report, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-        string output;
         try
         {
-            output = await reader.ReadToEndAsync(token);
+            var output = await reader.ReadToEndAsync(token);
+            token.ThrowIfCancellationRequested();
+            var evidence = JsonSerializer.Deserialize<PwaVerificationV3Report>(output, ReportOptions);
+            token.ThrowIfCancellationRequested();
+            if (evidence is not { SchemaVersion: 3, Surface: "all", Install: not null }
+                || evidence.Passed != (exitCode == 0)
+                || evidence.Install.Icons.Any(icon => icon is null)
+                || evidence.Diagnostics.Any(diagnostic => diagnostic is null))
+            {
+                throw new VerificationFailure("The CLI output is not a complete combined schema-v3 report matching its exit code.");
+            }
+        }
+        catch (Exception ex) when (token.IsCancellationRequested && ex is DecoderFallbackException or JsonException or VerificationFailure)
+        {
+            throw new OperationCanceledException("Public CLI report validation was cancelled.", ex, token);
         }
         catch (DecoderFallbackException)
         {
             throw new VerificationFailure("The public CLI returned invalid UTF-8.");
-        }
-
-        token.ThrowIfCancellationRequested();
-        var evidence = JsonSerializer.Deserialize<PwaVerificationV3Report>(output, ReportOptions);
-        if (evidence is not { SchemaVersion: 3, Surface: "all", Install: not null }
-            || evidence.Passed != (exitCode == 0)
-            || evidence.Install.Icons.Any(icon => icon is null)
-            || evidence.Diagnostics.Any(diagnostic => diagnostic is null))
-        {
-            throw new VerificationFailure("The CLI output is not a complete combined schema-v3 report matching its exit code.");
         }
     }
 
