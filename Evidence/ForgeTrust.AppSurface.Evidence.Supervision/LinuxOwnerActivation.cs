@@ -356,17 +356,36 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     internal void RequireActive(CancellationToken token)
     {
         if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _failed) != 0) throw LinuxOwnerFacts.Invalid();
+        RecheckRetainedOwner(token, duringCleanup: false);
+    }
+
+    /// <summary>Allows strict cleanup after admission closes, within the original external stop/job bounds.</summary>
+    /// <remarks>A failed or canceled start cannot reopen new work; cleanup still needs the original live root and guard.</remarks>
+    internal void RequireCleanup(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _cleanupRejected) != 0)
+            throw LinuxOwnerFacts.Invalid();
+        RecheckRetainedOwner(token, duringCleanup: true);
+    }
+
+    private void RecheckRetainedOwner(CancellationToken token, bool duringCleanup)
+    {
         try
         {
-            token.ThrowIfCancellationRequested();
-            _facts.RequireDeadline(MonotonicMicroseconds(), _input.Remaining);
+            // Active admission observes caller cancellation after checking its latched state.
+            if (!duringCleanup) token.ThrowIfCancellationRequested();
+            RequireOriginalDeadline(allowStopping: duringCleanup);
             _identity.Recheck(token);
             _guard.Recheck(token);
-            _facts.RequireDeadline(MonotonicMicroseconds(), _input.Remaining);
+            RequireOriginalDeadline(allowStopping: duringCleanup);
             token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
-        { CloseWorkAdmission(); throw; }
+        {
+            if (!duringCleanup) CloseWorkAdmission();
+            throw;
+        }
         catch
         {
             lock (_workAdmissionGate)
@@ -378,32 +397,13 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
         }
     }
 
-    /// <summary>Allows strict cleanup after admission closes, within the original external stop/job bounds.</summary>
-    /// <remarks>A failed or canceled start cannot reopen new work; cleanup still needs the original live root and guard.</remarks>
-    internal void RequireCleanup(CancellationToken token)
+    private void RequireOriginalDeadline(bool allowStopping)
     {
-        token.ThrowIfCancellationRequested();
-        if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _cleanupRejected) != 0)
-            throw LinuxOwnerFacts.Invalid();
-        try
+        _facts.RequireDeadline(MonotonicMicroseconds(), _input.Remaining, allowStopping);
+        if (allowStopping && _teardown.IsStarted)
         {
-            _facts.RequireDeadline(MonotonicMicroseconds(), _input.Remaining, allowStopping: true);
-            if (_teardown.IsStarted) { _teardown.Token.ThrowIfCancellationRequested(); _ = _teardown.Remaining; }
-            _identity.Recheck(token);
-            _guard.Recheck(token);
-            _facts.RequireDeadline(MonotonicMicroseconds(), _input.Remaining, allowStopping: true);
-            if (_teardown.IsStarted) { _teardown.Token.ThrowIfCancellationRequested(); _ = _teardown.Remaining; }
-            token.ThrowIfCancellationRequested();
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-        catch
-        {
-            lock (_workAdmissionGate)
-            {
-                Interlocked.Exchange(ref _failed, 1);
-                Interlocked.Exchange(ref _cleanupRejected, 1);
-            }
-            throw;
+            _teardown.Token.ThrowIfCancellationRequested();
+            _ = _teardown.Remaining;
         }
     }
 
