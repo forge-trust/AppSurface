@@ -73,6 +73,28 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     /// <remarks>Requires real/effective root Linux x64; partial acquisition closes every acquired handle.</remarks>
     internal static LinuxOutputPipes Create()
     {
+        try
+        {
+            LinuxProtectedDeployment.RequirePlatform();
+            return AcquireOwnedHandles(CreatePair,
+                static (stdout, stderr, stdoutWrite, stderrWrite) => new LinuxOutputPipes(stdout, stderr, stdoutWrite, stderrWrite));
+        }
+        catch (Exception error) when (SupervisionOutputPipeOwnership.Recoverable(error))
+        {
+            throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+        }
+    }
+
+    /// <summary>Acquires the two pipe pairs and transfers their handles together to the caller's owner.</summary>
+    /// <typeparam name="T">The initialized owner type.</typeparam>
+    /// <param name="openPair">Acquires a distinct, owned read/write pair on each call.</param>
+    /// <param name="takeOwnership">Accepts ownership only when it returns successfully.</param>
+    /// <returns>The owner of both readers and both local writer handles.</returns>
+    /// <remarks>If acquisition, wrapping or construction fails, closes every acquired handle before rethrowing.
+    /// The protected factory performs platform and native descriptor validation before it transfers ownership.</remarks>
+    internal static T AcquireOwnedHandles<T>(Func<(SafeFileHandle Read, SafeFileHandle Write)> openPair,
+        Func<FileStream, FileStream, SafeFileHandle, SafeFileHandle, T> takeOwnership)
+    {
         SafeFileHandle? stdoutRead = null;
         SafeFileHandle? stdoutWrite = null;
         SafeFileHandle? stderrRead = null;
@@ -81,16 +103,15 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         FileStream? stderr = null;
         try
         {
-            LinuxProtectedDeployment.RequirePlatform();
-            (stdoutRead, stdoutWrite) = CreatePair();
-            (stderrRead, stderrWrite) = CreatePair();
+            (stdoutRead, stdoutWrite) = openPair();
+            (stderrRead, stderrWrite) = openPair();
             stdout = WrapOwnedRead(stdoutRead);
             stdoutRead = null; // FileStream owns the original read handle, without an extra descriptor copy.
             stderr = WrapOwnedRead(stderrRead);
             stderrRead = null;
-            return new(stdout, stderr, stdoutWrite, stderrWrite);
+            return takeOwnership(stdout, stderr, stdoutWrite, stderrWrite);
         }
-        catch (Exception error)
+        catch
         {
             // Attempt all synchronous acquisition closes even when another close fails.
             foreach (var item in new IDisposable?[] { stderr, stdout, stderrRead, stdoutRead, stderrWrite, stdoutWrite })
@@ -98,8 +119,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
                 try { item?.Dispose(); }
                 catch (Exception closeError) when (SupervisionOutputPipeOwnership.Recoverable(closeError)) { }
             }
-            if (!SupervisionOutputPipeOwnership.Recoverable(error)) throw;
-            throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+            throw;
         }
     }
 

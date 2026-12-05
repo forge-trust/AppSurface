@@ -88,6 +88,48 @@ public sealed class LinuxOutputPipesTests
         Assert.Null(failure.InnerException);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedPipeAcquisitionOrOwnerConstructionClosesOnlyTheTransferredHandles(bool failSecondAcquisition)
+    {
+        var output = PortablePipe();
+        using var outputReader = output.Read;
+        using var outputWriter = output.Write;
+        var error = PortablePipe();
+        using var errorReader = error.Read;
+        using var errorWriter = error.Write;
+        using var stdoutRead = TakeOwnedHandle(outputReader);
+        using var stdoutWrite = TakeOwnedHandle(outputWriter);
+        using var stderrRead = TakeOwnedHandle(errorReader);
+        using var stderrWrite = TakeOwnedHandle(errorWriter);
+
+        var originalFailure = new IOException("Output pipe initialization failed.");
+        var openCount = 0;
+        var rejected = Assert.Throws<IOException>(() => LinuxOutputPipes.AcquireOwnedHandles<SupervisionOutputPipeOwnership>(
+            () =>
+            {
+                if (++openCount == 1) return (stdoutRead, stdoutWrite);
+                if (failSecondAcquisition) throw originalFailure;
+                return (stderrRead, stderrWrite);
+            },
+            (firstRead, secondRead, firstWrite, secondWrite) =>
+            {
+                Assert.Same(stdoutRead, firstRead.SafeFileHandle);
+                Assert.Same(stderrRead, secondRead.SafeFileHandle);
+                Assert.Same(stdoutWrite, firstWrite);
+                Assert.Same(stderrWrite, secondWrite);
+                throw originalFailure;
+            }));
+
+        Assert.Same(originalFailure, rejected);
+        Assert.Equal(2, openCount);
+        Assert.True(stdoutRead.IsClosed);
+        Assert.True(stdoutWrite.IsClosed);
+        Assert.Equal(!failSecondAcquisition, stderrRead.IsClosed);
+        Assert.Equal(!failSecondAcquisition, stderrWrite.IsClosed);
+    }
+
     [Fact]
     public async Task RealAnonymousPipesObserveBothEofsOnlyAfterLocalWritersClose()
     {
@@ -640,8 +682,8 @@ public sealed class LinuxOutputPipesTests
         using var stderrWriter = stderr.Write;
         var stdoutWriteHandle = stdoutWriter.SafePipeHandle;
         var stderrWriteHandle = stderrWriter.SafePipeHandle;
-        using var stdoutHandle = TakeOwnedReadHandle(stdoutServer);
-        using var stderrHandle = TakeOwnedReadHandle(stderrServer);
+        using var stdoutHandle = TakeOwnedHandle(stdoutServer);
+        using var stderrHandle = TakeOwnedHandle(stderrServer);
         using var stdoutRead = LinuxOutputPipes.WrapOwnedRead(stdoutHandle);
         using var stderrRead = LinuxOutputPipes.WrapOwnedRead(stderrHandle);
         if (!OperatingSystem.IsWindows())
@@ -690,11 +732,11 @@ public sealed class LinuxOutputPipesTests
         Assert.True(stderrHandle.IsClosed);
     }
 
-    /// <summary>Moves one actual fixture read endpoint from its pipe handle to one owned file handle.</summary>
-    /// <remarks>The server remains retained; its shared writer closes only through the original pipe owner.</remarks>
-    private static SafeFileHandle TakeOwnedReadHandle(AnonymousPipeServerStream server)
+    /// <summary>Moves one actual fixture endpoint from its pipe handle to one owned file handle.</summary>
+    /// <remarks>The original stream's handle is invalidated so it cannot close the transferred descriptor.</remarks>
+    private static SafeFileHandle TakeOwnedHandle(PipeStream stream)
     {
-        var original = server.SafePipeHandle;
+        var original = stream.SafePipeHandle;
         var retained = false;
         try
         {
