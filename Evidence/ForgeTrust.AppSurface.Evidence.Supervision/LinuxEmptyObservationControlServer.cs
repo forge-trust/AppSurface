@@ -84,10 +84,13 @@ internal sealed class LinuxEmptyObservationControlServer
         RequireCustodyOwner(input, owner, accounts, workspace, worker, token);
         if (!_sequence.ExitAcknowledged || !_exitCommitted.Task.IsCompletedSuccessfully) throw Rejected();
         lock (_n16Gate)
-            if (_n16Work?.IsCompletedSuccessfully != true || Volatile.Read(ref _n16WorkClaimed) != 1
-                || Volatile.Read(ref _n16AcceptedCommitted) != 1 || Volatile.Read(ref _n16ResponseCommitted) != 1
-                || Volatile.Read(ref _n16StopCommitted) != 1 || Volatile.Read(ref _n16WaitCommitted) != 1
-                || Volatile.Read(ref _n16ControlsOverlapped) != 1) throw Rejected();
+        {
+            var progress = CaptureN16ProgressFlags();
+            if (_n16Work?.IsCompletedSuccessfully != true || !progress.WorkClaimed
+                || !progress.AcceptedWriteCommitted || !progress.ResponseCommitted
+                || !progress.StopWriteCommitted || !progress.WaitWriteCommitted
+                || !progress.ControlsOverlapped) throw Rejected();
+        }
         var bytes = EvidenceCanonicalJson.Serialize(new
         {
             schema = "issue779-accepted-blocked-work-v1", generation = owner.RunId.ToString("N"),
@@ -114,9 +117,19 @@ internal sealed class LinuxEmptyObservationControlServer
         var mark = Volatile.Read(ref _n16LastProgress);
         long? elapsed = mark is null ? null : LinuxN16ProgressDiagnostic.ElapsedMilliseconds(
             mark.Timestamp, Stopwatch.GetTimestamp(), Stopwatch.Frequency);
-        return new(
-            mark?.Milestone ?? LinuxN16ProgressDiagnostic.Milestone.Unknown,
-            elapsed,
+        return CaptureN16ProgressFlags() with
+        {
+            LastMilestone = mark?.Milestone ?? LinuxN16ProgressDiagnostic.Milestone.Unknown,
+            LastMilestoneElapsedMilliseconds = elapsed,
+        };
+    }
+
+    // The joined success record checks the same observed flags as the diagnostic.
+    // Only diagnostic capture reads and validates the elapsed time of a milestone.
+    private LinuxN16ProgressDiagnostic.Snapshot CaptureN16ProgressFlags() =>
+        new(
+            LinuxN16ProgressDiagnostic.Milestone.Unknown,
+            null,
             Volatile.Read(ref _n16WorkClaimed) == 1,
             _n16BodyEntered.Task.IsCompletedSuccessfully,
             Volatile.Read(ref _n16AcceptedCommitted) == 1,
@@ -128,7 +141,6 @@ internal sealed class LinuxEmptyObservationControlServer
             Volatile.Read(ref _n16WaitCommitted) == 1,
             _exitCommitted.Task.IsCompletedSuccessfully,
             null);
-    }
 
     private void ObserveN16Progress(LinuxN16ProgressDiagnostic.Milestone milestone) =>
         Volatile.Write(ref _n16LastProgress, new(milestone, Stopwatch.GetTimestamp()));
