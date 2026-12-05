@@ -199,7 +199,14 @@ internal static class LinuxProcessData
         stage = LinuxControlFailureStage.ProcessDirectoryInode;
         if (inode == 0) throw LinuxProcessIdentity.Rejected();
         stage = LinuxControlFailureStage.ProcessDirectoryType;
-        if ((mode & 0xf000) != 0x4000) throw LinuxProcessIdentity.Rejected();
+        RequireProcNodeType(mode, directory: true);
+    }
+
+    /// <summary>Checks the detached sampled type of a regular file or directory in proc.</summary>
+    /// <remarks>This predicate creates no descriptor, retained identity, or process authority.</remarks>
+    internal static void RequireProcNodeType(ushort mode, bool directory)
+    {
+        if ((mode & 0xf000) != (directory ? 0x4000 : 0x8000)) throw LinuxProcessIdentity.Rejected();
     }
 
     /// <summary>Reports the first unequal field and retains the original complete metadata equality guard.</summary>
@@ -487,13 +494,16 @@ internal sealed class LinuxProcessIdentity : IDisposable
     {
         RequireProc(handle);
         var stat = StatFd(handle);
-        if (stat.Inode == 0 || (stat.Mode & 0xf000) != (directory ? 0x4000 : 0x8000)) throw Rejected();
+        if (stat.Inode == 0) throw Rejected();
+        LinuxProcessData.RequireProcNodeType(stat.Mode, directory);
         return new(stat.DeviceMajor, stat.DeviceMinor, stat.Inode, stat.Uid, stat.Gid, stat.Mode);
     }
 
     private static void RequireProc(SafeFileHandle handle)
     {
-        if (FstatFs(handle, out var data) != 0 || data.Type != 0x9fa0) throw Rejected();
+        var stage = LinuxControlFailureStage.Unknown;
+        var result = FstatFs(handle, out var data);
+        LinuxProcessData.RequireProcFileSystem(result, data.Type, ref stage);
     }
 
     private static bool Close(IEnumerable<SafeFileHandle> handles)

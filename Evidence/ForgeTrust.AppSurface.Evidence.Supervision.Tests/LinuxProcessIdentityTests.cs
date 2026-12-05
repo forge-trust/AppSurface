@@ -244,6 +244,25 @@ public sealed class LinuxProcessIdentityTests
     }
 
     [Theory]
+    [InlineData(true, 0x81a4)]
+    [InlineData(false, 0x416d)]
+    public void ProcNodeTypeRejectsTheOtherSampledFileOrDirectoryKind(bool directory, int mode)
+    {
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxProcessData.RequireProcNodeType((ushort)mode, directory));
+
+        Assert.Equal("ASEVD402", error.Code);
+        Assert.Null(error.InnerException);
+    }
+
+    [Fact]
+    public void ProcNodeAcceptsRegularFilesAndDirectoriesWithoutConstrainingPermissions()
+    {
+        LinuxProcessData.RequireProcNodeType(0x41c0, directory: true);
+        LinuxProcessData.RequireProcNodeType(0x81a4, directory: false);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(LinuxProcessData.MaximumStatBytes - 1)]
     [InlineData(LinuxProcessData.MaximumStatBytes)]
