@@ -302,7 +302,10 @@ internal sealed class EvidenceCliWorkflow
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="requireGateAdmission">Whether to require a gate-eligible manifest and report expected-plan mismatches.</param>
     /// <returns>The verified plan and manifest.</returns>
-    /// <remarks>Use the adjacent-plan verification overload when <c>--plan</c> was omitted.</remarks>
+    /// <remarks>
+    /// Use the adjacent-plan verification overload when <c>--plan</c> was omitted. A gate reports a specific
+    /// plan mismatch only after the supplied plan passes integrity and policy replay checks.
+    /// </remarks>
     internal Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyExpectedPlanAsync(
         string expectedPlanPath,
         string manifestPath,
@@ -389,14 +392,16 @@ internal sealed class EvidenceCliWorkflow
                 "Regenerate evidence from a valid checked-in policy using its intended profile or changed-path selection.");
         }
 
+        var planDigestMatchesReplay = string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
         if (reportExpectedPlanMismatch
-            && string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
-            && !string.Equals(manifest.PlanDigest, plan.PlanDigest, StringComparison.Ordinal))
+            && planDigestMatchesReplay
+            && !string.Equals(manifest.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
+            && EvidenceManifestBuilder.VerifyPlanIntegrity(plan))
         {
             throw CreateExpectedPlanMismatch(plan, manifest);
         }
 
-        if (!string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
+        if (!planDigestMatchesReplay
             || !(requireGateAdmission
                 ? EvidenceManifestBuilder.VerifyForGate(plan, manifest)
                 : EvidenceManifestBuilder.Verify(plan, manifest)))

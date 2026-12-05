@@ -70,8 +70,19 @@ public sealed class EvidenceCliWorkflowMixedInputTests
         Assert.DoesNotContain(receivedDigest, exception.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task VerifyForGate_WithDamagedExpectedPlan_ReportsBindingFailureInsteadOfPlanMismatch()
+    {
+        var (_, _, exception) = await VerifyPathMismatchAsync(
+            receivedDigest: null, expectedPolicyDigest: new string('0', 64));
+
+        Assert.Equal("ASEVD203", exception.Code);
+        Assert.Contains("does not bind to the supplied plan", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Expected plan digest", exception.Message, StringComparison.Ordinal);
+    }
+
     private static async Task<(EvidencePlan ExpectedPlan, EvidenceManifest ReceivedManifest, EvidenceCliException Exception)>
-        VerifyPathMismatchAsync(string? receivedDigest)
+        VerifyPathMismatchAsync(string? receivedDigest, string? expectedPolicyDigest = null)
     {
         using var directory = TestDirectory.Create();
         var policyPath = await WritePolicyAsync(directory.Path);
@@ -79,6 +90,11 @@ public sealed class EvidenceCliWorkflowMixedInputTests
         var expectedPlan = await workflow.ExplainAsync(
             new EvidencePlanningRequest(policyPath, ["src/expected.cs"], null),
             CancellationToken.None);
+        if (expectedPolicyDigest is not null)
+        {
+            expectedPlan = expectedPlan with { PolicyDigest = expectedPolicyDigest };
+        }
+
         var receivedPlan = await workflow.ExplainAsync(
             new EvidencePlanningRequest(policyPath, ["src/received.cs"], null),
             CancellationToken.None);
