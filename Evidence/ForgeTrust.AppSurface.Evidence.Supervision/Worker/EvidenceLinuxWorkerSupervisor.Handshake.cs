@@ -152,14 +152,26 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
         // Reading one bounded byte preserves the next phase even if root frames arrive in one packet.
         // Artifact exchanges retain their separate existing bulk reader.
         using var stream = new NetworkStream(socket, ownsSocket: false);
+        return await ReadHandshakeFrameAsync(stream, () => RequireRootPeer(socket) == brokerPid, token)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Reads one detached JSON frame while the original transport check remains valid.</summary>
+    /// <param name="stream">The caller-owned stream for observing the existing handshake.</param>
+    /// <param name="checkTransport">Checks continuity before and after each byte read.</param>
+    /// <param name="token">The original phase token or worker preparation allowance.</param>
+    /// <returns>The bounded decoded frame, leaving the next phase unread.</returns>
+    /// <remarks>The original socket caller supplies the live root-peer check. Decoded data conveys no authentication or admission.</remarks>
+    internal static async Task<JsonElement> ReadHandshakeFrameAsync(Stream stream, Func<bool> checkTransport, CancellationToken token)
+    {
         using var output = new MemoryStream();
         var one = new byte[1];
         while (output.Length < 64 * 1024)
         {
             token.ThrowIfCancellationRequested();
-            if (RequireRootPeer(socket) != brokerPid || await stream.ReadAsync(one, token).ConfigureAwait(false) != 1)
+            if (!checkTransport() || await stream.ReadAsync(one, token).ConfigureAwait(false) != 1)
                 throw InvalidWorkerDescriptor();
-            if (RequireRootPeer(socket) != brokerPid) throw InvalidWorkerDescriptor();
+            if (!checkTransport()) throw InvalidWorkerDescriptor();
             token.ThrowIfCancellationRequested();
             if (one[0] == '\n')
             {
