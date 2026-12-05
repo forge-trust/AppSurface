@@ -363,12 +363,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 Check(token);
                 if (Fchown(writer, 0, _layout.WorkerGid) != 0 || Fchmod(writer, 0x1a0) != 0)
                     throw LinuxWorkspaceLayout.Invalid();
-                for (var offset = 0; offset < snapshot.Length; offset += 4096)
-                {
-                    Check(token);
-                    RandomAccess.Write(writer, snapshot.AsSpan(offset, Math.Min(4096, snapshot.Length - offset)), offset);
-                    Check(token);
-                }
+                WriteDescriptorBytes(writer, snapshot, () => Check(token));
                 if (Fsync(writer) != 0) throw LinuxWorkspaceLayout.Invalid();
                 Check(token);
                 if (Fchmod(writer, 0x120) != 0) throw LinuxWorkspaceLayout.Invalid();
@@ -464,22 +459,39 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         if (_closed) return;
         _closed = true;
         var handles = _nodes.Select(static node => node.Handle).ToList();
-        if (_descriptor is not null) handles.Add(_descriptor);
-        if (_n09AllocationSlot is not null)
+        // Normally the private fixture closes after its joins and before custody. Close any
+        // remaining holders here before custody can release the accounts.
+        var allocation = _n09AllocationSlot;
+        var negative = _slotNegativeFixture;
+        _n09AllocationSlot = null;
+        _slotNegativeFixture = null;
+        if (!CloseRetainedWorkspaceHandles(handles, _descriptor,
+            allocation is null ? null : (allocation.Slot, allocation.Parent),
+            negative is null ? null : (negative.Occupied, negative.Sentinel)))
+        { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
+    }
+
+    /// <summary>Closes the retained descriptor and fixture handles before closing the directories.</summary>
+    /// <param name="directories">The caller's ordered directory handle snapshot. Appends the other retained handles.</param>
+    /// <param name="descriptor">The original read handle, when the descriptor was sealed.</param>
+    /// <param name="allocation">The retained N09 slot and parent, if still held.</param>
+    /// <param name="negative">The retained occupied node and sentinel, if still held.</param>
+    /// <returns>Whether every close succeeded. The caller still owns quarantine and custody decisions.</returns>
+    internal static bool CloseRetainedWorkspaceHandles(List<SafeFileHandle> directories, SafeFileHandle? descriptor,
+        (SafeFileHandle Slot, SafeFileHandle Parent)? allocation, (SafeFileHandle Occupied, SafeFileHandle Sentinel)? negative)
+    {
+        if (descriptor is not null) directories.Add(descriptor);
+        if (allocation is { } slot)
         {
-            // Defensive owner-lifetime fallback. The N09 execution normally closes these
-            // after joins and before custody; custody still attempts them before account release.
-            handles.Add(_n09AllocationSlot.Slot);
-            handles.Add(_n09AllocationSlot.Parent);
-            _n09AllocationSlot = null;
+            directories.Add(slot.Slot);
+            directories.Add(slot.Parent);
         }
-        if (_slotNegativeFixture is not null)
+        if (negative is { } fixture)
         {
-            handles.Add(_slotNegativeFixture.Occupied);
-            handles.Add(_slotNegativeFixture.Sentinel);
-            _slotNegativeFixture = null;
+            directories.Add(fixture.Occupied);
+            directories.Add(fixture.Sentinel);
         }
-        if (!Close(handles)) { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
+        return Close(directories);
     }
 
     private DirectoryNode AddAncestor(DirectoryNode? parent, string name, CancellationToken token)
@@ -558,11 +570,37 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void CheckRead() => Check(token, purpose);
-        var offset = AppendCountedHash(file, expected.Length, hash, CheckRead, CheckRead);
-        RequireEndOfFile(file, offset, LinuxWorkspaceLayout.Invalid);
+        ReadDescriptorExtent(file, expected.Length, hash, CheckRead);
         if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
         Check(token, purpose);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Writes the copied descriptor through the original retained writer without changing its position.</summary>
+    /// <param name="writer">The already validated writable handle.</param>
+    /// <param name="bytes">The original bounded byte snapshot.</param>
+    /// <param name="check">The original owner check before and after each positional write.</param>
+    /// <remarks>The caller owns file creation, permission changes, flushing and read-back verification.</remarks>
+    internal static void WriteDescriptorBytes(SafeFileHandle writer, ReadOnlySpan<byte> bytes, Action check)
+    {
+        const int chunkSize = 4096;
+        for (var offset = 0; offset < bytes.Length; offset += chunkSize)
+        {
+            check();
+            RandomAccess.Write(writer, bytes.Slice(offset, Math.Min(chunkSize, bytes.Length - offset)), offset);
+            check();
+        }
+    }
+
+    /// <summary>Reads the exact retained extent and rejects trailing bytes before the caller's final metadata check.</summary>
+    /// <param name="file">The original sealed descriptor read handle.</param>
+    /// <param name="length">The length recorded for that handle.</param>
+    /// <param name="hash">The caller's digest accumulator.</param>
+    /// <param name="check">The existing owner check around each counted read.</param>
+    internal static void ReadDescriptorExtent(SafeFileHandle file, ulong length, IncrementalHash hash, Action check)
+    {
+        var offset = AppendCountedHash(file, length, hash, check, check);
+        RequireEndOfFile(file, offset, LinuxWorkspaceLayout.Invalid);
     }
 
     /// <summary>Hashes the counted extent of an already retained file in fixed positional chunks.</summary>

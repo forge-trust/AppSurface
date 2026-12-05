@@ -5,7 +5,7 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Portable layout and sampled-policy controls; none creates a native workspace, account or lease.</summary>
+/// <summary>Portable layout, descriptor I/O, and retained-handle cleanup checks.</summary>
 public sealed class LinuxRunWorkspaceTests
 {
     private static readonly Guid Id = Guid.Parse("4523b7bf-72a3-4fc7-a367-86857556e574");
@@ -347,26 +347,99 @@ public sealed class LinuxRunWorkspaceTests
     }
 
     [Fact]
-    public void RetainedFileHashChecksEachChunkAndPreservesTheStreamPosition()
+    public void DescriptorTransferChecksEachChunkAndPreservesTheStreamPosition()
     {
         using var file = OpenFileSample();
         byte[] payload = new byte[4097];
         payload[0] = 0x31;
         payload[^1] = 0xff;
-        file.Write(payload);
-        file.Flush();
         file.Position = 17;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var checks = new List<string>();
+        var handle = file.SafeFileHandle;
+        var lengthsAtWriteCheck = new List<long>();
+        var readChecks = 0;
 
-        var end = LinuxRunWorkspace.AppendCountedHash(file.SafeFileHandle, (ulong)payload.Length, hash,
-            () => checks.Add("before"), () => checks.Add("after"));
-        EvidenceLinuxFileSystem.RequireEndOfFile(file.SafeFileHandle, end, LinuxWorkspaceLayout.Invalid);
+        LinuxRunWorkspace.WriteDescriptorBytes(handle, payload, () => lengthsAtWriteCheck.Add(RandomAccess.GetLength(handle)));
+        LinuxRunWorkspace.ReadDescriptorExtent(handle, (ulong)payload.Length, hash, () => readChecks++);
 
-        Assert.Equal(payload.Length, end);
+        Assert.Equal([0L, 4096L, 4096L, 4097L], lengthsAtWriteCheck);
         Assert.Equal(17, file.Position);
         Assert.Equal(SHA256.HashData(payload), hash.GetHashAndReset());
-        Assert.Equal(new[] { "before", "after", "before", "after" }, checks);
+        Assert.Equal(4, readChecks);
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(2, 4096)]
+    [InlineData(3, 4096)]
+    [InlineData(4, 4097)]
+    public void DescriptorWriterStopsAtTheOriginalCancellationCheck(int cancelAt, int expectedBytes)
+    {
+        using var file = OpenFileSample();
+        using var original = new CancellationTokenSource();
+        var handle = file.SafeFileHandle;
+        var bytes = new byte[4097];
+        var checks = 0;
+
+        var error = Assert.Throws<OperationCanceledException>(() => LinuxRunWorkspace.WriteDescriptorBytes(handle, bytes, () =>
+        {
+            if (++checks == cancelAt) original.Cancel();
+            original.Token.ThrowIfCancellationRequested();
+        }));
+
+        Assert.Equal(original.Token, error.CancellationToken);
+        Assert.Equal(cancelAt, checks);
+        Assert.Equal(expectedBytes, RandomAccess.GetLength(handle));
+    }
+
+    [Theory]
+    [InlineData(4095)]
+    [InlineData(4097)]
+    public void DescriptorReadBackRejectsGrowthOrTruncationOfTheRetainedExtent(int changedLength)
+    {
+        using var file = OpenFileSample();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var handle = file.SafeFileHandle;
+        LinuxRunWorkspace.WriteDescriptorBytes(handle, new byte[4096], () => { });
+        RandomAccess.SetLength(handle, changedLength);
+
+        Reject(() => LinuxRunWorkspace.ReadDescriptorExtent(handle, 4096, hash, () => { }));
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public void WorkspaceClosureReturnsAllRetainedHandlesAndLeavesUnownedHandlesOpen(
+        bool hasDescriptor, bool hasAllocation, bool hasNegative)
+    {
+        using var root = OpenFileSample();
+        using var child = OpenFileSample();
+        using var descriptor = OpenFileSample();
+        using var slot = OpenFileSample();
+        using var parent = OpenFileSample();
+        using var occupied = OpenFileSample();
+        using var sentinel = OpenFileSample();
+        var rootHandle = root.SafeFileHandle;
+        var childHandle = child.SafeFileHandle;
+        var descriptorHandle = descriptor.SafeFileHandle;
+        var slotHandle = slot.SafeFileHandle;
+        var parentHandle = parent.SafeFileHandle;
+        var occupiedHandle = occupied.SafeFileHandle;
+        var sentinelHandle = sentinel.SafeFileHandle;
+
+        Assert.True(LinuxRunWorkspace.CloseRetainedWorkspaceHandles([rootHandle, childHandle],
+            hasDescriptor ? descriptorHandle : null,
+            hasAllocation ? (slotHandle, parentHandle) : null,
+            hasNegative ? (occupiedHandle, sentinelHandle) : null));
+
+        Assert.True(rootHandle.IsClosed);
+        Assert.True(childHandle.IsClosed);
+        Assert.Equal(hasDescriptor, descriptorHandle.IsClosed);
+        Assert.Equal(hasAllocation, slotHandle.IsClosed);
+        Assert.Equal(hasAllocation, parentHandle.IsClosed);
+        Assert.Equal(hasNegative, occupiedHandle.IsClosed);
+        Assert.Equal(hasNegative, sentinelHandle.IsClosed);
     }
 
     [Fact]
