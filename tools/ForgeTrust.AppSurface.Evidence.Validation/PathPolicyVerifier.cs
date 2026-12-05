@@ -121,30 +121,7 @@ internal static partial class PathPolicyVerifier
                 violations.AddRange(file.Where(item => !matching.Contains(item) && !approved.Contains(item.BoundPosition)));
             }
 
-            foreach (var group in violations.GroupBy(item => (item.Position, item.ExceptionKey))
-                .OrderBy(group => group.Key.Position.Path, StringComparer.Ordinal).ThenBy(group => group.Key.Position.Start)
-                .ThenBy(group => group.Key.Position.Rule, StringComparer.Ordinal).ThenBy(group => group.Key.Position.SinkStart)
-                .ThenBy(group => group.Key.ExceptionKey, StringComparer.Ordinal))
-            {
-                var finding = group.First();
-                var guidance = group.GroupBy(Recommendation, StringComparer.Ordinal)
-                    .OrderBy(recommendation => recommendation.Key, StringComparer.Ordinal).ToArray();
-                var header = $"Path policy: {SafeText(finding.Path)}:{finding.Line}:{finding.Column}: {SafeText(finding.Rule)}.";
-                var related = finding.SinkLine is { } sinkLine ? $" Filesystem path argument at line {sinkLine}." : "";
-                if (guidance.Length == 1)
-                {
-                    var advice = guidance[0];
-                    Console.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
-                }
-                else
-                {
-                    Console.Error.WriteLine(header + related);
-                    foreach (var advice in guidance)
-                        Console.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
-                }
-                Console.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
-                    $"and category {SafeText(finding.Rule)} in {PathPolicyExceptions.RepositoryPath}.");
-            }
+            WriteViolations(violations);
 
             if (violations.Count > 0) return 1;
             Console.WriteLine("C# path policy passed.");
@@ -153,6 +130,34 @@ internal static partial class PathPolicyVerifier
         finally
         {
             temporary.Delete(recursive: true);
+        }
+    }
+
+    private static void WriteViolations(IReadOnlyCollection<Occurrence> violations)
+    {
+        foreach (var group in violations.GroupBy(item => (item.Position, item.ExceptionKey))
+            .OrderBy(group => group.Key.Position.Path, StringComparer.Ordinal).ThenBy(group => group.Key.Position.Start)
+            .ThenBy(group => group.Key.Position.Rule, StringComparer.Ordinal).ThenBy(group => group.Key.Position.SinkStart)
+            .ThenBy(group => group.Key.ExceptionKey, StringComparer.Ordinal))
+        {
+            var finding = group.First();
+            var guidance = group.GroupBy(Recommendation, StringComparer.Ordinal)
+                .OrderBy(recommendation => recommendation.Key, StringComparer.Ordinal).ToArray();
+            var header = $"Path policy: {SafeText(finding.Path)}:{finding.Line}:{finding.Column}: {SafeText(finding.Rule)}.";
+            var related = finding.SinkLine is { } sinkLine ? $" Filesystem path argument at line {sinkLine}." : "";
+            if (guidance.Length == 1)
+            {
+                var advice = guidance[0];
+                Console.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
+            }
+            else
+            {
+                Console.Error.WriteLine(header + related);
+                foreach (var advice in guidance)
+                    Console.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
+            }
+            Console.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
+                $"and category {SafeText(finding.Rule)} in {PathPolicyExceptions.RepositoryPath}.");
         }
     }
 

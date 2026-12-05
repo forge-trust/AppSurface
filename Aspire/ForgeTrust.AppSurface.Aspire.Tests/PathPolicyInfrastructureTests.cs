@@ -513,15 +513,13 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var declaredLength = 512L * 1024 * 1024 + 1;
         var header = Encoding.ASCII.GetBytes(FormattableString.Invariant(
             $"{blob.ObjectId} blob {declaredLength}\n"));
-        using var lifetime = new CancellationTokenSource();
         using var output = new MemoryStream(header, writable: false);
         var staging = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "cat-file-oversized")).FullName;
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            RepositoryGitChanges.ReadCatFileObjectsAsync(output, [blob], staging, lifetime));
+            RepositoryGitChanges.ReadCatFileObjectsAsync(output, [blob], staging, CancellationToken.None));
 
         Assert.Contains("exceeded its size limit", failure.Message, StringComparison.Ordinal);
-        Assert.True(lifetime.IsCancellationRequested);
         Assert.Empty(Directory.EnumerateFileSystemEntries(staging));
     }
 
@@ -570,17 +568,16 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     public async Task ReadCatFileObjectsAsync_PropagatesCallerCancellation()
     {
         var (content, blob) = await CreateCatFileBlobAsync();
-        using var lifetime = new CancellationTokenSource();
-        lifetime.Cancel();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
         using var response = new MemoryStream(
             CatFileResponse(blob, content.Length, content), writable: false);
         var staging = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "cat-file-canceled")).FullName;
 
         var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, lifetime));
+            RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, cancellation.Token));
 
-        Assert.True(lifetime.IsCancellationRequested);
-        Assert.Equal(lifetime.Token, failure.CancellationToken);
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
     }
 
     [Fact]
@@ -819,16 +816,14 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         RepositoryGitChanges.PathPolicyBlob blob, string expectedMessage)
         where TException : Exception
     {
-        using var lifetime = new CancellationTokenSource();
         using var output = new MemoryStream(response, writable: false);
         var staging = Directory.CreateDirectory(TestPathUtils.PathUnder(
             _root, "cat-file-failure-" + Guid.NewGuid().ToString("N"))).FullName;
 
         var failure = await Assert.ThrowsAsync<TException>(() =>
-            RepositoryGitChanges.ReadCatFileObjectsAsync(output, [blob], staging, lifetime));
+            RepositoryGitChanges.ReadCatFileObjectsAsync(output, [blob], staging, CancellationToken.None));
 
         Assert.Contains(expectedMessage, failure.Message, StringComparison.Ordinal);
-        Assert.True(lifetime.IsCancellationRequested);
     }
 
     private static byte[] CatFileResponse(RepositoryGitChanges.PathPolicyBlob blob, long declaredLength,

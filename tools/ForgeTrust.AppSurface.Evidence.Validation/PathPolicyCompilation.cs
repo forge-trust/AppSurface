@@ -62,7 +62,7 @@ internal static class PathPolicyCompilation
 
         var projectPaths = requested.Length == 0
             ? ExistingExpandedProjects(expanded)
-            : EnumerateProjectFiles(snapshotRoot).ToArray();
+            : EnumerateFiles(snapshotRoot, "*.csproj").ToArray();
         var inventories = await EvaluateProjectsAsync(snapshotRoot, projectPaths, dotnet, logs, cancellationToken)
             .ConfigureAwait(false);
 
@@ -160,16 +160,16 @@ internal static class PathPolicyCompilation
         => expanded.Where(path => path.RelativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && File.Exists(path.FullPath))
             .Select(path => path.FullPath).OrderBy(path => path, PathComparer).ToArray();
 
-    private static IEnumerable<string> EnumerateProjectFiles(string root)
+    private static IEnumerable<string> EnumerateFiles(string root, string pattern)
     {
         var directories = new Stack<string>();
         directories.Push(root);
         while (directories.Count > 0)
         {
             var current = directories.Pop();
-            foreach (var project in Directory.EnumerateFiles(current, "*.csproj", SearchOption.TopDirectoryOnly)
+            foreach (var file in Directory.EnumerateFiles(current, pattern, SearchOption.TopDirectoryOnly)
                          .OrderBy(path => path, PathComparer))
-                yield return project;
+                yield return file;
 
             foreach (var directory in Directory.EnumerateDirectories(current, "*", SearchOption.TopDirectoryOnly)
                          .Where(path => !IsGeneratedDirectory(Path.GetFileName(path)))
@@ -605,27 +605,10 @@ internal static class PathPolicyCompilation
         return selections;
     }
 
-    private static IEnumerable<string> EnumerateCSharpFiles(string root)
-    {
-        var directories = new Stack<string>();
-        directories.Push(root);
-        while (directories.Count > 0)
-        {
-            var current = directories.Pop();
-            foreach (var file in Directory.EnumerateFiles(current, "*.cs", SearchOption.TopDirectoryOnly)
-                         .OrderBy(path => path, PathComparer))
-                yield return file;
-            foreach (var directory in Directory.EnumerateDirectories(current, "*", SearchOption.TopDirectoryOnly)
-                         .Where(path => !IsGeneratedDirectory(Path.GetFileName(path)))
-                         .OrderByDescending(path => path, PathComparer))
-                directories.Push(directory);
-        }
-    }
-
     private static string[] EnumerateFileBasedEntries(string root, CancellationToken cancellationToken)
     {
         var entries = new List<string>();
-        foreach (var path in EnumerateCSharpFiles(root))
+        foreach (var path in EnumerateFiles(root, "*.cs"))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (HasLeadingFileBasedDirective(path))
