@@ -58,7 +58,7 @@ internal sealed class LinuxAccountUtility
         var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.AccountUtility, Guid.NewGuid()));
         var failure = false;
         var cancelled = false;
-        var started = false;
+        var startAttempted = false;
         var nativeJoined = false;
         var pipesClosed = false;
         var stage = LinuxAccountUtilityStage.OwnerCheck;
@@ -88,7 +88,7 @@ internal sealed class LinuxAccountUtility
                 cleanup ? owner.CleanupRemaining : owner.Remaining, stopping,
                 pipes.StandardOutput, pipes.StandardError);
             stage = LinuxAccountUtilityStage.Start;
-            started = true; // The pending coordinator reserves before it can invoke StartTransientUnit.
+            startAttempted = true; // The pending coordinator reserves before it can invoke StartTransientUnit.
             await pending.StartAsync(ct => backend.StartAccountUtilityAsync(recipe, ct), deadline.Token).ConfigureAwait(false);
             stage = LinuxAccountUtilityStage.CloseWrites;
             pipes.CloseWriteCopies(); // Actual start task, including FD transfer, has joined.
@@ -131,7 +131,7 @@ internal sealed class LinuxAccountUtility
                     ? CancellationTokenSource.CreateLinkedTokenSource(owner.RootTeardownToken)
                     : new CancellationTokenSource();
                 stopDeadline.CancelAfter(owner.CleanupAllowance);
-                if (started)
+                if (startAttempted)
                 {
                     await pending.StopAsync(async ct =>
                     {
@@ -143,7 +143,7 @@ internal sealed class LinuxAccountUtility
                 }
                 stage = LinuxAccountUtilityStage.CloseWrites;
                 if (pipes is not null) pipes.CloseWriteCopies();
-                if (started)
+                if (startAttempted)
                 {
                     while (true)
                     {
@@ -169,8 +169,8 @@ internal sealed class LinuxAccountUtility
                     var output = await pipes.JoinAsync().ConfigureAwait(false);
                     if (!output.Successful) { Capture(LinuxSystemdBackend.InvalidControl()); failure = true; }
                     stage = LinuxAccountUtilityStage.GroupRead;
-                    nativeJoined = (!started || pending.Snapshot is { StartJoined: true, StopJoined: true })
-                        && (!started || GroupEmpty(LinuxCgroupProbe.Read(pending.Unit, default)));
+                    nativeJoined = StartStopTasksJoined(startAttempted, pending)
+                        && (!startAttempted || GroupEmpty(LinuxCgroupProbe.Read(pending.Unit, default)));
                     if (!nativeJoined) { Capture(LinuxSystemdBackend.InvalidControl()); failure = true; }
                     owner.RequireCleanup(default);
                 }
@@ -179,7 +179,7 @@ internal sealed class LinuxAccountUtility
                 try { await pipes.DisposeAsync().ConfigureAwait(false); pipesClosed = true; }
                 catch (Exception error) { Capture(error); failure = true; }
             }
-            else if (!started) { nativeJoined = true; pipesClosed = true; }
+            else if (!startAttempted) { nativeJoined = true; pipesClosed = true; }
             stage = LinuxAccountUtilityStage.BackendDispose;
             try { backend?.Dispose(); }
             catch (Exception error) { Capture(error); failure = true; nativeJoined = false; }
@@ -221,6 +221,14 @@ internal sealed class LinuxAccountUtility
                 : LinuxAccountPreparationStage.UtilityExecute, LinuxAccountUtilityStage.BeginTeardown,
                 operation, new OperationCanceledException(token), observedCode, observedStatus, dbusCategory);
     }
+
+    /// <summary>Checks actual start and stop task joins independently from procedure success.</summary>
+    /// <param name="startAttempted">Whether this utility attempted its retained pending start.</param>
+    /// <param name="pending">The same coordinator that owns the actual start and stop tasks.</param>
+    /// <returns>True when no start was attempted, or both actual start and stop tasks have completed.</returns>
+    /// <remarks>A failed procedure may still be fully joined for safe rollback; group emptiness remains separate.</remarks>
+    internal static bool StartStopTasksJoined(bool startAttempted, SupervisionPendingStart pending) =>
+        !startAttempted || pending.Snapshot is { StartJoined: true, StopJoined: true };
 
     /// <summary>Copies bounded numeric data only from a selected, initialized terminal unit sample.</summary>
     /// <remarks>This data predicate establishes neither successful utility execution nor physical exit.</remarks>
