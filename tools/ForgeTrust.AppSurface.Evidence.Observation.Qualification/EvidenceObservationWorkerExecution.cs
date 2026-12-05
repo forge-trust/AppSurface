@@ -128,19 +128,11 @@ internal static partial class EvidenceObservationWorkerExecution
             }
 
             workerPhase = LinuxObservationWorkerPhase.Cleanup;
-            if (!budget.TryAbandonStagesAndBeginCleanup(stageClosed: true))
-                throw new EvidenceAdmissionException("ASEVD421", "The protected cleanup reserve is exhausted.");
-            await execution.StopAndDisposeAsync().ConfigureAwait(false);
-            // Snapshot the original work settlement before CollectAsync registers
-            // the collection callback as a new owned task.
-            var ownedWorkStopped = execution.OwnWorkStopped;
-            var cleanupCompleted = execution.CleanupCompleted;
-            if (execution.TerminalCode != EvidenceWorkerTerminalCode.None) admission.LatchFailure();
-            if (!budget.CompleteCleanup() || !budget.TryBeginCollection())
-                throw new EvidenceAdmissionException("ASEVD421", "The protected final collection reserve is exhausted.");
+            var (ownedWorkStopped, cleanupCompleted) = await StopAndOpenCollectionAsync(
+                execution, budget, admission.LatchFailure).ConfigureAwait(false);
 
             workerPhase = LinuxObservationWorkerPhase.Collect;
-            var collected = await execution.CollectAsync(budget.CollectionRemaining, async token =>
+            var collected = await CollectProtectedResultAsync(execution, budget, async token =>
             {
                 admission.Complete(ownedWorkStopped, cleanupCompleted);
                 if (!admission.Consume(plan))
@@ -162,15 +154,13 @@ internal static partial class EvidenceObservationWorkerExecution
                 await root!.DisposeAsync().ConfigureAwait(false);
                 root = null;
                 return manifest;
-            }, CancellationToken.None).ConfigureAwait(false);
-            if (!budget.CompleteCollection() || collected.Outcome != EvidenceWorkerStageOutcome.Passed || collected.Value is null)
-                throw new EvidenceAdmissionException("ASEVD410", "Final collection failed; output remains ineligible for publication.");
+            }).ConfigureAwait(false);
             workerPhase = LinuxObservationWorkerPhase.Exit;
             var finalAllowance = worker.JobRemaining;
             var stoppingLimit = TimeSpan.FromSeconds(descriptor.StoppingSeconds);
             using var finalDeadline = new CancellationTokenSource(finalAllowance < stoppingLimit ? finalAllowance : stoppingLimit);
             await worker.CompleteWorkerAsync(finalDeadline.Token).ConfigureAwait(false);
-            return collected.Value;
+            return collected;
         }
         catch (Exception error)
         {
@@ -206,6 +196,42 @@ internal static partial class EvidenceObservationWorkerExecution
             stopping: TimeSpan.FromSeconds(descriptor.StoppingSeconds), out var budget))
             throw new EvidenceAdmissionException("ASEVD421", "Declared work and collection/cleanup reserves exceed the protected job budget.");
         return budget!;
+    }
+
+    /// <summary>Joins cleanup and opens the original collection window.</summary>
+    /// <param name="execution">The worker lifecycle that owns the original callbacks and disposers.</param>
+    /// <param name="budget">The serial budget anchored to the original job allowance.</param>
+    /// <param name="latchAdmissionFailure">Revokes eligibility on the caller's already-held admission when the lifecycle failed.</param>
+    /// <returns>The original work and cleanup state sampled before collection adds its own callback.</returns>
+    /// <exception cref="EvidenceAdmissionException">The cleanup or final collection window cannot be opened.</exception>
+    internal static async ValueTask<(bool OwnedWorkStopped, bool CleanupCompleted)> StopAndOpenCollectionAsync(
+        EvidenceWorkerExecution execution, EvidenceRunTimeBudget budget, Action latchAdmissionFailure)
+    {
+        if (!budget.TryAbandonStagesAndBeginCleanup(stageClosed: true))
+            throw new EvidenceAdmissionException("ASEVD421", "The protected cleanup reserve is exhausted.");
+        await execution.StopAndDisposeAsync().ConfigureAwait(false);
+        var settlement = (execution.OwnWorkStopped, execution.CleanupCompleted);
+        if (execution.TerminalCode != EvidenceWorkerTerminalCode.None) latchAdmissionFailure();
+        if (!budget.CompleteCleanup() || !budget.TryBeginCollection())
+            throw new EvidenceAdmissionException("ASEVD421", "The protected final collection reserve is exhausted.");
+        return settlement;
+    }
+
+    /// <summary>Collects and closes one result under the original reserved collection window.</summary>
+    /// <typeparam name="T">The reference type written by the caller's collection callback.</typeparam>
+    /// <param name="execution">The worker lifecycle that already joined cleanup.</param>
+    /// <param name="budget">The original budget with collection open.</param>
+    /// <param name="collect">The caller's original collection operation, including its admission and output checks.</param>
+    /// <returns>The completed, non-null result.</returns>
+    /// <remarks>Collection uses the reserved deadline after cleanup.</remarks>
+    /// <exception cref="EvidenceAdmissionException">Collection did not produce a completed result.</exception>
+    internal static async ValueTask<T> CollectProtectedResultAsync<T>(EvidenceWorkerExecution execution,
+        EvidenceRunTimeBudget budget, Func<CancellationToken, ValueTask<T>> collect) where T : class
+    {
+        var result = await execution.CollectAsync(budget.CollectionRemaining, collect, CancellationToken.None).ConfigureAwait(false);
+        if (!budget.CompleteCollection() || result.Outcome != EvidenceWorkerStageOutcome.Passed || result.Value is null)
+            throw new EvidenceAdmissionException("ASEVD410", "Final collection failed; output remains ineligible for publication.");
+        return result.Value;
     }
 
     /// <summary>Reports the first closed worker failure marker only after the original work has joined.</summary>

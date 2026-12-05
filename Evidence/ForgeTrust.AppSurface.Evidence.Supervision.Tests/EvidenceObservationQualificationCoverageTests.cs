@@ -14,6 +14,7 @@ public sealed class EvidenceObservationQualificationCoverageTests
     private static readonly TimeSpan JobAllowance = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan CleanupAllowance = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StoppingAllowance = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan CollectionAllowance = TimeSpan.FromSeconds(10);
 
     [Fact]
     public void OrdinaryImageLeavesPrivateQualificationDisabled()
@@ -256,6 +257,122 @@ public sealed class EvidenceObservationQualificationCoverageTests
     }
 
     [Fact]
+    public async Task ProtectedCollectionWaitsForTheOriginalDisposerAndReturnsItsResult()
+    {
+        var execution = CreateExecution();
+        var budget = CreateCollectionBudget();
+        var disposalStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDisposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(execution.RegisterDisposer(async _ =>
+        {
+            disposalStarted.SetResult();
+            await releaseDisposal.Task;
+        }));
+        var preparation = EvidenceObservationWorkerExecution.StopAndOpenCollectionAsync(execution, budget,
+            static () => throw new InvalidOperationException("Successful cleanup must preserve admission.")).AsTask();
+        try
+        {
+            await disposalStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(preparation.IsCompleted);
+            Assert.Equal(TimeSpan.Zero, budget.CollectionRemaining);
+        }
+        finally
+        {
+            releaseDisposal.TrySetResult();
+            await preparation.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var settlement = await preparation;
+        var expected = new object();
+        var result = await EvidenceObservationWorkerExecution.CollectProtectedResultAsync(
+            execution, budget, _ => ValueTask.FromResult(expected));
+
+        Assert.True(settlement.OwnedWorkStopped);
+        Assert.True(settlement.CleanupCompleted);
+        Assert.Same(expected, result);
+        Assert.True(execution.CollectionCompleted);
+        Assert.Equal(TimeSpan.Zero, budget.CollectionRemaining);
+    }
+
+    [Fact]
+    public async Task FailedDisposerRevokesAdmissionAfterOwnedExit()
+    {
+        var execution = CreateExecution();
+        var original = new IOException("original disposer failure");
+        Assert.True(execution.RegisterDisposer(_ => ValueTask.FromException(original)));
+        var failureLatches = 0;
+        var settlement = await EvidenceObservationWorkerExecution.StopAndOpenCollectionAsync(
+            execution, CreateCollectionBudget(), () =>
+            {
+                Assert.True(execution.OwnWorkStopped);
+                failureLatches++;
+            });
+
+        Assert.True(settlement.OwnedWorkStopped);
+        Assert.False(settlement.CleanupCompleted);
+        Assert.Equal(1, failureLatches);
+        Assert.Equal(EvidenceWorkerTerminalCode.CleanupFailed, execution.TerminalCode);
+        Assert.Same(original, execution.TerminalException);
+    }
+
+    [Fact]
+    public async Task ProtectedCollectionRejectsACleanupWindowThatIsAlreadyOpen()
+    {
+        var execution = CreateExecution();
+        var budget = CreateCollectionBudget();
+        Assert.True(budget.TryAbandonStagesAndBeginCleanup(stageClosed: true));
+
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceObservationWorkerExecution.StopAndOpenCollectionAsync(execution, budget,
+                static () => throw new InvalidOperationException("Cleanup did not start.")).AsTask());
+
+        Assert.StartsWith("ASEVD421: The protected cleanup reserve is exhausted.", error.Message, StringComparison.Ordinal);
+        Assert.False(execution.OwnWorkStopped);
+        Assert.Equal(TimeSpan.Zero, budget.CollectionRemaining);
+    }
+
+    [Fact]
+    public async Task ProtectedCollectionRejectsWhenTheOuterCleanupWindowExpiresBeforeTheDisposerJoins()
+    {
+        var execution = CreateExecution();
+        var budgetClock = new CollectionBudgetClock();
+        var budget = CreateCollectionBudget(budgetClock);
+        Assert.True(execution.RegisterDisposer(_ =>
+        {
+            budgetClock.Advance(CleanupAllowance);
+            return ValueTask.CompletedTask;
+        }));
+
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceObservationWorkerExecution.StopAndOpenCollectionAsync(execution, budget,
+                static () => throw new InvalidOperationException("The worker cleanup itself succeeded.")).AsTask());
+
+        Assert.StartsWith("ASEVD421: The protected final collection reserve is exhausted.", error.Message, StringComparison.Ordinal);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.True(execution.CleanupCompleted);
+        Assert.Equal(TimeSpan.Zero, budget.CollectionRemaining);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProtectedCollectionRejectsMissingOrFailedResultsAndClosesItsWindow(bool missing)
+    {
+        var execution = CreateExecution();
+        var budget = CreateCollectionBudget();
+        await EvidenceObservationWorkerExecution.StopAndOpenCollectionAsync(execution, budget,
+            static () => throw new InvalidOperationException("Cleanup should succeed."));
+
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceObservationWorkerExecution.CollectProtectedResultAsync<object>(execution, budget, _ => missing
+                ? ValueTask.FromResult<object>(null!)
+                : ValueTask.FromException<object>(new IOException("collection failed"))).AsTask());
+
+        Assert.StartsWith("ASEVD410: Final collection failed;", error.Message, StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.Zero, budget.CollectionRemaining);
+    }
+
+    [Fact]
     public async Task FixedInputFactory_RegistersOneDisposerAndWritesMarkersAtTheirLifecyclePoints()
     {
         var execution = CreateExecution();
@@ -489,6 +606,22 @@ public sealed class EvidenceObservationQualificationCoverageTests
         CleanupAllowance,
         StoppingAllowance,
         fatalTermination: static message => new InvalidOperationException(message));
+
+    private static EvidenceRunTimeBudget CreateCollectionBudget(TimeProvider? timeProvider = null)
+    {
+        var clock = timeProvider ?? TimeProvider.System;
+        Assert.True(EvidenceRunTimeBudget.TryCreateFromAllowance(clock, JobAllowance, clock.GetTimestamp(), [],
+            collection: CollectionAllowance, cleanup: CleanupAllowance, stopping: StoppingAllowance, out var budget));
+        return Assert.IsType<EvidenceRunTimeBudget>(budget);
+    }
+
+    private sealed class CollectionBudgetClock : TimeProvider
+    {
+        private long _ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        internal void Advance(TimeSpan elapsed) => _ticks += elapsed.Ticks;
+    }
 
     private sealed class QualificationTestSupervisor : IEvidenceExecutionSupervisor
     {
