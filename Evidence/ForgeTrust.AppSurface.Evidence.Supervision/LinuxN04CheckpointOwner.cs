@@ -280,27 +280,21 @@ internal sealed class LinuxN04CheckpointOwner
             Socket peer;
             lock (_gate) { peer = _peer ?? throw LinuxN04CheckpointOrder.Rejected(); RequirePeer(peer); }
             var message = Encoding.ASCII.GetBytes("N04 " + (prepared is null ? "ADMISSION_PREPARED " : prepared.Value ? "READY_PREPARED " : "READY_COMMITTED ") + _generation + "\n");
-            var sent = 0;
-            while (sent < message.Length)
+            void RequireCurrentPeer()
             {
-                Check(io.Token); RequirePeer(peer);
-                var count = await peer.SendAsync(message.AsMemory(sent), SocketFlags.None, io.Token).ConfigureAwait(false);
-                if (count <= 0) throw LinuxN04CheckpointOrder.Rejected();
-                sent += count;
+                Check(io.Token);
+                RequirePeer(peer);
             }
+
+            if (!await LinuxCheckpointFrames.TrySendAsync(peer, message, RequireCurrentPeer, io.Token).ConfigureAwait(false))
+                throw LinuxN04CheckpointOrder.Rejected();
             if (prepared != false)
             {
                 var expected = Encoding.ASCII.GetBytes("N04 " + (prepared is null ? "RELEASE_ADMISSION " : "RELEASE_READY ") + _generation + "\n");
-                var buffer = new byte[expected.Length];
-                for (var offset = 0; offset < buffer.Length; offset++)
-                {
-                    Check(io.Token); RequirePeer(peer);
-                    if (await peer.ReceiveAsync(buffer.AsMemory(offset, 1), SocketFlags.None, io.Token).ConfigureAwait(false) != 1)
-                        throw LinuxN04CheckpointOrder.Rejected();
-                }
-                if (!buffer.AsSpan().SequenceEqual(expected)) throw LinuxN04CheckpointOrder.Rejected();
+                if (!await LinuxCheckpointFrames.MatchesReplyAsync(peer, expected, RequireCurrentPeer, io.Token).ConfigureAwait(false))
+                    throw LinuxN04CheckpointOrder.Rejected();
             }
-            Check(io.Token); RequirePeer(peer);
+            RequireCurrentPeer();
             if (prepared is { } ready) _order.Complete(ready); else _order.CompletePreparation();
         }
         catch (Exception) { _order.MarkFailed(); throw; }

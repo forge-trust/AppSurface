@@ -303,27 +303,21 @@ internal sealed class LinuxN07CheckpointOwner
             Socket peer;
             lock (_gate) { peer = _peer ?? throw LinuxN07CheckpointOrder.Rejected(); RequirePeer(peer); }
             var message = Encoding.ASCII.GetBytes("N07 " + (prepared ? "READY_PREPARED " : "READY_COMMITTED ") + _generation + "\n");
-            var sent = 0;
-            while (sent < message.Length)
+            void RequireCurrentPeer()
             {
-                Check(io.Token); RequirePeer(peer);
-                var count = await peer.SendAsync(message.AsMemory(sent), SocketFlags.None, io.Token).ConfigureAwait(false);
-                if (count <= 0) throw LinuxN07CheckpointOrder.Rejected();
-                sent += count;
+                Check(io.Token);
+                RequirePeer(peer);
             }
+
+            if (!await LinuxCheckpointFrames.TrySendAsync(peer, message, RequireCurrentPeer, io.Token).ConfigureAwait(false))
+                throw LinuxN07CheckpointOrder.Rejected();
             if (prepared)
             {
                 var expected = Encoding.ASCII.GetBytes("N07 RELEASE_READY " + _generation + "\n");
-                var buffer = new byte[expected.Length];
-                for (var offset = 0; offset < buffer.Length; offset++)
-                {
-                    Check(io.Token); RequirePeer(peer);
-                    if (await peer.ReceiveAsync(buffer.AsMemory(offset, 1), SocketFlags.None, io.Token).ConfigureAwait(false) != 1)
-                        throw LinuxN07CheckpointOrder.Rejected();
-                }
-                if (!buffer.AsSpan().SequenceEqual(expected)) throw LinuxN07CheckpointOrder.Rejected();
+                if (!await LinuxCheckpointFrames.MatchesReplyAsync(peer, expected, RequireCurrentPeer, io.Token).ConfigureAwait(false))
+                    throw LinuxN07CheckpointOrder.Rejected();
             }
-            Check(io.Token); RequirePeer(peer);
+            RequireCurrentPeer();
             _order.Complete(prepared);
         }
         catch (Exception) { _order.MarkFailed(); throw; }
