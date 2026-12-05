@@ -22,10 +22,35 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     private const uint HistoricalServerGid = 0;
     private static readonly string HistoricalServerUser = FormattableString.Invariant($"{HistoricalServerUid}:{HistoricalServerGid}");
     private static readonly string[] InitializationCapabilities = ["CHOWN", "FOWNER"];
+    private static readonly Dictionary<string, string> RuntimeEnvironment = new(StringComparer.Ordinal)
+    {
+        ["NUGET_PACKAGES"] = SupervisedKeycloakRunLayout.EmptyNuGet.ContainerDirectory,
+        ["HOME"] = "/tmp/home"
+    };
 
-    internal bool VolumeHelper => Container.Role is VolumeObservationRole or VolumeInitializationRole
-        && Container is { AnchorId: null, Init: true, Server: false };
-    internal bool HasValidRole => Container.Role is not (VolumeObservationRole or VolumeInitializationRole) || VolumeHelper;
+    /// <summary>Defines the init, server, and isolated volume-helper settings for a recorded role.</summary>
+    internal static (bool Init, bool Server, bool VolumeHelper) GetRoleSettings(string role) => role switch
+    {
+        AnchorRole => (true, false, false),
+        ServerRole => (false, true, false),
+        VolumeObservationRole or VolumeInitializationRole => (true, false, true),
+        _ => (false, false, false)
+    };
+
+    internal bool VolumeHelper => GetRoleSettings(Container.Role).VolumeHelper && HasValidRole;
+
+    /// <summary>Checks persisted profile flags and helper isolation against the recorded role.</summary>
+    internal bool HasValidRole
+    {
+        get
+        {
+            var settings = GetRoleSettings(Container.Role);
+            return Container.Init == settings.Init && Container.Server == settings.Server
+                && (!settings.VolumeHelper || Container.AnchorId is null)
+                && (!Container.HistoricalServerUser || settings.Server);
+        }
+    }
+
     internal bool ReadOnlyRoot => !Container.Server;
     internal int MemoryMiB => Container.Server ? 1024 : 512;
     internal string User => VolumeHelper ? "0:0"
@@ -40,6 +65,9 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
             Uid: HistoricalServerUid, Gid: HistoricalServerGid,
             Database: null or { Uid: HistoricalServerUid, Gid: HistoricalServerGid }
         };
+
+    /// <summary>Identifies environment keys supplied by the runtime profile for consumer workloads.</summary>
+    internal static bool IsReservedWorkloadEnvironmentKey(string key) => RuntimeEnvironment.ContainsKey(key);
 
     /// <summary>Builds the create command for the already recorded intent.</summary>
     internal string[] CreateArguments(string ownerId, bool disposableData, IReadOnlyList<string> arguments,
@@ -62,30 +90,38 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         foreach (var port in Container.Ports) command.AddRange(["--publish", $"{PublishedHost}:{port}:{port}"]);
         if (ReadOnlyRoot) command.Add("--read-only");
         if (!VolumeHelper) command.AddRange(["--ulimit", "core=0", "--tmpfs", "/tmp:rw,mode=1777,size=256m"]);
-        if (Container.Server && disposableData) command.AddRange(["--tmpfs", "/opt/keycloak/data:rw,mode=1777,size=256m"]);
+        if (Container.Server && disposableData)
+            command.AddRange(["--tmpfs", SupervisedKeycloakRunLayout.ServerDataDirectory + ":rw,mode=1777,size=256m"]);
         foreach (var mount in Container.Mounts)
             command.AddRange(["--mount", $"type={(mount.Volume ? "volume" : "bind")},source={mount.Source},target={mount.Target}"
                 + (mount.Writable ? "" : ",readonly")]);
 
         if (!VolumeHelper)
-            command.AddRange(["--env", "NUGET_PACKAGES=" + SupervisedKeycloakRunLayout.EmptyNuGet.ContainerDirectory, "--env", "HOME=/tmp/home"]);
+            AddEnvironmentArguments(command, RuntimeEnvironment);
         if (Container.Server) command.AddRange(["--env", "JAVA_OPTS_KC_HEAP=-Xms128m -Xmx512m"]);
         if (Container.Role == WorkerRole)
             command.AddRange(["--env", KeycloakWorkerProtocol.CertificateFileEnvironmentVariable + "=" + SupervisedKeycloakRunLayout.PublicCertificate.ContainerPath]);
         if (environment is not null)
-        {
-            foreach (var variable in environment) command.AddRange(["--env", variable.Key + "=" + variable.Value]);
-        }
+            AddEnvironmentArguments(command, environment);
 
         command.AddRange(["--entrypoint", Container.Server ? "/opt/keycloak/bin/kc.sh" : "/usr/share/dotnet/dotnet", Container.Image]);
         command.AddRange(arguments);
         return command.ToArray();
     }
 
-    /// <summary>Checks the observed container and typed Docker proof against this recorded execution profile.</summary>
-    internal bool Matches(SupervisedObservedContainer observed, SupervisedContainerProfileProof proof)
+    private static void AddEnvironmentArguments(List<string> command, IReadOnlyDictionary<string, string> environment)
     {
-        if (!HasValidRole || observed.Image != Container.Image || observed.ImageId != Container.ImageId || observed.Privileged
+        foreach (var (key, value) in environment)
+            command.AddRange(["--env", key + "=" + value]);
+    }
+
+    /// <summary>Checks one Docker observation against this recorded execution profile.</summary>
+    /// <param name="observed">The container snapshot with its own profile proof.</param>
+    /// <returns>Whether the snapshot includes proof and all recorded settings match.</returns>
+    internal bool Matches(SupervisedObservedContainer observed)
+    {
+        if (observed.Profile is not { } proof
+            || !HasValidRole || observed.Image != Container.Image || observed.ImageId != Container.ImageId || observed.Privileged
             || observed.Init != Container.Init || observed.RestartPolicy != RestartPolicy
             || observed.ReadonlyRoot != ReadOnlyRoot || observed.User != User
             || !MatchesNamespace(observed) || !MatchesCapabilities(proof)
@@ -126,15 +162,16 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     private bool MatchesMounts(SupervisedObservedMount[] actualMounts)
     {
         if (actualMounts.Length != Container.Mounts.Length) return false;
+        var remaining = Container.Mounts.ToDictionary(value => value.Target, StringComparer.Ordinal);
         foreach (var mount in actualMounts)
         {
-            var declared = Container.Mounts.SingleOrDefault(value => value.Target == mount.Destination);
-            if (declared is null || mount.Type != (declared.Volume ? "volume" : "bind")
+            if (mount.Destination is null || !remaining.Remove(mount.Destination, out var declared)
+                || mount.Type != (declared.Volume ? "volume" : "bind")
                 || mount.Writable != declared.Writable
                 || !MountSourceMatches(declared, declared.Volume ? mount.Name : mount.Source))
                 return false;
         }
-        return true;
+        return remaining.Count == 0;
     }
 
     private bool MatchesPublishedPorts(SupervisedObservedPortBinding[] ports)
@@ -153,7 +190,8 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     private static bool MountSourceMatches(OwnedMount declared, string? observed) =>
         observed == declared.Source
         // Docker Desktop can report a translated VM path for the read-only live theme mount.
-        || !declared.Volume && !declared.Writable && declared.Target.StartsWith("/opt/keycloak/themes/", StringComparison.Ordinal)
+        || !declared.Volume && !declared.Writable
+            && declared.Target.StartsWith(AppSurfaceKeycloakThemeRegistrationState.ContainerDirectoryPrefix, StringComparison.Ordinal)
             && observed == "/host_mnt" + declared.Source;
 
     internal static string UserId() => getuid().ToString(CultureInfo.InvariantCulture);

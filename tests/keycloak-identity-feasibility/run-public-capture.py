@@ -14,16 +14,33 @@ import time
 import uuid
 import zipfile
 
-from replay_environment import docker_endpoint
+from replay_environment import (docker_endpoint, is_stopped_container_state, is_stopped_process_census,
+                                prepared_file_manifest, verify_empty_cache, verify_offline_restore_assets,
+                                verify_prepared_closure, write_offline_nuget_config)
+from replay_environment import FIXTURE_SDK_IMAGE as SDK
+from worker_payload import WORKER_PREFIX, read_worker_payload_entries, write_worker_payload
 
-SDK = 'mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b'
 WORKER = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker'
 PURE = 'ForgeTrust.AppSurface.Auth.Keycloak'
 PROBE = 'Issue888.PublicCaptureConsumer'
+PROBE_SOURCE = 'tests/keycloak-identity-feasibility/public-capture/PublicCaptureProbe.cs'
+NUGET_MOUNT = '/nuget'
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def stage_worker_payload(package_copy, target, check):
+    """Stage the canonical worker closure from the private candidate archive."""
+    with zipfile.ZipFile(package_copy) as archive:
+        check('safe-package-paths', all(not Path(name).is_absolute() and '..' not in Path(name).parts
+                                        for name in archive.namelist()))
+        payload = read_worker_payload_entries(archive)
+    write_worker_payload(target, payload)
+    manifest = {name: hashlib.sha256(contents).hexdigest() for name, contents in payload.items()}
+    verify_prepared_closure(target, manifest)
+    return manifest
 
 
 def stage_frozen_fixtures(source, destination):
@@ -69,8 +86,10 @@ def main():
     daemon, package_hash, manifest = None, None, {}
     sources = ['tests/keycloak-identity-feasibility/run-public-capture.py',
                'tests/keycloak-identity-feasibility/replay_environment.py',
-               'tests/keycloak-identity-feasibility/public-capture/PublicCaptureProbe.cs']
+               'tests/keycloak-identity-feasibility/worker_payload.py']
     source_hashes = {path: digest(repository / path) for path in sources}
+    probe_source = (repository / PROBE_SOURCE).read_bytes()
+    source_hashes[PROBE_SOURCE] = hashlib.sha256(probe_source).hexdigest()
     fixture_source = repository / 'tests/keycloak-identity-feasibility/public-capture/fixtures'
     fixture_hashes, fixture_storage_hashes = {}, {}
     nuget = isolated / 'empty-nuget'
@@ -81,8 +100,11 @@ def main():
         if not value:
             raise AssertionError(name)
 
+    def run_command(arguments, timeout):
+        return subprocess.run(arguments, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
     def command(arguments, timeout=15):
-        result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        result = run_command(arguments, timeout)
         if result.returncode:
             raise RuntimeError('tool exit ' + str(result.returncode) + ': ' + str(arguments[:3]))
         return result.stdout.strip()
@@ -99,7 +121,7 @@ def main():
         record = {'role': role, 'name': 'appsurface-issue888-public-' + run_id + '-' + role, 'id': None}
         containers.append(record)
         marker()
-        variables = {'HOME': '/tmp/home', 'DOTNET_CLI_HOME': '/tmp/cli', 'NUGET_PACKAGES': '/nuget',
+        variables = {'HOME': '/tmp/home', 'DOTNET_CLI_HOME': '/tmp/cli', 'NUGET_PACKAGES': NUGET_MOUNT,
                      'DOTNET_NOLOGO': '1', 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE': '1',
                      'DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE': 'true', 'DOTNET_MULTILEVEL_LOOKUP': '0',
                      'DOTNET_SHARED_STORE': '/no-shared-store'}
@@ -110,7 +132,7 @@ def main():
                                     '--label', 'appsurface.feasibility=issue888-public-capture',
                                     '--label', 'appsurface.run=' + run_id,
                                     '--tmpfs', '/tmp:rw,nosuid,mode=1777,size=256m']
-        all_mounts = [(nuget, '/nuget', False), *mounts]
+        all_mounts = [(nuget, NUGET_MOUNT, False), *mounts]
         for source, destination, writable in all_mounts:
             source = source.resolve()
             check(role + ':mount-owned-outside-checkout', source.is_relative_to(isolated) and not source.is_relative_to(repository))
@@ -159,12 +181,16 @@ def main():
         work.mkdir()
         payload = isolated / ('payload-' + role)
         shutil.copytree(tool, payload)
-        shutil.copyfile(build / 'out' / (PROBE + '.dll'), payload / (PROBE + '.dll'))
+        probe = build / 'out' / (PROBE + '.dll')
+        check(role + ':probe-path-unoccupied', not (payload / probe.name).exists())
+        shutil.copyfile(probe, payload / probe.name)
+        expected_manifest = dict(manifest)
+        expected_manifest[probe.name] = digest(probe)
         if removed:
-            (payload / (removed + '.dll')).unlink()
-        relative_manifest = {p.relative_to(payload).as_posix(): digest(p) for p in payload.rglob('*') if p.is_file() and p.name != PROBE + '.dll'}
-        expected_manifest = {path: value for path, value in manifest.items() if path != (removed + '.dll' if removed else '')}
-        check(role + ':only-expected-payload-change', relative_manifest == expected_manifest)
+            removed_file = removed + '.dll'
+            (payload / removed_file).unlink()
+            del expected_manifest[removed_file]
+        check(role + ':only-expected-payload-change', prepared_file_manifest(payload) == expected_manifest)
         check(role + ':fresh-output', not (work / 'result.json').exists())
         entry = ['exec', '--runtimeconfig', '/proof/payload/' + WORKER + '.runtimeconfig.json',
                  '--depsfile', '/proof/payload/' + WORKER + '.deps.json', '/proof/payload/' + PROBE + '.dll',
@@ -235,12 +261,8 @@ def main():
         package_copy = isolated / 'input.nupkg'
         shutil.copyfile(args.package.resolve(), package_copy)
         package_hash = digest(package_copy)
-        extracted = isolated / 'package'
-        with zipfile.ZipFile(package_copy) as archive:
-            check('safe-package-paths', all(not Path(name).is_absolute() and '..' not in Path(name).parts for name in archive.namelist()))
-            archive.extractall(extracted)
-        tool = extracted / 'tools/net10.0/any/realm-ready'
-        manifest = {path.relative_to(tool).as_posix(): digest(path) for path in tool.rglob('*') if path.is_file()}
+        tool = isolated / 'package' / WORKER_PREFIX
+        manifest = stage_worker_payload(package_copy, tool, check)
         check('required-payload', all(name in manifest for name in [PURE + '.dll', 'BouncyCastle.Cryptography.dll', 'ZstdSharp.dll', WORKER + '.deps.json', WORKER + '.runtimeconfig.json']))
         (evidence / 'payload-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         fixtures = isolated / 'fixtures'
@@ -268,8 +290,8 @@ def main():
             check(variant + ':expected-fixture-size', len(bindings) == expectation['materialCount'] == 12 and len(set(item['file'] for item in bindings)) == 8)
         source = isolated / 'probe-source'
         source.mkdir()
-        shutil.copyfile(repository / sources[1], source / 'Program.cs')
-        (source / 'NuGet.Config').write_text('<configuration><packageSources><clear/></packageSources></configuration>')
+        (source / 'Program.cs').write_bytes(probe_source)
+        nuget_config = write_offline_nuget_config(source)
         (source / 'Probe.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType><AssemblyName>' + PROBE + '</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems><OutputPath>/proof/build/out/</OutputPath><AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath></PropertyGroup><ItemGroup><Compile Include="/proof/source/Program.cs"/><Reference Include="' + PURE + '"><HintPath>/proof/payload/' + PURE + '.dll</HintPath><Private>false</Private></Reference></ItemGroup></Project>')
         build = isolated / 'build'
         build.mkdir()
@@ -277,7 +299,11 @@ def main():
         props = ['-p:BaseIntermediateOutputPath=/proof/build/obj/', '-p:MSBuildProjectExtensionsPath=/proof/build/obj/']
         facts = wait(create('runtime-facts', ['--info'], []), 0)
         (evidence / 'runtime-facts.txt').write_text(facts)
-        wait(create('restore', ['restore', '/proof/source/Probe.csproj', '--configfile', '/proof/source/NuGet.Config', *props], mounts), 0)
+        wait(create('restore', ['restore', '/proof/source/Probe.csproj',
+                                '--configfile', f'/proof/source/{nuget_config.name}', *props], mounts), 0)
+        verify_offline_restore_assets(build / 'obj/project.assets.json', package_folder=NUGET_MOUNT)
+        verify_empty_cache(nuget)
+        check('offline-restore-assets-verified', True)
         wait(create('build', ['build', '/proof/source/Probe.csproj', '--no-restore', '-c', 'Release', '-warnaserror', *props], mounts), 0)
         capture('valid', 'valid', expected=0)
         capture('repeat', 'repeat', expected=0)
@@ -321,7 +347,9 @@ def main():
                     if inspected['State']['Running']:
                         command(docker + ['stop', '--time', '3', identifier], remaining())
                     state = json.loads(command(docker + ['inspect', identifier], remaining()))[0]['State']
-                    check(record['role'] + ':stopped-before-clean', state['Running'] is False)
+                    check(record['role'] + ':stopped-before-clean', is_stopped_container_state(state))
+                    census = run_command(docker + ['top', identifier], remaining())
+                    check(record['role'] + ':stopped-process-census', is_stopped_process_census(census))
                 observer = """
 import fcntl
 from pathlib import Path
@@ -340,15 +368,15 @@ with open(sys.argv[1], "r+b") as lock:
                 check('independent-preclean-lease-and-marker', command(['python3', '-c', observer, str(evidence / 'owner.lock'), str(active)], remaining()) == 'held-and-active')
                 shutdown = round(time.monotonic() - started, 6)
                 check('stop-under-30-seconds', shutdown < 30)
-                active.unlink()
-                cleaned = True
                 for record in reversed(containers):
                     if record['id']:
                         command(docker + ['rm', record['id']])
             else:
                 check('no-workloads-before-daemon', not containers and not active.exists())
-                cleaned = True
             shutil.rmtree(isolated)
+            if daemon is not None:
+                active.unlink()
+            cleaned = True
         except Exception as error:
             fault = (fault or '') + ' cleanup:' + type(error).__name__ + ': ' + str(error)[:120]
         owner.close()

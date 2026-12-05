@@ -1,4 +1,9 @@
+using System.Globalization;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
 using System.Text;
+using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis;
@@ -84,10 +89,141 @@ public sealed class CoverageFanInAsyncMethodMetadataTests
         Assert.Empty(CoverageAsyncMethodMetadata.Read(relative.Assembly, relative.Pdb, sourceRoot));
     }
 
-    internal static CompiledFixture Compile(string assemblyName, string source, string documentPath)
+    [Fact]
+    public void Read_PreservesAsyncFingerprintAcrossNumericCultures()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+            public class Fixture
+            {
+                public async Task<int> RunAsync()
+                {
+                    try { await Task.Yield(); return 1; }
+                    catch (InvalidOperationException) { return 0; }
+                }
+            }
+            """;
+        using var directory = TestDirectory.Create();
+        var sourcePath = TestPathUtils.PathUnder(directory.Path, "CoverageFixture.cs");
+        var fixture = Compile("CoverageFixture", source, sourcePath);
+        var priorCulture = CultureInfo.CurrentCulture;
+        var alternateCulture = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        alternateCulture.NumberFormat.NegativeSign = "~";
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+            var invariant = Assert.Single(CoverageAsyncMethodMetadata.Read(fixture.Assembly, fixture.Pdb, directory.Path));
+
+            CultureInfo.CurrentCulture = alternateCulture;
+            var localized = Assert.Single(CoverageAsyncMethodMetadata.Read(fixture.Assembly, fixture.Pdb, directory.Path));
+
+            Assert.Equal(invariant.Fingerprint, localized.Fingerprint);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = priorCulture;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Read_DistinguishesResolvedIdentityWhenModuleLocalTokensMatch(bool catchType)
+    {
+        // protects: async pairing metadata. fails_when: module-local operand numbers stand in for resolved symbols.
+        // no_claim: coverage of either compiled fixture or equivalence of the referenced assembly's implementation.
+        var source = catchType
+            ? """
+                using System;
+                using System.Threading.Tasks;
+                #if FIRST_TARGET
+                using Target = System.FormatException;
+                #else
+                using Target = System.InvalidOperationException;
+                #endif
+                public class Fixture
+                {
+                    public async Task<int> RunAsync()
+                    {
+                        try { await Task.Yield(); return 1; }
+                        catch (Target) { return 0; }
+                    }
+                }
+                """
+            : """
+                using System.Threading.Tasks;
+                #if FIRST_TARGET
+                using Target = System.Math;
+                #else
+                using Target = System.MathF;
+                #endif
+                public class Fixture
+                {
+                    public async Task<float> RunAsync(float input)
+                    {
+                        await Task.Yield();
+                        return Target.Abs(input);
+                    }
+                }
+                """;
+        const string sourceRoot = "/fixture";
+        const string document = "/_/CoverageFixture.cs";
+        var first = Compile("CoverageFixture", source, document, "FIRST_TARGET");
+        var second = Compile("CoverageFixture", source, document);
+        var firstBody = MoveNext(first);
+        var secondBody = MoveNext(second);
+        Assert.Equal(firstBody.Il, secondBody.Il);
+        Assert.Equal(firstBody.CatchTokens, secondBody.CatchTokens);
+        var firstMethod = Assert.Single(CoverageAsyncMethodMetadata.Read(first.Assembly, first.Pdb, sourceRoot));
+        var secondMethod = Assert.Single(CoverageAsyncMethodMetadata.Read(second.Assembly, second.Pdb, sourceRoot));
+        Assert.Equal(firstMethod.File, secondMethod.File);
+        Assert.Equal(firstMethod.Lines, secondMethod.Lines);
+        Assert.NotEqual(firstMethod.Fingerprint, secondMethod.Fingerprint);
+
+        var primary = Observation(firstMethod, generated: false, hits: 1);
+        var native = Observation(secondMethod, generated: true, hits: 0);
+        (XDocument Document, string SourceRoot)[] inputs = [(primary, sourceRoot), (native, sourceRoot)];
+        var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs, [[firstMethod], [secondMethod]]));
+        var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(primary), sourceRoot);
+        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primaryPaths, [[firstMethod], [secondMethod]]);
+
+        var projectedWithIncorrectWitness = CoverageAsyncPairing.Project(inputs, [[firstMethod], [firstMethod]]);
+        var incorrectlyPromoted = CoverageFanInComposer.Compose(projectedWithIncorrectWitness);
+        Assert.Throws<InvalidDataException>(() => CoverageFanInIndependentVerifier.VerifyComposition(
+            inputs, incorrectlyPromoted, primaryPaths, [[firstMethod], [secondMethod]]));
+    }
+
+    private static XDocument Observation(CoverageAsyncMethod method, bool generated, int hits)
+    {
+        var line = new XElement("line", new XAttribute("number", method.Lines[0]),
+            new XAttribute("hits", hits), new XAttribute("branch", "false"));
+        var @class = new XElement("class", new XAttribute("name", generated ? method.StateMachineType : method.SourceType),
+            new XAttribute("filename", method.File), new XElement("lines", line),
+            new XElement("methods", new XElement("method",
+                new XAttribute("name", generated ? "MoveNext" : method.SourceMethod), new XAttribute("signature", "()"),
+                new XElement("lines", new XElement(line)))));
+        return new XDocument(new XElement("coverage", new XAttribute("lines-valid", 1),
+            new XAttribute("lines-covered", hits), new XAttribute("branches-valid", 0), new XAttribute("branches-covered", 0),
+            new XElement("packages", new XElement("package", new XAttribute("name", method.Assembly),
+                new XElement("classes", @class)))));
+    }
+
+    private static (byte[] Il, int[] CatchTokens) MoveNext(CompiledFixture fixture)
+    {
+        using var pe = new PEReader(new MemoryStream(fixture.Assembly, writable: false));
+        var metadata = pe.GetMetadataReader();
+        var definition = Assert.Single(metadata.MethodDefinitions.Select(metadata.GetMethodDefinition),
+            method => metadata.GetString(method.Name) == "MoveNext");
+        var body = pe.GetMethodBody(definition.RelativeVirtualAddress);
+        return (body.GetILBytes()!, body.ExceptionRegions.Select(region => MetadataTokens.GetToken(region.CatchType)).ToArray());
+    }
+
+    internal static CompiledFixture Compile(string assemblyName, string source, string documentPath, params string[] symbols)
     {
         var sourceText = SourceText.From(source, Encoding.UTF8, SourceHashAlgorithm.Sha256);
-        var tree = CSharpSyntaxTree.ParseText(sourceText, path: documentPath);
+        var tree = CSharpSyntaxTree.ParseText(sourceText, CSharpParseOptions.Default.WithPreprocessorSymbols(symbols), path: documentPath);
         var compilation = CSharpCompilation.Create(assemblyName, [tree], PlatformReferences,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
                 optimizationLevel: OptimizationLevel.Release, deterministic: true));

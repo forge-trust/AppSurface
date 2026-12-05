@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../ForgeTrust.AppSurface.Auth.Aspire.Keycloak/buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props" />
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -9,7 +10,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Keycloak.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Aspire.Keycloak" />
-    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker" />
+    <InternalsVisibleTo Include="$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Keycloak.RealmReconcileWorker" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests" />
     <PackageReference Include="BouncyCastle.Cryptography" />

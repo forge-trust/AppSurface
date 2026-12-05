@@ -153,12 +153,12 @@ public sealed record KeycloakDesiredConfiguration(
         var desired = new RealmReconcileDesired(
             Realm,
             ClientId,
-            Authority.OriginalString,
+            Authority.AbsoluteUri,
             ClientMode == KeycloakClientMode.Confidential,
             AllowPublicDowngrade,
-            RedirectUris.Select(static uri => uri.OriginalString).ToImmutableArray(),
-            PostLogoutRedirectUris.Select(static uri => uri.OriginalString).ToImmutableArray(),
-            WebOrigins.Select(static uri => uri.OriginalString).ToImmutableArray(),
+            RedirectUris.Select(static uri => uri.AbsoluteUri).ToImmutableArray(),
+            PostLogoutRedirectUris.Select(static uri => uri.AbsoluteUri).ToImmutableArray(),
+            WebOrigins.Select(static uri => uri.GetLeftPart(UriPartial.Authority)).ToImmutableArray(),
             Mappers.Select(static mapper => new RealmReconcileMapper(
                 mapper.Name,
                 mapper.Claim,

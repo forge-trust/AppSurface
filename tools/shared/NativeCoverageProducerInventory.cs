@@ -16,8 +16,33 @@ internal sealed record NativeCoverageProducer(
 /// <summary>Single source for the baseline three producers and optional two Keycloak ARM64 producers.</summary>
 internal static class NativeCoverageProducerInventory
 {
-    internal const string KeycloakAdapterTestProject = "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.csproj";
-    internal const string KeycloakCoreTestProject = "Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/ForgeTrust.AppSurface.Auth.Keycloak.Tests.csproj";
+    /// <summary>The collector package qualified for hosted v3 coverage proofs.</summary>
+    internal const string V3CollectorPackageId = "coverlet.collector";
+
+    /// <summary>The exact evaluated collector package version required for the hosted v3 profile.</summary>
+    internal const string V3CollectorPackageVersion = "10.0.1";
+
+    /// <summary>Identifies the logical operation budget recorded in native and fan-in v3 proofs.</summary>
+    internal const string V3AccountingScopeId = "logical-operation-budget-v1";
+
+    /// <summary>The repository-relative directory for the Aspire Keycloak adapter tests.</summary>
+    internal const string KeycloakAdapterTestDirectory = "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests";
+
+    /// <summary>The repository-relative directory for the Aspire-free Keycloak tests.</summary>
+    internal const string KeycloakCoreTestDirectory = "Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests";
+
+    internal const string KeycloakAdapterTestProject = KeycloakAdapterTestDirectory + "/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.csproj";
+    internal const string KeycloakCoreTestProject = KeycloakCoreTestDirectory + "/ForgeTrust.AppSurface.Auth.Keycloak.Tests.csproj";
+
+    private const string KeycloakAdapterTestNamespace = "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests";
+    private const string KeycloakCoreTestNamespace = "ForgeTrust.AppSurface.Auth.Keycloak.Tests";
+
+    // The failure summary matches exact namespaces before releasing bounded method names.
+    private static readonly Dictionary<string, string[]> KeycloakFailureSummaryNamespaces = new(StringComparer.Ordinal)
+    {
+        [KeycloakAdapterTestProject] = [KeycloakAdapterTestNamespace],
+        [KeycloakCoreTestProject] = [KeycloakCoreTestNamespace, KeycloakCoreTestNamespace + ".Tests"]
+    };
 
     private static readonly NativeCoverageProducer[] Baseline = CreateBaseline();
 
@@ -37,7 +62,7 @@ internal static class NativeCoverageProducerInventory
     [
         new("darwin-arm64-keycloak", "macos-15", "Darwin", "Arm64", "Arm64",
             [KeycloakAdapterTestProject, KeycloakCoreTestProject],
-            "FullyQualifiedName~ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests|FullyQualifiedName~ForgeTrust.AppSurface.Auth.Keycloak.Tests", true),
+            $"FullyQualifiedName~{KeycloakAdapterTestNamespace}|FullyQualifiedName~{KeycloakCoreTestNamespace}", true),
         new("linux-arm64-keycloak", "ubuntu-24.04-arm", "Linux", "Arm64", "Arm64", [KeycloakAdapterTestProject],
             "FullyQualifiedName~AppSurfaceKeycloakLinuxArm64WorkerTests", true)
     ];
@@ -45,6 +70,10 @@ internal static class NativeCoverageProducerInventory
     internal static IReadOnlyList<NativeCoverageProducer> Create(bool includeKeycloak)
         => includeKeycloak ? [.. Baseline, .. KeycloakArm64] : Baseline;
 
+    internal static string SelectV3ReportProfile(bool includeKeycloak)
+        => includeKeycloak ? CoverageFanInReportProfiles.CoverletCoberturaAsync : CoverageFanInReportProfiles.CoverletCobertura;
+
+    /// <summary>Serializes producer, matrix, qualification, and Keycloak failure-summary settings for CI.</summary>
     internal static byte[] SerializeWorkflowInventory(bool includeKeycloak)
     {
         var producers = Create(includeKeycloak);
@@ -62,6 +91,10 @@ internal static class NativeCoverageProducerInventory
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
             cardinality = producers.Count,
+            reportProfileId = SelectV3ReportProfile(includeKeycloak),
+            collector = new { packageId = V3CollectorPackageId, version = V3CollectorPackageVersion },
+            accountingScopeId = V3AccountingScopeId,
+            keycloakFailureSummaryNamespaces = includeKeycloak ? KeycloakFailureSummaryNamespaces : null,
             producers,
             matrix = new { include = matrix }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));

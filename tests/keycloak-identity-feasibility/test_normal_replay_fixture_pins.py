@@ -1,11 +1,12 @@
-"""Keep the normal-runner and legacy-bootstrap Keycloak fixture pin aligned."""
+"""Keep the replay fixture image pins aligned."""
 
 import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
 
-from replay_environment import keycloak_fixture_image
+import memory_fixture
+from replay_environment import FIXTURE_SDK_IMAGE, keycloak_fixture_image
 
 
 def load_fixture_module(name, filename):
@@ -36,6 +37,16 @@ class NormalReplayFixturePinTests(unittest.TestCase):
         self.assertEqual(keycloak_fixture_image(tagged=False), self.runner.KEYCLOAK_IMAGE)
         self.assertEqual(keycloak_fixture_image(tagged=True), self.runner.KEYCLOAK_IMAGE_TAGGED)
         self.assertEqual(keycloak_fixture_image(tagged=False), self.legacy.KEYCLOAK_IMAGE)
+
+    def test_sdk_image_pin_is_shared_by_all_container_fixtures(self):
+        capture = load_fixture_module("public_capture_fixture", "run-public-capture.py")
+        self.assertEqual(
+            "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b",
+            FIXTURE_SDK_IMAGE,
+        )
+        self.assertEqual(FIXTURE_SDK_IMAGE, capture.SDK)
+        self.assertEqual(FIXTURE_SDK_IMAGE, memory_fixture.SDK)
+        self.assertEqual(FIXTURE_SDK_IMAGE, self.legacy.RUNTIME_IMAGE)
 
     def test_tunnel_theme_input_carries_the_tagged_pin(self):
         with tempfile.TemporaryDirectory() as scratch:

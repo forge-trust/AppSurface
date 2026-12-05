@@ -29,9 +29,11 @@ internal static class SolutionCoverageHandoff
 {
     private const string ReceiptName = "collection-receipt.json";
     private const string CompilerSymbolsDirectoryName = "compiler-symbols";
-    private const int CompilerSymbolMaximumBytes = 1024 * 1024;
     private static readonly string[] RunKeys = ["GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"];
-    private static readonly string[] CompilerSymbolFileNames = CreateCompilerSymbolFileNames();
+
+    /// <summary>Resolves the fixed compiler-symbol handoff directory beneath a coverage directory.</summary>
+    internal static string ResolveCompilerSymbolsDirectory(string coverage) =>
+        PathUtils.PathUnder(coverage, CompilerSymbolsDirectoryName);
 
     /// <summary>Requires repository, workflow run and attempt identity for both sides of the handoff.</summary>
     internal static void RequireRun(IReadOnlyDictionary<string, string?> run)
@@ -63,13 +65,13 @@ internal static class SolutionCoverageHandoff
         CancellationToken cancellationToken)
     {
         var sourceDirectory = KeycloakCoverageCompilerInputs.TestOutput(root, configuration);
-        var destinationDirectory = PathUtils.PathUnder(coverage, CompilerSymbolsDirectoryName);
+        var destinationDirectory = ResolveCompilerSymbolsDirectory(coverage);
         RejectLinks(sourceDirectory);
         if (Directory.Exists(destinationDirectory) || File.Exists(destinationDirectory))
             throw new InvalidDataException("Primary compiler-symbol output must be fresh.");
 
         Directory.CreateDirectory(destinationDirectory);
-        foreach (var name in CompilerSymbolFileNames)
+        foreach (var name in KeycloakCoverageCompilerInputs.CompilerSymbolFileNames)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var source = PathUtils.PathUnder(sourceDirectory, name);
@@ -119,7 +121,7 @@ internal static class SolutionCoverageHandoff
             throw new InvalidDataException("Coverage receipt compiler symbols do not match the selected profile.");
         if (receipt.CompilerSymbols is { } compilerSymbols)
             await VerifyCompilerSymbolsAsync(input, compilerSymbols, cancellationToken).ConfigureAwait(false);
-        else if (Path.Exists(PathUtils.PathUnder(input, CompilerSymbolsDirectoryName)))
+        else if (Path.Exists(ResolveCompilerSymbolsDirectory(input)))
             throw new InvalidDataException("Coverage collection has unbound primary compiler-symbol inputs.");
         var destination = Path.GetFullPath(coverage);
         // Reject case aliases conservatively even on case-sensitive hosts; artifact output never needs them.
@@ -165,27 +167,30 @@ internal static class SolutionCoverageHandoff
         }
     }
 
-    private static async Task<string> DigestAsync(string path, CancellationToken cancellationToken)
+    private static async Task<string> DigestAsync(string path, CancellationToken cancellationToken, int? maximumBytes = null)
     {
         RejectLinks(path);
         if (Directory.Exists(path))
             throw new InvalidDataException("Coverage collection input must be a file.");
         await using var input = File.OpenRead(path);
-        if (input.Length == 0) throw new InvalidDataException("Coverage collection input is empty.");
+        var length = input.Length;
+        if (length == 0) throw new InvalidDataException("Coverage collection input is empty.");
+        if (maximumBytes is { } limit && length > limit)
+            throw new InvalidDataException("Primary compiler-symbol file exceeds the per-file byte budget.");
         return Convert.ToHexStringLower(await SHA256.HashDataAsync(input, cancellationToken).ConfigureAwait(false));
     }
 
     private static async Task<Dictionary<string, string>> ReadCompilerSymbolHashesAsync(string coverage, CancellationToken token)
     {
-        var directory = PathUtils.PathUnder(coverage, CompilerSymbolsDirectoryName);
+        var directory = ResolveCompilerSymbolsDirectory(coverage);
         RejectLinks(directory);
         var entries = Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).ToArray();
-        if (entries.Length != CompilerSymbolFileNames.Length
-            || !entries.ToHashSet(StringComparer.Ordinal).SetEquals(CompilerSymbolFileNames))
+        if (entries.Length != KeycloakCoverageCompilerInputs.CompilerSymbolFileNames.Count
+            || !entries.ToHashSet(StringComparer.Ordinal).SetEquals(KeycloakCoverageCompilerInputs.CompilerSymbolFileNames))
             throw new InvalidDataException("Primary compiler-symbol directory does not contain the exact required file set.");
 
         var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var name in CompilerSymbolFileNames)
+        foreach (var name in KeycloakCoverageCompilerInputs.CompilerSymbolFileNames)
             hashes.Add(name, await DigestCompilerSymbolAsync(PathUtils.PathUnder(directory, name), token).ConfigureAwait(false));
         return hashes;
     }
@@ -197,17 +202,8 @@ internal static class SolutionCoverageHandoff
             throw new InvalidDataException("Primary compiler-symbol hashes differ from the collection receipt.");
     }
 
-    private static Task<string> DigestCompilerSymbolAsync(string path, CancellationToken token)
-    {
-        RejectLinks(path);
-        if (new FileInfo(path).Length > CompilerSymbolMaximumBytes)
-            throw new InvalidDataException("Primary compiler-symbol file exceeds the per-file byte budget.");
-        return DigestAsync(path, token);
-    }
-
-    private static string[] CreateCompilerSymbolFileNames() => KeycloakCoverageCompilerInputs.AssemblyPaths(Path.GetTempPath())
-        .SelectMany(assembly => new[] { Path.GetFileName(assembly), Path.GetFileName(Path.ChangeExtension(assembly, ".pdb")) })
-        .ToArray();
+    private static Task<string> DigestCompilerSymbolAsync(string path, CancellationToken token) =>
+        DigestAsync(path, token, maximumBytes: KeycloakCoverageCompilerInputs.MaximumFileBytes);
 
     private sealed record Receipt(int SchemaVersion, SolutionCoverageIdentity Identity, string Configuration,
         IReadOnlyDictionary<string, string?> Run, string ReportSha256, string TimingsSha256,

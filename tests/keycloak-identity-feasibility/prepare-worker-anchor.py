@@ -13,14 +13,12 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import zipfile
 
-from replay_environment import run_offline_build
-from worker_payload import PURE_LIBRARY, read_worker_payload, worker_payload_target
-
-
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+from memory_fixture import MEMORY_READER_ASSEMBLY, require_memory_reader_payload
+from replay_environment import dotnet_host, prepared_file_manifest, run_offline_build, verify_sdk_version
+from worker_payload import (PURE_LIBRARY, open_package_snapshot, read_paired_worker_payload,
+                            stage_payload_file, verify_staged_worker_payload, worker_payload_manifest,
+                            write_worker_payload)
 
 
 def main():
@@ -36,22 +34,22 @@ def main():
     for name in ("source", "extracted", "code", "fixture-publish"):
         (root / name).mkdir(mode=0o700)
     source = Path(__file__).with_name("memory-library-probe") / "Program.cs"
-    shutil.copyfile(source, root / "source/Program.cs")
-    with zipfile.ZipFile(args.package) as package:
-        pure = package.read("lib/net10.0/" + PURE_LIBRARY)
+    staged_source = root / "source/Program.cs"
+    shutil.copyfile(source, staged_source)
+    probe_source_sha256 = hashlib.sha256(staged_source.read_bytes()).hexdigest()
+    with (
+        open_package_snapshot(args.package) as (pure_package, pure_sha256),
+        open_package_snapshot(args.adapter_package) as (adapter_package, adapter_sha256),
+    ):
+        pure, closure = read_paired_worker_payload(pure_package, adapter_package)
     (root / "extracted" / PURE_LIBRARY).write_bytes(pure)
-    closure = read_worker_payload(args.adapter_package)
-    if closure.get(PURE_LIBRARY) != pure:
-        raise ValueError("candidate pure and recursive worker closure differ")
-    for name, data in closure.items():
-        path = worker_payload_target(root / "code", name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+    write_worker_payload(root / "code", closure)
+    verify_staged_worker_payload(root / "code", closure)
     project = root / "source/MemoryLibraryProbe.csproj"
-    project.write_text('''<Project Sdk="Microsoft.NET.Sdk">
+    project.write_text(f'''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
-    <AssemblyName>ForgeTrust.AppSurface.Auth.Keycloak.Tests</AssemblyName>
+    <AssemblyName>{MEMORY_READER_ASSEMBLY}</AssemblyName>
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
     <IsPackable>false</IsPackable><UseAppHost>false</UseAppHost>
   </PropertyGroup>
@@ -60,33 +58,39 @@ def main():
   </Reference></ItemGroup>
 </Project>
 ''')
-    dotnet = args.sdk.resolve() / "dotnet"
-    result = run_offline_build(dotnet, project, cache_root=root, publish_to=root / "fixture-publish",
-                               logs=(args.evidence / "0.log", args.evidence / "1.log"),
-                               exact_package_folder=True)
+    dotnet = dotnet_host(args.sdk)
+    verify_sdk_version(dotnet, root)
+    publish = root / "fixture-publish"
+    publish_log = args.evidence / "1.log"
+    result = run_offline_build(dotnet, project, cache_root=root, publish_to=publish,
+                               logs=(args.evidence / "0.log", publish_log))
     outcomes = [{"command": step.command, "exitCode": step.exit_code, "seconds": step.seconds}
                 for step in result.commands]
+    verification_failure = result.verification_failure
     success = result.failed_stage is None
     if success:
-        for path in (root / "fixture-publish").rglob("*"):
-            if not path.is_file():
-                continue
-            destination = root / "code" / path.relative_to(root / "fixture-publish")
-            if destination.exists() and destination.read_bytes() != path.read_bytes():
-                raise ValueError("fixture output would replace candidate bytes")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, destination)
+        try:
+            require_memory_reader_payload(publish)
+        except ValueError as error:
+            verification_failure = "verify-reader-publish"
+            with publish_log.open("a") as log:
+                log.write(f"\n{verification_failure} failed: {error}\n")
+            success = False
+    if success:
+        for path in publish.rglob("*"):
+            if path.is_file():
+                stage_payload_file(root / "code", path.relative_to(publish).as_posix(), path.read_bytes(),
+                                   conflict_message="fixture output would replace candidate bytes")
         success = all((root / "code" / name).read_bytes() == data for name, data in closure.items())
     receipt = {"schema": 1, "kind": "extracted-worker-anchor-preparation", "passed": success,
                "preparedRoot": str(root), "sdk": str(args.sdk.resolve()), "commands": outcomes,
                "emptyPackageCache": not any((root / "nuget").iterdir()),
-               "clearedPackageFeeds": project.with_name("NuGet.Config").read_text(), "probeSourceSha256": digest(source),
-               "packageSha256": digest(args.package), "adapterPackageSha256": digest(args.adapter_package),
-               "workerClosure": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(closure.items())},
-               "runtimePayload": {str(path.relative_to(root / "code")): digest(path)
-                                  for path in sorted((root / "code").rglob("*")) if path.is_file()}}
-    if result.verification_failure is not None:
-        receipt["verificationFailure"] = result.verification_failure
+               "clearedPackageFeeds": project.with_name("NuGet.Config").read_text(), "probeSourceSha256": probe_source_sha256,
+               "packageSha256": pure_sha256, "adapterPackageSha256": adapter_sha256,
+               "workerClosure": worker_payload_manifest(closure),
+               "runtimePayload": prepared_file_manifest(root / "code")}
+    if verification_failure is not None:
+        receipt["verificationFailure"] = verification_failure
     (args.evidence / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps({"passed": success, "preparedRoot": str(root), "workerFiles": len(closure)}))
     return 0 if success else 1

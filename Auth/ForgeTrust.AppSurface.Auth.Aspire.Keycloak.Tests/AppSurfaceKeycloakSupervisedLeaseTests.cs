@@ -8,11 +8,11 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     [Theory]
     [InlineData("")]
     [InlineData(" ")]
-    public async Task AcquireRejectsInvalidDaemonMetadataBeforePlatformAccess(string daemonId)
+    public void AcquireRejectsInvalidDaemonMetadataBeforePlatformAccess(string daemonId)
     {
         var path = NonexistentRoot();
 
-        var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
             SupervisedVolumeLease.Acquire(path, daemonId, "volume"));
 
         Assert.Equal("DaemonIdentityUnavailable", failure.Kind);
@@ -26,11 +26,11 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     [InlineData("volume/name")]
     [InlineData("volumé")]
     [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
-    public async Task AcquireRejectsInvalidVolumeNamesBeforePlatformAccess(string volumeName)
+    public void AcquireRejectsInvalidVolumeNamesBeforePlatformAccess(string volumeName)
     {
         var path = NonexistentRoot();
 
-        var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
             SupervisedVolumeLease.Acquire(path, "daemon", volumeName));
 
         Assert.Equal("InvalidVolumeName", failure.Kind);
@@ -38,12 +38,12 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task AcquireRejectsOversizedDaemonMetadataBeforePlatformAccess()
+    public void AcquireRejectsOversizedDaemonMetadataBeforePlatformAccess()
     {
         var path = NonexistentRoot();
         var daemonId = new string('d', 1025);
 
-        var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
             SupervisedVolumeLease.Acquire(path, daemonId, "volume"));
 
         Assert.Equal("DaemonIdentityUnavailable", failure.Kind);
@@ -81,11 +81,11 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task RetentionReportsPresentAndUnverifiableMarkersWhileTheLeaseIsHeld()
+    public void RetentionReportsPresentAndUnverifiableMarkersWhileTheLeaseIsHeld()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         Assert.False(lease.HasRetainedActiveMarker());
 
         lease.WriteNewActive("{}"u8.ToArray());
@@ -100,7 +100,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task MaximumMarkerRoundTripsAcrossLeasesAndAnOversizedReplacementPreservesIt()
+    public void MaximumMarkerRoundTripsAcrossLeasesAndAnOversizedReplacementPreservesIt()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
@@ -109,12 +109,12 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         marker[0] = (byte)'{';
         marker[^1] = (byte)'}';
 
-        using (var original = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume"))
+        using (var original = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume"))
         {
             original.WriteNewActive(marker);
         }
 
-        using var recovery = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var recovery = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         Assert.Equal(marker, recovery.ReadActive());
 
         var error = Assert.Throws<QualifiedOwnershipFailure>(() => recovery.ReplaceActive(new byte[65_537]));
@@ -125,38 +125,66 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task NativeLeaseSerializesSameDaemonVolumeAndExposesExistingMarkerForRecovery()
+    public void NativeLeaseSerializesSameDaemonVolumeAndExposesExistingMarkerForRecovery()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"OwnerId\":\"owner\",\"Daemon\":\"daemon\",\"VolumeStamp\":{\"RunRoot\":\"/tmp/run\"}}"u8.ToArray();
         var folderPath = folder.Path;
 
-        using (var first = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume"))
+        using (var first = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume"))
         {
             Assert.False(first.HasActive);
             first.WriteNewActive(marker);
             Assert.True(first.HasActive);
 
-            var contention = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+            var contention = Assert.Throws<QualifiedOwnershipFailure>(() =>
                 SupervisedVolumeLease.Acquire(folderPath, "daemon", "volume"));
             Assert.Equal("Contention", contention.Kind);
         }
 
-        using var recovery = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var recovery = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         Assert.True(recovery.HasActive);
         Assert.Equal(marker, recovery.ReadActive());
         Assert.Equal(TestPathUtils.PathUnder(folder.Path, MarkerKey("daemon", "volume")), recovery.Path);
     }
 
     [Fact]
-    public async Task MarkerOperationsRequireUnchangedIdentityAndBytesAndRestoreOnlyWhenMissing()
+    public void OwnershipRequiresExplicitReservationAndPreservesAnObservedOwner()
+    {
+        if (!Supported()) return;
+        using var folder = new PrivateFolder();
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        const string newOwner = "0123456789abcdef0123456789abcdef";
+        var reservation = SupervisedKeycloakOwnership.ActiveRecord.CreateReservation(
+            newOwner, "daemon", "volume", TestPathUtils.PathUnder(folder.Path, newOwner), 42, 1234);
+        var docker = new SupervisedDocker("unix:///var/run/docker.sock",
+            (_, _) => throw new InvalidOperationException("Marker writes must not call Docker."));
+        var ownership = new SupervisedKeycloakOwnership(docker, "fixture-runtime", lease, reservation,
+            () => throw new InvalidOperationException("Unexpected ownership failure."));
+
+        var update = Assert.Throws<QualifiedOwnershipFailure>(ownership.MarkStagingComplete);
+        Assert.Equal("MarkerChanged", update.Kind);
+        Assert.False(lease.HasActive);
+        Assert.False(ownership.Active.StagingComplete);
+
+        var original = """{"OwnerId":"existing-owner"}"""u8.ToArray();
+        lease.WriteNewActive(original);
+        Assert.Equal(original, lease.ReadActive());
+
+        var reserve = Assert.Throws<QualifiedOwnershipFailure>(ownership.Reserve);
+        Assert.Equal("QualifiedActiveOwner", reserve.Kind);
+        Assert.Equal(original, lease.ReadActive());
+    }
+
+    [Fact]
+    public void MarkerOperationsRequireUnchangedIdentityAndBytesAndRestoreOnlyWhenMissing()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"reserved\"}"u8.ToArray();
         var replacement = "{\"Phase\":\"running\"}"u8.ToArray();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
 
         lease.WriteNewActive(marker);
         lease.ReplaceActive(replacement);
@@ -180,11 +208,11 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task MarkerOperationsRequireThisLeaseToObserveAnActiveRecordFirst()
+    public void MarkerOperationsRequireThisLeaseToObserveAnActiveRecordFirst()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"Phase":"reserved"}"""u8.ToArray();
 
         Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ReadActive()).Kind);
@@ -197,55 +225,54 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task VerifiedMarkerClearRequiresExactBytesAndAnActiveStopBudget()
+    public void VerifiedMarkerClearRequiresExactBytesAndAnActiveStopBudget()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"Phase":"stopped"}"""u8.ToArray();
         var conflicting = """{"Phase":"replacement"}"""u8.ToArray();
         lease.WriteNewActive(marker);
 
+        using var deadline = new SupervisedKeycloakStopDeadline();
         var mismatch = Assert.Throws<QualifiedOwnershipFailure>(() =>
-            SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, () => TimeSpan.Zero, default, conflicting));
+            SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, deadline, conflicting));
         Assert.Equal("MarkerChanged", mismatch.Kind);
         Assert.Equal(marker, lease.ReadActive());
 
         using var cancelled = new CancellationTokenSource();
+        using var cancelledDeadline = new SupervisedKeycloakStopDeadline(cancelled.Token);
         cancelled.Cancel();
         Assert.Throws<OperationCanceledException>(() =>
-            SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, () => TimeSpan.Zero, cancelled.Token, marker));
+            SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, cancelledDeadline, marker));
         Assert.Equal(marker, lease.ReadActive());
 
-        SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, () => TimeSpan.Zero, default, marker);
+        SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, deadline, marker);
         Assert.False(lease.HasActive);
     }
 
     [Fact]
-    public async Task MarkerClearThatFinishesAtTheStopDeadlineRestoresTheExactOriginalBytes()
+    public void MarkerClearThatFinishesAtTheStopDeadlineRestoresTheExactOriginalBytes()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"Phase":"stopped","OwnerId":"original"}"""u8.ToArray();
         lease.WriteNewActive(marker);
 
-        Assert.Throws<TimeoutException>(() => SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, () =>
-        {
-            Assert.False(lease.HasActive);
-            return TimeSpan.FromSeconds(30);
-        }, default, marker));
+        using var deadline = new SupervisedKeycloakStopDeadline(timeProvider: new MarkerClearClock(lease));
+        Assert.Throws<TimeoutException>(() => SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, deadline, marker));
 
         Assert.True(lease.HasActive);
         Assert.Equal(marker, lease.ReadActive());
     }
 
     [Fact]
-    public async Task NativeLeaseRejectsLinkedOrWrongModeMarkersWithoutFollowingThem()
+    public void NativeLeaseRejectsLinkedOrWrongModeMarkersWithoutFollowingThem()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var activePath = TestPathUtils.PathUnder(lease.Path, "active.json");
         var target = TestPathUtils.PathUnder(folder.Path, "target.json");
         File.WriteAllText(target, "{}", Encoding.UTF8);
@@ -262,7 +289,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task FailedLeaseConstructionReleasesReservationForRetry()
+    public void FailedLeaseConstructionReleasesReservationForRetry()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
@@ -275,19 +302,19 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         var active = TestPathUtils.PathUnder(leasePath, "active.json");
         File.CreateSymbolicLink(active, target);
 
-        var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
             SupervisedVolumeLease.Acquire(leaseRoot, "daemon", "volume"));
 
         Assert.Equal("UnsafeMarker", failure.Kind);
         Assert.Equal("foreign marker", File.ReadAllText(target));
         File.Delete(active);
 
-        using var recovered = await SupervisedVolumeLease.Acquire(leaseRoot, "daemon", "volume");
+        using var recovered = SupervisedVolumeLease.Acquire(leaseRoot, "daemon", "volume");
         Assert.False(recovered.HasActive);
     }
 
     [Fact]
-    public async Task FailedConstructionOnOversizedNativeMarkerReleasesReservationForRetry()
+    public void FailedConstructionOnOversizedNativeMarkerReleasesReservationForRetry()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
@@ -298,23 +325,23 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         File.WriteAllBytes(marker, new byte[65_537]);
         File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
-        var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
             SupervisedVolumeLease.Acquire(root, "daemon", "volume"));
 
         Assert.Equal("InvalidMarker", failure.Kind);
         Assert.Equal(65_537, new FileInfo(marker).Length);
         File.Delete(marker);
 
-        using var recovered = await SupervisedVolumeLease.Acquire(root, "daemon", "volume");
+        using var recovered = SupervisedVolumeLease.Acquire(root, "daemon", "volume");
         Assert.False(recovered.HasActive);
     }
 
     [Fact]
-    public async Task NativeLeaseRejectsIdenticalBytesAtADifferentMarkerIncarnationBeforeClear()
+    public void NativeLeaseRejectsIdenticalBytesAtADifferentMarkerIncarnationBeforeClear()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
-        using var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = "{\"Phase\":\"active\"}"u8.ToArray();
         lease.WriteNewActive(marker);
         var activePath = TestPathUtils.PathUnder(lease.Path, "active.json");
@@ -329,12 +356,12 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public async Task DisposeLeavesTheDurableMarkerAndReleasesLeaseForRecovery()
+    public void DisposeLeavesTheDurableMarkerAndReleasesLeaseForRecovery()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"active\"}"u8.ToArray();
-        var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         lease.WriteNewActive(marker);
         var path = TestPathUtils.PathUnder(lease.Path, "active.json");
 
@@ -342,18 +369,18 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.True(File.Exists(path));
         Assert.Equal(marker, File.ReadAllBytes(path));
 
-        using var recovery = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        using var recovery = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         Assert.Equal(marker, recovery.ReadActive());
     }
 
     [Fact]
-    public async Task RecoveryNeverClobbersMarkerAndDisposedLeaseRejectsFurtherOperations()
+    public void RecoveryNeverClobbersMarkerAndDisposedLeaseRejectsFurtherOperations()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"recovered\"}"u8.ToArray();
         var competing = "{\"Phase\":\"newer\"}"u8.ToArray();
-        var lease = await SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         lease.RestoreActive(marker);
 
         Assert.Equal("QualifiedActiveOwner", Assert.Throws<QualifiedOwnershipFailure>(
@@ -375,6 +402,14 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
             .ToLowerInvariant();
 
     private static string NonexistentRoot() => TestPathUtils.PathUnder("/private/tmp", "issue888-invalid-" + Guid.NewGuid().ToString("N"));
+
+    private sealed class MarkerClearClock(SupervisedVolumeLease lease) : TimeProvider
+    {
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        // Reach the deadline as soon as the marker has been removed, before the cancellation timer runs.
+        public override long GetTimestamp() => lease.HasActive ? 0 : TimeSpan.FromSeconds(30).Ticks;
+    }
 
     [System.Runtime.Versioning.SupportedOSPlatform("macos")]
     private sealed class PrivateFolder : IDisposable

@@ -7,6 +7,32 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 public sealed class KeycloakWorkerContractsTests
 {
     [Fact]
+    public void ReconcileCommandPreservesTheLiteralArgumentLayout()
+    {
+        string[] expectedArgs =
+            ["--appsurface-keycloak-reconcile", "/proof/public/desired.json", "/proof/private/bindings.json", "/proof/state/worker-result.json"];
+        var command = new KeycloakReconcileCommand(
+            DesiredPath: "/proof/public/desired.json",
+            BindingsPath: "/proof/private/bindings.json",
+            ResultPath: "/proof/state/worker-result.json");
+
+        Assert.Equal(expectedArgs, command.ToArguments());
+        Assert.Equal(command, KeycloakReconcileCommand.ParseArguments(expectedArgs));
+    }
+
+    [Theory]
+    [InlineData(null, new[] { "--appsurface-keycloak-owner-fence", "/proof/state/ready", "8301", "0123456789abcdef0123456789abcdef" })]
+    [InlineData("/proof/private/input.json", new[] { "--appsurface-keycloak-fenced-memory-anchor", "/proof/private/input.json",
+        "/proof/state/ready", "8301", "0123456789abcdef0123456789abcdef" })]
+    public void OwnerFenceCommandPreservesBothLiteralArgumentLayouts(string? inputPath, string[] expectedArgs)
+    {
+        var command = new KeycloakOwnerFenceCommand("/proof/state/ready", 8301, "0123456789abcdef0123456789abcdef", inputPath);
+
+        Assert.Equal(expectedArgs, command.ToArguments());
+        Assert.Equal(command, KeycloakOwnerFenceCommand.ParseArguments(expectedArgs));
+    }
+
+    [Fact]
     public void MemoryAnchorInputPreservesTheLiteralJsonContractAndRedactsItsStringRepresentation()
     {
         const string json = """

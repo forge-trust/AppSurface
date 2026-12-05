@@ -1,5 +1,6 @@
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
@@ -76,7 +77,10 @@ public static class AppSurfaceKeycloakHostingExtensions
         configure(options);
         var registration = options.CreateRegistrationSnapshot();
         var snapshot = registration.Options;
-        if (snapshot.SupervisedExecution is null) throw AppSurfaceKeycloakCredentialBindings.Invalid();
+        if (snapshot.SupervisedExecution is null)
+            throw AppSurfaceKeycloakSupervisedOptions.InvalidRegistration(
+                "This overload requires SupervisedExecution.",
+                "Set SupervisedExecution to a configured AppSurfaceKeycloakSupervisedOptions instance.");
         AppSurfaceKeycloakLocalSeedPolicy.EnsureRunOperation(builder);
         AppSurfaceKeycloakLocalSeedPolicy.EnsureAllowedEnvironment(builder, new[] { "Development", "Test", "Testing" }.Concat(snapshot.AdditionalLocalEnvironmentNames));
         var binding = credentials.CreateSnapshot(builder, registration.Desired, adminUsername, adminPassword);
@@ -103,10 +107,27 @@ public static class AppSurfaceKeycloakHostingExtensions
         AppSurfaceKeycloakLocalSeedPolicy.EnsureAllowedEnvironment(
             builder,
             new[] { "Development", "Test", "Testing" }.Concat(snapshot.AdditionalLocalEnvironmentNames));
-        if (snapshot.SupervisedExecution is not null || snapshot.PersistentVolumeName is not null
-            || snapshot.ClientMode != global::ForgeTrust.AppSurface.Auth.Keycloak.KeycloakClientMode.Public
-            || snapshot.Mappers.Count != 0 || snapshot.IdentityProviders.Count != 0 || snapshot.RequireIdentitySeed)
-            throw AppSurfaceKeycloakCredentialBindings.Invalid();
+        if (snapshot.RemovedMapperNames.Count != 0 || snapshot.RemovedIdentityProviderAliases.Count != 0)
+            throw LegacyOptionRequiresSupervisedExecution("RemovedMapperNames/RemovedIdentityProviderAliases", "removal reconciliation is available only in supervised execution");
+        if (!KeycloakWorkerProtocol.IsSupportedLoopbackHost(registration.Desired.Authority.Host)
+            || snapshot.RedirectUris.Any(uri => !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host))
+            || snapshot.PostLogoutRedirectUris.Any(uri => !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host)))
+            throw new AppSurfaceKeycloakException(
+                AppSurfaceKeycloakDiagnosticCodes.InvalidOptions,
+                $"Problem: the legacy realm-ready worker accepts only localhost and 127.0.0.1 authorities and callbacks. Cause: the configured identity uses an unsupported host. Fix: keep authority and callback URIs on those loopback hosts; remote identity endpoints are outside this worker contract. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#ordered-local-seed-projects. Code: {AppSurfaceKeycloakDiagnosticCodes.InvalidOptions}.");
+        var supervisedOption = snapshot switch
+        {
+            { SupervisedExecution: not null } => nameof(snapshot.SupervisedExecution),
+            { PersistentVolumeName: not null } => nameof(snapshot.PersistentVolumeName),
+            { ClientMode: not KeycloakClientMode.Public } => nameof(snapshot.ClientMode),
+            { Mappers.Count: > 0 } => nameof(snapshot.Mappers),
+            { IdentityProviders.Count: > 0 } => nameof(snapshot.IdentityProviders),
+            { RequireIdentitySeed: true } => nameof(snapshot.RequireIdentitySeed),
+            _ => null
+        };
+        if (supervisedOption is not null)
+            throw LegacyOptionRequiresSupervisedExecution(supervisedOption, "the legacy realm import and readiness worker cannot apply this setting",
+                AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding);
         var themeRegistration = registration.Theme;
 
         AppSurfaceKeycloakPortPreflight.ThrowIfOccupied(snapshot.KeycloakPort, nameof(snapshot.KeycloakPort));
@@ -121,7 +142,7 @@ public static class AppSurfaceKeycloakHostingExtensions
                 .WithImage(themeRegistration.BaseImage.Image, themeRegistration.BaseImage.Tag)
                 .WithImageRegistry(themeRegistration.BaseImage.Registry)
                 .WithImageSHA256(themeRegistration.BaseImage.Sha256)
-                .WithBindMount(themeRegistration.SourceDirectory, $"/opt/keycloak/themes/{themeRegistration.Registration.Name}", isReadOnly: true)
+                .WithBindMount(themeRegistration.SourceDirectory, themeRegistration.ContainerDirectory, isReadOnly: true)
                 .WithEnvironment("KC_SPI_THEME_CACHE_THEMES", "false")
                 .WithEnvironment("KC_SPI_THEME_CACHE_TEMPLATES", "false");
         }
@@ -138,4 +159,10 @@ public static class AppSurfaceKeycloakHostingExtensions
             themeRegistration?.Registration,
             new AppSurfaceKeycloakRealmReadyConfiguration(registration, realmFile));
     }
+
+    private static AppSurfaceKeycloakException LegacyOptionRequiresSupervisedExecution(
+        string option, string reason, string code = AppSurfaceKeycloakDiagnosticCodes.InvalidOptions) =>
+        new(
+            code,
+            $"Problem: {option} is not supported by legacy Keycloak registration. Cause: {reason}. Fix: use the supervised registration overload for this identity policy. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings. Code: {code}.");
 }

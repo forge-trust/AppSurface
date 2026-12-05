@@ -12,7 +12,6 @@ using System.Text.Json.Nodes;
 if (args.Length != 3) return 64;
 
 var stage = "configuration";
-var receiptPath = Path.GetFullPath(args[2]);
 using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(25));
 using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, signal =>
 {
@@ -27,6 +26,7 @@ using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, signal =>
 
 try
 {
+    var receiptPath = Path.GetFullPath(args[2]);
     var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web) { PropertyNameCaseInsensitive = true };
     var config = JsonSerializer.Deserialize<PublicConfiguration>(await File.ReadAllBytesAsync(Path.GetFullPath(args[0]), stop.Token), jsonOptions)
         ?? throw new InvalidDataException();
@@ -284,7 +284,9 @@ static bool IsFixtureUser(JsonElement user, string username) =>
     && user.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.True
     && user.TryGetProperty("firstName", out var firstName) && firstName.GetString() == "Synthetic"
     && user.TryGetProperty("lastName", out var lastName) && lastName.GetString() == "Seed Fixture"
-    && user.TryGetProperty("email", out var email) && email.GetString() == username + "@example.invalid";
+    && user.TryGetProperty("email", out var email) && email.GetString() == username + "@example.invalid"
+    && user.TryGetProperty("requiredActions", out var requiredActions)
+    && requiredActions.ValueKind == JsonValueKind.Array && requiredActions.GetArrayLength() == 0;
 
 static async Task<JsonDocument> GetJsonAsync(HttpClient http, string path, CancellationToken cancellationToken)
 {

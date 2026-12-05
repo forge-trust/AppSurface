@@ -84,29 +84,18 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             Directory.CreateDirectory(coverage);
 
             stage = "collection";
-            string? primaryCompilerSymbols = null;
+            (string Report, string Timings) collectedOutputs;
             if (_settings.CoverageCollectionDirectory is { } collection)
             {
                 if (!string.IsNullOrWhiteSpace(_settings.DiffFile))
                     throw new InvalidDataException("Collected CI coverage cannot be used for a local patch.");
                 await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(), cancellationToken,
                     _settings.IncludeKeycloakNativeCoverage).ConfigureAwait(false);
-                if (_settings.IncludeKeycloakNativeCoverage)
-                    primaryCompilerSymbols = PathUtils.PathUnder(coverage, "compiler-symbols");
+                collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken);
             }
             else
-            {
-                await CollectCoverageAsync(root, coverage, proof, cancellationToken).ConfigureAwait(false);
-                if (_settings.IncludeKeycloakNativeCoverage)
-                {
-                    await SolutionCoverageHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
-                    primaryCompilerSymbols = PathUtils.PathUnder(coverage, "compiler-symbols");
-                }
-            }
-            var report = Path.Join(coverage, "coverage.cobertura.xml");
-            var timings = Path.Join(coverage, "timings.json");
-            ValidateTimings(timings, expected, cancellationToken);
-            if (!File.Exists(report) || new FileInfo(report).Length == 0) throw new InvalidDataException("The merged solution coverage report is missing.");
+                collectedOutputs = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
+            var (report, timings) = collectedOutputs;
 
             await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
 
@@ -147,13 +136,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 if (_settings.IncludeKeycloakNativeCoverage)
                 {
                     dogfoodArgs.AddRange(["--include-keycloak-native", "true", "--primary-compiler-symbols",
-                        primaryCompilerSymbols ?? throw new InvalidDataException("Keycloak native coverage has no trusted primary compiler symbols.")]);
+                        SolutionCoverageHandoff.ResolveCompilerSymbolsDirectory(coverage)]);
                 }
                 await ExecuteAsync("coverage-fanin", dogfoodArgs, root, proof, cancellationToken, _settings.DotnetPath).ConfigureAwait(false);
                 nativeProof = await ValidateNativeFanInAsync(fanInOutput, nativeContract, _settings.DiffBase!,
-                    identity, run, _settings.IncludeKeycloakNativeCoverage
-                        ? CoverageFanInReportProfiles.CoverletCoberturaAsync
-                        : CoverageFanInReportProfiles.CoverletCobertura,
+                    identity, run, NativeCoverageProducerInventory.SelectV3ReportProfile(_settings.IncludeKeycloakNativeCoverage),
                     cancellationToken).ConfigureAwait(false);
                 var primaryGateDir = PathUtils.PathUnder(coverage, "primary-gate");
                 Directory.CreateDirectory(primaryGateDir);
@@ -238,7 +225,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var coverage = Path.Join(Path.GetFullPath(_settings.OutputDirectory), "coverage");
-        if (!File.Exists(Path.Join(root, "ForgeTrust.AppSurface.slnx")) || ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx")).Count == 0
+        var solution = PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx");
+        var expected = File.Exists(solution) ? ReadInventory(solution) : [];
+        if (expected.Count == 0
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
@@ -249,10 +238,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
-        await CollectCoverageAsync(root, coverage, proof, cancellationToken).ConfigureAwait(false);
-        await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
-        if (_settings.IncludeKeycloakNativeCoverage)
-            await SolutionCoverageHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+        await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken,
             _settings.IncludeKeycloakNativeCoverage).ConfigureAwait(false);
@@ -266,7 +252,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         return new SolutionCoverageIdentity(commit, tree, sdk);
     }
 
-    private async Task CollectCoverageAsync(string root, string coverage, List<CommandProof> proof,
+    /// <summary>Collects and validates coverage against the initial solution inventory before staging compiler inputs.</summary>
+    /// <remarks>Checks the source before staging symbols. Callers recheck the source before publishing a receipt or running gates.</remarks>
+    private async Task<(string Report, string Timings)> CollectCoverageAsync(string root, string coverage, string commit,
+        IReadOnlyList<string> expected, List<CommandProof> proof,
         CancellationToken cancellationToken)
     {
         var installedCli = _settings.CoverageCliPath;
@@ -285,10 +274,13 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath).ConfigureAwait(false);
-        ValidateTimings(Path.Join(coverage, "timings.json"), ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx")), cancellationToken);
-        var report = Path.Join(coverage, "coverage.cobertura.xml");
-        if (!File.Exists(report) || new FileInfo(report).Length == 0)
-            throw new InvalidDataException("The merged solution coverage report is missing.");
+        var collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken);
+        if (_settings.IncludeKeycloakNativeCoverage)
+        {
+            await RequireUnchangedSourceAsync(root, commit, proof, cancellationToken).ConfigureAwait(false);
+            await SolutionCoverageHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+        }
+        return collectedOutputs;
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,
@@ -327,6 +319,17 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         .Select(x => x.Attribute("Path")?.Value).Where(x => !string.IsNullOrWhiteSpace(x)
             && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
         .Select(x => x!.Replace('\\', '/')).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+
+    private static (string Report, string Timings) ValidateCollectedOutputs(
+        string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken)
+    {
+        var timings = PathUtils.PathUnder(coverage, "timings.json");
+        ValidateTimings(timings, expected, cancellationToken);
+        var report = PathUtils.PathUnder(coverage, "coverage.cobertura.xml");
+        if (!File.Exists(report) || new FileInfo(report).Length == 0)
+            throw new InvalidDataException("The merged solution coverage report is missing.");
+        return (report, timings);
+    }
 
     private static void ValidateTimings(string path, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {

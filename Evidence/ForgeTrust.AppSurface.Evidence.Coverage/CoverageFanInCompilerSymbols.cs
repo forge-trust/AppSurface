@@ -59,7 +59,7 @@ internal static class CoverageFanInCompilerSymbols
             files.Add(AssemblyFileName(index), io.Read(path));
             files.Add(PdbFileName(index), io.Read(PdbPath(path)));
         }
-        _ = ReadMethods(FileNames(assemblies.Count), files, sourceRoot);
+        _ = ReadMethods(assemblies.Count, files, sourceRoot);
         return files;
     }
 
@@ -87,12 +87,16 @@ internal static class CoverageFanInCompilerSymbols
             throw new InvalidDataException("Async-profile primary capture is missing compiler symbols.");
     }
 
-    internal static IReadOnlyList<CoverageAsyncMethod> ReadMethods(IReadOnlyList<string> names,
+    /// <summary>Decodes method metadata from the declared number of ordinal DLL and PDB pairs.</summary>
+    /// <param name="assemblyCount">The count from the validated assembly request or retained inventory.</param>
+    /// <param name="files">The compiler inputs keyed by their transport filenames.</param>
+    /// <param name="sourceRoot">The producer's source root used to resolve compiler document paths.</param>
+    internal static IReadOnlyList<CoverageAsyncMethod> ReadMethods(int assemblyCount,
         IReadOnlyDictionary<string, byte[]> files, string sourceRoot)
     {
-        if (names.Count == 0) return Array.Empty<CoverageAsyncMethod>();
+        if (assemblyCount == 0) return Array.Empty<CoverageAsyncMethod>();
         var methods = new List<CoverageAsyncMethod>();
-        for (var index = 0; index < names.Count / 2; index++)
+        for (var index = 0; index < assemblyCount; index++)
         {
             methods.AddRange(CoverageAsyncMethodMetadata.Read(files[AssemblyFileName(index)],
                 files[PdbFileName(index)], sourceRoot));
@@ -100,7 +104,8 @@ internal static class CoverageFanInCompilerSymbols
         return Array.AsReadOnly(methods.ToArray());
     }
 
-    private static string[] FileNames(int assemblyCount) =>
+    /// <summary>Lists the exact transport names of all DLL/PDB pairs without opening their inputs.</summary>
+    internal static string[] FileNames(int assemblyCount) =>
         Enumerable.Range(0, assemblyCount).SelectMany(index => new[] { AssemblyFileName(index), PdbFileName(index) }).ToArray();
 
     private static string AssemblyFileName(int index) => FilePrefix + index.ToString("D4", CultureInfo.InvariantCulture) + ".dll";

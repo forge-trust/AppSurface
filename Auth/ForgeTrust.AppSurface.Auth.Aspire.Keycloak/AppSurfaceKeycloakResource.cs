@@ -174,6 +174,9 @@ public sealed class AppSurfaceKeycloakResource
     /// immediately previous handle via <see cref="AppSurfaceKeycloakLocalSeedOptions.After"/>; this intentionally
     /// creates one linear, observable completion chain. The package never starts a callback runner or performs
     /// Keycloak administration. The factory owns the actual client, mutation, retry, idempotence, and finite exit code.
+    /// This host-project seed API is not available with supervised execution; use
+    /// <see cref="AppSurfaceKeycloakSupervisedRun.WithSeed(AppSurfaceKeycloakSupervisedWorkload)"/> for a copied,
+    /// owner-scoped workload in that profile.
     /// </remarks>
     /// <exception cref="AppSurfaceKeycloakException">Local policy, ordering, factory, or secret-binding validation fails.</exception>
     public AppSurfaceKeycloakLocalSeed WithLocalSeed(

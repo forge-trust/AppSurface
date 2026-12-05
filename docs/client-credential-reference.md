@@ -15,14 +15,14 @@ string credential = reference.Read();
 // Or: string credential = await reference.ReadAsync(cancellationToken);
 ```
 
-The JSON constructor accepts `(string runDirectory, string runId, Uri authority, string clientId)`. Its read-only properties expose those same declaration values: `RunDirectory`, `RunId`, `Authority`, and `ClientId`. Construction validates the declaration and performs no filesystem I/O or secret resolution. JSON serialization therefore describes the reference; it cannot serialize the credential because the object never contains it.
+The public file-custody constructor accepts `(string runDirectory, string runId, Uri authority, string clientId)`. The JSON constructor has a fifth nullable `memoryIdentity` argument, defaulting to `null` for file custody. The read-only `Authority` property contains the normalized absolute URI, while `RunDirectory`, `RunId`, and `ClientId` expose their validated metadata. File-reference JSON contains those four properties; sealed-memory JSON adds `MemoryIdentity`. Construction validates the declaration and performs no filesystem I/O or secret resolution. JSON serialization therefore describes the reference; it cannot serialize the credential because the object never contains it.
 
 `Read()` opens the native capture and returns its credential only after checking run identity, expiry, captured-file identity, custody metadata, and exact authority/client binding. `ReadAsync(CancellationToken)` queues the same read on a worker task. Cancellation prevents a queued read from starting; a native read already in progress cannot be interrupted. Read failures do not include the credential in their messages.
 
 ## Declaration constraints
 
 - `runDirectory` must be an absolute path. Its root ancestors must remain trusted.
-- `runId` must parse as a 32-character GUID in N format.
+- `runId` must be a 32-character GUID in N format without surrounding whitespace. Both custody profiles bind the original identifier text.
 - `authority` must be an absolute HTTPS URI whose final path segments identify `/realms/{realm}`. User information, query strings, and fragments are rejected. Its normalized URI is limited to 2048 UTF-8 bytes.
 - `clientId` must contain valid Unicode encodable as strict UTF-8, include at least one non-whitespace character, contain no control characters, and fit within 256 UTF-8 bytes.
 

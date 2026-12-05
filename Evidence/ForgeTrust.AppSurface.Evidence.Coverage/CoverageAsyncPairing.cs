@@ -95,6 +95,8 @@ internal static class CoverageAsyncPairing
         {
             if (!generatedLines.Contains(lineNumber)
                 || (projectedClassName is not null && !IsUniqueProjectedSourceLine(sourceSymbols, sourceMetadata, projectedClassName, lineNumber))
+                || !HasUniqueMethodLine(sourceClass, lineNumber)
+                || !HasUniqueMethodLine(generatedClass, lineNumber)
                 || !TryFindUniqueLine(sourceMethod, lineNumber, out var sourceLine)
                 || !TryFindUniqueLine(moveNext, lineNumber, out var generatedLine))
             {
@@ -228,9 +230,7 @@ internal static class CoverageAsyncPairing
         int lineNumber,
         Dictionary<XElement, LinePromotion> promotions)
     {
-        if (!HasUniqueMethodLine(sourceClass, lineNumber)
-            || !HasUniqueMethodLine(generatedClass, lineNumber)
-            || !TryFindUniqueLine(sourceClass, lineNumber, out var sourceClassLine)
+        if (!TryFindUniqueLine(sourceClass, lineNumber, out var sourceClassLine)
             || !TryFindUniqueLine(generatedClass, lineNumber, out var generatedClassLine))
         {
             return;

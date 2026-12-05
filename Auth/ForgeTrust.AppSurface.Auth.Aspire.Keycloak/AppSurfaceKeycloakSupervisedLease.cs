@@ -38,15 +38,15 @@ internal sealed class SupervisedVolumeLease : IDisposable
     }
 
     /// <summary>
-    /// Acquires the private native lease for a daemon and volume without rejecting an existing
-    /// active marker, allowing the caller to perform recovery under the same lease.
+    /// Synchronously acquires the private native lease for a daemon and volume.
+    /// The caller can inspect or recover an existing active marker while holding the lease.
     /// </summary>
     /// <param name="leaseRoot">Private root directory used to store lease records.</param>
     /// <param name="daemonId">Nonempty bounded daemon identity metadata.</param>
     /// <param name="volumeName">Docker volume name using bounded ASCII Docker name characters.</param>
-    /// <returns>The held lease. Awaiting this task does not perform Docker inventory.</returns>
+    /// <returns>The held lease after the nonblocking native lock has been acquired.</returns>
     /// <exception cref="QualifiedOwnershipFailure">The inputs are invalid, locking is disabled, the platform is unsupported, or another lease is held.</exception>
-    internal static Task<SupervisedVolumeLease> Acquire(string leaseRoot, string daemonId, string volumeName)
+    internal static SupervisedVolumeLease Acquire(string leaseRoot, string daemonId, string volumeName)
     {
         ValidateDaemonId(daemonId);
         if (!SupervisedDocker.IsSupportedVolumeName(volumeName)) throw new QualifiedOwnershipFailure("InvalidVolumeName");
@@ -61,8 +61,7 @@ internal sealed class SupervisedVolumeLease : IDisposable
         try
         {
             directory = new QualifiedLeaseDirectory(leaseRoot, key);
-            var lease = new SupervisedVolumeLease(directory, registryKey);
-            return Task.FromResult(lease);
+            return new SupervisedVolumeLease(directory, registryKey);
         }
         catch
         {
@@ -151,8 +150,23 @@ internal sealed class SupervisedVolumeLease : IDisposable
     {
         ThrowIfDisposed();
         VerifyActiveUnchanged();
-        _directory.Delete(ActiveMarkerName);
-        _expectedActive = null;
+        var original = _expectedActive ?? throw new QualifiedOwnershipFailure("MarkerChanged");
+        try
+        {
+            _directory.Delete(ActiveMarkerName);
+            _expectedActive = null;
+        }
+        catch
+        {
+            // Delete may unlink successfully and then report a directory-sync failure. Restore the
+            // exact acquired marker without clobbering a concurrent replacement while still leased.
+            if (!_directory.Exists(ActiveMarkerName))
+            {
+                _directory.WriteNew(ActiveMarkerName, original.Bytes.ToArray());
+                CaptureActive();
+            }
+            throw;
+        }
     }
 
     /// <summary>

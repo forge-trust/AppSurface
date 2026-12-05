@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 
 return await LibraryProbe.RunAsync(args);
@@ -54,11 +56,29 @@ static class LibraryProbe
             catch (IOException) { checks["owner-disposed-rejected"] = true; }
             var unsealed = Native.memfd_create("unsealed-library-control", 3);
             if (unsealed < 0) throw new InvalidOperationException();
+            byte[]? unsealedFrame = null;
             try
             {
-                checks["unsealed"] = Rejects(reference, memory with { FileDescriptor = unsealed }, reference.RunId, reference.Authority, reference.ClientId, "capture was rejected");
+                using (var source = new FileStream(new SafeFileHandle((IntPtr)fd, ownsHandle: false), FileAccess.Read))
+                {
+                    source.Position = 0;
+                    unsealedFrame = new byte[checked((int)source.Length)];
+                    source.ReadExactly(unsealedFrame);
+                }
+                if (Native.write(unsealed, unsealedFrame, (nuint)unsealedFrame.Length) != unsealedFrame.Length
+                    || Native.fchmod(unsealed, 0x100) != 0)
+                    throw new InvalidOperationException();
+                var inodeLine = File.ReadLines($"/proc/self/fdinfo/{unsealed}")
+                    .Single(line => line.StartsWith("ino:", StringComparison.Ordinal));
+                var inode = ulong.Parse(inodeLine[4..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+                checks["unsealed"] = Rejects(reference, memory with { FileDescriptor = unsealed, Inode = inode },
+                    reference.RunId, reference.Authority, reference.ClientId, "capture was rejected");
             }
-            finally { Native.close(unsealed); }
+            finally
+            {
+                if (unsealedFrame is not null) CryptographicOperations.ZeroMemory(unsealedFrame);
+                Native.close(unsealed);
+            }
             var results = await Task.WhenAll(ChildAsync(reference, envelope.Secret), ChildAsync(reference, envelope.Secret));
             checks["worker"] = results[0];
             checks["web"] = results[1];
@@ -164,6 +184,7 @@ static class LibraryProbe
     {
         [DllImport("libc", SetLastError = true)] internal static extern int fcntl(int fd, int command, int argument);
         [DllImport("libc", SetLastError = true)] internal static extern int ftruncate(int fd, long length);
+        [DllImport("libc", SetLastError = true)] internal static extern int fchmod(int fd, int mode);
         [DllImport("libc", SetLastError = true)] internal static extern nint write(int fd, byte[] bytes, nuint count);
         [DllImport("libc", SetLastError = true)] internal static extern int memfd_create(string name, int flags);
         [DllImport("libc", SetLastError = true)] internal static extern int close(int fd);

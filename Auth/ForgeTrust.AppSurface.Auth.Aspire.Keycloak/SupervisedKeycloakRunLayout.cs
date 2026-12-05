@@ -9,6 +9,9 @@ internal static class SupervisedKeycloakRunLayout
 {
     private const string PrivateDirectoryPrefix = "private-";
 
+    /// <summary>The Keycloak container data directory shared by Aspire volume discovery and server launch.</summary>
+    internal const string ServerDataDirectory = "/opt/keycloak/data";
+
     /// <summary>The staged worker closure shared by the anchor and worker.</summary>
     internal static readonly MountDirectory Worker = new("worker", "/proof/code");
     /// <summary>The public configuration and pinned certificate shared across workloads.</summary>
@@ -53,13 +56,26 @@ internal static class SupervisedKeycloakRunLayout
     /// <summary>The receipt path supplied to the required seed.</summary>
     internal static readonly MountedFile SeedReceipt = new(State, "seed-result.json");
 
-    /// <summary>Gets the isolated code mount for a validated consumer workload name.</summary>
-    internal static MountDirectory WorkloadPayload(string name) => new("payload-" + name, Worker.ContainerDirectory);
+    /// <summary>Defines the paths and mount permissions for one validated consumer workload.</summary>
+    /// <param name="name">The validated workload name used for its isolated staging directories.</param>
+    /// <param name="web">Whether to apply the single web workload's input and state policy.</param>
+    internal readonly struct WorkloadLayout(string name, bool web)
+    {
+        /// <summary>Identifies the long-lived web workload that starts after the seeds complete.</summary>
+        internal bool IsWeb { get; } = web;
 
-    /// <summary>Gets a validated consumer's private mount beneath a dedicated staging directory.</summary>
-    /// <remarks>The parent is covered by the run's private-directory cleanup after stopped verification.
-    /// Only the workload's own child is mounted into its container.</remarks>
-    internal static MountDirectory WorkloadPrivate(string name) => new(PrivateDirectoryPrefix + "workloads/" + name, WorkerPrivate.ContainerDirectory);
+        /// <summary>Gets the workload's isolated code mount.</summary>
+        internal MountDirectory Payload { get; } = new("payload-" + name, Worker.ContainerDirectory);
+
+        /// <summary>Gets the seed's own private input file. Web has no private input mount.</summary>
+        /// <remarks>The file's parent is one workload-specific child of the run's private cleanup directory.</remarks>
+        internal MountedFile? PrivateInput { get; } = web
+            ? null
+            : new MountedFile(new(PrivateDirectoryPrefix + "workloads/" + name, WorkerPrivate.ContainerDirectory), "input.json");
+
+        /// <summary>Allows seeds to publish receipts while giving web read-only access to shared state.</summary>
+        internal bool StateWritable => !IsWeb;
+    }
 
     /// <summary>Lists existing private roots, including those from partially completed staging.</summary>
     /// <remarks>The caller verifies owned stopped state before deleting any returned directory.</remarks>

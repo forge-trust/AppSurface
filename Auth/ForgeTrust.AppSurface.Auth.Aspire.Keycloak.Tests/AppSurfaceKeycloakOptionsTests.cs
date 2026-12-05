@@ -241,6 +241,7 @@ public sealed class AppSurfaceKeycloakOptionsTests
 
     [Theory]
     [InlineData("https://example.com/signin-appsurface-oidc")]
+    [InlineData("https://[::1]/signin-appsurface-oidc")]
     [InlineData("ftp://localhost/signin-appsurface-oidc")]
     [InlineData("http://localhost/signin-appsurface-oidc?x=1")]
     [InlineData("http://localhost/signin-appsurface-oidc#x")]
@@ -280,6 +281,23 @@ public sealed class AppSurfaceKeycloakOptionsTests
 
         Assert.Equal("https", options.RedirectUris.Single().Scheme);
         Assert.Equal("127.0.0.1", options.RedirectUris.Single().Host);
+    }
+
+    [Fact]
+    public void PublicValidationRejectsAnInvalidSupervisedProfileWithoutATheme()
+    {
+        var options = new AppSurfaceKeycloakOptions
+        {
+            SupervisedExecution = new AppSurfaceKeycloakSupervisedOptions { LocalSeedTimeout = TimeSpan.Zero },
+        };
+
+        var validationError = Assert.Throws<AppSurfaceKeycloakException>(options.Validate);
+        var declarationError = Assert.Throws<AppSurfaceKeycloakException>(() => options.CreateDesiredConfiguration());
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, validationError.Code);
+        Assert.Contains("SupervisedExecution.LocalSeedTimeout", validationError.Message, StringComparison.Ordinal);
+        Assert.Equal(validationError.Code, declarationError.Code);
+        Assert.Equal(validationError.Message, declarationError.Message);
     }
 
     [Theory]
@@ -371,8 +389,11 @@ public sealed class AppSurfaceKeycloakOptionsTests
     [Fact]
     public void Projection_ContainsOnlyAllowlistedValues()
     {
-        var projection = new AppSurfaceKeycloakOptions().CreateConfigurationProjection();
+        var options = new AppSurfaceKeycloakOptions();
+        var projection = options.CreateConfigurationProjection();
 
+        Assert.Equal(AppSurfaceKeycloakDefaults.Authority(), projection.Authority);
+        Assert.Equal(projection.Authority, options.CreateRegistrationSnapshot().Projection.Authority);
         Assert.Equal(
             [
                 "Authentication__Oidc__Authority",
@@ -399,6 +420,7 @@ public sealed class AppSurfaceKeycloakOptionsTests
         var projection = options.CreateConfigurationProjection();
 
         Assert.Equal(options.Authority.AbsoluteUri, projection.Authority);
+        Assert.Equal(projection.Authority, options.CreateRegistrationSnapshot().Projection.Authority);
         Assert.Equal(projection.Authority, projection.EnvironmentVariables["Authentication__Oidc__Authority"]);
     }
 
@@ -429,6 +451,36 @@ public sealed class AppSurfaceKeycloakOptionsTests
         Assert.Equal(["appsurface-admin", "appsurface-viewer"], subjects);
         Assert.DoesNotContain(AppSurfaceKeycloakDefaults.AdminPasswordParameterName, json, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("clientSecret", json, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RealmGenerator_UsesExplicitWebOriginsInsteadOfRedirectDerivedPlus()
+    {
+        var options = new AppSurfaceKeycloakOptions();
+        options.WebOrigins.Add(new Uri("http://localhost:6060"));
+
+        using var document = JsonDocument.Parse(AppSurfaceKeycloakRealmGenerator.Generate(options));
+        var webOrigin = Assert.Single(document.RootElement.GetProperty("clients")[0].GetProperty("webOrigins").EnumerateArray());
+        Assert.Equal("http://localhost:6060", webOrigin.GetString());
+    }
+
+    [Fact]
+    public void RealmGenerator_RejectsConfidentialClientBeforeGenerationOrFilesystemWrites()
+    {
+        using var directory = new TempDirectory();
+        var importDirectory = TestPathUtils.PathUnder(directory.Path, "confidential-import");
+        var options = new AppSurfaceKeycloakOptions
+        {
+            ClientMode = ForgeTrust.AppSurface.Auth.Keycloak.KeycloakClientMode.Confidential,
+            RealmImportDirectory = importDirectory,
+        };
+
+        var generated = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmGenerator.Generate(options));
+        var written = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmGenerator.WriteRealmImport(options));
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, generated.Code);
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, written.Code);
+        Assert.False(Directory.Exists(importDirectory));
     }
 
     [Fact]

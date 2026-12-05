@@ -1,9 +1,42 @@
-<Project>
+<Project TreatAsLocalProperty="_AppSurfaceKeycloakWorkerOutputDirectory;_AppSurfaceKeycloakWorkerAssemblyName;_AppSurfaceKeycloakWorkerPackageDirectory;_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory;_AppSurfaceKeycloakWorkerOutput">
 
   <Target Name="ResolveAppSurfaceKeycloakRealmReadyWorker">
+    <!-- Worker validation and cleanup use the package layout, even when the consumer sets the same properties. -->
     <PropertyGroup>
-      <_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory>$(MSBuildThisFileDirectory)..\tools\net10.0\any\realm-ready\</_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory>
-      <_AppSurfaceKeycloakRealmReadyWorkerAssemblyName>ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker</_AppSurfaceKeycloakRealmReadyWorkerAssemblyName>
+      <_AppSurfaceKeycloakWorkerOutputDirectory />
+      <_AppSurfaceKeycloakWorkerAssemblyName />
+      <_AppSurfaceKeycloakWorkerPackageDirectory />
+    </PropertyGroup>
+    <XmlPeek
+      XmlInputPath="$(MSBuildThisFileDirectory)ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props"
+      Query="/Project/PropertyGroup/AppSurfaceKeycloakRealmReadyWorkerOutputDirectory/text()">
+      <Output TaskParameter="Result" PropertyName="_AppSurfaceKeycloakWorkerOutputDirectory" />
+    </XmlPeek>
+    <XmlPeek
+      XmlInputPath="$(MSBuildThisFileDirectory)ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props"
+      Query="/Project/PropertyGroup/AppSurfaceKeycloakRealmReadyWorkerAssemblyName/text()">
+      <Output TaskParameter="Result" PropertyName="_AppSurfaceKeycloakWorkerAssemblyName" />
+    </XmlPeek>
+    <XmlPeek
+      XmlInputPath="$(MSBuildThisFileDirectory)ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props"
+      Query="/Project/PropertyGroup/AppSurfaceKeycloakRealmReadyWorkerPackageDirectory/text()">
+      <Output TaskParameter="Result" PropertyName="_AppSurfaceKeycloakWorkerPackageDirectory" />
+    </XmlPeek>
+    <Error
+      Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_AppSurfaceKeycloakWorkerOutputDirectory)', '^[a-z0-9]+(-[a-z0-9]+)*$'))"
+      Code="ASKEYC022"
+      Text="The installed AppSurface Keycloak package must specify a single worker output directory name." />
+    <Error
+      Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_AppSurfaceKeycloakWorkerAssemblyName)', '\A[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\z'))"
+      Code="ASKEYC022"
+      Text="The installed AppSurface Keycloak package must specify a single worker assembly name." />
+    <Error
+      Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_AppSurfaceKeycloakWorkerPackageDirectory)', '\Atools/[a-z0-9]+(\.[a-z0-9]+)*/any/[a-z0-9]+(-[a-z0-9]+)*\z'))"
+      Code="ASKEYC022"
+      Text="The installed AppSurface Keycloak package must specify a relative worker package directory under tools." />
+
+    <PropertyGroup>
+      <_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '$(_AppSurfaceKeycloakWorkerPackageDirectory)'))</_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory>
     </PropertyGroup>
 
     <ItemGroup>
@@ -15,15 +48,15 @@
       Code="ASKEYC022"
       Text="The installed AppSurface Keycloak package does not contain a realm-ready worker publish closure." />
     <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakRealmReadyWorkerAssemblyName).dll')"
+      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName).dll')"
       Code="ASKEYC022"
       Text="The installed AppSurface Keycloak package is missing the realm-ready worker assembly." />
     <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakRealmReadyWorkerAssemblyName).deps.json')"
+      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName).deps.json')"
       Code="ASKEYC022"
       Text="The installed AppSurface Keycloak package is missing the realm-ready worker dependency manifest." />
     <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakRealmReadyWorkerAssemblyName).runtimeconfig.json')"
+      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName).runtimeconfig.json')"
       Code="ASKEYC022"
       Text="The installed AppSurface Keycloak package is missing the realm-ready worker runtime configuration." />
 
@@ -33,7 +66,7 @@
           DependsOnTargets="ResolveAppSurfaceKeycloakRealmReadyWorker"
           AfterTargets="CopyFilesToOutputDirectory">
     <PropertyGroup>
-      <_AppSurfaceKeycloakWorkerOutput>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(OutDir)', 'appsurface-keycloak-realm-ready'))</_AppSurfaceKeycloakWorkerOutput>
+      <_AppSurfaceKeycloakWorkerOutput>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(OutDir)', '$(_AppSurfaceKeycloakWorkerOutputDirectory)'))</_AppSurfaceKeycloakWorkerOutput>
     </PropertyGroup>
 
     <!-- Replace the package-owned tree after validating the new payload. Older packages did not track their copied files. -->
@@ -50,7 +83,7 @@
           BeforeTargets="ComputeFilesToPublish">
     <ItemGroup>
       <ResolvedFileToPublish Include="@(_AppSurfaceKeycloakRealmReadyWorker)">
-        <RelativePath>appsurface-keycloak-realm-ready\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
+        <RelativePath>$(_AppSurfaceKeycloakWorkerOutputDirectory)\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
         <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
       </ResolvedFileToPublish>
@@ -61,7 +94,7 @@
           DependsOnTargets="ResolveAppSurfaceKeycloakRealmReadyWorker"
           BeforeTargets="_IncrementalCleanPublishDirectory">
     <!-- NuGet preserves archive timestamps, so the SDK's publish copy can skip changed files across versions. -->
-    <RemoveDir Directories="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)', 'appsurface-keycloak-realm-ready'))" />
+    <RemoveDir Directories="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)', '$(_AppSurfaceKeycloakWorkerOutputDirectory)'))" />
   </Target>
 
 </Project>

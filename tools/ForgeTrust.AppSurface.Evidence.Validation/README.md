@@ -114,9 +114,9 @@ adopting this workflow; a workflow file cannot configure branch protection itsel
 The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) considers both names in a
 rename. This policy opts into `combineProfiles`: mixed changes select the union of their required
 producers and obligations. Identical declarations are deduplicated; conflicting IDs fail planning.
-Documentation plus a test edit therefore requires coverage without unrelated package checks; test-only
-coverage does not select native fan-in. The source-code profile combines coverage and package checks and
-does select native fan-in on CI pull requests.
+Documentation plus a test edit therefore requires coverage without unrelated package checks. Keycloak
+test-only coverage also selects native fan-in on CI pull requests; other test-only coverage selections do
+not. The source-code profile combines coverage and package checks and does select native fan-in on CI pull requests.
 Unmatched files still select the conservative profile, and policy edits cannot exempt themselves.
 New exceptions deserve the same review as test exemptions. Packaged README changes require package
 documentation verification; the root README and explicitly listed authored guides are exempt.
@@ -159,14 +159,14 @@ metadata must name `appsurface-visual-baseline-png-v1` and carry the hash of the
 `notApplicable` is valid only when the accepted collector reported no patch points for that dimension; it
 does not certify that changed code is non-executable or allow a narrower producer inventory. The existing
 95/85 thresholds, 0.5-point tolerance, Codecov mode, instrumentation, producer selection and required jobs
-are unchanged. Test-only PRs and qualifying tool updates use the direct patch gate, aggregate-only main runs remain aggregate-only,
+are unchanged. Non-Keycloak test-only PRs and qualifying tool updates use the direct patch gate; Keycloak test-only PRs select native fan-in. Aggregate-only main runs remain aggregate-only,
 and local paths keep their existing behavior. The reusable installed [schema-v2-default, v3-opt-in fan-in
 commands](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-fan-in) and the repository
 [Dogfood adapter](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md) retain their v2 defaults and
 historical behavior. See the [v3 rollout section](../../guides/coverage-fan-in.md#rollout-qualification) for deployment qualification requirements and status.
 Main baseline runs enforce aggregate coverage without inventing a PR patch. Reports and diagnostics live
-under `coverage/`, with optional `coverage-fanin/` request/result files and `primary/`, `native-*`, `composed/` and `accepted/` children. Test-only PRs and qualifying tool updates
-run the direct patch gate and do not produce those fan-in directories; source-code-plus-package PRs require
+under `coverage/`, with optional `coverage-fanin/` request/result files and `primary/`, `native-*`, `composed/` and `accepted/` children. Non-Keycloak test-only PRs and qualifying tool updates
+run the direct patch gate and do not produce those fan-in directories; Keycloak test-only PRs and source-code-plus-package PRs require
 the selected native captures and fan-in verification.
 The native producer requires the adapter's delivered `accept-result.json` and separate
 `verify-result.json` to report current-run patch acceptance and independent verification with completed
@@ -188,8 +188,14 @@ The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github
 starts full-solution collection after changed-path planning, alongside the native security matrix and
 packed Durable consumers. Docs export starts independently. The existing `build` job waits for collection,
 packed consumers and every selected native lane before producing and verifying the final coverage manifest.
-The stable `Coverage evidence gate` rejects failed, cancelled or skipped required collection/build/consumer
-jobs; an unselected native matrix may remain skipped. Pages deployment waits for docs export, `build` and
+The planning job publishes `use_v3_fanin` for pull requests whose coverage plan requires native captures.
+Capture version, artifact download, final qualification, and report upload use that decision. The receiving job
+recollects the event's changed paths from its checkout and rejects a decision that disagrees with its own plan.
+The workflow's `COVERAGE_COLLECTION_DIRECTORY_NAME` sets the collection directory beneath each runner's
+temporary directory. The receiving job resolves its native capture input path on the runner before download.
+The stable `Coverage evidence gate` names the first dependency whose result blocks the gate.
+It requires successful planning, collection, packed consumers, and build. A selected native matrix must
+succeed, and an unselected native matrix may succeed or be skipped. Pages deployment waits for docs export, `build` and
 that coverage gate. Existing job IDs and required check names remain available. Collection also owns the bounded slow-test
 summary and Codecov JUnit upload, so failed tests still publish diagnostics when final acceptance is skipped.
 The full report remains in `coverage-collection-diagnostics`; coverage-report upload stays behind final acceptance.
@@ -199,7 +205,8 @@ The internal `--operation collect-coverage --repository <checkout> --dotnet <abs
 parallelism `2`, explicit exclusive list and automatic exclusivity rules as normal producer execution.
 Supply `--coverage-cli <absolute-installed-appsurface>` to collect through the verified installed CLI;
 without it, direct invocations use the source CLI through the selected SDK host. The CI collection job
-requires its same-source candidate CLI, just as the final acceptance job does.
+requires its same-source candidate CLI, just as the final acceptance job does. The candidate uploader and
+downloaders use the workflow's `COVERAGE_CLI_CANDIDATE_ARTIFACT_NAME`, which includes the run attempt.
 It checks unchanged source before and after collection and writes `coverage/collection-receipt.json` only
 after every test project and coverage artifact passes validation. It does **not** evaluate gates, write an
 acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and
@@ -399,7 +406,7 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 `evidence-summary.md` into a fresh directory. `requiresNativeCoverage` reflects the root policy selection:
 it is true when `solution-coverage` and at least one other producer are selected, except for the
 [tool-manifest-only inventory](#tool-manifest-coverage-selection). CI uses it to select the
-native matrix and PR fan-in; test-only coverage and qualifying tool updates use the direct patch gate. `run` requires
+native matrix and PR fan-in; non-Keycloak test-only coverage and qualifying tool updates use the direct patch gate, while Keycloak test-only coverage selects the ARM64 native path. `run` requires
 that exact plan and independently resolves
 the policy and paths again before executing only its selected registrations through EvidenceHost. It
 writes the same plan/selection/summary plus `evidence-manifest.json` and declared artifacts. For an explicit

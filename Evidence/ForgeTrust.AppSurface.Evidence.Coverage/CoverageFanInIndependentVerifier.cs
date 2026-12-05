@@ -54,6 +54,8 @@ internal static partial class CoverageFanInIndependentVerifier
     }
 
     /// <summary>Re-derives composition and the primary-path projection from original reports.</summary>
+    /// <remarks>Derives permitted async promotions from the original observations and retained compiler metadata
+    /// independently of the composer. Primary parity is checked against the original unpromoted report.</remarks>
     internal static void VerifyComposition(
         IReadOnlyList<(XDocument Document, string SourceRoot)> inputs,
         XDocument composed,
@@ -64,9 +66,9 @@ internal static partial class CoverageFanInIndependentVerifier
         {
             Require(inputs is { Count: > 0 } && inputs.All(x => x.Document is not null && !string.IsNullOrWhiteSpace(x.SourceRoot)), CompositionError);
             var expected = new SortedDictionary<ClassId, ClassFacts>(ClassIdComparer.Instance);
-            var projected = compilerMethods is null ? inputs : CoverageAsyncPairing.Project(inputs, compilerMethods);
-            foreach (var input in projected)
-                Merge(expected, ReadSnapshot(input.Document, input.SourceRoot));
+            var promotions = compilerMethods is null ? null : DeriveAsyncPromotions(inputs, compilerMethods);
+            for (var index = 0; index < inputs.Count; index++)
+                Merge(expected, ReadSnapshot(inputs[index].Document, inputs[index].SourceRoot, promotions: promotions?[index]));
 
             var actual = ReadSnapshot(composed, null);
             Require(SnapshotsEqual(expected, actual.Classes), CompositionError);
@@ -437,7 +439,8 @@ internal static partial class CoverageFanInIndependentVerifier
         catch (DecoderFallbackException) { throw new InvalidDataException(GateError); }
     }
 
-    private static Snapshot ReadSnapshot(XDocument document, string? root, string error = CompositionError)
+    private static Snapshot ReadSnapshot(XDocument document, string? root, string error = CompositionError,
+        IReadOnlyDictionary<XElement, Point>? promotions = null)
     {
         var xmlRoot = Root(document, error);
         var classes = new SortedDictionary<ClassId, ClassFacts>(ClassIdComparer.Instance);
@@ -454,7 +457,7 @@ internal static partial class CoverageFanInIndependentVerifier
             occurrences[occurrenceBase] = occurrence + 1;
             var id = new ClassId(package, name, file, occurrence);
             var facts = new ClassFacts();
-            ReadPoints(element.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), facts.Lines);
+            ReadPoints(element.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), facts.Lines, promotions);
             var methodOccurrences = new Dictionary<(string Name, string Signature), int>();
             foreach (var method in element.Elements().Where(x => x.Name.LocalName == "methods").Elements().Where(x => x.Name.LocalName == "method"))
             {
@@ -465,25 +468,32 @@ internal static partial class CoverageFanInIndependentVerifier
                 methodOccurrences[methodBase] = methodOccurrence + 1;
                 var methodId = new MethodId(methodName, signature, methodOccurrence);
                 if (!facts.Methods.TryGetValue(methodId, out var methodPoints)) facts.Methods.Add(methodId, methodPoints = []);
-                ReadPoints(method.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), methodPoints);
+                ReadPoints(method.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), methodPoints, promotions);
             }
             Require(classes.TryAdd(id, facts), error);
         }
         return new(classes);
     }
 
-    private static void ReadPoints(XElement? container, SortedDictionary<LineId, Point> target)
+    private static void ReadPoints(XElement? container, SortedDictionary<LineId, Point> target,
+        IReadOnlyDictionary<XElement, Point>? promotions)
     {
         if (container is null) return;
         var occurrences = new Dictionary<int, int>();
         foreach (var line in container.Elements().Where(x => x.Name.LocalName == "line"))
         {
             var number = Integer(RequiredAttribute(line, "number"));
-            var hits = Integer(RequiredAttribute(line, "hits"));
-            Require(number > 0 && hits >= 0, CompositionError);
+            Require(number > 0, CompositionError);
             var occurrence = occurrences.GetValueOrDefault(number);
             occurrences[number] = occurrence + 1;
             var id = new LineId(number, occurrence);
+            if (promotions is not null && promotions.TryGetValue(line, out var promoted))
+            {
+                target[id] = promoted;
+                continue;
+            }
+            var hits = Integer(RequiredAttribute(line, "hits"));
+            Require(hits >= 0, CompositionError);
             var branches = ReadBranches(line);
             target[id] = new(hits, branches.Covered, branches.Valid);
         }

@@ -11,11 +11,13 @@ public sealed class AppSurfaceKeycloakOwnerConnectionTests
     [InlineData(1024, "0123456789abcdef0123456789abcdef")]
     [InlineData(65536, "0123456789abcdef0123456789abcdef")]
     [InlineData(1025, "not-a-guid")]
+    [InlineData(1025, " 0123456789abcdef0123456789abcdef ")]
     public async Task InvalidOwnerEndpointOrIdentityIsRejectedBeforeConnecting(int port, string owner)
     {
         var losses = 0;
         var failure = await Assert.ThrowsAsync<ArgumentException>(() =>
-            AppSurfaceKeycloakOwnerConnection.ConnectAsync(port, owner, () => losses++, default));
+            AppSurfaceKeycloakOwnerConnection.ConnectAsync(port, owner, () => losses++, default,
+                connect: (_, _, _) => throw new InvalidOperationException("Invalid input must be rejected before connecting.")));
 
         Assert.Equal("Invalid owner connection.", failure.Message);
         Assert.Equal(0, losses);
@@ -52,7 +54,7 @@ public sealed class AppSurfaceKeycloakOwnerConnectionTests
         await connection.ObserveStoppedAsync(stop.Token);
 
         Assert.Equal(2, attempts);
-        Assert.Equal(0, await stream.ReadAsync(new byte[1], stop.Token));
+        await AssertOwnerFramesDrainToEofAsync(stream, owner, stop.Token);
         Assert.Equal(0, losses);
     }
 
@@ -117,8 +119,31 @@ public sealed class AppSurfaceKeycloakOwnerConnectionTests
         stop.Cancel();
         await connection.ObserveStoppedAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3));
         using var observe = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-        Assert.Equal(0, await peer.GetStream().ReadAsync(new byte[1], observe.Token));
+        await AssertOwnerFramesDrainToEofAsync(peer.GetStream(), owner, observe.Token);
         Assert.Equal(0, losses);
+        Assert.False(listener.Pending());
+    }
+
+    [Fact]
+    public async Task DisposeWithoutObserveStillDisposesTheLinkedLifetimeAfterPulseStops()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var accepting = listener.AcceptTcpClientAsync(stop.Token).AsTask();
+        var lifetimeDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connecting = AppSurfaceKeycloakOwnerConnection.ConnectAsync(
+            port, Guid.NewGuid().ToString("N"), () => { }, stop.Token,
+            lifetimeDisposed: () => lifetimeDisposed.TrySetResult());
+        using var peer = await accepting;
+        await peer.GetStream().ReadExactlyAsync(new byte[33], stop.Token);
+        await peer.GetStream().WriteAsync("R"u8.ToArray(), stop.Token);
+        using var connection = await connecting;
+
+        connection.Dispose();
+
+        await lifetimeDisposed.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.False(listener.Pending());
     }
 
@@ -147,8 +172,11 @@ public sealed class AppSurfaceKeycloakOwnerConnectionTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lifetimeDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var accepting = listener.AcceptTcpClientAsync(stop.Token).AsTask();
-        var connecting = AppSurfaceKeycloakOwnerConnection.ConnectAsync(port, Guid.NewGuid().ToString("N"), () => failed.TrySetResult(), stop.Token);
+        var connecting = AppSurfaceKeycloakOwnerConnection.ConnectAsync(
+            port, Guid.NewGuid().ToString("N"), () => failed.TrySetResult(), stop.Token,
+            lifetimeDisposed: () => lifetimeDisposed.TrySetResult());
         using var peer = await accepting;
         await peer.GetStream().ReadExactlyAsync(new byte[33], stop.Token);
         await peer.GetStream().WriteAsync("R"u8.ToArray(), stop.Token);
@@ -157,7 +185,24 @@ public sealed class AppSurfaceKeycloakOwnerConnectionTests
 
         await failed.Task.WaitAsync(stop.Token);
         connection.Dispose();
+        await lifetimeDisposed.Task.WaitAsync(stop.Token);
         await connection.ObserveStoppedAsync(stop.Token);
         Assert.False(listener.Pending());
+    }
+
+    private static async Task AssertOwnerFramesDrainToEofAsync(NetworkStream stream, string owner, CancellationToken token)
+    {
+        var received = new List<byte>();
+        var buffer = new byte[1];
+        while (true)
+        {
+            var count = await stream.ReadAsync(buffer, token);
+            if (count == 0) break;
+            received.Add(buffer[0]);
+        }
+
+        var frame = Encoding.ASCII.GetBytes(owner + "\n");
+        for (var offset = 0; offset < received.Count; offset++)
+            Assert.Equal(frame[offset % frame.Length], received[offset]);
     }
 }

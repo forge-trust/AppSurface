@@ -4,7 +4,6 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
@@ -15,13 +14,15 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 {
     [Theory]
-    [InlineData("application", "application")]
-    [InlineData(" \t", null)]
-    [InlineData(null, null)]
-    public async Task BaselineModeParsesConfiguredLocalInputsAndUsesTheInjectedVerifier(string? theme, string? expectedTheme)
+    [InlineData("localhost", "application", "application")]
+    [InlineData("localhost", " \t", null)]
+    [InlineData("localhost", null, null)]
+    [InlineData("127.0.0.1", null, null)]
+    public async Task BaselineModeParsesConfiguredLocalInputsAndUsesTheInjectedVerifier(
+        string host, string? theme, string? expectedTheme)
     {
         using var files = new TestFiles();
-        var environment = BaselineEnvironment(files.FilePath("realm.json"));
+        var environment = BaselineEnvironment(files.FilePath("realm.json"), host);
         environment["APPSURFACE_KEYCLOAK_REALM_READY_LOGIN_THEME_NAME"] = theme;
         RealmBaselineDesired? observed = null;
         using var error = new StringWriter();
@@ -29,15 +30,20 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
             ["--appsurface-keycloak-realm-ready"], environment.GetValueOrDefault, TextWriter.Null, error,
             CancellationToken.None,
-            (_, desired, _, _) => { observed = desired; return Task.CompletedTask; });
+            (http, desired, _, _) =>
+            {
+                observed = desired;
+                Assert.Equal(TimeSpan.FromSeconds(100), http.Timeout);
+                return Task.CompletedTask;
+            });
 
         Assert.Equal(0, exitCode);
         Assert.NotNull(observed);
         Assert.Equal("demo", observed.Realm);
         Assert.Equal("public-client", observed.ClientId);
-        Assert.Equal("https://localhost:8443/realms/demo", observed.Authority);
-        Assert.Equal("http://localhost:5001/callback", Assert.Single(observed.RedirectUris));
-        Assert.Equal("http://localhost:5001/signed-out", Assert.Single(observed.PostLogoutRedirectUris));
+        Assert.Equal($"https://{host}:8443/realms/demo", observed.Authority);
+        Assert.Equal($"http://{host}:5001/callback", Assert.Single(observed.RedirectUris));
+        Assert.Equal($"http://{host}:5001/signed-out", Assert.Single(observed.PostLogoutRedirectUris));
         Assert.Collection(observed.SeededUserNames,
             user => Assert.Equal("alice", user),
             user => Assert.Equal("bob", user));
@@ -54,6 +60,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     [InlineData("POST_LOGOUT_REDIRECT_URIS", "[\"http://localhost:5001/signed-out?private=value\"]")]
     [InlineData("AUTHORITY", "http://localhost:8443/realms/demo")]
     [InlineData("AUTHORITY", "https://example.test:8443/realms/demo")]
+    [InlineData("AUTHORITY", "https://[::1]:8443/realms/demo")]
     [InlineData("AUTHORITY", "https://localhost:8443/realms/demo#private")]
     [InlineData("AUTHORITY", "https://localhost:8443/remote/demo")]
     [InlineData("AUTHORITY", "https://localhost:8443/realms/demo%20invalid")]
@@ -65,6 +72,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     [InlineData("REDIRECT_URIS", "[\"relative/callback\"]")]
     [InlineData("REDIRECT_URIS", "[\"ftp://localhost:5001/callback\"]")]
     [InlineData("REDIRECT_URIS", "[\"http://other.example:5001/callback\"]")]
+    [InlineData("REDIRECT_URIS", "[\"http://[::1]:5001/callback\"]")]
     [InlineData("REDIRECT_URIS", "[\"http://private@localhost:5001/callback\"]")]
     [InlineData("REDIRECT_URIS", "[\"http://localhost:5001/callback#private\"]")]
     [InlineData("CLIENT_ID", "")]
@@ -409,6 +417,22 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     }
 
     [Theory]
+    [InlineData("0")]
+    [InlineData("4294967295")]
+    public void VolumeInitializationRejectsReservedUidValuesBeforeCallingInitializer(string requestedUid)
+    {
+        using var error = new StringWriter();
+        var calls = 0;
+
+        var result = AppSurfaceKeycloakRealmReadyEntryPoint.RunInitializeVolumeCommand(
+            "/fixture-volume", requestedUid, error, (_, _) => { calls++; return 0; });
+
+        Assert.Equal(1, result);
+        Assert.Equal(0, calls);
+        Assert.Empty(error.ToString());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void VolumeInitializationDispatchesTheExactUidAndRedactsNativeFailures(bool fail)
@@ -456,6 +480,35 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal(declaration, unfencedDeclaration);
     }
 
+    [Fact]
+    public void AnchorDeclarationParserAcceptsEscapedSecretWithinDecodedCredentialLimit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        const string runId = "aabbccddeeff00112233445566778899";
+        var fixtureSecret = new string('&', 4096);
+        var realm = new string('r', 128);
+        var host = string.Join('.', new string('a', 63), new string('b', 63), new string('c', 63), new string('d', 61));
+        var authority = $"https://{host}:65535/realms/{realm}";
+        var clientId = new string('c', 128);
+        var path = files.Write("large-anchor-input.json", JsonSerializer.Serialize(new
+        {
+            RunId = runId,
+            Authority = authority,
+            ClientId = clientId,
+            ClientSecret = fixtureSecret
+        }));
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        Assert.True(new FileInfo(path).Length > 16 * 1024);
+        Assert.True(new FileInfo(path).Length <= AppSurfaceKeycloakRealmReadyEntryPoint.MaximumAnchorDeclarationBytes);
+        var declaration = AppSurfaceKeycloakRealmReadyEntryPoint.ReadAnchorDeclaration(path, runId);
+        Assert.Equal(authority, declaration.Authority);
+        Assert.Equal(clientId, declaration.ClientId);
+        Assert.Equal(fixtureSecret, declaration.ClientSecret);
+    }
+
     [Theory]
     [InlineData("missing")]
     [InlineData("empty")]
@@ -487,7 +540,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 path = files.Write("empty.json", string.Empty);
                 break;
             case "oversized":
-                path = files.Write("oversized.json", new string(' ', 16 * 1024 + 1));
+                path = files.Write("oversized.json", validJson.PadRight(AppSurfaceKeycloakRealmReadyEntryPoint.MaximumAnchorDeclarationBytes + 1));
+                Assert.Equal((long)AppSurfaceKeycloakRealmReadyEntryPoint.MaximumAnchorDeclarationBytes + 1, new FileInfo(path).Length);
                 break;
             case "malformed":
                 path = files.Write("malformed.json", "{");
@@ -564,6 +618,27 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Empty(collisionDiagnostic.ToString());
     }
 
+    [Fact]
+    public async Task AnchorReferencePublicationRejectsOversizedMetadataBeforeCreatingTheReadyFile()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        Directory.CreateDirectory(files.Root);
+        var longRunDirectory = TestPathUtils.PathUnder(files.Root,
+            new string('a', KeycloakWorkerProtocol.MaximumSerializedCredentialReferenceBytes));
+        var reference = new KeycloakClientCredentialReference(longRunDirectory, "aabbccddeeff00112233445566778899",
+            new Uri("https://localhost:8443/realms/demo"), "fixture-client");
+        var referencePath = files.FilePath("anchor-reference.json");
+        using var diagnostic = new StringWriter();
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(
+            referencePath, reference, CancellationToken.None, diagnostic));
+
+        Assert.False(File.Exists(referencePath));
+        Assert.Empty(diagnostic.ToString());
+    }
+
     [Theory]
     [InlineData("--appsurface-keycloak-owner-fence")]
     [InlineData("--appsurface-keycloak-fenced-memory-anchor")]
@@ -598,12 +673,14 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var reference = CreateTestAnchorReference(owner);
         var inputPath = WriteTestAnchorDeclaration(files, reference);
         var custody = new TestCustody();
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var processExitCode = 0;
         using var diagnostic = new StringWriter();
+        var publicationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
-            inputPath, readyPath, CancellationToken.None, port, owner,
+            inputPath, readyPath, CancellationToken.None, (port, owner),
             declaration =>
             {
                 Assert.Equal(owner, declaration.RunId);
@@ -612,7 +689,14 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 Assert.Equal("fixture-only-anchor-custody", declaration.ClientSecret);
                 return (custody, reference);
             }, diagnostic,
-            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); });
+            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); },
+            publishReference: async (path, value, token, writer) =>
+            {
+                publicationStarted.TrySetResult();
+                await releasePublication.Task.WaitAsync(token);
+                await AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(path, value, token, writer);
+            },
+            ownerListener: ownerListener);
 
         Assert.Equal(owner, File.ReadAllText(listeningPath));
         using var client = new TcpClient();
@@ -621,11 +705,25 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var frame = OwnerHeartbeatFrame(owner);
         Assert.Equal(33, frame.Length);
         await stream.WriteAsync(frame);
-        Assert.Equal((byte)'R', await ReadOwnerAcknowledgementAsync(stream));
-        var published = JsonSerializer.Deserialize<KeycloakClientCredentialReference>(File.ReadAllText(readyPath));
-        Assert.NotNull(published);
-        Assert.Equal(owner, published.RunId);
-        Assert.Equal(0, custody.DisposeCount);
+        try
+        {
+            await publicationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(File.Exists(readyPath));
+            var acknowledgement = ReadOwnerAcknowledgementAsync(stream);
+            await Task.Delay(TimeSpan.FromMilliseconds(100));
+            Assert.False(acknowledgement.IsCompleted);
+
+            releasePublication.TrySetResult();
+            Assert.Equal((byte)'R', await acknowledgement);
+            var published = JsonSerializer.Deserialize<KeycloakClientCredentialReference>(File.ReadAllText(readyPath));
+            Assert.NotNull(published);
+            Assert.Equal(owner, published.RunId);
+            Assert.Equal(0, custody.DisposeCount);
+        }
+        finally
+        {
+            releasePublication.TrySetResult();
+        }
 
         await stream.WriteAsync(frame);
         Assert.Equal((byte)'R', await ReadOwnerAcknowledgementAsync(stream));
@@ -651,11 +749,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var reference = CreateTestAnchorReference(owner);
         var inputPath = WriteTestAnchorDeclaration(files, reference);
         var custody = new TestCustody();
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
-            inputPath, readyPath, CancellationToken.None, port, owner,
+            inputPath, readyPath, CancellationToken.None, (port, owner),
             _ => (custody, reference), TextWriter.Null,
-            exitProcess: _ => { });
+            exitProcess: _ => { }, ownerListener: ownerListener);
 
         Assert.Equal(owner, File.ReadAllText(listeningPath));
         using var client = new TcpClient();
@@ -680,16 +778,16 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var owner = Guid.NewGuid().ToString("N");
         var otherOwner = CreateTestAnchorReference(Guid.NewGuid().ToString("N"));
         var inputPath = WriteTestAnchorDeclaration(files, otherOwner);
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var calls = 0;
 
         var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
-            inputPath, readyPath, CancellationToken.None, port, owner,
+            inputPath, readyPath, CancellationToken.None, (port, owner),
             _ =>
             {
                 calls++;
                 return (new TestCustody(), otherOwner);
-            }, TextWriter.Null, exitProcess: _ => { });
+            }, TextWriter.Null, exitProcess: _ => { }, ownerListener: ownerListener);
 
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
@@ -718,7 +816,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var diagnostic = new CancelOnWriteLineTextWriter(cancellation);
 
         var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
-            inputPath, readyPath, cancellation.Token, ownerPort: null, expectedOwner: null,
+            inputPath, readyPath, cancellation.Token, ownerFence: null,
             createCapture: _ => (custody, reference), standardError: diagnostic).WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(0, exit);
@@ -736,14 +834,15 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var readyPath = files.FilePath("fence-only.json");
         var listeningPath = KeycloakWorkerProtocol.ListeningMarkerPath(readyPath);
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var processExitCode = 0;
 
         var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
-            null, readyPath, CancellationToken.None, port, owner,
+            null, readyPath, CancellationToken.None, (port, owner),
             createCapture: _ => throw new InvalidOperationException("A fence without credentials cannot create custody."),
             standardError: TextWriter.Null,
-            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); });
+            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); },
+            ownerListener: ownerListener);
         Assert.Equal(owner, File.ReadAllText(listeningPath));
         Assert.False(File.Exists(readyPath));
 
@@ -765,13 +864,14 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var files = new TestFiles();
         Directory.CreateDirectory(files.Root);
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var processExitCode = 0;
         using var cancellation = new CancellationTokenSource();
 
         var running = AppSurfaceKeycloakRealmReadyEntryPoint.RunOwnerFenceAsync(
             files.FilePath("cancelled-owner-fence.json"), port, owner, cancellation.Token, TextWriter.Null,
-            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); });
+            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); },
+            ownerListener: ownerListener);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var stream = client.GetStream();
@@ -781,6 +881,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        using var observe = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        Assert.Equal(0, await stream.ReadAsync(new byte[1], observe.Token));
         Assert.Equal(0, Volatile.Read(ref processExitCode));
     }
 
@@ -790,12 +892,13 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var files = new TestFiles();
         Directory.CreateDirectory(files.Root);
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var processExitCode = 0;
 
         var running = AppSurfaceKeycloakRealmReadyEntryPoint.RunOwnerFenceAsync(
             files.FilePath("wrong-steady-owner-fence.json"), port, owner, CancellationToken.None, TextWriter.Null,
-            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); });
+            exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); },
+            ownerListener: ownerListener);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var stream = client.GetStream();
@@ -816,7 +919,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var files = new TestFiles();
         Directory.CreateDirectory(files.Root);
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailableOwnerPort();
+        using var ownerListener = CreateBoundOwnerListener(out var port);
         var preparationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var expiry = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
         var processExitCode = 0;
@@ -833,7 +936,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 expiry.TrySetResult(onExpired);
                 return new CancellationTokenSource();
             },
-            code => { Interlocked.Exchange(ref processExitCode, code); });
+            code => { Interlocked.Exchange(ref processExitCode, code); },
+            ownerListener: ownerListener);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var stream = client.GetStream();
@@ -864,7 +968,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var error = new StringWriter();
 
         var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
-            [KeycloakWorkerProtocol.OwnerFence, readyPath, GetAvailableOwnerPort().ToString(), Guid.NewGuid().ToString("N")],
+            [KeycloakWorkerProtocol.OwnerFence, readyPath,
+                KeycloakWorkerProtocol.MinimumOwnerHeartbeatPort.ToString(), Guid.NewGuid().ToString("N")],
             _ => null, TextWriter.Null, error, new CancellationToken(canceled: true));
 
         Assert.Equal(1, exitCode);
@@ -1006,7 +1111,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         });
         var bindings = files.Write("bindings.json", scenario switch
         {
-            "large-bindings" => new string(' ', 16 * 1024 + 1),
+            "large-bindings" => new string(' ', AppSurfaceKeycloakRealmReadyEntryPoint.MaximumPrivateBindingsBytes + 1),
             "null-bindings" => "null",
             _ => BindingsJson
         });
@@ -1055,6 +1160,34 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal(new[] { bindings, desired, output }, Directory.GetFiles(files.Root).Order(StringComparer.Ordinal));
         Assert.DoesNotContain("sensitive-admin-password", File.ReadAllText(output));
         Assert.DoesNotContain("sensitive-admin-password", error.ToString());
+    }
+
+    [Fact]
+    public async Task ConfiguredModeRetainsOnlySafeDetailsWhenReconciliationThrows()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        var desired = files.Write("desired.json", DesiredJson);
+        var bindings = files.Write("bindings.json", BindingsJson);
+        File.SetUnixFileMode(bindings, UnixFileMode.UserRead);
+        var output = files.FilePath("result.json");
+        using var error = new StringWriter();
+        const string detail = "private reconciliation detail";
+
+        var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            [KeycloakWorkerProtocol.Reconcile, desired, bindings, output], _ => null, TextWriter.Null, error,
+            CancellationToken.None,
+            reconcile: (_, _, _, _) => Task.FromException<RealmReconcileResult>(new InvalidOperationException(detail)));
+
+        Assert.Equal(70, exitCode);
+        var receipt = File.ReadAllText(output);
+        using var envelope = JsonDocument.Parse(receipt);
+        Assert.Equal("WorkerBoundaryFailure", envelope.RootElement.GetProperty("code").GetString());
+        Assert.Equal("reconciliation", envelope.RootElement.GetProperty("stage").GetString());
+        Assert.Equal(nameof(InvalidOperationException), envelope.RootElement.GetProperty("type").GetString());
+        Assert.DoesNotContain(detail, receipt);
+        Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: WorkerBoundaryFailure.", error.ToString().Trim());
     }
 
     [Fact]
@@ -1163,6 +1296,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var error = new StringWriter();
         var output = files.FilePath("result.json");
         var reconciled = false;
+        var referenceReads = 0;
 
         var result = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
             ["--appsurface-keycloak-reconcile", desiredPath, bindingPath, output], _ => null, TextWriter.Null, error,
@@ -1170,6 +1304,10 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
             {
                 reconciled = true;
                 throw new InvalidOperationException("must not run");
+            }, readCredentialReference: _ =>
+            {
+                referenceReads++;
+                return syntheticPrivateValue;
             });
 
         Assert.Equal(70, result);
@@ -1177,10 +1315,134 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var receipt = File.ReadAllText(output);
         using var envelope = JsonDocument.Parse(receipt);
         Assert.Equal(stage, envelope.RootElement.GetProperty("stage").GetString());
+        if (scenario is "wrong-reference-authority" or "wrong-reference-client" or "wrong-reference-run")
+            Assert.Equal(0, referenceReads);
         if (scenario == "public-with-reference-file")
             Assert.Equal(nameof(InvalidDataException), envelope.RootElement.GetProperty("type").GetString());
         Assert.DoesNotContain(syntheticPrivateValue, receipt);
         Assert.DoesNotContain(syntheticPrivateValue, error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MatchingCredentialReferenceReachesInjectedReaderBeforeReconciliation(bool maximumMetadata)
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        const string secret = "fixture-only-reference-reader-secret";
+        const string runId = "aabbccddeeff00112233445566778899";
+        var desired = JsonNode.Parse(DesiredJson)!.AsObject();
+        desired["confidential"] = true;
+        const string authorityPrefix = "https://localhost:8443/realms/";
+        var authority = authorityPrefix + (maximumMetadata ? new string('r', 2048 - authorityPrefix.Length) : "demo");
+        var clientId = maximumMetadata ? new string('&', 256) : "public-client";
+        desired["authority"] = authority;
+        desired["clientId"] = clientId;
+        var reference = KeycloakClientCredentialReference.ForSealedMemory(
+            new KeycloakClientCredentialMemoryIdentity(Environment.ProcessId, 1, 42, 10), runId,
+            new Uri(authority), clientId);
+        var bindings = JsonNode.Parse(BindingsJson)!.AsObject();
+        bindings["expectedCaptureRunId"] = runId;
+        Directory.CreateDirectory(files.Root);
+        var referencePath = files.FilePath("reference.json");
+        await AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(
+            referencePath, reference, CancellationToken.None, TextWriter.Null);
+        bindings["clientCredentialReferenceFile"] = referencePath;
+        var desiredPath = files.Write("desired.json", desired.ToJsonString());
+        var bindingPath = files.Write("bindings.json", bindings.ToJsonString());
+        File.SetUnixFileMode(bindingPath, UnixFileMode.UserRead);
+        var resultPath = files.FilePath("result.json");
+        var readerCalls = 0;
+        var reconciled = false;
+
+        var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            ["--appsurface-keycloak-reconcile", desiredPath, bindingPath, resultPath],
+            _ => null, TextWriter.Null, TextWriter.Null, CancellationToken.None,
+            reconcile: (_, _, credentials, _) =>
+            {
+                reconciled = true;
+                Assert.Equal(secret, credentials.ClientSecret);
+                return Task.FromResult(new RealmReconcileResult(true, "Ready", "Observed", 0, 0, 0, 1,
+                    "digest", "realm-id", "client-id", "NoChange", "None"));
+            },
+            readCredentialReference: observed =>
+            {
+                readerCalls++;
+                Assert.Equal(reference.Authority, observed.Authority);
+                Assert.Equal(reference.ClientId, observed.ClientId);
+                Assert.Equal(reference.RunId, observed.RunId);
+                return secret;
+            });
+
+        Assert.Equal(0, exit);
+        Assert.Equal(1, readerCalls);
+        Assert.True(reconciled);
+    }
+
+    [Fact]
+    public async Task WorkerBindingsAcceptMaximumSixfoldEscapedStagingValues()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        var escapedSecret = new string('&', 4096);
+        var bindings = JsonNode.Parse(BindingsJson)!.AsObject();
+        var adminUsername = new string('u', KeycloakWorkerProtocol.MaximumAdminUsernameCharacters);
+        bindings["adminUsername"] = adminUsername;
+        bindings["adminPassword"] = escapedSecret;
+        bindings["clientSecret"] = escapedSecret;
+        var providers = new JsonObject();
+        for (var index = 0; index < 16; index++)
+        {
+            var alias = $"p{index:D2}" + new string((char)('a' + index), 125);
+            providers[alias] = escapedSecret;
+        }
+        bindings["brokerSecrets"] = providers;
+        var serializedBindings = bindings.ToJsonString();
+        var bindingPath = files.Write("bindings.json", serializedBindings);
+        File.SetUnixFileMode(bindingPath, UnixFileMode.UserRead);
+        Assert.True(new FileInfo(bindingPath).Length > 256 * 1024);
+        Assert.True(new FileInfo(bindingPath).Length <= AppSurfaceKeycloakRealmReadyEntryPoint.MaximumPrivateBindingsBytes);
+        var desired = JsonNode.Parse(DesiredJson)!.AsObject();
+        desired["confidential"] = true;
+        var brokers = new JsonArray();
+        foreach (var alias in providers.Select(pair => pair.Key))
+            brokers.Add(new JsonObject
+            {
+                ["alias"] = alias,
+                ["enabled"] = true,
+                ["providerId"] = "google",
+                ["clientId"] = new string('i', 128)
+            });
+        desired["brokers"] = brokers;
+        var desiredPath = files.Write("desired.json", desired.ToJsonString());
+        var resultPath = files.FilePath("result.json");
+        var observed = 0;
+        using var error = new StringWriter();
+
+        var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            ["--appsurface-keycloak-reconcile", desiredPath, bindingPath, resultPath],
+            _ => null, TextWriter.Null, error, CancellationToken.None,
+            reconcile: (_, parsedDesired, credentials, _) =>
+            {
+                Assert.True(parsedDesired.Confidential);
+                Assert.Equal(16, parsedDesired.Brokers.Length);
+                Assert.Equal(adminUsername, credentials.AdminUsername);
+                Assert.Equal(escapedSecret, credentials.AdminPassword);
+                Assert.Equal(escapedSecret, credentials.ClientSecret);
+                Assert.Equal(16, credentials.BrokerSecrets?.Count);
+                Assert.All(credentials.BrokerSecrets!.Values, value => Assert.Equal(escapedSecret, value));
+                observed++;
+                return Task.FromResult(new RealmReconcileResult(true, "Ready", "Observed", 0, 0, 0, 1,
+                    "digest", "realm-id", "client-id", "NoChange", "None"));
+            });
+
+        Assert.Equal(0, exit);
+        Assert.Equal(1, observed);
+        Assert.DoesNotContain(escapedSecret, File.ReadAllText(resultPath), StringComparison.Ordinal);
+        Assert.DoesNotContain(escapedSecret, error.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1344,6 +1606,28 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         }
     }
 
+    [Fact]
+    public async Task BaselineRejectsInvalidPinFileBeforeCallingTheVerifier()
+    {
+        using var files = new TestFiles();
+        var environment = BaselineEnvironment("unused");
+        environment["APPSURFACE_KEYCLOAK_CA_CERTIFICATE_FILE"] = files.Write("invalid-pin.pem", "invalid certificate");
+        using var error = new StringWriter();
+        var verifierCalled = false;
+
+        var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            ["--appsurface-keycloak-realm-ready"], environment.GetValueOrDefault, TextWriter.Null, error, CancellationToken.None,
+            checkBaseline: (_, _, _, _) =>
+            {
+                verifierCalled = true;
+                return Task.CompletedTask;
+            });
+
+        Assert.False(verifierCalled);
+        Assert.Equal(1, exit);
+        Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: ASKEYC001.", error.ToString().Trim());
+    }
+
     private static X509Certificate2 CreateCertificate(string scenario)
     {
         using var key = RSA.Create(2048);
@@ -1377,14 +1661,15 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         }
     }
 
-    private static int GetAvailableOwnerPort()
+    private static TcpListener CreateBoundOwnerListener(out int port)
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(1);
+        port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        return listener;
     }
 
-    private static byte[] OwnerHeartbeatFrame(string owner) => Encoding.ASCII.GetBytes(owner + "\n");
+    private static byte[] OwnerHeartbeatFrame(string owner) => KeycloakWorkerProtocol.EncodeOwnerHeartbeatFrame(owner);
 
     private static async Task<byte> ReadOwnerAcknowledgementAsync(NetworkStream stream)
     {
@@ -1409,14 +1694,14 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         return inputPath;
     }
 
-    private static Dictionary<string, string?> BaselineEnvironment(string importPath) => new()
+    private static Dictionary<string, string?> BaselineEnvironment(string importPath, string host = "localhost") => new()
     {
-        ["APPSURFACE_KEYCLOAK_REALM_READY_AUTHORITY"] = "https://localhost:8443/realms/demo",
+        ["APPSURFACE_KEYCLOAK_REALM_READY_AUTHORITY"] = $"https://{host}:8443/realms/demo",
         ["APPSURFACE_KEYCLOAK_REALM_READY_CLIENT_ID"] = "public-client",
         ["APPSURFACE_KEYCLOAK_REALM_READY_CALLBACK_PATH"] = "/callback",
         ["APPSURFACE_KEYCLOAK_REALM_READY_SIGNED_OUT_CALLBACK_PATH"] = "/signed-out",
-        ["APPSURFACE_KEYCLOAK_REALM_READY_REDIRECT_URIS"] = "[\"http://localhost:5001/callback\"]",
-        ["APPSURFACE_KEYCLOAK_REALM_READY_POST_LOGOUT_REDIRECT_URIS"] = "[\"http://localhost:5001/signed-out\"]",
+        ["APPSURFACE_KEYCLOAK_REALM_READY_REDIRECT_URIS"] = $"[\"http://{host}:5001/callback\"]",
+        ["APPSURFACE_KEYCLOAK_REALM_READY_POST_LOGOUT_REDIRECT_URIS"] = $"[\"http://{host}:5001/signed-out\"]",
         ["APPSURFACE_KEYCLOAK_REALM_READY_SEEDED_USER_NAMES"] = "alice; bob",
         ["APPSURFACE_KEYCLOAK_REALM_READY_REALM_IMPORT_DIRECTORY"] = importPath,
         ["APPSURFACE_KEYCLOAK_REALM_READY_LOGIN_THEME_NAME"] = ""

@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
@@ -11,6 +12,9 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 internal static class AppSurfaceKeycloakRealmReadyEntryPoint
 {
     private static readonly TimeSpan LegacyReadinessTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan LegacyReadinessHttpTimeout = TimeSpan.FromSeconds(100);
+    internal const int MaximumPrivateBindingsBytes = KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes;
+    internal const int MaximumAnchorDeclarationBytes = KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes;
 
     private static Task<int> Main(string[] args)
         => RunAsync(args, Environment.GetEnvironmentVariable, Console.Out, Console.Error, CancellationToken.None);
@@ -25,6 +29,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
     /// <param name="reconcile">Optional deterministic reconciliation runner for dispatcher tests.</param>
     /// <param name="volumeRoot">The fixed mount in the worker process or a private Linux test directory.
     /// Command arguments and the process environment never select this path.</param>
+    /// <param name="readCredentialReference">Optional safe reference reader for platform-independent boundary tests.</param>
     /// <returns>A mode-specific exit code. Zero indicates a completed operation.</returns>
     internal static async Task<int> RunAsync(
         string[] args,
@@ -34,7 +39,8 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         CancellationToken cancellationToken,
         Func<HttpClient, RealmBaselineDesired, Func<string, string>, CancellationToken, Task>? checkBaseline = null,
         Func<HttpClient, RealmReconcileDesired, RealmReconcileCredentials, CancellationToken, Task<RealmReconcileResult>>? reconcile = null,
-        string volumeRoot = KeycloakVolumeIncarnation.VolumeRoot)
+        string volumeRoot = KeycloakVolumeIncarnation.VolumeRoot,
+        Func<KeycloakClientCredentialReference, string>? readCredentialReference = null)
     {
         var volumeMetadataResult = RunVolumeMetadataCommand(
             args, volumeRoot, standardOutput, standardError,
@@ -45,31 +51,30 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
 
         if (args is [KeycloakWorkerProtocol.InitializeVolume, var uidText])
             return RunInitializeVolumeCommand(volumeRoot, uidText, standardError, InitializeNativeVolume);
-        var boundaryStage = "configuration";
-        (Func<CancellationToken, Task<int>> Execute, TimeSpan? Timeout, string? ResultPath)? command = args switch
-        {
-            [KeycloakWorkerProtocol.Reconcile, var desired, var bindings, var result]
-                => (token => RunRealmAsync(token, (desired, bindings, result)), KeycloakWorkerProtocol.ReconciliationTimeout, result),
-            [KeycloakWorkerProtocol.FencedMemoryAnchor, var input, var ready, var port, var owner]
-                => (token => HoldAnchorAsync(input, ready, token, ParsePort(port), owner, standardError), null, null),
-            [KeycloakWorkerProtocol.OwnerFence, var ready, var port, var owner]
-                => (token => HoldAnchorAsync(null, ready, token, ParsePort(port), owner, standardError), null, null),
-            ["--appsurface-keycloak-memory-anchor", var input, var ready]
-                => (token => HoldAnchorAsync(input, ready, token, null, null, standardError), null, null),
-            [KeycloakWorkerProtocol.RealmReady] => (token => RunRealmAsync(token), LegacyReadinessTimeout, null),
-            _ => null
-        };
-        if (command is not { } selected) return 1;
 
-        var execution = Stopwatch.StartNew();
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (selected.Timeout is { } timeout) stop.CancelAfter(timeout);
-        using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context => { context.Cancel = true; stop.Cancel(); });
-        ConsoleCancelEventHandler interrupt = (_, e) => { e.Cancel = true; stop.Cancel(); };
-        Console.CancelKeyPress += interrupt;
         try
         {
-            return await selected.Execute(stop.Token);
+            (Func<CancellationToken, Task<int>> Execute, TimeSpan? Timeout)? command = args switch
+            {
+                _ when KeycloakReconcileCommand.ParseArguments(args) is { } reconcileCommand
+                    => (token => RealmReconciliationCommand.RunAsync(reconcileCommand, getEnvironmentVariable,
+                        standardError, reconcile, readCredentialReference, token), KeycloakWorkerProtocol.ReconciliationTimeout),
+                ["--appsurface-keycloak-memory-anchor", var input, var ready]
+                    => (token => HoldAnchorAsync(input, ready, token, null, standardError), null),
+                [KeycloakWorkerProtocol.RealmReady] => (RunBaselineAsync, LegacyReadinessTimeout),
+                _ when KeycloakOwnerFenceCommand.ParseArguments(args) is { } fence
+                    => (token => HoldAnchorAsync(fence.InputPath, fence.ReadyPath, token, (fence.Port, fence.OwnerId), standardError), null),
+                _ => null
+            };
+            if (command is not { } selected) return 1;
+
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (selected.Timeout is { } timeout) stop.CancelAfter(timeout);
+            using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context => { context.Cancel = true; stop.Cancel(); });
+            ConsoleCancelEventHandler interrupt = (_, e) => { e.Cancel = true; stop.Cancel(); };
+            Console.CancelKeyPress += interrupt;
+            try { return await selected.Execute(stop.Token); }
+            finally { Console.CancelKeyPress -= interrupt; }
         }
         catch (OperationCanceledException)
         {
@@ -81,117 +86,138 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
             standardError.WriteLine("AppSurface Keycloak realm-ready gate failed. Code: " + error.Code + ".");
             return 1;
         }
-        catch (Exception error)
+        catch (Exception)
         {
-            if (selected.ResultPath is { } resultPath)
+            standardError.WriteLine($"AppSurface Keycloak realm-ready gate failed. Code: {KeycloakBaselineDiagnosticCodes.InvalidOptions}.");
+            return 1;
+        }
+
+        async Task<int> RunBaselineAsync(CancellationToken token)
+        {
+            using var http = CreateRealmHttpClient(getEnvironmentVariable, LegacyReadinessHttpTimeout);
+            var baseline = Baseline(getEnvironmentVariable);
+            await (checkBaseline ?? RealmBaselineVerifier.CheckOnceAsync)(http, baseline, File.ReadAllText, token);
+            standardError.WriteLine("AppSurface Keycloak realm-ready gate completed.");
+            return 0;
+        }
+    }
+
+    private static HttpClient CreateRealmHttpClient(Func<string, string?> getEnvironmentVariable, TimeSpan timeout) =>
+        KeycloakPinnedCertificate.CreateHttpClient(
+            getEnvironmentVariable(KeycloakWorkerProtocol.CertificateFileEnvironmentVariable), timeout, useCookies: false);
+
+    /// <summary>Owns configured reconciliation, its stage diagnostics, and its result receipt.</summary>
+    private static class RealmReconciliationCommand
+    {
+        /// <summary>Executes the configured realm request under the dispatcher cancellation token.</summary>
+        internal static async Task<int> RunAsync(
+            KeycloakReconcileCommand inputs,
+            Func<string, string?> getEnvironmentVariable,
+            TextWriter standardError,
+            Func<HttpClient, RealmReconcileDesired, RealmReconcileCredentials, CancellationToken, Task<RealmReconcileResult>>? reconcile,
+            Func<KeycloakClientCredentialReference, string>? readCredentialReference,
+            CancellationToken token)
+        {
+            var execution = Stopwatch.StartNew();
+            var stage = "configuration";
+            try
             {
+                using var http = CreateRealmHttpClient(getEnvironmentVariable, Timeout.InfiniteTimeSpan);
+                var (desiredPath, bindingsPath, resultPath) = inputs;
+                VerifyReceiptDirectoryWritable(resultPath);
+                if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+                ValidateUnlinkedInputFile(bindingsPath, minimumBytes: 0, maximumBytes: MaximumPrivateBindingsBytes);
+                if ((File.GetUnixFileMode(bindingsPath) & (UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite
+                        | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+                    throw new InvalidDataException();
+                if (new FileInfo(desiredPath).Length > KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes)
+                    throw new InvalidDataException();
+                var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                var desired = JsonSerializer.Deserialize<RealmReconcileDesired>(File.ReadAllBytes(desiredPath), options) ?? throw new InvalidDataException();
+                var bindings = JsonSerializer.Deserialize<KeycloakWorkerBindings>(File.ReadAllBytes(bindingsPath), options) ?? throw new InvalidDataException();
+                http.BaseAddress = new Uri(bindings.BaseAddress);
+                if ((bindings.CaptureRoot is null) != (bindings.CaptureRunId is null)) throw new InvalidDataException();
+                stage = "client-capture";
+                var clientSecret = ResolveClientCredential(desired, bindings, readCredentialReference);
+                stage = "reconciliation";
+                var clock = Stopwatch.StartNew();
+                var result = await (reconcile ?? RealmReconciler.ReconcileAsync)(http, desired,
+                    new RealmReconcileCredentials(bindings.AdminUsername, bindings.AdminPassword, clientSecret) { BrokerSecrets = bindings.BrokerSecrets }, token);
+                var envelope = new
+                {
+                    result,
+                    elapsedSeconds = clock.Elapsed.TotalSeconds,
+                    assemblies = AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic)
+                        .Select(a => new { name = a.GetName().Name, location = a.Location }).ToArray(),
+                    workerReferences = typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray(),
+                    pureReferences = typeof(KeycloakSecurity).Assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray()
+                };
+                File.WriteAllText(resultPath, JsonSerializer.Serialize(envelope));
+                standardError.WriteLine("AppSurface Keycloak reconciliation: " + result.Code + "/" + result.Stage + ".");
+                return result.Ready ? 0 : 20;
+            }
+            catch (Exception error) when (error is not (OperationCanceledException or RealmBaselineException))
+            {
+                const string code = "WorkerBoundaryFailure";
                 var failureReceipt = JsonSerializer.Serialize(new
                 {
-                    code = "WorkerBoundaryFailure",
-                    stage = boundaryStage,
+                    code,
+                    stage,
                     type = error.GetType().Name,
                     elapsedSeconds = execution.Elapsed.TotalSeconds
                 });
                 try
                 {
-                    File.WriteAllText(resultPath, failureReceipt);
+                    File.WriteAllText(inputs.ResultPath, failureReceipt);
                 }
                 catch (Exception publicationError) when (publicationError is IOException or UnauthorizedAccessException
                     or ArgumentException or NotSupportedException or System.Security.SecurityException)
                 {
                     // Keep the worker's safe failure status when its receipt path is unavailable.
                 }
+                standardError.WriteLine($"AppSurface Keycloak realm-ready gate failed. Code: {code}.");
+                return 70;
             }
-            var code = selected.ResultPath is not null ? "WorkerBoundaryFailure" : KeycloakBaselineDiagnosticCodes.InvalidOptions;
-            standardError.WriteLine($"AppSurface Keycloak realm-ready gate failed. Code: {code}.");
-            return selected.ResultPath is not null ? 70 : 1;
         }
-        finally { Console.CancelKeyPress -= interrupt; }
 
-        static int ParsePort(string value) => int.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
-
-        async Task<int> RunRealmAsync(CancellationToken token,
-            (string DesiredPath, string BindingsPath, string ResultPath)? request = null)
+        /// <summary>Resolves exactly one credential for a confidential client, or none for a public client.</summary>
+        private static string? ResolveClientCredential(RealmReconcileDesired desired, KeycloakWorkerBindings bindings,
+            Func<KeycloakClientCredentialReference, string>? readCredentialReference = null)
         {
-            using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false };
-            // Historical internal variable name: this qualified seam pins the exact peer certificate, not a CA chain.
-            var publicCa = getEnvironmentVariable(KeycloakWorkerProtocol.CertificateFileEnvironmentVariable);
-            if (!string.IsNullOrEmpty(publicCa))
+            return (desired.Confidential, bindings.ClientSecret, bindings.CaptureRoot, bindings.CaptureRunId,
+                bindings.ClientCredentialReference, bindings.ClientCredentialReferenceFile) switch
             {
-                KeycloakPinnedCertificate.Configure(handler, publicCa);
-            }
-            using var http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
-            if (request is not { } inputs)
-            {
-                var baseline = Baseline(getEnvironmentVariable);
-                await (checkBaseline ?? RealmBaselineVerifier.CheckOnceAsync)(http, baseline, File.ReadAllText, token);
-                standardError.WriteLine("AppSurface Keycloak realm-ready gate completed.");
-                return 0;
-            }
-            var (desiredPath, bindingsPath, resultPath) = inputs;
-            VerifyReceiptDirectoryWritable(resultPath);
-            if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-            var privateFile = new FileInfo(bindingsPath);
-            if (!privateFile.Exists || privateFile.LinkTarget is not null || privateFile.Length > 16 * 1024
-                || (File.GetUnixFileMode(bindingsPath) & (UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite
-                    | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
-                throw new InvalidDataException();
-            if (new FileInfo(desiredPath).Length > 1024 * 1024) throw new InvalidDataException();
-            var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-            var desired = JsonSerializer.Deserialize<RealmReconcileDesired>(File.ReadAllBytes(desiredPath), options) ?? throw new InvalidDataException();
-            var bindings = JsonSerializer.Deserialize<KeycloakWorkerBindings>(File.ReadAllBytes(bindingsPath), options) ?? throw new InvalidDataException();
-            http.BaseAddress = new Uri(bindings.BaseAddress);
-            if ((bindings.CaptureRoot is null) != (bindings.CaptureRunId is null)) throw new InvalidDataException();
-            boundaryStage = "client-capture";
-            var clientSecret = ResolveClientCredential(desired, bindings);
-            boundaryStage = "reconciliation";
-            var clock = Stopwatch.StartNew();
-            var result = await (reconcile ?? RealmReconciler.ReconcileAsync)(http, desired,
-                new RealmReconcileCredentials(bindings.AdminUsername, bindings.AdminPassword, clientSecret) { BrokerSecrets = bindings.BrokerSecrets }, token);
-            var envelope = new
-            {
-                result,
-                elapsedSeconds = clock.Elapsed.TotalSeconds,
-                assemblies = AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic)
-                    .Select(a => new { name = a.GetName().Name, location = a.Location }).ToArray(),
-                workerReferences = typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray(),
-                pureReferences = typeof(KeycloakSecurity).Assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray()
+                (false, null, null, null, null, null) => null,
+                (true, { } secret, null, null, null, null) => secret,
+                (true, null, { } root, { } runId, null, null) => RealmClientCapture.Read(root, runId),
+                (true, null, null, null, { } reference, null) => ReadVerifiedReference(reference),
+                (true, null, null, null, null, { } referenceFile) => ReadVerifiedReference(LoadReference(referenceFile)),
+                _ => throw new InvalidDataException()
             };
-            File.WriteAllText(resultPath, JsonSerializer.Serialize(envelope));
-            standardError.WriteLine("AppSurface Keycloak reconciliation: " + result.Code + "/" + result.Stage + ".");
-            return result.Ready ? 0 : 20;
-        }
-    }
 
-    /// <summary>Resolves exactly one credential for a confidential client, or none for a public client.</summary>
-    private static string? ResolveClientCredential(RealmReconcileDesired desired, KeycloakWorkerBindings bindings)
-    {
-        return (desired.Confidential, bindings.ClientSecret, bindings.CaptureRoot, bindings.CaptureRunId,
-            bindings.ClientCredentialReference, bindings.ClientCredentialReferenceFile) switch
-        {
-            (false, null, null, null, null, null) => null,
-            (true, { } secret, null, null, null, null) => secret,
-            (true, null, { } root, { } runId, null, null) => RealmClientCapture.Read(root, runId),
-            (true, null, null, null, { } reference, null) => ReadVerifiedReference(reference),
-            (true, null, null, null, null, { } referenceFile) => ReadVerifiedReference(LoadReference(referenceFile)),
-            _ => throw new InvalidDataException()
-        };
+            string ReadVerifiedReference(KeycloakClientCredentialReference reference)
+            {
+                if (reference.MemoryIdentity is null || reference.Authority.AbsoluteUri != new Uri(desired.Authority).AbsoluteUri
+                    || reference.ClientId != desired.ClientId || reference.RunId != bindings.ExpectedCaptureRunId)
+                    throw new InvalidDataException();
+                return (readCredentialReference ?? (static value => value.Read()))(reference);
+            }
 
-        string ReadVerifiedReference(KeycloakClientCredentialReference reference)
-        {
-            if (reference.MemoryIdentity is null || reference.Authority.AbsoluteUri != new Uri(desired.Authority).AbsoluteUri
-                || reference.ClientId != desired.ClientId || reference.RunId != bindings.ExpectedCaptureRunId)
-                throw new InvalidDataException();
-            return reference.Read();
+            static KeycloakClientCredentialReference LoadReference(string path)
+            {
+                ValidateUnlinkedInputFile(path, minimumBytes: 1,
+                    maximumBytes: KeycloakWorkerProtocol.MaximumSerializedCredentialReferenceBytes);
+                return JsonSerializer.Deserialize<KeycloakClientCredentialReference>(File.ReadAllBytes(path))
+                    ?? throw new InvalidDataException();
+            }
         }
 
-        static KeycloakClientCredentialReference LoadReference(string path)
+        /// <summary>Checks the receipt directory before reconciliation can update Keycloak.</summary>
+        private static void VerifyReceiptDirectoryWritable(string resultPath)
         {
-            var metadata = new FileInfo(path);
-            if (!metadata.Exists || metadata.LinkTarget is not null || metadata.Length is < 1 or > 16 * 1024)
-                throw new InvalidDataException();
-            return JsonSerializer.Deserialize<KeycloakClientCredentialReference>(File.ReadAllBytes(path))
-                ?? throw new InvalidDataException();
+            var directory = Path.GetDirectoryName(Path.GetFullPath(resultPath)) ?? throw new InvalidDataException();
+            var probePath = Path.Combine(directory, ".receipt-probe-" + Guid.NewGuid().ToString("N"));
+            using var probe = File.OpenHandle(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.DeleteOnClose);
         }
     }
 
@@ -244,7 +270,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
     internal static int RunInitializeVolumeCommand(string volumeRoot, string uidText, TextWriter standardError,
         Func<string, uint, int> initializeVolume)
     {
-        if (!uint.TryParse(uidText, out var uid) || uid == 0) return 1;
+        if (!uint.TryParse(uidText, out var uid) || uid is 0 or uint.MaxValue) return 1;
         try { return initializeVolume(volumeRoot, uid); }
         catch { standardError.WriteLine("AppSurface Keycloak new-volume initialization failed."); return 1; }
     }
@@ -289,41 +315,43 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
 
     /// <summary>Holds the owner fence and, for a confidential client, the same-run sealed capture.</summary>
     /// <remarks>A null input path selects a credential-free fence. In that mode only the listening marker is written.</remarks>
-    private static Task<int> HoldAnchorAsync(string? inputPath, string readyPath, CancellationToken token, int? ownerPort,
-        string? expectedOwner, TextWriter standardError)
+    private static Task<int> HoldAnchorAsync(string? inputPath, string readyPath, CancellationToken token,
+        (int Port, string OwnerId)? ownerFence, TextWriter standardError)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
             throw new PlatformNotSupportedException();
 
-        return HoldAnchorCoreAsync(inputPath, readyPath, token, ownerPort, expectedOwner, CreateNativeAnchorCapture, standardError);
+        return HoldAnchorCoreAsync(inputPath, readyPath, token, ownerFence, CreateNativeAnchorCapture, standardError);
     }
 
     /// <summary>Coordinates anchor capture custody and metadata publication without invoking native capture operations.</summary>
     /// <param name="inputPath">The private same-run declaration path, or null for a fence without credentials.</param>
     /// <param name="readyPath">The path for the metadata-only reference and listening marker.</param>
     /// <param name="token">Cancels publication or the unfenced idle lifetime.</param>
-    /// <param name="ownerPort">The local heartbeat port, or null for an unfenced worker.</param>
-    /// <param name="expectedOwner">The required owner identifier for a fenced worker.</param>
+    /// <param name="ownerFence">The local heartbeat port and required owner identifier, or null for an unfenced worker.</param>
     /// <param name="createCapture">Creates disposable custody and returns its metadata-only reference.</param>
     /// <param name="standardError">The safe publication and owner-loss diagnostic writer.</param>
     /// <param name="createInitialFenceDeadline">Optional deadline factory forwarded to the owner fence.</param>
     /// <param name="exitProcess">Optional process exit callback forwarded to the owner fence.</param>
+    /// <param name="publishReference">Optional deterministic publication seam used to prove acknowledgement ordering.</param>
+    /// <param name="ownerListener">Optional already-bound loopback listener for focused tests; production binds its validated port.</param>
     /// <returns>The worker's owner-fence or cancellation exit code.</returns>
     internal static async Task<int> HoldAnchorCoreAsync(
         string? inputPath,
         string readyPath,
         CancellationToken token,
-        int? ownerPort,
-        string? expectedOwner,
+        (int Port, string OwnerId)? ownerFence,
         Func<KeycloakMemoryAnchorInput, (IDisposable Custody, KeycloakClientCredentialReference Reference)> createCapture,
         TextWriter standardError,
         Func<Action, IDisposable>? createInitialFenceDeadline = null,
-        Action<int>? exitProcess = null)
+        Action<int>? exitProcess = null,
+        Func<string, KeycloakClientCredentialReference, CancellationToken, TextWriter, Task>? publishReference = null,
+        TcpListener? ownerListener = null)
     {
         (IDisposable Custody, KeycloakClientCredentialReference Reference)? custody = null;
         try
         {
-            if (ownerPort is null)
+            if (ownerFence is not { } fence)
             {
                 await PrepareCaptureAsync(token);
 
@@ -332,17 +360,17 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
                 return 0;
             }
 
-            return await RunOwnerFenceAsync(readyPath, ownerPort.Value, expectedOwner!, token, standardError, PrepareCaptureAsync,
-                createInitialFenceDeadline, exitProcess);
+            return await RunOwnerFenceAsync(readyPath, fence.Port, fence.OwnerId, token, standardError, PrepareCaptureAsync,
+                createInitialFenceDeadline, exitProcess, ownerListener);
         }
         finally { custody?.Custody.Dispose(); }
 
         async Task PrepareCaptureAsync(CancellationToken captureToken)
         {
             if (inputPath is null) return;
-            var declaration = ReadAnchorDeclaration(inputPath, expectedOwner);
+            var declaration = ReadAnchorDeclaration(inputPath, ownerFence?.OwnerId);
             custody = createCapture(declaration);
-            await WriteAnchorReferenceAsync(readyPath, custody.Value.Reference, captureToken, standardError);
+            await (publishReference ?? WriteAnchorReferenceAsync)(readyPath, custody.Value.Reference, captureToken, standardError);
         }
     }
 
@@ -350,7 +378,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
     /// <remarks>
     /// Production worker modes reach this method through <see cref="HoldAnchorAsync"/>, which enforces Linux ARM64.
     /// The initial owner fence retains its fixed twelve-second deadline. A test can supply deterministic deadline
-    /// and process-exit callbacks while exercising the real localhost heartbeat protocol.
+    /// and process-exit callbacks or a pre-bound test listener. Production uses the fixed heartbeat protocol.
     /// </remarks>
     /// <param name="readyPath">The worker's ready-reference path, used to publish the listening marker.</param>
     /// <param name="ownerPort">The local TCP port reserved for the owner heartbeat.</param>
@@ -360,6 +388,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
     /// <param name="prepareBeforeAcknowledgement">Optional same-run capture and reference publication performed after owner acceptance.</param>
     /// <param name="createInitialFenceDeadline">Optional deadline factory for deterministic tests. Production uses the fixed twelve-second timer.</param>
     /// <param name="exitProcess">Optional process exit action. Production exits with status 71 if the initial fence expires.</param>
+    /// <param name="ownerListener">Optional already-bound loopback listener for focused tests; production binds its validated port.</param>
     /// <returns>71 when the accepted owner connection is lost or the initial fence expires.</returns>
     internal static async Task<int> RunOwnerFenceAsync(
         string readyPath,
@@ -369,7 +398,8 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         TextWriter standardError,
         Func<CancellationToken, Task>? prepareBeforeAcknowledgement = null,
         Func<Action, IDisposable>? createInitialFenceDeadline = null,
-        Action<int>? exitProcess = null)
+        Action<int>? exitProcess = null,
+        TcpListener? ownerListener = null)
     {
         using var ownerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var initialFenceState = 0;
@@ -389,8 +419,12 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         using var initialFence = (createInitialFenceDeadline ?? StartInitialFenceDeadline)(ExpireInitialFence);
         try
         {
-            await using var heartbeat = await KeycloakOwnerHeartbeat.AcceptAsync(ownerPort, expectedOwner, ownerCancellation.Token,
-                () => File.WriteAllText(KeycloakWorkerProtocol.ListeningMarkerPath(readyPath), expectedOwner));
+            var listenerReady = () => File.WriteAllText(KeycloakWorkerProtocol.ListeningMarkerPath(readyPath), expectedOwner);
+            var heartbeatTask = ownerListener is null
+                ? KeycloakOwnerHeartbeat.AcceptAsync(ownerPort, expectedOwner, ownerCancellation.Token, listenerReady)
+                : KeycloakOwnerHeartbeat.AcceptAsync(ownerListener, expectedOwner,
+                    KeycloakWorkerProtocol.OwnerHeartbeatOperationTimeout, ownerCancellation.Token, listenerReady);
+            await using var heartbeat = await heartbeatTask;
             if (prepareBeforeAcknowledgement is not null)
                 await prepareBeforeAcknowledgement(ownerCancellation.Token);
             if (Interlocked.CompareExchange(ref initialFenceState, 2, 0) != 0) throw new TimeoutException();
@@ -412,6 +446,19 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         return new Timer(_ => onExpired(), null, TimeSpan.FromSeconds(12), Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>Rejects missing files, symbolic links, and input sizes outside the caller's inclusive byte range.</summary>
+    /// <exception cref="InvalidDataException">The input file failed a metadata check.</exception>
+    private static void ValidateUnlinkedInputFile(string path, int minimumBytes, int maximumBytes)
+    {
+        var file = new FileInfo(path);
+        if (!file.Exists || file.LinkTarget is not null)
+            throw new InvalidDataException();
+
+        var length = file.Length;
+        if (length < minimumBytes || length > maximumBytes)
+            throw new InvalidDataException();
+    }
+
     /// <summary>Reads and validates the bounded Unix anchor declaration without creating native credential custody.</summary>
     /// <param name="inputPath">The declaration path, which must be nonlinked and owner-only.</param>
     /// <param name="expectedOwner">The required run identifier, or null when the declaration is not owner-fenced.</param>
@@ -423,9 +470,8 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
     {
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
 
-        var input = new FileInfo(inputPath);
-        if (!input.Exists || input.LinkTarget is not null || input.Length is < 1 or > 16 * 1024
-            || (File.GetUnixFileMode(inputPath) & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite)) != 0)
+        ValidateUnlinkedInputFile(inputPath, minimumBytes: 1, maximumBytes: MaximumAnchorDeclarationBytes);
+        if ((File.GetUnixFileMode(inputPath) & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite)) != 0)
             throw new InvalidDataException();
         var declaration = JsonSerializer.Deserialize<KeycloakMemoryAnchorInput>(File.ReadAllBytes(inputPath)) ?? throw new InvalidDataException();
         if (expectedOwner is not null && declaration.RunId != expectedOwner) throw new InvalidDataException();
@@ -443,9 +489,10 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
     /// <summary>Publishes only sealed-capture metadata through a create-new, owner-readable Unix file.</summary>
     /// <param name="referencePath">The path reserved for the immutable ready reference.</param>
     /// <param name="reference">The metadata-only reference; it contains no client credential.</param>
-    /// <param name="token">Cancels metadata serialization before publication completes.</param>
+    /// <param name="token">Cancels publication before file creation or during the write.</param>
     /// <param name="standardError">The safe completion diagnostic writer.</param>
     /// <exception cref="IOException">The destination already exists or cannot be written.</exception>
+    /// <exception cref="InvalidDataException">The serialized reference exceeds the worker's reference-file budget.</exception>
     /// <exception cref="PlatformNotSupportedException">The current platform does not provide Unix file permissions.</exception>
     internal static async Task WriteAnchorReferenceAsync(
         string referencePath,
@@ -454,6 +501,11 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         TextWriter standardError)
     {
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(reference);
+        if (bytes.Length > KeycloakWorkerProtocol.MaximumSerializedCredentialReferenceBytes)
+            throw new InvalidDataException("The serialized client credential reference exceeds its byte budget.");
+        token.ThrowIfCancellationRequested();
 
         var options = new FileStreamOptions
         {
@@ -464,19 +516,11 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         };
         using (var output = new FileStream(referencePath, options))
         {
-            await JsonSerializer.SerializeAsync(output, reference, cancellationToken: token);
+            await output.WriteAsync(bytes, token);
             output.Flush(flushToDisk: true);
         }
         File.SetUnixFileMode(referencePath, UnixFileMode.UserRead);
         standardError.WriteLine("AppSurface Keycloak sealed-memory anchor ready.");
-    }
-
-    /// <summary>Checks the receipt directory before reconciliation can update Keycloak.</summary>
-    private static void VerifyReceiptDirectoryWritable(string resultPath)
-    {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(resultPath)) ?? throw new InvalidDataException();
-        var probePath = Path.Combine(directory, ".receipt-probe-" + Guid.NewGuid().ToString("N"));
-        using var probe = File.OpenHandle(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.DeleteOnClose);
     }
 
     /// <summary>Reads the legacy nonsecret environment contract before contacting Keycloak.</summary>
@@ -490,14 +534,14 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
 
         var authority = new Uri(Required(RealmReadyEnvironment.Authority));
         var parts = authority.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (authority.Scheme != "https" || authority.Host is not ("localhost" or "127.0.0.1") || authority.UserInfo.Length != 0
+        if (authority.Scheme != "https" || !KeycloakWorkerProtocol.IsSupportedLoopbackHost(authority.Host) || authority.UserInfo.Length != 0
             || authority.Query.Length != 0 || authority.Fragment.Length != 0 || parts.Length != 2 || parts[0] != "realms"
             || !parts[1].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) throw new InvalidDataException();
         ImmutableArray<string> Uris(string key, string path)
         {
             var uris = JsonSerializer.Deserialize<string[]>(Required(key)) ?? throw new InvalidDataException();
             if (uris.Length is < 1 or > 32 || uris.Any(value => !Uri.TryCreate(value, UriKind.Absolute, out var uri)
-                || uri.Scheme is not ("http" or "https") || uri.Host is not ("localhost" or "127.0.0.1") || uri.AbsolutePath != path
+                || uri.Scheme is not ("http" or "https") || !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host) || uri.AbsolutePath != path
                 || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)) throw new InvalidDataException();
             return uris.ToImmutableArray();
         }

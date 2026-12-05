@@ -1,6 +1,9 @@
 <#
 .SYNOPSIS
 Verifies and installs the same-run coverage CLI candidate package.
+.DESCRIPTION
+Reads the candidate feed named by COVERAGE_CLI_CANDIDATE_FEED_NAME under RUNNER_TEMP.
+The candidate manifest must be a JSON object that declares integer schema version 1.
 #>
 
 function Resolve-CoverageCliCommandPath {
@@ -20,15 +23,20 @@ function Resolve-CoverageCliCommandPath {
 function Install-CoverageCandidate {
     $ErrorActionPreference = 'Stop'
     foreach ($name in @('RUNNER_TEMP', 'COVERAGE_SOURCE_COMMIT', 'COVERAGE_SDK_VERSION',
-            'COVERAGE_CLI_CANDIDATE_VERSION', 'GITHUB_ENV')) {
+            'COVERAGE_CLI_CANDIDATE_VERSION', 'COVERAGE_CLI_CANDIDATE_FEED_NAME', 'GITHUB_ENV')) {
         if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
             throw "Required coverage candidate environment variable is missing: $name"
         }
     }
 
-    $feed = Join-Path $env:RUNNER_TEMP 'coverage-candidate-feed'
+    $feed = Join-Path $env:RUNNER_TEMP $env:COVERAGE_CLI_CANDIDATE_FEED_NAME
     $manifestPath = Join-Path $feed 'candidate.json'
-    $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -ErrorAction Stop
+    $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
+    if ($manifest -isnot [System.Collections.IDictionary] -or
+        ($manifest.schemaVersion -isnot [int] -and $manifest.schemaVersion -isnot [long]) -or
+        $manifest.schemaVersion -ne 1) {
+        throw 'Candidate CLI manifest must declare numeric schema version 1.'
+    }
 
     $commitOutput = @(& git rev-parse HEAD)
     if ($LASTEXITCODE -ne 0 -or $commitOutput.Count -ne 1) {

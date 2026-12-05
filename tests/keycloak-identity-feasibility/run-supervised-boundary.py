@@ -15,10 +15,21 @@ import tempfile
 import time
 import uuid
 
-SDK = "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b"
-LABEL = "issue888-supervised"
+from memory_fixture import (
+    Docker,
+    SDK,
+    STOP_LIMIT,
+    commit_active_marker_clear,
+    container_create_args,
+    durable_new,
+    held_lock,
+    inspect_profile,
+    remaining,
+    stop_owned,
+    verify_stopped,
+)
+
 CASES = ("success", "root-exit", "sigterm", "parent-crash", "create-crash", "start-crash", "inventory-failure", "restart-race", "clear-deadline", "clear-commit", "members", "member-root-exit", "member-parent-crash")
-STOP_LIMIT = 30.0
 
 ROOT_SCRIPT = """#!/bin/sh
 set -eu
@@ -72,123 +83,6 @@ def member_configs(config, anchor_id):
             for role in ("worker", "web")]
 
 
-def durable_new(path, value):
-    with path.open("x", encoding="utf-8") as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    sync_directory(path.parent)
-
-
-def sync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def remaining(deadline, maximum=8):
-    value = min(maximum, deadline - time.monotonic())
-    if value <= 0:
-        raise TimeoutError("shared stop deadline exhausted")
-    return value
-
-
-class Docker:
-    def __init__(self, endpoint):
-        expected = {"unix://" + str(Path.home() / ".docker/run/docker.sock"), "unix:///var/run/docker.sock"}
-        if endpoint not in expected:
-            raise ValueError("unqualified endpoint")
-        self.prefix = ["docker", "--host", endpoint]
-
-    def run(self, *arguments, deadline=None, allowed=(0,)):
-        timeout = remaining(deadline) if deadline is not None else 10
-        result = subprocess.run(self.prefix + list(arguments), stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=timeout)
-        if result.returncode not in allowed:
-            raise RuntimeError("Docker operation unavailable: " + arguments[0])
-        if len(result.stdout) > 1024 * 1024 or len(result.stderr) > 1024 * 1024:
-            raise RuntimeError("Docker response exceeds bound")
-        return result
-
-    def daemon(self, deadline=None):
-        return self.run("info", "--format", "{{.ID}}", deadline=deadline).stdout.strip()
-
-    def inspect(self, name, deadline=None):
-        return json.loads(self.run("inspect", name, deadline=deadline).stdout)[0]
-
-
-def inspect_profile(item, config, identifier=None):
-    host = item["HostConfig"]
-    mounts = item["Mounts"]
-    expected = {
-        "/proof/code": (str(Path(config["root"]) / "code"), False),
-        "/proof/state": (str(Path(config["root"]) / "state"), True),
-        "/nuget": (str(Path(config["root"]) / "empty-nuget"), False),
-    }
-    if config.get("privateInput") is not None:
-        if config["privateInput"] != str(Path(config["root"]) / "private-input.json"):
-            raise RuntimeError("unqualified private input mount")
-        expected["/run/appsurface/client-input.json"] = (config["privateInput"], False)
-    anchor = config.get("anchorId")
-    if anchor is not None and (len(anchor) != 64 or any(c not in "0123456789abcdef" for c in anchor)):
-        raise RuntimeError("invalid namespace anchor")
-    pid_mode_matches = host["PidMode"] == "container:" + anchor if anchor else host["PidMode"] in ("", "private")
-    if (item["Name"] != "/" + config["name"] or identifier is not None and item["Id"] != identifier
-            or item["Config"]["Labels"].get("appsurface.run") != config["runId"]
-            or item["Config"]["Labels"].get("appsurface.feasibility") != LABEL
-            or item["Image"] != config["imageId"] or item["Config"]["Image"] != SDK
-            or host["Privileged"] or not pid_mode_matches
-            or host["IpcMode"] not in ("private", "none") or host["NetworkMode"] != "none"
-            or not host["ReadonlyRootfs"] or host["RestartPolicy"]["Name"] != "no"
-            or host["AutoRemove"] or bool(host.get("Init")) != (anchor is None) or host["CapAdd"]
-            or {value.upper() for value in host["CapDrop"] or []} != {"ALL"}
-            or set(host["SecurityOpt"] or []) != {"no-new-privileges"}
-            or host["PidsLimit"] != 64 or host["Memory"] != 256 * 1024 * 1024
-            or host["Tmpfs"] != {"/tmp": "rw,mode=1777,size=16m"}
-            or host["Devices"] or host.get("DeviceRequests")
-            or item["Config"]["User"] != str(os.getuid()) + ":" + str(os.getgid())
-            or len(mounts) != len(expected)):
-        raise RuntimeError("container profile changed")
-    for mount in mounts:
-        if mount["Type"] != "bind" or (mount["Source"], mount["RW"]) != expected.get(mount["Destination"]):
-            raise RuntimeError("unexpected mount")
-    return item
-
-
-def held_lock(root):
-    stream = (root / "owner.lock").open("a+b")
-    os.chmod(root / "owner.lock", 0o600)
-    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return stream
-
-
-def verify_stopped(docker, config, identifier, deadline):
-    if docker.daemon(deadline) != config["daemonId"]:
-        raise RuntimeError("daemon changed")
-    by_name = docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + config["name"] + "$", deadline=deadline).stdout.strip()
-    if by_name != identifier:
-        raise RuntimeError("container name incarnation unavailable")
-    item = inspect_profile(docker.inspect(identifier, deadline), config, identifier)
-    state = item["State"]
-    if state["Running"] or state["Paused"] or state["Restarting"] or state["Pid"] != 0 or state["Status"] not in ("exited", "created"):
-        raise RuntimeError("boundary still live or uncertain")
-    census = docker.run("top", identifier, deadline=deadline, allowed=(0, 1))
-    if census.returncode != 1 or "is not running" not in census.stderr.lower() or census.stdout.strip():
-        raise RuntimeError("stopped process census unavailable")
-    return item
-
-
-def stop_owned(docker, config, identifier, deadline):
-    if docker.daemon(deadline) != config["daemonId"]:
-        raise RuntimeError("daemon changed")
-    item = inspect_profile(docker.inspect(identifier, deadline), config, identifier)
-    if item["State"]["Running"]:
-        docker.run("stop", "--time", "1", identifier, deadline=deadline)
-    return verify_stopped(docker, config, identifier, deadline)
-
-
 def verify_members_stopped(docker, config, anchor_id, deadline):
     members = []
     if not has_members(config):
@@ -215,22 +109,14 @@ def clear_verified(root, docker, config, identifier, deadline, recovery=False):
             time.sleep(min(0.03, remaining(deadline)))
     verify_stopped(docker, config, identifier, deadline)
     verify_members_stopped(docker, config, identifier, deadline)
-    marker = json.loads((root / "active.json").read_text())
-    if marker != {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}:
-        raise RuntimeError("active record changed")
     if config["scenario"] == "clear-deadline" and not recovery:
         raise TimeoutError("injected expiry before clear")
-    remaining(deadline)
-    (root / "active.json").unlink()
-    try:
-        sync_directory(root)
-        if config["scenario"] == "clear-commit" and not recovery:
-            raise TimeoutError("injected expiry during clear commit")
-        remaining(deadline)
-    except BaseException:
-        # Under the same lease, restore active state before reporting an uncertain or over-bound clear.
-        durable_new(root / "active.json", marker)
-        raise
+    marker = {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}
+    injected_failure = None
+    if config["scenario"] == "clear-commit" and not recovery:
+        injected_failure = TimeoutError("injected expiry during clear commit")
+    completed = commit_active_marker_clear(root / "active.json", marker, deadline, injected_failure=injected_failure)
+    return completed - (deadline - STOP_LIMIT)
 
 
 def controller(config_path, recovery=False, expected_owner=None):
@@ -251,22 +137,15 @@ def controller(config_path, recovery=False, expected_owner=None):
             except RuntimeError:
                 return 74
             verify_members_stopped(docker, config, identifier, deadline)
-            clear_verified(root, docker, config, identifier, deadline, recovery=True)
+            stop_seconds = clear_verified(root, docker, config, identifier, deadline, recovery=True)
             durable_new(root / "recovery.json", {"kind": "RecoveryOnlyCompleted", "workloadsStarted": False,
-                                                "cleared": True, "containerId": stopped["Id"], "stopSeconds": STOP_LIMIT - remaining(deadline, STOP_LIMIT)})
+                                                "cleared": True, "containerId": stopped["Id"], "stopSeconds": stop_seconds})
             return 0
         durable_new(root / "active.json", {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]})
         if docker.daemon() != config["daemonId"]:
             return 74
-        create = ["create", "--name", config["name"], "--label", "appsurface.feasibility=" + LABEL,
-                  "--label", "appsurface.run=" + config["runId"], "--network", "none", "--ipc", "private",
-                  "--read-only", "--init", "--restart", "no", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                  "--user", str(os.getuid()) + ":" + str(os.getgid()), "--pids-limit", "64", "--memory", "256m",
-                  "--tmpfs", "/tmp:rw,mode=1777,size=16m", "--env", "NUGET_PACKAGES=/nuget", "--env", "HOME=/tmp/home"]
-        for source, target, writable in [(root / "code", "/proof/code", False), (root / "state", "/proof/state", True),
-                                          (root / "empty-nuget", "/nuget", False)]:
-            create += ["--mount", "type=bind,source=" + str(source) + ",target=" + target + ("" if writable else ",readonly")]
-        identifier = docker.run(*create, "--entrypoint", "/bin/sh", SDK, "/proof/code/root.sh", config["scenario"]).stdout.strip()
+        identifier = docker.run(*container_create_args(
+            config, "/proof/code/root.sh", config["scenario"], entrypoint="/bin/sh", interactive=False)).stdout.strip()
         if config["scenario"] == "create-crash":
             os._exit(91)
         durable_new(root / "created.json", {"containerId": inspect_profile(docker.inspect(identifier), config, identifier)["Id"]})
@@ -276,11 +155,8 @@ def controller(config_path, recovery=False, expected_owner=None):
         if has_members(config):
             durable_new(root / "member-intents.json", {"anchorId": identifier, "names": [m["name"] for m in member_configs(config, identifier)]})
             for member in member_configs(config, identifier):
-                member_create = list(create)
-                member_create[member_create.index("--name") + 1] = member["name"]
-                member_create.remove("--init")
-                member_create += ["--pid", "container:" + identifier]
-                member_id = docker.run(*member_create, "--entrypoint", "/bin/sh", SDK, "/proof/code/member.sh", member["role"]).stdout.strip()
+                member_id = docker.run(*container_create_args(
+                    member, "/proof/code/member.sh", member["role"], entrypoint="/bin/sh", interactive=False)).stdout.strip()
                 inspect_profile(docker.inspect(member_id), member, member_id)
                 durable_new(root / (member["role"] + "-created.json"), {"containerId": member_id})
                 docker.run("start", member_id)
@@ -341,10 +217,26 @@ def observe_preclean(root, docker, config, identifier, check):
     durable_new(root / "preclean.release", {"verified": True})
 
 
+def stage_controller(root):
+    """Stage the standalone controller and hash the bytes available to its child processes."""
+    source = Path(__file__).resolve()
+    files = (
+        (source.name, "controller.py"),
+        ("memory_fixture.py", "memory_fixture.py"),
+        ("replay_environment.py", "replay_environment.py"),
+    )
+    source_hashes = {}
+    for source_name, staged_name in files:
+        data = source.with_name(source_name).read_bytes()
+        (root / staged_name).write_bytes(data)
+        source_hashes[source_name] = hashlib.sha256(data).hexdigest()
+    return root / "controller.py", source_hashes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence-root", type=Path, required=True)
-    parser.add_argument("--docker-endpoint", default="unix://" + str(Path.home() / ".docker/run/docker.sock"))
+    parser.add_argument("--docker-endpoint", help="Qualified local Docker Unix endpoint")
     parser.add_argument("--scenario", choices=CASES, action="append")
     args = parser.parse_args()
     os.umask(0o077)
@@ -354,8 +246,8 @@ def main():
     if image["Os"] != "linux" or image["Architecture"] != "arm64":
         raise RuntimeError("unqualified pinned runtime")
     isolated = Path(tempfile.mkdtemp(prefix="i888-boundary-", dir="/private/tmp")).resolve()
-    script = isolated / "controller.py"
-    shutil.copyfile(__file__, script)
+    script, source_hashes = stage_controller(isolated)
+    controller_command = [sys.executable, "-E", "-s", "-B", str(script)]
     args.evidence_root.mkdir(parents=True, exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="supervised-", dir=args.evidence_root)).resolve()
     results = []
@@ -369,7 +261,7 @@ def main():
         (root / "code/member.sh").write_text(MEMBER_SCRIPT)
         run_id = uuid.uuid4().hex
         config = {"root": str(root), "runId": run_id, "name": "appsurface-issue888-supervised-" + run_id,
-                  "scenario": scenario, "daemonId": daemon, "endpoint": args.docker_endpoint, "imageId": image["Id"]}
+                  "scenario": scenario, "daemonId": daemon, "endpoint": docker.endpoint, "imageId": image["Id"]}
         config_path = root / "config.json"
         durable_new(config_path, config)
         checks = []
@@ -389,7 +281,7 @@ def main():
         case_evidence.mkdir()
         try:
             with (root / "controller.log").open("w") as log:
-                process = subprocess.Popen([sys.executable, str(script), "controller", str(config_path)],
+                process = subprocess.Popen([*controller_command, "controller", str(config_path)],
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=isolated)
                 if scenario in ("create-crash", "start-crash"):
                     process.wait(timeout=20)
@@ -464,11 +356,11 @@ def main():
                         host_stop_seconds = failed_outcome["stopSeconds"]
                         host_clean = failed_outcome["clean"]
                         check("failed-host-stop-bounded-and-not-clean", host_stop_seconds < STOP_LIMIT and not host_clean)
-                    wrong = subprocess.run([sys.executable, str(script), "recover", str(config_path), uuid.uuid4().hex],
+                    wrong = subprocess.run([*controller_command, "recover", str(config_path), uuid.uuid4().hex],
                                            capture_output=True, timeout=5, cwd=isolated)
                     check("wrong-owner-recovery-rejected", wrong.returncode == 73 and (root / "active.json").read_bytes() == marker_before)
                     if docker.inspect(identifier)["State"]["Running"]:
-                        live = subprocess.run([sys.executable, str(script), "recover", str(config_path), run_id],
+                        live = subprocess.run([*controller_command, "recover", str(config_path), run_id],
                                               capture_output=True, timeout=10, cwd=isolated)
                         check("live-boundary-recovery-does-not-stop-or-clear", live.returncode == 74
                               and (root / "active.json").read_bytes() == marker_before
@@ -477,7 +369,7 @@ def main():
                     stop_owned(docker, config, identifier, time.monotonic() + STOP_LIMIT)
                     for barrier in ("preclean.ready", "preclean.release"):
                         (root / barrier).unlink(missing_ok=True)
-                    recovery = subprocess.Popen([sys.executable, str(script), "recover", str(config_path), run_id],
+                    recovery = subprocess.Popen([*controller_command, "recover", str(config_path), run_id],
                                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=isolated)
                     await_file(root / "preclean.ready", recovery)
                     observe_preclean(root, docker, config, identifier, check)
@@ -535,7 +427,8 @@ def main():
             break
     receipt = {"schema": 1, "kind": "supervised-container-boundary-primitive", "passed": all(case["passed"] for case in results),
                "image": SDK, "imageId": image["Id"], "daemonId": daemon, "stopBoundSeconds": STOP_LIMIT,
-               "sourceSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "cases": results,
+               "sourceSha256": source_hashes["run-supervised-boundary.py"], "sourceHashes": source_hashes,
+               "cases": results,
                "noClaim": ["Aspire integration", "credential transport across container boundary", "packaged worker closure", "browser acceptance", "production API acceptance"]}
     durable_new(evidence / "receipt.json", receipt)
     if receipt["passed"]:

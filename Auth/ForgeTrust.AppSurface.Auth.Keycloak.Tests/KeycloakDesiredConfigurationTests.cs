@@ -9,12 +9,12 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 // no_claim: these tests do not prove Keycloak mutation, browser login, external-provider acceptance, or publication.
 public sealed class KeycloakDesiredConfigurationTests
 {
-    // protects: the default public-client shape stays valid and preserves its exact URI declarations.
-    // fails_when: ordinary loopback callbacks or the explicit Public mode are rejected or silently rewritten.
+    // protects: the public-client projection contains every declared identity field in browser/issuer wire form.
+    // fails_when: callbacks retain a noncanonical source spelling, origins include a path, or a field is dropped.
     // seam: public Validate and internal non-secret reconciliation projection.
     // no_claim: no Keycloak server or user login is exercised.
     [Fact]
-    public void PublicConfigurationValidatesAndMapsWithoutChangingItsSnapshot()
+    public void PublicConfigurationMapsIdentityAndCanonicalBrowserValues()
     {
         var configuration = Valid();
 
@@ -22,9 +22,13 @@ public sealed class KeycloakDesiredConfigurationTests
         var desired = configuration.ToReconcileDesired();
 
         Assert.False(desired.Confidential);
-        Assert.Equal(configuration.Authority.OriginalString, desired.Authority);
-        Assert.Equal(configuration.RedirectUris.Select(uri => uri.OriginalString), desired.RedirectUris);
-        Assert.Equal(configuration.PostLogoutRedirectUris.Select(uri => uri.OriginalString), desired.PostLogoutRedirectUris);
+        Assert.Equal(configuration.Realm, desired.Realm);
+        Assert.Equal(configuration.ClientId, desired.ClientId);
+        Assert.Equal(configuration.Authority.AbsoluteUri, desired.Authority);
+        Assert.Equal(configuration.RedirectUris.Select(uri => uri.AbsoluteUri), desired.RedirectUris);
+        Assert.Equal(configuration.PostLogoutRedirectUris.Select(uri => uri.AbsoluteUri), desired.PostLogoutRedirectUris);
+        Assert.Equal(configuration.WebOrigins.Select(uri => uri.GetLeftPart(UriPartial.Authority)), desired.WebOrigins);
+        Assert.Equal("http://localhost:5000", Assert.Single(desired.WebOrigins));
         Assert.Empty(desired.Brokers);
         Assert.False(desired.AllowPublicDowngrade);
         Assert.Null(desired.TransportOrigin);
@@ -32,7 +36,7 @@ public sealed class KeycloakDesiredConfigurationTests
         Assert.Null(desired.LoginThemeName);
     }
 
-    // protects: confidential mode, exact external origins, Google display name, mapper sources, removals, and init defaults map faithfully.
+    // protects: confidential mode, all identity fields, Google display name, mapper sources, removals, and init defaults map faithfully.
     // fails_when: mapping drops a declared non-secret setting or changes Google into an arbitrary provider kind.
     // seam: internal projection into RealmReconcileDesired and its canonical validator.
     // no_claim: mapping does not prove secret custody, Google acceptance, or a successful authorization-code exchange.
@@ -52,7 +56,7 @@ public sealed class KeycloakDesiredConfigurationTests
             ["legacy-mapper"],
             ["retired-provider"])
         {
-            AllowPublicDowngrade = true,
+            AllowPublicDowngrade = false,
             TransportOrigin = new Uri("https://localhost:8443/"),
             ApprovedHttpsOrigins = [new Uri("https://login.example.test/"), new Uri("https://app.example.test/")],
             LoginThemeName = "sample-theme",
@@ -62,7 +66,13 @@ public sealed class KeycloakDesiredConfigurationTests
         var desired = configuration.ToReconcileDesired();
 
         Assert.True(desired.Confidential);
-        Assert.True(desired.AllowPublicDowngrade);
+        Assert.Equal(configuration.Realm, desired.Realm);
+        Assert.Equal(configuration.ClientId, desired.ClientId);
+        Assert.Equal(configuration.Authority.AbsoluteUri, desired.Authority);
+        Assert.Equal<string>(["https://app.example.test/signin-oidc"], desired.RedirectUris);
+        Assert.Equal<string>(["https://app.example.test/signout-callback-oidc"], desired.PostLogoutRedirectUris);
+        Assert.Equal<string>(["https://app.example.test"], desired.WebOrigins);
+        Assert.False(desired.AllowPublicDowngrade);
         Assert.Equal("https://localhost:8443/", desired.TransportOrigin);
         Assert.Equal<string>(["https://login.example.test/", "https://app.example.test/"], desired.ApprovedHttpsOrigins);
         Assert.Equal("sample-theme", desired.LoginThemeName);
@@ -75,6 +85,38 @@ public sealed class KeycloakDesiredConfigurationTests
         Assert.Equal("Continue with Google", broker.DisplayName);
         Assert.Equal<string>(["legacy-mapper"], desired.RemoveMappers);
         Assert.Equal<string>(["retired-provider"], desired.RemoveBrokers);
+    }
+
+    [Fact]
+    public void CanonicalIssuerAndRedirectProjectionMatchesUriWireRepresentation()
+    {
+        var configuration = Valid() with
+        {
+            Authority = new Uri("https://LOCALHOST:8443/realms/sample"),
+            RedirectUris = [new Uri("http://LOCALHOST:5000/%E2%9C%93/signin-oidc")],
+            PostLogoutRedirectUris = [new Uri("http://LOCALHOST:5000/signout-callback-oidc")],
+            WebOrigins = [new Uri("http://LOCALHOST:5000")],
+        };
+
+        configuration.Validate();
+        var desired = configuration.ToReconcileDesired();
+
+        Assert.Equal(configuration.Authority.AbsoluteUri, desired.Authority);
+        Assert.Equal(configuration.RedirectUris.Single().AbsoluteUri, Assert.Single(desired.RedirectUris));
+        Assert.Contains("%E2%9C%93", Assert.Single(desired.RedirectUris), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(configuration.PostLogoutRedirectUris.Single().AbsoluteUri, Assert.Single(desired.PostLogoutRedirectUris));
+        Assert.Equal("http://localhost:5000", Assert.Single(desired.WebOrigins));
+    }
+
+    [Fact]
+    public void PublicDowngradeOptInProjectsOnlyWhenExplicitlyEnabled()
+    {
+        var configuration = Valid() with { AllowPublicDowngrade = true };
+
+        var desired = configuration.ToReconcileDesired();
+
+        Assert.True(desired.AllowPublicDowngrade);
+        Assert.False(desired.Confidential);
     }
 
     // protects: unknown enum values fail safely before reconciliation projection.

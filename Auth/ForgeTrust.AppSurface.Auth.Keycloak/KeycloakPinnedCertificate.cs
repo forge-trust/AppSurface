@@ -4,14 +4,33 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
-/// <summary>Configures exact leaf-certificate pinning for Keycloak worker HTTP requests.</summary>
+/// <summary>Creates direct Keycloak HTTP clients with optional exact leaf-certificate pinning.</summary>
 internal static class KeycloakPinnedCertificate
 {
-    /// <summary>Loads the expected certificate from PEM and installs the worker's pin-validation callback.</summary>
-    /// <param name="handler">The worker HTTP handler to configure.</param>
-    /// <param name="pemPath">The path to the PEM containing the expected leaf certificate.</param>
-    /// <remarks>The callback checks the hostname, the inclusive UTC validity window, and the exact SHA-256 leaf hash.</remarks>
-    internal static void Configure(HttpClientHandler handler, string pemPath)
+    /// <summary>Creates a client that bypasses proxies and leaves redirects for the caller to inspect.</summary>
+    /// <param name="pemPath">The expected leaf certificate PEM. Null or empty uses platform certificate validation.</param>
+    /// <param name="timeout">The caller's per-request timeout.</param>
+    /// <param name="useCookies">Whether the handler maintains cookies between requests.</param>
+    /// <returns>A caller-owned client that disposes its handler.</returns>
+    internal static HttpClient CreateHttpClient(string? pemPath, TimeSpan timeout, bool useCookies)
+    {
+        var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = useCookies };
+        try
+        {
+            if (!string.IsNullOrEmpty(pemPath))
+                Configure(handler, pemPath);
+
+            return new HttpClient(handler) { Timeout = timeout };
+        }
+        catch
+        {
+            handler.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Checks the hostname, inclusive UTC validity window, and exact SHA-256 leaf hash.</summary>
+    private static void Configure(HttpClientHandler handler, string pemPath)
     {
         using var expected = X509Certificate2.CreateFromPem(File.ReadAllText(pemPath));
         var expectedHash = expected.GetCertHash(HashAlgorithmName.SHA256);

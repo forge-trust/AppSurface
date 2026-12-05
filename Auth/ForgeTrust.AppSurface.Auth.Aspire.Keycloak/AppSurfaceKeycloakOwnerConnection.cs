@@ -15,11 +15,15 @@ internal sealed class AppSurfaceKeycloakOwnerConnection : IDisposable
     private readonly CancellationTokenSource _lifetime;
     private readonly CancellationTokenRegistration _close;
     private readonly Task _pulse;
+    private readonly Action? _lifetimeDisposed;
+    private readonly TaskCompletionSource _lifetimeCleanup = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _disposed;
 
-    private AppSurfaceKeycloakOwnerConnection(TcpClient client, byte[] frame, Action lost, CancellationToken owner)
+    private AppSurfaceKeycloakOwnerConnection(TcpClient client, byte[] frame, Action lost, CancellationToken owner,
+        Action? lifetimeDisposed)
     {
         _client = client; _frame = frame;
+        _lifetimeDisposed = lifetimeDisposed;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(owner);
         _close = _lifetime.Token.Register(client.Dispose);
         _pulse = PulseAsync(lost);
@@ -31,14 +35,16 @@ internal sealed class AppSurfaceKeycloakOwnerConnection : IDisposable
     /// <param name="lost">Latches a safe host failure if the channel fails while the owner is running.</param>
     /// <param name="cancellationToken">Cancels connection setup and the entire subsequent heartbeat lifetime.</param>
     /// <param name="connect">Optional connector for testing socket failure and cancellation deterministically.</param>
+    /// <param name="lifetimeDisposed">Optional observation callback for deterministic lifetime cleanup tests.</param>
     internal static async Task<AppSurfaceKeycloakOwnerConnection> ConnectAsync(
         int port,
         string ownerId,
         Action lost,
         CancellationToken cancellationToken,
-        Func<TcpClient, int, CancellationToken, ValueTask>? connect = null)
+        Func<TcpClient, int, CancellationToken, ValueTask>? connect = null,
+        Action? lifetimeDisposed = null)
     {
-        if (!KeycloakWorkerProtocol.IsOwnerHeartbeatPort(port) || !Guid.TryParseExact(ownerId, "N", out _))
+        if (!KeycloakWorkerProtocol.IsOwnerHeartbeatPort(port) || !KeycloakWorkerProtocol.IsOwnerId(ownerId))
             throw new ArgumentException("Invalid owner connection.");
         connect ??= static (client, port, token) => client.ConnectAsync(IPAddress.Loopback, port, token);
         var frame = KeycloakWorkerProtocol.EncodeOwnerHeartbeatFrame(ownerId);
@@ -59,7 +65,7 @@ internal sealed class AppSurfaceKeycloakOwnerConnection : IDisposable
             try
             {
                 await RoundAsync(client.GetStream(), frame, deadline.Token);
-                return new(client, frame, lost, cancellationToken);
+                return new(client, frame, lost, cancellationToken, lifetimeDisposed);
             }
             catch { client.Dispose(); throw; }
         }
@@ -99,16 +105,41 @@ internal sealed class AppSurfaceKeycloakOwnerConnection : IDisposable
     internal async Task ObserveStoppedAsync(CancellationToken ct)
     {
         Dispose();
-        await _pulse.WaitAsync(ct);
-        _lifetime.Dispose();
+        try { await _pulse.WaitAsync(ct); }
+        finally { await _lifetimeCleanup.Task.WaitAsync(ct); }
     }
 
     /// <summary>Closes the sole connection immediately; it never starts or stops a Docker workload itself.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _lifetime.Cancel();
-        _client.Dispose();
-        _close.Dispose();
+        try { _lifetime.Cancel(); }
+        finally
+        {
+            try { _client.Dispose(); }
+            finally
+            {
+                try { _close.Dispose(); }
+                finally { _ = CleanupLifetimeAsync(); }
+            }
+        }
+    }
+
+    private async Task CleanupLifetimeAsync()
+    {
+        try { await _pulse.ConfigureAwait(false); }
+        catch (Exception)
+        {
+            // ObserveStoppedAsync reports heartbeat failures; disposal still must release the linked registration.
+        }
+        finally
+        {
+            try
+            {
+                _lifetime.Dispose();
+                _lifetimeDisposed?.Invoke();
+            }
+            finally { _lifetimeCleanup.TrySetResult(); }
+        }
     }
 }

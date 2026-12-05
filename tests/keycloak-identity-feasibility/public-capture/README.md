@@ -5,6 +5,10 @@ ordinary non-friend assembly name. See the [checkpoint](../../../docs/plans/issu
 and [driver usage](../README.md#public-captureasync-from-the-extracted-payload). The fixture-generation project is
 [preparation only](../public-capture-fixture-generator/README.md).
 
+The [shared offline NuGet setup](../replay_environment.py) clears sources and fallback folders. After restore, the
+driver checks the mounted assets file for zero sources, zero package libraries, and `/nuget` as the only package
+folder. Build starts only after that check passes and the host cache mounted at `/nuget` is still empty.
+
 Fixture protocol: `probe <variant-directory> <private-case-output> <scenario>`. Every output directory is fresh and
 caller-owned. Success returns `0`, typed public rejection `20`, unexpected probe infrastructure failure `70`, and
 bad arguments `64`. Results include safe typed fields and public stage events, canonical identities, snapshot
@@ -15,6 +19,8 @@ a unique cause classification. A missing pure assembly is reported by an allowli
 
 The `signal-cancel` observer pauses only at public Capture/Started before acquisition until SIGTERM or the bounded
 experiment timer cancels. Its result must confirm actual signal receipt. It is not a mid-copy cancellation test.
-All snapshot and bound-input files stay in the case root until the driver verifies every owned process stopped;
-disposing the public plan intentionally preserves the caller-owned snapshot. No product ownership/recovery helper
-or package publication is implemented here.
+All snapshot and bound-input files stay in the case root until the driver confirms a stopped container state and an
+empty stopped-process census for every owned container within the 30-second stop deadline. Disposing the public
+plan intentionally preserves the caller-owned snapshot. The driver holds the active marker
+through container and private-directory removal. The receipt reports `cleaned` after both removals and the marker clear.
+No product ownership/recovery helper or package publication is implemented here.

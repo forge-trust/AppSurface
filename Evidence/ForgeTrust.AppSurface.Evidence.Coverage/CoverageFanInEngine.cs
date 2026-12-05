@@ -35,7 +35,7 @@ internal static partial class CoverageFanInEngine
             : request.Expected.Limits.GetProperty("operationSeconds").GetInt32()));
         try
         {
-            ValidateRequest(operation, request);
+            var captureProjects = ValidateRequest(operation, request);
             if (request.Expected.ContractVersion == 3)
             {
                 var budget = new CoverageFanInBudget(request.Expected.Bounds.TotalBytes, request.Expected.Bounds.TotalRecords);
@@ -49,7 +49,7 @@ internal static partial class CoverageFanInEngine
                     "Observed collection requires a rebuild; omit noBuild or set it to false.");
             deadline.Token.ThrowIfCancellationRequested();
             await VerifySourceAsync(request, deadline.Token, collecting: operation == "collect").ConfigureAwait(false);
-            if (operation == "collect") return await CollectAsync(request, writers, state, deadline.Token).ConfigureAwait(false);
+            if (operation == "collect") return await CollectAsync(request, captureProjects, writers, state, deadline.Token).ConfigureAwait(false);
             using var io = new CoverageFanInIO(request.Expected.Bounds, deadline.Token, request.Budget);
             var inputs = InputDirectories(operation, request);
             if (operation == "capture")
@@ -57,7 +57,7 @@ internal static partial class CoverageFanInEngine
             else RejectOverlap(inputs, request.OutputDirectory);
             io.Acquire(inputs.Select(path => (path, false)), requireCoordination: operation != "capture");
             Dictionary<string, byte[]> files;
-            if (operation == "capture") files = Capture(request, io, state);
+            if (operation == "capture") files = Capture(request, captureProjects, io, state);
             else
             {
                 var bundles = LoadSet(request, io);
@@ -190,16 +190,16 @@ internal static partial class CoverageFanInEngine
         return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(context);
     }
 
-    private static void ValidateRequest(string operation, CoverageFanInEngineRequest r)
+    private static string[] ValidateRequest(string operation, CoverageFanInEngineRequest r)
     {
         if (string.IsNullOrWhiteSpace(r.RepositoryRoot)) throw new ArgumentException("Explicit repository required.");
         if (operation != "verify" && string.IsNullOrWhiteSpace(r.OutputDirectory)) throw new ArgumentException("Explicit output required.");
         CoverageFanInCompilerSymbols.ValidateRequest(operation, r);
         if (operation == "capture")
         {
-            _ = Producer(r);
             if (r.ImportDirectory is not null)
             {
+                _ = Producer(r);
                 if (r.CoveragePath is not null || r.TimingsPath is not null || r.RawCoveragePath is not null || r.RawCoveragePaths is not null
                     || string.IsNullOrWhiteSpace(r.OriginalSourceRoot)) throw new ArgumentException("Import selectors conflict.");
             }
@@ -226,6 +226,14 @@ internal static partial class CoverageFanInEngine
         if (operation == "collect" && (r.DeadlineSeconds < 1 || r.DeadlineSeconds > 86400
             || r.Parallelism < 1 || string.IsNullOrWhiteSpace(r.CollectionDirectory)))
             throw new ArgumentException("Explicit collection deadline and destination required.");
+        if (operation != "collect" && (operation != "capture" || r.ImportDirectory is not null))
+            return [];
+
+        var projects = ProducerProjects(r);
+        // Native collection always produces indexed originals, even when the producer runs a single project.
+        var indexed = r.ProducerId != "primary" && (operation == "collect" || r.RawCoveragePaths is not null);
+        ValidateCapturePayloadFileCount(r, indexed ? projects.Length : null);
+        return projects;
     }
 
     private static JsonElement? Producer(CoverageFanInEngineRequest r) => r.ProducerId == "primary" ? null :

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 using RealmReadyEnvironment = ForgeTrust.AppSurface.Auth.Keycloak.KeycloakWorkerProtocol.RealmReadyEnvironment;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
@@ -50,8 +51,12 @@ internal sealed class AppSurfaceKeycloakRealmReadyConfiguration
             .AddExecutable(
                 $"{keycloak.Resource.Name}-realm-ready",
                 command: "dotnet",
-                workingDirectory: worker.WorkingDirectory,
-                args: worker.Arguments)
+                workingDirectory: worker.Directory,
+                args:
+                [
+                    "exec", "--runtimeconfig", worker.RuntimeConfigPath, "--depsfile", worker.DependencyManifestPath,
+                    worker.AssemblyPath, KeycloakWorkerProtocol.RealmReady,
+                ])
             .WithEnvironment(RealmReadyEnvironment.Authority, _authority)
             .WithEnvironment(RealmReadyEnvironment.ClientId, _clientId)
             .WithEnvironment(RealmReadyEnvironment.CallbackPath, _callbackPath)

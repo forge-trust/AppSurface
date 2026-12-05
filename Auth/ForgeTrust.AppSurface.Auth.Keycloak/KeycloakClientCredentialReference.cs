@@ -59,7 +59,7 @@ public sealed class KeycloakClientCredentialReference
             if (runDirectory.Length != 0)
                 throw new ArgumentException("Sealed-memory references cannot also name a file directory.", nameof(runDirectory));
         }
-        if (!Guid.TryParseExact(runId, "N", out _))
+        if (!IsValidRunId(runId))
             throw new ArgumentException("The run identifier must use GUID N format.", nameof(runId));
 
         RunDirectory = runDirectory;
@@ -118,6 +118,12 @@ public sealed class KeycloakClientCredentialReference
     /// <exception cref="InvalidDataException">The capture is expired, changed, malformed, or bound to another identity.</exception>
     /// <exception cref="IOException">A capture file cannot be opened or verified.</exception>
     public Task<string> ReadAsync(CancellationToken cancellationToken = default) => Task.Run(Read, cancellationToken);
+
+    /// <summary>Checks the exact 32-character GUID N text used for run binding across both custody profiles.</summary>
+    /// <param name="runId">The original run identifier, including any whitespace supplied by the caller.</param>
+    /// <returns>Whether the original text is a GUID in N format without surrounding whitespace.</returns>
+    internal static bool IsValidRunId(string? runId) =>
+        runId is { Length: 32 } && Guid.TryParseExact(runId, "N", out _);
 
     internal static string NormalizeAuthority(string authority)
     {

@@ -1,15 +1,72 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Serialization;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
+/// <summary>Names the worker input role used when applying its character-count bound.</summary>
+internal enum KeycloakWorkerInputRole
+{
+    AdministratorUsername,
+    AdministratorPassword,
+    ClientSecret,
+    BrokerSecret,
+    WorkloadPrivateInput
+}
+
 /// <summary>Stable command, environment, and timing contracts shared by the Keycloak host and its package-owned worker.</summary>
 /// <remarks>These values cross a process boundary and must remain compatible with existing callers.</remarks>
 internal static class KeycloakWorkerProtocol
 {
+    /// <summary>Maximum administrator username length, measured in UTF-16 code units.</summary>
+    internal const int MaximumAdminUsernameCharacters = 256;
+
+    /// <summary>Existing maximum for passwords, secrets, and workload private input values in UTF-16 code units.</summary>
+    internal const int MaximumCredentialCharacters = 4096;
+
+    /// <summary>Maximum identity provider profiles accepted by reconciliation and covered by the bindings budget.</summary>
+    internal const int MaximumProviderProfiles = 16;
+
+    /// <summary>Worst-case JSON escaping size for one UTF-16 code unit in UTF-8 output.</summary>
+    internal const int MaximumJsonEscapedBytesPerUtf16CodeUnit = 6;
+
+    /// <summary>Metadata allowance retained by the worker bindings reader.</summary>
+    internal const int WorkerBindingsMetadataBytes = 56 * 1024;
+
+    /// <summary>UTF-8 JSON byte limit for the credential bindings declaration.</summary>
+    /// <remarks>The historical envelope reserves the general credential limit for all 19 possible values.</remarks>
+    internal const int MaximumSerializedWorkerBindingsBytes =
+        (MaximumProviderProfiles + 3) * MaximumCredentialCharacters * MaximumJsonEscapedBytesPerUtf16CodeUnit
+        + WorkerBindingsMetadataBytes;
+
+    /// <summary>UTF-8 JSON byte limit for the sealed-memory client anchor input.</summary>
+    internal const int MaximumSerializedMemoryAnchorInputBytes = 32 * 1024;
+
+    /// <summary>UTF-8 JSON byte limit for the published client credential reference.</summary>
+    internal const int MaximumSerializedCredentialReferenceBytes = 16 * 1024;
+
+    /// <summary>UTF-8 JSON byte limit for the realm reconciliation declaration.</summary>
+    internal const int MaximumSerializedRealmDeclarationBytes = 1024 * 1024;
+
+    /// <summary>Returns the UTF-16 code-unit limit for the specified worker input role.</summary>
+    internal static int MaximumCharacters(KeycloakWorkerInputRole role) => role switch
+    {
+        KeycloakWorkerInputRole.AdministratorUsername => MaximumAdminUsernameCharacters,
+        KeycloakWorkerInputRole.AdministratorPassword
+            or KeycloakWorkerInputRole.ClientSecret
+            or KeycloakWorkerInputRole.BrokerSecret
+            or KeycloakWorkerInputRole.WorkloadPrivateInput => MaximumCredentialCharacters,
+        _ => throw new ArgumentOutOfRangeException(nameof(role))
+    };
+
     /// <summary>Starts the packaged legacy realm-ready verification mode.</summary>
     internal const string RealmReady = "--appsurface-keycloak-realm-ready";
+
+    /// <summary>Checks the localhost and IPv4 loopback hosts supported by the AppHost and its legacy readiness worker.</summary>
+    internal static bool IsSupportedLoopbackHost(string host) =>
+        string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(host, "127.0.0.1", StringComparison.Ordinal);
 
     /// <summary>Names the nonsecret inputs projected by the legacy AppHost gate and read by its worker.</summary>
     internal static class RealmReadyEnvironment
@@ -55,8 +112,10 @@ internal static class KeycloakWorkerProtocol
     /// <summary>Returns the listening marker path by appending its suffix to a ready path or leaf.</summary>
     internal static string ListeningMarkerPath(string readyPath) => readyPath + ".listening";
 
+    private const int OwnerIdLength = 32;
+
     /// <summary>Bytes in a GUID <c>N</c> owner identifier followed by a newline.</summary>
-    internal const int OwnerHeartbeatFrameLength = 33;
+    internal const int OwnerHeartbeatFrameLength = OwnerIdLength + 1;
 
     /// <summary>Single byte sent by the anchor after accepting an owner heartbeat.</summary>
     internal const byte OwnerHeartbeatAcknowledgement = (byte)'R';
@@ -73,8 +132,58 @@ internal static class KeycloakWorkerProtocol
     /// <summary>Checks the port range shared by the heartbeat client and listener.</summary>
     internal static bool IsOwnerHeartbeatPort(int port) => port is >= MinimumOwnerHeartbeatPort and <= MaximumOwnerHeartbeatPort;
 
+    /// <summary>Checks for an exact, unpadded GUID <c>N</c> owner identifier without normalizing its case.</summary>
+    internal static bool IsOwnerId(string? ownerId) =>
+        ownerId is { Length: OwnerIdLength } && Guid.TryParseExact(ownerId, "N", out _);
+
     /// <summary>Encodes an already validated owner identifier verbatim with its ASCII newline terminator.</summary>
     internal static byte[] EncodeOwnerHeartbeatFrame(string ownerId) => Encoding.ASCII.GetBytes(ownerId + "\n");
+}
+
+/// <summary>Shares the positional reconciliation command between the host launcher and the worker dispatcher.</summary>
+/// <param name="DesiredPath">The public desired realm declaration.</param>
+/// <param name="BindingsPath">The private runtime bindings.</param>
+/// <param name="ResultPath">The destination for the reconciliation receipt.</param>
+internal sealed record KeycloakReconcileCommand(string DesiredPath, string BindingsPath, string ResultPath)
+{
+    /// <summary>Writes the mode flag followed by the desired declaration, bindings, and receipt paths.</summary>
+    internal string[] ToArguments() => [KeycloakWorkerProtocol.Reconcile, DesiredPath, BindingsPath, ResultPath];
+
+    /// <summary>Reads the exact reconciliation argument layout. A different flag or argument count returns null.</summary>
+    internal static KeycloakReconcileCommand? ParseArguments(ReadOnlySpan<string> args) => args switch
+    {
+        [KeycloakWorkerProtocol.Reconcile, var desired, var bindings, var result] => new(desired, bindings, result),
+        _ => null
+    };
+}
+
+/// <summary>Shares the argument layout of the two fenced worker modes across the host and the worker.</summary>
+/// <param name="ReadyPath">The path used for the listening marker and, when present, the credential reference.</param>
+/// <param name="Port">The local heartbeat port. The listener validates the allowed range before binding.</param>
+/// <param name="OwnerId">The exact owner identifier carried by the heartbeat.</param>
+/// <param name="InputPath">The private credential declaration path. A null path selects the credential-free fence.</param>
+internal sealed record KeycloakOwnerFenceCommand(string ReadyPath, int Port, string OwnerId, string? InputPath = null)
+{
+    /// <summary>Writes the worker arguments, starting with the mode flag and using an invariant port number.</summary>
+    internal string[] ToArguments()
+    {
+        var port = Port.ToString(CultureInfo.InvariantCulture);
+        return InputPath is null
+            ? [KeycloakWorkerProtocol.OwnerFence, ReadyPath, port, OwnerId]
+            : [KeycloakWorkerProtocol.FencedMemoryAnchor, InputPath, ReadyPath, port, OwnerId];
+    }
+
+    /// <summary>Reads the exact argument shape for either fenced mode. A different flag or argument count returns null.</summary>
+    /// <exception cref="FormatException">The port in a recognized command is malformed.</exception>
+    /// <exception cref="OverflowException">The port in a recognized command is outside the integer range.</exception>
+    internal static KeycloakOwnerFenceCommand? ParseArguments(ReadOnlySpan<string> args) => args switch
+    {
+        [KeycloakWorkerProtocol.OwnerFence, var ready, var port, var owner]
+            => new(ready, int.Parse(port, CultureInfo.InvariantCulture), owner),
+        [KeycloakWorkerProtocol.FencedMemoryAnchor, var input, var ready, var port, var owner]
+            => new(ready, int.Parse(port, CultureInfo.InvariantCulture), owner, input),
+        _ => null
+    };
 }
 
 /// <summary>Private JSON declaration shared by the host-side stager and the sealed-memory anchor.</summary>

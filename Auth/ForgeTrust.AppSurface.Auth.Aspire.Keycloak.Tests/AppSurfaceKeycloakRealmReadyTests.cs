@@ -18,6 +18,20 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
 
         Assert.Same(first, second);
         Assert.Equal("keycloak-proof-realm-ready", first.Resource.Resource.Name);
+        var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve();
+        Assert.Equal("dotnet", first.Resource.Resource.Command);
+        Assert.Equal(worker.Directory, first.Resource.Resource.WorkingDirectory);
+        var commandArguments = new List<object>();
+        var commandContext = new CommandLineArgsCallbackContext(commandArguments, first.Resource.Resource, CancellationToken.None);
+        foreach (var annotation in first.Resource.Resource.Annotations.OfType<CommandLineArgsCallbackAnnotation>())
+        {
+            await annotation.Callback(commandContext);
+        }
+        Assert.Equal(
+            ["exec", "--runtimeconfig", worker.RuntimeConfigPath, "--depsfile", worker.DependencyManifestPath,
+                worker.AssemblyPath, "--appsurface-keycloak-realm-ready"],
+            commandArguments.Cast<string>());
+
         var wait = Assert.Single(first.Resource.Resource.Annotations.OfType<WaitAnnotation>());
         Assert.Equal(keycloak.Resource.Resource.Name, wait.Resource.Name);
         Assert.Equal(WaitType.WaitUntilHealthy, wait.WaitType);
@@ -95,25 +109,27 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
     {
         var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve();
 
-        Assert.Equal("exec", worker.Arguments[0]);
-        Assert.Contains("--runtimeconfig", worker.Arguments, StringComparer.Ordinal);
-        Assert.Contains("--depsfile", worker.Arguments, StringComparer.Ordinal);
-        Assert.Contains(
-            worker.Arguments,
-            argument => argument.EndsWith(
-                $"{AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName}.dll",
-                StringComparison.Ordinal));
-        Assert.Equal("--appsurface-keycloak-realm-ready", worker.Arguments[^1]);
+        var assemblyName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
+        Assert.Equal(TestPathUtils.PathUnder(worker.Directory, $"{assemblyName}.dll"), worker.AssemblyPath);
+        Assert.Equal(TestPathUtils.PathUnder(worker.Directory, $"{assemblyName}.runtimeconfig.json"), worker.RuntimeConfigPath);
+        Assert.Equal(TestPathUtils.PathUnder(worker.Directory, $"{assemblyName}.deps.json"), worker.DependencyManifestPath);
     }
 
-    [Fact]
-    public void WorkerResolver_UsesThePayloadCopiedByTheNuGetBuildTargetToConsumerOutput()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WorkerResolver_FindsThePayloadInConsumerOutputOrDirectlyInThePackage(bool installedPackage)
     {
         using var directory = new TempDirectory();
         var assemblyName = typeof(AppSurfaceKeycloakRealmReadyWorker).Assembly.GetName().Name!;
         var workerAssemblyName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
-        var outputDirectory = TestPathUtils.PathUnder(directory.Path, "consumer", "bin");
-        var workerDirectory = TestPathUtils.PathUnder(outputDirectory, "appsurface-keycloak-realm-ready");
+        var outputDirectory = installedPackage
+            ? TestPathUtils.PathUnder(directory.Path, "lib", "net10.0")
+            : TestPathUtils.PathUnder(directory.Path, "consumer", "bin");
+        var workerDirectory = installedPackage
+            ? TestPathUtils.PathUnder(directory.Path, "tools", "net10.0", "any", "realm-ready")
+            : TestPathUtils.PathUnder(outputDirectory, "appsurface-keycloak-realm-ready");
+        Directory.CreateDirectory(outputDirectory);
         Directory.CreateDirectory(workerDirectory);
         var assemblyPath = TestPathUtils.PathUnder(outputDirectory, $"{assemblyName}.dll");
         File.WriteAllText(assemblyPath, string.Empty);
@@ -123,8 +139,8 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
 
         var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve(assemblyPath);
 
-        Assert.Equal(workerDirectory, worker.WorkingDirectory);
-        Assert.Contains(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.dll"), worker.Arguments, StringComparer.Ordinal);
+        Assert.Equal(workerDirectory, worker.Directory);
+        Assert.Equal(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.dll"), worker.AssemblyPath);
     }
 
     [Theory]
@@ -152,8 +168,32 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
         }
 
         var worker = AppSurfaceKeycloakRealmReadyWorker.ResolveBundled(directory.Path);
-        Assert.Equal(workerDirectory, worker.WorkingDirectory);
-        Assert.Contains(TestPathUtils.PathUnder(workerDirectory, $"{assemblyName}.dll"), worker.Arguments, StringComparer.Ordinal);
+        Assert.Equal(workerDirectory, worker.Directory);
+        Assert.Equal(TestPathUtils.PathUnder(workerDirectory, $"{assemblyName}.dll"), worker.AssemblyPath);
+    }
+
+    [Fact]
+    public void WorkerResolver_DistinguishesDotnetNamedAppHostFromSharedMuxerWithUnrelatedHostFxrDirectory()
+    {
+        using var directory = new TempDirectory();
+        var executable = TestPathUtils.PathUnder(directory.Path, "dotnet");
+        var unrelatedHostFxr = TestPathUtils.PathUnder(directory.Path, "host", "fxr");
+        Directory.CreateDirectory(unrelatedHostFxr);
+        File.WriteAllText(executable, "fixture apphost");
+        var workerDirectory = TestPathUtils.PathUnder(directory.Path, "appsurface-keycloak-realm-ready");
+        Directory.CreateDirectory(workerDirectory);
+        var workerName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
+        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerName}.dll"), string.Empty);
+        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerName}.deps.json"), string.Empty);
+        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerName}.runtimeconfig.json"), string.Empty);
+
+        var worker = AppSurfaceKeycloakRealmReadyWorker.ResolveBundledFromAppHost(executable, executable);
+
+        Assert.Equal(workerDirectory, worker.Directory);
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmReadyWorker.ResolveBundledFromAppHost(
+            executable,
+            TestPathUtils.PathUnder(directory.Path, "application.dll")));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable, error.Code);
     }
 
     [Fact]

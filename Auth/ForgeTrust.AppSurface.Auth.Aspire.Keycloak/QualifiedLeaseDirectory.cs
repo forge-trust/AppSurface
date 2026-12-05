@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using Microsoft.Win32.SafeHandles;
+using static ForgeTrust.AppSurface.Auth.Keycloak.DarwinArm64FileInterop;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
@@ -36,13 +38,7 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     private const int MaximumMarkerLength = 65_536;
 
     // Darwin fcntl.h, errno.h, stat.h, and stdio.h values for this ARM64 lease boundary.
-    private const int OpenReadOnly = 0x0000;
     private const int OpenReadWrite = 0x0002;
-    private const int OpenNonBlocking = 0x00000004;
-    private const int OpenNoFollow = 0x00000100;
-    private const int OpenDirectoryFlag = 0x00100000;
-    private const int OpenCloseOnExec = 0x01000000;
-    private const int OpenNoFollowAny = 0x20000000;
     private const int OpenAtFlags = OpenNoFollow | OpenCloseOnExec | OpenNonBlocking;
     private const int LockExclusive = 0x02;
     private const int LockNonBlocking = 0x04;
@@ -51,9 +47,6 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     private const int FileExists = 17;
     private const int WouldBlock = 35;
     private const uint RenameExclusive = 0x00000004;
-    private const int FileTypeMask = 0xf000;
-    private const int DirectoryType = 0x4000;
-    private const int RegularFileType = 0x8000;
     private const int PermissionModeMask = 0xfff;
     private const int PrivateDirectoryMode = (int)(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     private const int PrivateFileMode = (int)(UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -76,21 +69,20 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
             Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             _root = OpenDirectory(root);
             ValidateDirectory(_root);
-            Path = System.IO.Path.Combine(root, key);
+            Path = PathUtils.PathUnder(root, key);
             if (mkdirat(_root, key, PrivateDirectoryMode) != 0 && Marshal.GetLastPInvokeError() != FileExists)
                 throw new QualifiedOwnershipFailure("UnsafeLeasePath");
-            _directory = OpenAt(_root, key, OpenDirectoryFlag);
-            ValidateDirectory(_directory);
-            _directoryId = Id(_directory);
+            _directory = OpenAt(_root, key, OpenDirectoryOnly);
+            _directoryId = ValidateDirectory(_directory);
             try
             {
-                using var created = NewPrivateFile(System.IO.Path.Combine(Path, "owner.lock"));
+                using var created = NewPrivateFile(PathUtils.PathUnder(Path, "owner.lock"));
             }
-            catch (IOException) when (File.Exists(System.IO.Path.Combine(Path, "owner.lock"))
-                || new FileInfo(System.IO.Path.Combine(Path, "owner.lock")).LinkTarget is not null)
+            catch (IOException) when (File.Exists(PathUtils.PathUnder(Path, "owner.lock"))
+                || new FileInfo(PathUtils.PathUnder(Path, "owner.lock")).LinkTarget is not null)
             { }
             _lock = OpenAt(_directory, "owner.lock", OpenReadWrite);
-            ValidateFile(_lock);
+            InspectPrivateFile(_lock);
             if (flock(_lock, LockExclusive | LockNonBlocking) != 0)
                 throw new QualifiedOwnershipFailure(Marshal.GetLastPInvokeError() == WouldBlock ? "Contention" : "LockUnavailable");
             _lockId = Id(_lock);
@@ -121,7 +113,7 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     /// <exception cref="QualifiedOwnershipFailure">The directory could not be created or verified for other reasons.</exception>
     internal static FileId? TryCreatePrivateRunDirectory(string root, string ownerId)
     {
-        if (!Guid.TryParseExact(ownerId, "N", out _)) throw new QualifiedOwnershipFailure("UnsafeRunDirectory");
+        if (!KeycloakWorkerProtocol.IsOwnerId(ownerId)) throw new QualifiedOwnershipFailure("UnsafeRunDirectory");
         using var parent = OpenDirectory(root);
         ValidateDirectory(parent);
         if (mkdirat(parent, ownerId, PrivateDirectoryMode) != 0)
@@ -129,29 +121,36 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
             if (Marshal.GetLastPInvokeError() == FileExists) return null;
             throw new QualifiedOwnershipFailure("UnsafeRunDirectory");
         }
-        using var directory = OpenAt(parent, ownerId, OpenDirectoryFlag);
+        using var directory = OpenAt(parent, ownerId, OpenDirectoryOnly);
         return ValidateDirectory(directory);
     }
 
     internal void VerifyAnchor()
     {
         using var path = OpenDirectory(Path);
-        ValidateDirectory(path);
-        if (Id(path) != _directoryId || Identity("owner.lock") != _lockId) throw new QualifiedOwnershipFailure("LeaseAnchorChanged");
+        if (ValidateDirectory(path) != _directoryId || Identity("owner.lock") != _lockId)
+            throw new QualifiedOwnershipFailure("LeaseAnchorChanged");
     }
     internal bool Exists(string name)
     {
-        var fd = openat(_directory, name, OpenAtFlags);
-        if (fd >= 0) { using var file = new SafeFileHandle((IntPtr)fd, true); ValidateFile(file); return true; }
+        var fd = OpenAtNative(_directory, name, OpenAtFlags);
+        if (fd >= 0)
+        {
+            using var file = new SafeFileHandle((IntPtr)fd, true);
+            InspectPrivateFile(file);
+            return true;
+        }
         if (Marshal.GetLastPInvokeError() == NoSuchFile) return false;
         throw new QualifiedOwnershipFailure("UnsafeMarker");
     }
     internal byte[] Read(string name)
     {
-        using var handle = OpenAt(_directory, name, OpenReadOnly); ValidateFile(handle);
-        var stat = Inspect(handle);
+        using var handle = OpenAt(_directory, name, OpenReadOnly);
+        var stat = InspectPrivateFile(handle);
         ValidateMarkerLength(stat.Size);
-        using var file = new FileStream(handle, FileAccess.Read); var bytes = new byte[(int)stat.Size]; file.ReadExactly(bytes);
+        using var file = new FileStream(handle, FileAccess.Read);
+        var bytes = new byte[(int)stat.Size];
+        file.ReadExactly(bytes);
         if (file.ReadByte() != -1 || Id(handle) != ToId(stat)) throw new QualifiedOwnershipFailure("MarkerChanged");
         return bytes;
     }
@@ -161,21 +160,36 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     {
         if (length is < 2 or > MaximumMarkerLength) throw new QualifiedOwnershipFailure("InvalidMarker");
     }
-    internal FileId Identity(string name) { using var handle = OpenAt(_directory, name, OpenReadOnly); ValidateFile(handle); return Id(handle); }
+    internal FileId Identity(string name)
+    {
+        using var handle = OpenAt(_directory, name, OpenReadOnly);
+        return ToId(InspectPrivateFile(handle));
+    }
     internal void WriteNew(string name, byte[] bytes) => Write(name, bytes, false);
     internal void Replace(string name, byte[] bytes) => Write(name, bytes, true);
     private void Write(string name, byte[] bytes, bool replace)
     {
         var temporary = ".staged-" + Guid.NewGuid().ToString("N");
-        using (var file = NewPrivateFile(System.IO.Path.Combine(Path, temporary)))
+        var stagedPath = PathUtils.PathUnder(Path, temporary);
+        var staged = false;
+        try
         {
-            file.Write(bytes); file.Flush(true);
+            using (var file = NewPrivateFile(stagedPath))
+            {
+                staged = true;
+                file.Write(bytes); file.Flush(true);
+            }
+            if (!replace && Exists(name)) throw new QualifiedOwnershipFailure("QualifiedActiveOwner");
+            var renamed = replace ? renameat(_directory, temporary, _directory, name)
+                : renameatx_np(_directory, temporary, _directory, name, RenameExclusive);
+            if (renamed != 0) throw new QualifiedOwnershipFailure("MarkerPersistenceUncertain");
+            staged = false;
+            if (fsync(_directory) != 0) throw new QualifiedOwnershipFailure("MarkerPersistenceUncertain");
         }
-        if (!replace && Exists(name)) throw new QualifiedOwnershipFailure("QualifiedActiveOwner");
-        var renamed = replace ? renameat(_directory, temporary, _directory, name)
-            : renameatx_np(_directory, temporary, _directory, name, RenameExclusive);
-        if (renamed != 0 || fsync(_directory) != 0)
-            throw new QualifiedOwnershipFailure("MarkerPersistenceUncertain");
+        finally
+        {
+            if (staged) _ = unlinkat(_directory, temporary, 0);
+        }
     }
     internal void Delete(string name)
     {
@@ -211,12 +225,12 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     }
     private static SafeFileHandle OpenDirectory(string path)
     {
-        var fd = open(path, OpenNoFollowAny | OpenDirectoryFlag | OpenCloseOnExec | OpenNonBlocking);
+        var fd = OpenNative(path, OpenNoFollowAny | OpenDirectoryOnly | OpenCloseOnExec | OpenNonBlocking);
         if (fd < 0) throw new QualifiedOwnershipFailure("UnsafeLeasePath"); return new((IntPtr)fd, true);
     }
     private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, int flags)
     {
-        var fd = openat(parent, name, flags | OpenAtFlags);
+        var fd = OpenAtNative(parent, name, flags | OpenAtFlags);
         if (fd < 0) throw new QualifiedOwnershipFailure("UnsafeRecord"); return new((IntPtr)fd, true);
     }
     private static DarwinArm64FileMetadata Inspect(SafeFileHandle fd)
@@ -231,20 +245,21 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     private static FileId ValidateDirectory(SafeFileHandle fd)
     {
         var status = Inspect(fd);
-        if ((status.Mode & FileTypeMask) != DirectoryType
+        if (!status.IsDirectory
             || (status.Mode & PermissionModeMask) != PrivateDirectoryMode || status.Owner != getuid())
             throw new QualifiedOwnershipFailure("UnsafeLeasePath");
         return ToId(status);
     }
-    private static void ValidateFile(SafeFileHandle fd)
+    /// <summary>Returns the same opened-file metadata used to approve type, permissions, owner, and link count.</summary>
+    /// <exception cref="QualifiedOwnershipFailure">The file metadata is unavailable or fails the lease file policy.</exception>
+    private static DarwinArm64FileMetadata InspectPrivateFile(SafeFileHandle fd)
     {
         var status = Inspect(fd);
-        if ((status.Mode & FileTypeMask) != RegularFileType
+        if (!status.IsRegularFile
             || (status.Mode & PermissionModeMask) != PrivateFileMode || status.Owner != getuid() || status.Links != 1)
             throw new QualifiedOwnershipFailure("UnsafeRecord");
+        return status;
     }
-    [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int open(string path, int flags);
-    [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int openat(SafeFileHandle fd, string path, int flags);
     [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int mkdirat(SafeFileHandle fd, string path, int mode);
     [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int flock(SafeFileHandle fd, int operation);
     [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int renameat(SafeFileHandle source, string name, SafeFileHandle target, string targetName);

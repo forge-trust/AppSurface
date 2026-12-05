@@ -13,12 +13,14 @@ package feeds. These directories intentionally have no project files.
 
 The public configuration is a PascalCase JSON object shared by both programs. The web accepts one argument, the
 configuration path. The seed accepts three arguments in order: public configuration path, private input path, and
-sanitized receipt path. The configuration contains `Authority`, `ClientId`, `Realm`, `Username`, `ExpectedRunId`,
+sanitized receipt path. The configuration contains `Authority`, `AdminAuthority`, `ClientId`, `Realm`, `Username`, `ExpectedRunId`,
 `KeycloakHost`, `KeycloakPort`, `CertificatePath`, `ReferencePath`, `WebBaseAddress`, `ListenUrl`, `SeedReceiptPath`,
 `WorkerReceiptPath`, `SeedMode`, `ClientMode`, `CallbackPath`, and `SignedOutCallbackPath`. The worker receipt
 defaults to `/proof/state/worker-result.json`. The seed mode defaults to `success`; failure and drift modes belong
-to the separate adversarial proof cases. Each fixture permits only its `https://localhost:<KeycloakPort>/realms/<realm>`
-issuer and a synthetic `seeded-user`.
+to the separate adversarial proof cases. `AdminAuthority` is `https://localhost:<KeycloakPort>/realms/<realm>`,
+including when `Authority` uses the public tunnel issuer. `Authority` is the logical issuer. The web validates its host
+and port while connecting through loopback on `KeycloakPort`. The seed uses `AdminAuthority` for the local Admin API.
+Each fixture permits only its configured issuer and a synthetic `seeded-user`.
 
 | Fixture | Realm and client | Mode | Callbacks |
 | --- | --- | --- | --- |
@@ -50,10 +52,10 @@ code flow and `SaveTokens` disabled.
 The web exposes anonymous `GET /state` with `authenticated`, `subject`, `roles`, `name`, and the application-subject
 match boolean. `GET /login` starts
 the actual OIDC challenge; `GET /logout` signs out through the cookie and OIDC handlers; `/` is a small browser page;
-and `/proof` requires authentication and checks the seeded subject. The seed and OIDC backchannels disable proxies and
-redirects, accept only the exact configured `localhost:<KeycloakPort>` target, connect through the shared loopback
-network namespace, retain the logical issuer hostname for TLS validation, and require the mounted leaf certificate's
-exact SHA-256 pin, valid dates, and matching hostname. SIGTERM/SIGINT stop both fixtures so the supervisor can own
+and `/proof` requires authentication and checks the seeded subject. The seed Admin API disables proxies and redirects
+and accepts only the configured localhost endpoint. OIDC backchannels preserve the configured logical issuer for TLS
+validation while connecting through loopback on `KeycloakPort`. Both require the mounted leaf certificate's exact
+SHA-256 pin, valid dates, and matching hostname. SIGTERM/SIGINT stop both fixtures so the supervisor can own
 the bounded 30-second teardown.
 
 The [combined #888 replay](../../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) also exercises the

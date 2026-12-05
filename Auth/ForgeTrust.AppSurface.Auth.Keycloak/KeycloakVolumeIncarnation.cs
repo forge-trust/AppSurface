@@ -38,9 +38,6 @@ internal sealed record KeycloakVolumeIncarnation(
     private const uint DatabaseOwnershipStatxMask =
         LinuxArm64Statx.TypeField | LinuxArm64Statx.LinkCountField | LinuxArm64Statx.InodeField | OwnerFields;
     private const uint RequestedStatxMask = LinuxArm64Statx.TypeField | LinuxArm64Statx.InodeField | LinuxArm64Statx.BirthTimeField;
-    private const ushort FileTypeMask = 0xF000;
-    private const ushort DirectoryType = 0x4000;
-    private const ushort RegularFileType = 0x8000;
 
     /// <summary>Reads only the mount root's filesystem identity metadata.</summary>
     /// <param name="volumeRoot">The fixed worker mount or an isolated native test directory.</param>
@@ -159,7 +156,7 @@ internal sealed record KeycloakVolumeIncarnation(
 
             var status = new LinuxArm64Statx(stat);
             if (!status.HasFields(DatabaseOwnershipStatxMask)
-                || (status.Mode & FileTypeMask) != RegularFileType || status.LinkCount == 0 || status.Inode == 0)
+                || !LinuxArm64Statx.IsRegularFile(status.Mode) || status.LinkCount == 0 || status.Inode == 0)
                 throw new InvalidDataException("The pinned H2 database metadata was incomplete or unsafe.");
 
             return (status.UserId, status.GroupId);
@@ -203,7 +200,7 @@ internal sealed record KeycloakVolumeIncarnation(
         if (!status.HasFields(RequestedStatxMask))
             throw InvalidMetadata();
 
-        if ((status.Mode & FileTypeMask) != DirectoryType)
+        if (!LinuxArm64Statx.IsDirectory(status.Mode))
             throw InvalidMetadata();
 
         var inode = status.Inode;

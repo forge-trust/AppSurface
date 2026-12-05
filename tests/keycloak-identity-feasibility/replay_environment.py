@@ -13,9 +13,30 @@ from xml.sax.saxutils import quoteattr
 
 
 SDK_VERSION = '10.0.402'
+FIXTURE_SDK_IMAGE = 'mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b'
 KEYCLOAK_FIXTURE_REPOSITORY = 'quay.io/keycloak/keycloak'
 KEYCLOAK_FIXTURE_RELEASE = '26.7.2'
 KEYCLOAK_FIXTURE_DIGEST = 'sha256:831330513f55695572286e521f94fcd3c7e285250ed5b848090265a33192f669'
+
+
+@dataclass(frozen=True)
+class JsonReceiptSnapshot:
+    """Parsed receipt data and the digest of the exact bytes used to parse it."""
+
+    value: dict
+    sha256: str
+
+
+def read_json_receipt(path: Path) -> JsonReceiptSnapshot:
+    """Read a receipt once so its parsed value and digest share one byte snapshot."""
+    raw = path.read_bytes()
+    return JsonReceiptSnapshot(json.loads(raw), hashlib.sha256(raw).hexdigest())
+
+
+def supervised_lease_directory(lease_root: Path, daemon_id: str, volume_name: str) -> Path:
+    """Match the supervised adapter's lease key for the daemon and volume."""
+    identity = f'{daemon_id}\n{volume_name}'.encode('utf-8')
+    return lease_root / hashlib.sha256(identity).hexdigest()
 
 
 def keycloak_fixture_image(*, tagged: bool) -> str:
@@ -35,6 +56,20 @@ def docker_endpoint(requested: str | None = None, recorded: str | None = None) -
     if endpoint not in (desktop, 'unix:///var/run/docker.sock'):
         raise ValueError('unqualified Docker endpoint')
     return endpoint
+
+
+def is_stopped_container_state(state: dict) -> bool:
+    """Check that Docker reports a created or exited container with no live process."""
+    return (
+        not (state['Running'] or state['Paused'] or state['Restarting'])
+        and state['Pid'] == 0
+        and state['Status'] in ('created', 'exited')
+    )
+
+
+def is_stopped_process_census(result: subprocess.CompletedProcess[str]) -> bool:
+    """Check that Docker top explicitly reports a stopped container and lists no processes."""
+    return result.returncode == 1 and 'is not running' in result.stderr.lower() and not result.stdout.strip()
 
 
 def dotnet_host(sdk: Path | None, recorded_sdk: str | None = None) -> Path:
@@ -91,21 +126,72 @@ class OfflineBuildResult:
         return final_command.stage if final_command.exit_code else None
 
 
+@dataclass(frozen=True)
+class OfflineNuGetConfiguration:
+    """The restore config, private environment, and policy used to verify its assets."""
+
+    config_path: Path
+    environment: dict[str, str]
+    packages: Path
+    feed: Path | None
+
+    def verify_assets(self, assets: Path) -> None:
+        """Require the configured sources and the exact private package folder.
+
+        A restore without a feed may resolve no package libraries and must leave its cache empty.
+        """
+        if self.feed is not None and self.feed.resolve(strict=True) != self.feed:
+            raise ValueError('offline restore feed path changed')
+        verify_offline_restore_assets(assets, package_folder=str(self.packages), feed=self.feed)
+        if self.feed is None:
+            verify_empty_cache(self.packages)
+
+
+def verify_offline_restore_assets(assets: Path, *, package_folder: str, feed: Path | None = None) -> None:
+    """Verify effective restore inputs before the next SDK command.
+
+    Without a feed, require no sources and no libraries. The package folder must be the
+    exact path visible to the SDK and can be a container mount. Callers verify the
+    corresponding host cache separately.
+    """
+    restored = json.loads(assets.read_text())
+    project = restored.get('project') if isinstance(restored, dict) else None
+    restore = project.get('restore') if isinstance(project, dict) else None
+    if not isinstance(restore, dict):
+        raise ValueError('offline restore metadata is missing')
+    sources = restore.get('sources', {})
+    expected_sources = set() if feed is None else {str(feed)}
+    if not isinstance(sources, dict) or set(sources) != expected_sources:
+        raise ValueError('offline restore recorded unexpected package sources')
+    if feed is None and restored.get('libraries') != {}:
+        raise ValueError('offline restore resolved package libraries')
+    folders = restored.get('packageFolders')
+    if not isinstance(folders, dict) or set(folders) != {package_folder}:
+        raise ValueError('offline restore recorded unexpected package folders')
+
+
+def write_offline_nuget_config(directory: Path, *, feed: Path | None = None) -> Path:
+    """Clear NuGet sources and fallback folders, optionally allowing a resolved local feed."""
+    source = '' if feed is None else f'<add key="fixture" value={quoteattr(str(feed))} />'
+    config = directory / 'NuGet.Config'
+    config.write_text(f'<configuration><packageSources><clear />{source}</packageSources>'
+                      '<fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>\n')
+    return config
+
+
 def prepare_offline_nuget(dotnet: Path, directory: Path, packages: Path, *,
-                          feed: Path | None = None) -> tuple[Path, dict[str, str]]:
+                          feed: Path | None = None) -> OfflineNuGetConfiguration:
     """Write a restore config and create private caches for an isolated SDK consumer.
 
     The config clears all sources and fallbacks. An optional local feed is the only source added.
-    Use the returned config with --configfile, then verify the effective sources from the assets file.
+    Use the configured path and environment for restore, then verify the resulting assets.
     """
     http_cache = packages.parent / 'http-cache'
     scratch = packages.parent / 'scratch'
     for cache in (packages, http_cache, scratch):
         cache.mkdir(mode=0o700, parents=True)
-    source = '' if feed is None else f'<add key="fixture" value={quoteattr(str(feed.resolve(strict=True)))} />'
-    config = directory / 'NuGet.Config'
-    config.write_text(f'<configuration><packageSources><clear />{source}</packageSources>'
-                      '<fallbackPackageFolders><clear /></fallbackPackageFolders></configuration>\n')
+    feed = feed.resolve(strict=True) if feed is not None else None
+    config = write_offline_nuget_config(directory, feed=feed)
 
     # MSBuild reads environment variables as properties, which can override the isolated config.
     restore_overrides = {'restoresources', 'restoreadditionalprojectsources', 'restorefallbackfolders',
@@ -115,11 +201,11 @@ def prepare_offline_nuget(dotnet: Path, directory: Path, packages: Path, *,
                NUGET_HTTP_CACHE_PATH=str(http_cache), NUGET_SCRATCH=str(scratch),
                DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1',
                MSBUILDDISABLENODEREUSE='1')
-    return config, env
+    return OfflineNuGetConfiguration(config, env, packages, feed)
 
 
 def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, logs: tuple[Path, Path],
-                      publish_to: Path | None = None, exact_package_folder: bool = False) -> OfflineBuildResult:
+                      publish_to: Path | None = None) -> OfflineBuildResult:
     """Verify private restore assets before building or publishing, then verify the final state.
 
     Require the restore log and the build or publish log before preparing the private caches.
@@ -129,58 +215,32 @@ def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, logs: tu
     if len(logs) != 2 or any(not isinstance(path, Path) for path in logs):
         raise ValueError('provide both the restore log path and the build or publish log path')
     restore_log, output_log = logs
-    packages = cache_root / 'nuget'
-    config, env = prepare_offline_nuget(dotnet, project.parent, packages)
+    nuget = prepare_offline_nuget(dotnet, project.parent, cache_root / 'nuget')
     assets = project.parent / 'obj/project.assets.json'
     stage = 'build' if publish_to is None else 'publish'
     build = [str(dotnet), stage, str(project), '--no-restore', '-c', 'Release',
              '-m:1', '-nr:false', '-p:UseSharedCompilation=false']
     if publish_to is not None:
         build.extend(['--output', str(publish_to)])
-    restore = [str(dotnet), 'restore', str(project), '--configfile', str(config), '--packages', str(packages)]
+    restore = [str(dotnet), 'restore', str(project), '--configfile', str(nuget.config_path),
+               '--packages', str(nuget.packages)]
     commands = [('restore', restore, restore_log), (stage, build, output_log)]
     outcomes = []
     for stage, command, log_path in commands:
         started = time.monotonic()
         with log_path.open('x') as log:
-            result = subprocess.run(command, cwd=project.parent, env=env, stdout=log,
+            result = subprocess.run(command, cwd=project.parent, env=nuget.environment, stdout=log,
                                     stderr=subprocess.STDOUT, timeout=120)
             outcomes.append(OfflineBuildStep(stage, command, result.returncode, time.monotonic() - started))
             if result.returncode:
                 break
             try:
-                verify_offline_restore(assets, packages, exact_package_folder=exact_package_folder)
+                nuget.verify_assets(assets)
             except (OSError, ValueError) as error:
                 verification = f'verify-{stage}'
                 log.write(f'\n{verification} failed: {error}\n')
                 return OfflineBuildResult(tuple(outcomes), verification_failure=verification)
     return OfflineBuildResult(tuple(outcomes))
-
-
-def verify_offline_restore(assets: Path, packages: Path, *, exact_package_folder: bool = False,
-                           feed: Path | None = None) -> None:
-    """Require the approved source set and optionally the exact private package folder.
-
-    With no feed, restore may resolve no package libraries and the package cache must remain empty.
-    With a feed, packages are allowed and the assets must name that local feed as their only source.
-    """
-    restored = json.loads(assets.read_text())
-    project = restored.get('project') if isinstance(restored, dict) else None
-    restore = project.get('restore') if isinstance(project, dict) else None
-    if not isinstance(restore, dict):
-        raise ValueError('offline restore metadata is missing')
-    sources = restore.get('sources', {})
-    expected_sources = set() if feed is None else {str(feed.resolve(strict=True))}
-    if not isinstance(sources, dict) or set(sources) != expected_sources:
-        raise ValueError('offline restore recorded unexpected package sources')
-    if feed is None and restored.get('libraries') != {}:
-        raise ValueError('offline restore resolved package libraries')
-    if exact_package_folder:
-        folders = restored.get('packageFolders')
-        if not isinstance(folders, dict) or set(folders) != {str(packages)}:
-            raise ValueError('offline restore recorded unexpected package folders')
-    if feed is None:
-        verify_empty_cache(packages)
 
 
 def verify_empty_cache(packages: Path) -> None:

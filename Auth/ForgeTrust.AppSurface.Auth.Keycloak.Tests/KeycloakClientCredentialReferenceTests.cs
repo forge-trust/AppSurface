@@ -20,12 +20,15 @@ public sealed class KeycloakClientCredentialReferenceTests
 
         var json = JsonSerializer.Serialize(reference);
         var copy = JsonSerializer.Deserialize<KeycloakClientCredentialReference>(json)!;
+        using var document = JsonDocument.Parse(json);
 
         Assert.Equal(string.Empty, copy.RunDirectory);
         Assert.Equal(identity, copy.MemoryIdentity);
         Assert.Equal(reference.Authority, copy.Authority);
         Assert.Equal(RunId, copy.RunId);
         Assert.Equal("web-client", copy.ClientId);
+        Assert.Equal(new[] { "Authority", "ClientId", "MemoryIdentity", "RunDirectory", "RunId" },
+            document.RootElement.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal));
     }
 
     // protects: bad process/file declarations fail without native access.
@@ -73,10 +76,13 @@ public sealed class KeycloakClientCredentialReferenceTests
         const string credentialMarker = "credential-must-never-be-on-reference";
         var serialized = JsonSerializer.Serialize(reference);
         var roundTripped = JsonSerializer.Deserialize<KeycloakClientCredentialReference>(serialized)!;
+        using var document = JsonDocument.Parse(serialized);
         Assert.Equal(reference.RunDirectory, roundTripped.RunDirectory);
         Assert.Equal(reference.RunId, roundTripped.RunId);
         Assert.Equal(reference.Authority, roundTripped.Authority);
         Assert.Equal(reference.ClientId, roundTripped.ClientId);
+        Assert.Equal(new[] { "Authority", "ClientId", "RunDirectory", "RunId" },
+            document.RootElement.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal));
         Assert.DoesNotContain(credentialMarker, serialized, StringComparison.Ordinal);
     }
 
@@ -92,6 +98,13 @@ public sealed class KeycloakClientCredentialReferenceTests
     {
         Assert.Throws<ArgumentException>(() => new KeycloakClientCredentialReference(
             System.IO.Path.GetTempPath(), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Authority, "web-client"));
+    }
+
+    [Fact]
+    public void RejectsWhitespacePaddedGuidNRunIdentifier()
+    {
+        Assert.Throws<ArgumentException>(() => new KeycloakClientCredentialReference(
+            System.IO.Path.GetTempPath(), " " + RunId, Authority, "web-client"));
     }
 
     [Fact]

@@ -22,10 +22,11 @@ a provider binding must also differ from the client binding. Missing, extra, non
 with `ASKEYC027` before value resolution. Public client mode has no client-secret binding. Neither options nor the
 [web configuration projection](AppSurfaceKeycloakConfigurationProjection.cs) contains credential values.
 
-Normal public registration and supported owned lifetime integration for these declarations remain pending the
-[lifecycle gate](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results). These candidate declarations do not make
-the current public registration overload a configured reconciler. The internal feasibility registration remains
-qualified separately; see [Approach B](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results).
+This branch exposes these declarations through the typed public registration overload when an explicit
+`SupervisedExecution` profile is supplied. It validates the bindings at registration and resolves values only after
+the run owns its resources. The ordinary overload remains the public-client baseline and does not enable configured
+reconciliation. This is still a candidate pending the separate acceptance, API commitment, publication, and downstream
+adoption gates recorded in the [lifecycle checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results).
 
 The pure [credential reference](../../docs/client-credential-reference.md) describes one captured run/client identity.
 Its reader has the documented macOS ARM64, expiry, filesystem and trusted-ancestor constraints. Do not replace it
@@ -133,6 +134,9 @@ framework-dependent `net10.0` DLL, with no apphost, self-contained runtime or si
 complete publish directory under `tools/net10.0/any/realm-ready/`, including dependency assemblies, satellite
 resources and runtime-specific subdirectories. The worker host must provide a compatible `Microsoft.NETCore.App` 10 runtime; see [.NET framework-dependent deployment](https://learn.microsoft.com/en-us/dotnet/core/deploying/).
 The `any` directory describes the portable payload layout, and does not establish support on every platform.
+The [shipped build properties](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props) define the worker assembly
+name, the package-relative payload path, and the consumer output directory. The package build, shipped targets, and runtime
+resolver use these layout values.
 
 The [build-transitive target](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets) copies that tree
 to `$(OutDir)appsurface-keycloak-realm-ready/`, preserving relative paths. It runs after `CopyFilesToOutputDirectory`
@@ -147,30 +151,34 @@ Framework-dependent `dotnet publish` output carries the same recursive worker di
 Publish refreshes its package-owned worker directory even when two package versions have identical file timestamps.
 For a single-file AppHost, keep that external directory beside the executable, including when
 `IncludeAllContentForSelfExtract=true`. The self-extracting AppHost can resolve the external worker beside its
-native executable even when the adapter assembly is loaded from the extraction cache. Executable-relative
-lookup supports renamed AppHosts and skips [shared .NET installations](https://learn.microsoft.com/en-us/dotnet/core/distribution-packaging)
-that contain the muxer's `host/fxr` directory.
+native executable even when the adapter assembly is loaded from the extraction cache. Executable-relative lookup
+supports renamed AppHosts. To distinguish a `dotnet`-named AppHost from the shared muxer, the resolver compares the
+process executable with the managed entry path; an unrelated `host/fxr` directory beside an AppHost does not block
+worker resolution.
 
 The Keycloak evidence job runs the [two-version consumer check](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-worker-consumer.py).
 It exercises upgrade, publish, and clean with local fixture packages that share file timestamps. Run it from the repository root with
 `python3 tests/keycloak-identity-feasibility/verify-worker-consumer.py --dotnet <absolute-dotnet-host>`.
 The same job runs the [packed single-file smoke](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-packed-worker-single-file.py)
-against the real adapter archive and its shipped publish target. It checks both layouts in offline consumers,
+against the real adapter archive and its shipped publish target. It supplies a conflicting worker assembly name
+at pack time and requires the package-defined files in both offline consumer layouts,
 including lookup from another directory and `ASKEYC022` when the external runtime configuration is missing.
 It also checks a self-extracting AppHost named `dotnet` and rejection of a complete worker placed beside a private
 copy of the shared muxer.
 
-`BuildRealmReadyWorker` restores the worker and publishes into a fresh subdirectory of the SDK's intermediate
-output path for that pack. The parent pack build supplies the pure-library output first; the nested worker publish disables
-project-reference builds to reuse that matching output. The worker no longer has a reference back to its adapter. Use a normal build-enabled pack after source
-changes. A `--no-build` pack requires matching, previously built project-reference outputs.
+`RestoreRealmReadyWorker` restores the worker during the adapter's explicit Restore phase. `BuildRealmReadyWorker`
+publishes into a fresh subdirectory of the SDK's intermediate output path for that pack. A `pack --no-restore` therefore
+uses the worker assets from an earlier restore and does not initiate another restore. The parent pack build supplies
+the pure-library output first; the nested worker publish disables project-reference builds to reuse that matching
+output. The worker no longer has a reference back to its adapter. Use a normal build-enabled pack after source changes.
+A `--no-build` pack requires matching, previously built project-reference outputs.
 
 The [#888 closure history](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the earlier
 adapter-referencing payload. The [Approach B integration checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
-records the current Aspire-free worker, moved baseline verifier, and internal configured adapter seam. The public
-`RealmReady()` default remains the read-only public-client baseline. The internal seam validates typed same-resource
-administrator/client bindings and stages them only after ownership at `OnBeforeStart`; it is not a committed public
-configuration API. The default public registration's broader Run-policy/import migration remains an open gate.
+records the Aspire-free worker, moved baseline verifier, and configured adapter seam before it was exposed by the typed
+public overload. The public `RealmReady()` default remains the read-only public-client baseline. The typed overload
+validates same-resource administrator/client bindings and stages them only after ownership at `OnBeforeStart`. Both
+public registration paths enforce the local Run policy before writing realm imports or adding graph resources.
 The checkpoint includes separate real-server default-readiness controls for the extracted and consumer-copied
 worker, alongside configured reconciliation/readback and required-seed lifecycle evidence. Both use empty runtime
 caches and isolated payloads; these local proofs do not establish published-package adoption or complete default

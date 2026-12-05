@@ -109,13 +109,13 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     }
 
     [Theory]
-    [InlineData("execution")]
-    [InlineData("volume")]
-    [InlineData("confidential")]
-    [InlineData("mapper")]
-    [InlineData("broker")]
-    [InlineData("required-seed")]
-    public void LegacyRegistrationRejectsOptionsThatNeedTheSupervisedContract(string option)
+    [InlineData("execution", nameof(AppSurfaceKeycloakOptions.SupervisedExecution))]
+    [InlineData("volume", nameof(AppSurfaceKeycloakOptions.PersistentVolumeName))]
+    [InlineData("confidential", nameof(AppSurfaceKeycloakOptions.ClientMode))]
+    [InlineData("mapper", nameof(AppSurfaceKeycloakOptions.Mappers))]
+    [InlineData("broker", nameof(AppSurfaceKeycloakOptions.IdentityProviders))]
+    [InlineData("required-seed", nameof(AppSurfaceKeycloakOptions.RequireIdentitySeed))]
+    public void LegacyRegistrationRejectsOptionsThatNeedTheSupervisedContract(string option, string setting)
     {
         using var directory = new TempDirectory();
         var builder = CreateLocalBuilder();
@@ -137,6 +137,62 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
             }));
 
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+        Assert.Contains(setting, error.Message, StringComparison.Ordinal);
+        Assert.Contains("use the supervised registration overload", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("retained-keycloak-data", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixture-google-client", error.Message, StringComparison.Ordinal);
+        Assert.Empty(builder.Resources);
+        Assert.False(Directory.Exists(import));
+    }
+
+    [Theory]
+    [InlineData("mapper")]
+    [InlineData("provider")]
+    public void LegacyRegistrationRejectsRemovalPoliciesBeforeWritingRealmImport(string removal)
+    {
+        using var directory = new TempDirectory();
+        var builder = CreateLocalBuilder();
+        var import = TestPathUtils.PathUnder(directory.Path, "import");
+
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => builder.AddAppSurfaceKeycloak(
+            "qualified-removal", options =>
+            {
+                options.RealmImportDirectory = import;
+                if (removal == "mapper") options.RemovedMapperNames.Add("legacy-mapper");
+                else options.RemovedIdentityProviderAliases.Add("google");
+            }));
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, error.Code);
+        Assert.Empty(builder.Resources);
+        Assert.False(Directory.Exists(import));
+    }
+
+    [Theory]
+    [InlineData("authority")]
+    [InlineData("redirect")]
+    [InlineData("logout")]
+    public void LegacyRegistrationRejectsNonLoopbackWorkerInputsBeforeWritingRealmImport(string uriKind)
+    {
+        using var directory = new TempDirectory();
+        var builder = CreateLocalBuilder();
+        var import = TestPathUtils.PathUnder(directory.Path, "import");
+        const string externalOrigin = "https://identity.example.test";
+
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => builder.AddAppSurfaceKeycloak(
+            "remote-legacy-worker", options =>
+            {
+                options.RealmImportDirectory = import;
+                var origin = new Uri(externalOrigin);
+                options.ApprovedHttpsOrigins.Add(origin);
+                switch (uriKind)
+                {
+                    case "authority": options.Authority = new Uri(externalOrigin + "/realms/appsurface-dev"); break;
+                    case "redirect": options.RedirectUris.Add(new Uri(externalOrigin + AppSurfaceKeycloakDefaults.CallbackPath)); break;
+                    case "logout": options.PostLogoutRedirectUris.Add(new Uri(externalOrigin + AppSurfaceKeycloakDefaults.SignedOutCallbackPath)); break;
+                }
+            }));
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, error.Code);
         Assert.Empty(builder.Resources);
         Assert.False(Directory.Exists(import));
     }

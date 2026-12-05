@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -243,9 +244,9 @@ internal static class RepositoryEvidenceWorkflow
 
     private static bool IsKeycloakCoveragePath(string? path) => path is not null
         && (path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(NativeCoverageProducerInventory.KeycloakAdapterTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
             || path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Keycloak/", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(NativeCoverageProducerInventory.KeycloakCoreTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
             || path.StartsWith("examples/auth-aspire-keycloak-", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>

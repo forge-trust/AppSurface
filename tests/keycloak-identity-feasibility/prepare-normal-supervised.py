@@ -7,16 +7,32 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import zipfile
 
 from replay_environment import (SDK_VERSION, dotnet_host, prepared_file_manifest, run_offline_build,
                                 verify_prepared_closure, verify_sdk_version)
-from worker_payload import PURE_LIBRARY, read_worker_payload, worker_payload_target
+from worker_payload import (PURE_LIBRARY, WORKER_OUTPUT_DIRECTORY, open_package_snapshot, read_paired_worker_payload,
+                            write_worker_payload)
 
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 
-def stage_verified_composition(composition: dict, root: Path) -> None:
-    """Copy the composition inputs and check their staged bytes before applying candidate overrides."""
+def stage_candidate_packages(pure_archive: Path, adapter_archive: Path, host: Path) -> tuple[str, str]:
+    """Stage the candidate AppHost dependencies and return the pure and adapter SHA-256 digests in that order."""
+    adapter_library = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll'
+    with (
+        open_package_snapshot(pure_archive) as (pure_package, pure_sha256),
+        open_package_snapshot(adapter_archive) as (adapter_package, adapter_sha256),
+    ):
+        pure, worker_payload = read_paired_worker_payload(pure_package, adapter_package)
+        adapter = adapter_package.read('lib/net10.0/' + adapter_library)
+
+    (host / adapter_library).write_bytes(adapter)
+    (host / PURE_LIBRARY).write_bytes(pure)
+    write_worker_payload(host / WORKER_OUTPUT_DIRECTORY, worker_payload)
+    return pure_sha256, adapter_sha256
+
+
+def stage_verified_composition(composition: dict, root: Path) -> bool:
+    """Stage and verify composition inputs, returning whether the full browser manifest was verified."""
     prepared = Path(composition['root'])
     payload = root / 'payload'
     browser = root / 'browser'
@@ -25,6 +41,10 @@ def stage_verified_composition(composition: dict, root: Path) -> None:
     shutil.copytree(prepared / 'browser', browser)
     if sha(browser / 'supervised-browser.mjs') != composition['browserScriptSha256']:
         raise ValueError('prepared browser driver changed')
+    if 'browserManifest' not in composition:
+        return False
+    verify_prepared_closure(browser, composition['browserManifest'])
+    return True
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -43,23 +63,10 @@ def main():
         (root/name).mkdir()
     prerequisite=repo/'tests/keycloak-identity-feasibility/acceptance-apphost/bin/Release/net10.0'
     shutil.copytree(prerequisite,root/'host',dirs_exist_ok=True)
-    for old in (root/'host').glob('appsurface-keycloak-realm-ready*'):
+    for old in (root/'host').glob(WORKER_OUTPUT_DIRECTORY + '*'):
         if old.is_dir():shutil.rmtree(old)
-    worker_root = root / 'host' / 'appsurface-keycloak-realm-ready'
-    with zipfile.ZipFile(a.pure) as pure_package:
-        pure = pure_package.read('lib/net10.0/' + PURE_LIBRARY)
-    worker_payload = read_worker_payload(a.adapter)
-    if worker_payload.get(PURE_LIBRARY) != pure:
-        raise ValueError('candidate pure and recursive worker closure differ')
-    adapter_library = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll'
-    with zipfile.ZipFile(a.adapter) as adapter_package:
-        (root/'host'/adapter_library).write_bytes(adapter_package.read('lib/net10.0/' + adapter_library))
-    (root/'host'/PURE_LIBRARY).write_bytes(pure)
-    for name, data in worker_payload.items():
-        target = worker_payload_target(worker_root, name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    stage_verified_composition(composition, root)
+    pure_sha256, adapter_sha256 = stage_candidate_packages(a.pure, a.adapter, root / 'host')
+    composition_browser_manifest_verified = stage_verified_composition(composition, root)
     shutil.copyfile(root / 'host' / PURE_LIBRARY, root / 'payload' / PURE_LIBRARY)
     shutil.copytree(aspire_packages/'aspire.hosting.orchestration.osx-arm64/13.6.5/tools',root/'dcp')
     shutil.copytree(aspire_packages/'aspire.dashboard.sdk.osx-arm64/13.6.5/tools',root/'dashboard')
@@ -101,9 +108,10 @@ def main():
                     'packageLibraries':[],'emptyPrivateCache':True,'noPackageFeeds':True,'compiledOutsideCheckout':True}
     (a.evidence/'lifecycle-probe-manifest.json').write_text(json.dumps(probe_manifest,indent=2)+'\n')
     receipt={'schema':1,'passed':True,'root':str(root),'sdk':str(dotnet.parent),
-             'purePackageSha256':sha(a.pure),'adapterPackageSha256':sha(a.adapter),
+             'purePackageSha256':pure_sha256,'adapterPackageSha256':adapter_sha256,
              'sourceSha256':sha(root/'source/Program.cs'),'commands':commands,'emptyPackageCache':True,'noPackageFeeds':True,
              'lifecycleProbe':probe_manifest,
+             'compositionBrowserManifestVerified':composition_browser_manifest_verified,
              **{kind+'Manifest':prepared_file_manifest(root/kind) for kind in ('host', 'payload', 'browser', 'dcp', 'dashboard')},
              'prerequisites':'copied existing Aspire13.6.5 closure,DCP,dashboard; complete package archives separately recorded in prior preparation',
              'noClaim':['installed consumer restore','clean CLI home','supported cross-platform API acceptance']}

@@ -346,7 +346,7 @@ public sealed class KeycloakVolumeIncarnationTests
     }
 
     [Theory]
-    [InlineData(0x100)] // missing type
+    [InlineData(0x900)] // inode and birth time present; type is missing
     [InlineData(0x801)] // missing inode
     [InlineData(0x101)] // missing birth time
     public void RejectsAResultMissingAnyRequestedMaskBit(int mask)

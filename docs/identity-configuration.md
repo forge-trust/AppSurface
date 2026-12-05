@@ -28,7 +28,7 @@ identity.Validate();
 
 `Validate()` is synchronous and effect-free: it does not contact Keycloak, resolve parameters, or create realm files. It checks the declaration through the same finite validator used by the internal reconciliation core. Invalid declarations produce a generic `ArgumentException`; values from the declaration are not copied into its message. Validation establishes only local shape and supported bounds, not server readiness or successful login.
 
-The record and its nested values are immutable: URI objects, strings, `ImmutableArray<T>`, and the mapper/provider records do not expose mutable state. Use a `with` copy to describe a changed run. Default, uninitialized `ImmutableArray<T>` values are invalid; use `[]` for an intentional empty mapper, provider, origin, or removal list. Redirect and post-logout lists must each contain at least one URI. URI declarations preserve their supplied `OriginalString` during projection and use ordinal string equality for duplicate checks; validation does not normalize or rewrite them.
+The record and its nested values are immutable: URI objects, strings, `ImmutableArray<T>`, and the mapper/provider records do not expose mutable state. Use a `with` copy to describe a changed run. Default, uninitialized `ImmutableArray<T>` values are invalid; use `[]` for an intentional empty mapper, provider, origin, or removal list. Redirect and post-logout lists must each contain at least one URI. Projection writes the issuer and callback URIs using `Uri.AbsoluteUri`, preserving their escaped path representation for Keycloak matching, and writes web origins as `Uri.GetLeftPart(UriPartial.Authority)`, which drops any trailing slash or path from an origin. Duplicate checks use ordinal string equality for redirect URIs, post-logout URIs, web origins, mapper names, provider aliases, and explicit removal names. `ApprovedHttpsOrigins` are shape-checked and bounded but repeated entries are accepted.
 
 ## Client and issuer rules
 
@@ -48,10 +48,12 @@ Each approved external origin must be an HTTPS origin on port 443, without a wil
 
 Provider aliases listed in `RemovedIdentityProviderAliases` are explicit removals. Upserts and removals must be disjoint, and at most 16 removals are accepted. Omitting a provider from both lists does not authorize deleting arbitrary provider state. The same rule applies to unmanaged realm and client fields: this declaration owns only the fields it names.
 
+Mapper and provider removals require the package ownership marker. After an uncertain delete, the worker confirms absence or requires readback of the same owned target before retrying.
+
 The optional `LoginThemeName` is an identifier for the managed login-theme setting selected by the local adapter. It contains no theme files; the adapter owns local theme-file mounting and custody.
 
 ## Bounds, defaults, and common mistakes
 
-The validator accepts at most 32 redirect URIs, 32 post-logout URIs, 32 web origins, 32 approved HTTPS origins, 128 mappers, and 16 Google providers. Removal lists use the corresponding mapper/provider caps. The serialized non-secret declaration is limited to 1 MiB. Values are rejected rather than truncated; repeated values and conflicting upsert/removal declarations fail validation.
+The validator accepts at most 32 redirect URIs, 32 post-logout URIs, 32 web origins, 32 approved HTTPS origins, 128 mappers, and 16 Google providers. Removal lists use the corresponding mapper/provider caps. The serialized non-secret declaration is limited to 1 MiB. Values are rejected rather than truncated; repeated values in the collections with duplicate checks and conflicting upsert/removal declarations fail validation. Repeated `ApprovedHttpsOrigins` are accepted.
 
 Common pitfalls are passing default immutable arrays, omitting a callback URI, using a remote callback without approving its exact origin, treating an issuer URI as the local administrative transport, and putting a provider secret into a display or claim value. `Validate()` cannot prove the pinned Keycloak version's readback behavior, worker dependency closure, process-level secret custody, browser code exchange, or external-provider acceptance. Those require the separate local lifecycle and package proofs; this contract remains a supported local configuration boundary, not a production identity controller.

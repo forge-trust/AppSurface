@@ -31,7 +31,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     private readonly AppSurfaceKeycloakThemeRegistrationState? _theme;
     private readonly string _keycloakImage;
     private readonly string _transportOrigin;
-    private readonly List<(AppSurfaceKeycloakSupervisedWorkload Workload, bool Web, IResourceBuilder<ExecutableResource> Handle)> _workloads = [];
+    private readonly List<(AppSurfaceKeycloakSupervisedWorkload Workload, WorkloadLayout Layout, IResourceBuilder<ExecutableResource> Handle)> _workloads = [];
     private readonly TaskCompletionSource<string> _failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _work = new();
     private readonly SupervisedDocker _docker;
@@ -66,24 +66,37 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         _transportOrigin = registration.TransportOrigin.OriginalString;
         _httpClient = httpClient;
         OwnerId = Guid.NewGuid().ToString("N");
-        RunDirectory = PathUtils.PathUnder(_execution.RunRoot, OwnerId);
-        _stager = new(RunDirectory, OwnerId, registration, SafeException);
-        _workerSource = AppSurfaceKeycloakRealmReadyWorker.Resolve().WorkingDirectory;
+        _stager = new(_execution.RunRoot, OwnerId, registration, SafeException);
+        _workerSource = AppSurfaceKeycloakRealmReadyWorker.Resolve().Directory;
     }
 
     /// <summary>Gets this run's opaque owner id; supplying it never authorizes recovery without verification.</summary>
     public string OwnerId { get; }
     /// <summary>Gets the private run directory that will be created only under ownership.</summary>
-    public string RunDirectory { get; }
+    public string RunDirectory => _stager.RunDirectory;
     /// <summary>Gets the normal Aspire completion handle for the actual finite generic worker.</summary>
     public AppSurfaceKeycloakRealmReady RealmReady { get; private set; } = null!;
     /// <summary>Gets the terminal diagnostic, the first latched failure, or the current readiness status.</summary>
     public string DiagnosticCode => _terminalCode ?? FailureCode ?? (_ready ? "Ready" : UnexpectedFailure);
 
     private string? FailureCode => _failure.Task.IsCompletedSuccessfully ? _failure.Task.Result : null;
+
+    internal static bool HasQualifiedKeycloakImageIdentity(string image)
+    {
+        try
+        {
+            return string.Equals(AppSurfaceKeycloakImageReference.ParseRepositoryDigest(image),
+                QualifiedKeycloakImage, StringComparison.Ordinal);
+        }
+        catch (AppSurfaceKeycloakException)
+        {
+            return false;
+        }
+    }
+
     internal Func<CancellationToken, Task>? BeforeCleanObservation { get; set; }
     internal bool InjectUnverifiedStop { get; set; }
-    /// <summary>Exposes durable launch/cancellation barriers only to coordinated lifecycle tests.</summary>
+    /// <summary>Exposes staging and workload lifecycle observations only to coordinated tests.</summary>
     internal Func<string, CancellationToken, Task>? LifecycleObservation { get; set; }
 
     /// <summary>Verifies an expected stopped owner and clears only its active marker, before constructing an Aspire graph.</summary>
@@ -104,20 +117,21 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         Func<CancellationToken, Task>? beforeClear, CancellationToken cancellationToken = default, SupervisedDocker? docker = null)
     {
         ArgumentNullException.ThrowIfNull(execution);
-        if (!Guid.TryParseExact(expectedOwnerId, "N", out _)) throw new ArgumentException("Invalid expected owner.", nameof(expectedOwnerId));
+        if (!KeycloakWorkerProtocol.IsOwnerId(expectedOwnerId)) throw new ArgumentException("Invalid expected owner.", nameof(expectedOwnerId));
         var settings = execution.Snapshot(); docker ??= new SupervisedDocker(settings.DockerEndpoint);
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken); stop.CancelAfter(StopBound);
-        var clock = Stopwatch.StartNew(); var daemon = await docker.DaemonAsync(stop.Token);
-        using var lease = await SupervisedVolumeLease.Acquire(settings.LeaseRoot, daemon, volumeName);
+        using var deadline = new SupervisedKeycloakStopDeadline(cancellationToken);
+        var daemon = await docker.DaemonAsync(deadline.Token);
+        using var lease = SupervisedVolumeLease.Acquire(settings.LeaseRoot, daemon, volumeName);
         if (!lease.HasActive) throw new AppSurfaceKeycloakException(RecoveryRejected, "Recovery request is stale; no active owner. Workloads started: false.");
         var bytes = lease.ReadActive();
         ActiveRecord? active;
-        try { active = JsonSerializer.Deserialize<ActiveRecord>(bytes); }
+        try { active = ActiveRecord.ReadForRecovery(bytes); }
         catch (JsonException) { throw RecoveryUnverified(); }
-        if (active is null || active.Schema != 3 || active.LaunchUncertain || active.OwnerId != expectedOwnerId
+        if (active is null || active.Schema != ActiveRecord.SchemaVersion || active.LaunchUncertain || active.OwnerId != expectedOwnerId
             || active.DaemonId != daemon || active.VolumeName != volumeName || active.Volume is null
-            || !active.StagingComplete || active.OwnerProcess is not { Role: "apphost", Pid: > 1, StartTimeUtcTicks: > 0 }
-            || active.Containers is null || active.Containers.Any(container => container is null)
+            || !active.StagingComplete || active.OwnerProcess is not { Role: ActiveRecord.AppHostRole, Pid: > 1, StartTimeUtcTicks: > 0 }
+            || active.Containers is null || active.Containers.Any(container =>
+                container is null || !new SupervisedKeycloakContainerProfile(container).HasValidRole)
             || !QualifiedProcessIdentity.Stopped(active.OwnerProcess)
             || active.Containers.Any(c => c.Role == AnchorRole) && !active.OwnerFenceEstablished
             || active.RunRoot != PathUtils.PathUnder(settings.RunRoot, expectedOwnerId))
@@ -125,9 +139,9 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         QualifiedLeaseDirectory.ValidatePrivateDirectory(active.RunRoot);
         var verifier = new SupervisedKeycloakOwnership(docker, settings.RuntimeImage, lease, active,
             () => ExecutionFailure(UnexpectedFailure));
-        await verifier.VerifyStoppedAsync(active, stop.Token, bytes);
-        if (beforeClear is not null) await beforeClear(stop.Token);
-        ClearVerifiedMarker(lease, () => clock.Elapsed, stop.Token, bytes);
+        await verifier.VerifyStoppedForRecoveryAsync(bytes, deadline.Token);
+        if (beforeClear is not null) await beforeClear(deadline.Token);
+        ClearVerifiedMarker(lease, deadline, bytes);
         System.Console.Error.WriteLine("AppSurface Keycloak recovery-only completed; workloads_started=false; remove request then rerun.");
         return new("RecoveryOnlyCompleted", false, true);
     }
@@ -135,27 +149,28 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     private static AppSurfaceKeycloakException RecoveryUnverified() =>
         new(RecoveryRejected, "Expected owner or stopped inventory cannot be verified; workloads started: false.");
 
-    /// <summary>Registers the supervised graph and defers all ownership and private input resolution until start.</summary>
-    /// <remarks>Production uses the scoped local Docker client and existing pinned HTTPS transport. Tests can supply deterministic inventory and HTTP responses.</remarks>
-    internal static AppSurfaceKeycloakResource Register(IDistributedApplicationBuilder builder, string name,
-        AppSurfaceKeycloakOptions options, AppSurfaceKeycloakCredentialSnapshot bindings, SupervisedDocker? docker = null,
-        Func<HttpClient>? httpClient = null) =>
-        Register(builder, name, options.CreateRegistrationSnapshot(), bindings, docker, httpClient);
-
     /// <summary>Registers the supervised graph from the single validated registration snapshot.</summary>
+    /// <remarks>Defers ownership and private input resolution until start. Tests can supply deterministic inventory and HTTP responses.</remarks>
     internal static AppSurfaceKeycloakResource Register(IDistributedApplicationBuilder builder, string name,
         AppSurfaceKeycloakRegistrationSnapshot registration, AppSurfaceKeycloakCredentialSnapshot bindings, SupervisedDocker? docker = null,
         Func<HttpClient>? httpClient = null)
     {
         var options = registration.Options;
-        if (string.IsNullOrWhiteSpace(name) || name.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')
-            || options.SeededUsers.Count != 0 || !options.RequireIdentitySeed)
-            throw AppSurfaceKeycloakCredentialBindings.Invalid();
+        if (string.IsNullOrWhiteSpace(name) || name.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
+            throw InvalidRegistration("The Keycloak resource name is invalid.", "Use a nonempty name containing only ASCII letters, digits, or hyphens.");
+        if (options.SeededUsers.Count != 0)
+            throw InvalidRegistration("Supervised registration requires an empty SeededUsers collection.",
+                "Clear SeededUsers and register the required consumer workloads with WithSeed.");
+        if (!options.RequireIdentitySeed)
+            throw InvalidRegistration("Supervised registration requires RequireIdentitySeed.",
+                "Set RequireIdentitySeed to true and register the required consumer workloads with WithSeed.");
         if (!IsSupportedIssuer(options))
-            throw AppSurfaceKeycloakCredentialBindings.Invalid();
+            throw InvalidRegistration("Authority is invalid for supervised Keycloak.",
+                "Omit Authority to use the default, or use an HTTPS issuer for the configured realm on the Keycloak loopback port or an approved HTTPS origin.");
         var theme = registration.Theme;
         if (theme is not null && theme.SourceDirectory.Any(character => character == ',' || char.IsControl(character)))
-            throw AppSurfaceKeycloakCredentialBindings.Invalid();
+            throw InvalidRegistration("LoginTheme.SourceDirectory is invalid for a supervised mount.",
+                "Use a resolved theme directory path without commas or control characters.");
         var run = new AppSurfaceKeycloakSupervisedRun(builder, registration, bindings, docker, httpClient);
         var keycloak = builder.AddKeycloak(name, adminUsername: bindings.AdminUsername, adminPassword: bindings.AdminPassword)
             .WithExplicitStart();
@@ -198,6 +213,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     /// <summary>Sets additional nonsecret consumer configuration before graph start.</summary>
     /// <param name="values">Fields that may not override package identity, paths or transport policy.</param>
     /// <returns>This run for fluent configuration.</returns>
+    /// <remarks>Startup rejects reserved field names before contacting Docker or reserving ownership.</remarks>
     public AppSurfaceKeycloakSupervisedRun WithPublicInputs(IReadOnlyDictionary<string, string> values)
     {
         ArgumentNullException.ThrowIfNull(values);
@@ -216,20 +232,21 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     /// <param name="workload">Copied portable payload and separate typed private-input bindings.</param>
     /// <returns>The normal Aspire resource on which subsequent local work can WaitForCompletion.</returns>
     /// <exception cref="AppSurfaceKeycloakException">The workload is invalid or its name is already in use or reserved for the package.</exception>
-    public IResourceBuilder<ExecutableResource> WithSeed(AppSurfaceKeycloakSupervisedWorkload workload) => AddWorkload(workload, false);
+    public IResourceBuilder<ExecutableResource> WithSeed(AppSurfaceKeycloakSupervisedWorkload workload) => AddWorkload(workload, web: false);
 
     /// <summary>Registers the one web container, starting only after every required seed completed successfully.</summary>
     /// <param name="workload">Copied portable web payload. It receives no administrator or seed input mount.</param>
     /// <returns>The normal Aspire resource representing this owned web container.</returns>
     /// <exception cref="AppSurfaceKeycloakException">The workload is invalid or its name is already in use or reserved for the package.</exception>
-    public IResourceBuilder<ExecutableResource> WithWeb(AppSurfaceKeycloakSupervisedWorkload workload) => AddWorkload(workload, true);
+    public IResourceBuilder<ExecutableResource> WithWeb(AppSurfaceKeycloakSupervisedWorkload workload) => AddWorkload(workload, web: true);
 
     private IResourceBuilder<ExecutableResource> AddWorkload(AppSurfaceKeycloakSupervisedWorkload workload, bool web)
     {
         ArgumentNullException.ThrowIfNull(workload);
         ValidateWorkloadRegistration(web);
         ValidateWorkloadDefinition(workload);
-        ValidateWorkloadInputs(workload, web);
+        var layout = new WorkloadLayout(workload.Name, web);
+        ValidateWorkloadInputs(workload, layout);
         var copy = workload with
         {
             PayloadDirectory = Path.GetFullPath(workload.PayloadDirectory),
@@ -239,13 +256,13 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         };
         var handle = _builder.AddExecutable(workload.Name, "/usr/bin/false", AppContext.BaseDirectory).WithExplicitStart();
         handle.WaitForCompletion(_workloads.LastOrDefault().Handle ?? RealmReady.Resource);
-        _workloads.Add((copy, web, handle));
+        _workloads.Add((copy, layout, handle));
         return handle;
     }
 
     private void ValidateWorkloadRegistration(bool web)
     {
-        if (_sealed || _workloads.Count >= 8 || _workloads.Any(w => w.Web) || web && !_workloads.Any())
+        if (_sealed || _workloads.Count >= 8 || _workloads.Any(w => w.Layout.IsWeb) || web && !_workloads.Any())
             throw SafeException();
     }
 
@@ -262,11 +279,12 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             throw SafeException();
     }
 
-    private void ValidateWorkloadInputs(AppSurfaceKeycloakSupervisedWorkload workload, bool web)
+    private void ValidateWorkloadInputs(AppSurfaceKeycloakSupervisedWorkload workload, WorkloadLayout layout)
     {
         if (workload.Environment is null || workload.Environment.Count > 32 || workload.Environment.Any(p => string.IsNullOrEmpty(p.Key) || p.Key.Length > 128
-                || p.Key.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_') || p.Value is null || p.Value.Length > 4096 || p.Value.Any(char.IsControl))
-            || workload.PrivateInputs is null || web && workload.PrivateInputs.Count != 0 || workload.PrivateInputs.Count > 32
+                || p.Key.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_') || SupervisedKeycloakContainerProfile.IsReservedWorkloadEnvironmentKey(p.Key)
+                || p.Value is null || p.Value.Length > 4096 || p.Value.Any(char.IsControl))
+            || workload.PrivateInputs is null || layout.PrivateInput is null && workload.PrivateInputs.Count != 0 || workload.PrivateInputs.Count > 32
             || workload.PrivateInputs.Any(p => string.IsNullOrWhiteSpace(p.Key) || p.Key.Length > 128 || p.Value is null
                 || !p.Value.Resource.Secret && !(p.Key == "AdminUsername" && ReferenceEquals(p.Value.Resource, _bindings.AdminUsername.Resource))
                 || !ReferenceEquals(p.Value.ApplicationBuilder, _builder)))
@@ -295,53 +313,137 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         var operationalFailure = FailureCode ?? fallbackFailure;
         _work.Cancel();
         _ownerConnection?.Dispose();
-        var clock = Stopwatch.StartNew();
-        using var stop = new CancellationTokenSource(StopBound);
-        string? shutdownFailure = null;
-        var activeRetained = false;
-        try
-        {
-            if (_ownership is { } ownership)
-            {
-                await ownership.FenceAsync(stop.Token);
-                if (_workflow is not null) { try { await _workflow.WaitAsync(stop.Token); } catch { } }
-                if (ownership.Active.LaunchUncertain) throw new IOException();
-                if (_ownerConnection is not null) await _ownerConnection.ObserveStoppedAsync(stop.Token);
-                await ownership.VerifyStoppedAsync(ownership.Active, stop.Token);
-            }
-            await app.StopAsync(stop.Token).WaitAsync(stop.Token);
-            await app.DisposeAsync().AsTask().WaitAsync(stop.Token);
-            if (_ownership is { } cleanupOwner)
-            {
-                await cleanupOwner.VerifyStoppedAsync(cleanupOwner.Active, stop.Token);
-                if (InjectUnverifiedStop) throw new IOException();
-                if (BeforeCleanObservation is not null) await BeforeCleanObservation(stop.Token);
-                await cleanupOwner.VerifyStoppedAsync(cleanupOwner.Active, stop.Token);
-                await cleanupOwner.RemoveStoppedAsync(cleanupOwner.Active, stop.Token);
-                stop.Token.ThrowIfCancellationRequested();
-                if (_stager.HasVerifiedRunDirectoryForCleanup())
-                {
-                    foreach (var directory in GetPrivateCleanupDirectories(RunDirectory))
-                    {
-                        stop.Token.ThrowIfCancellationRequested();
-                        Directory.Delete(directory, recursive: true);
-                    }
-                }
-                ClearVerifiedMarker(_lease!, () => clock.Elapsed, stop.Token);
-            }
-        }
-        catch
-        {
-            shutdownFailure = OwnedShutdownUnverified;
-            activeRetained = _ownership is not null && _lease!.HasRetainedActiveMarker();
-        }
-        finally { _lease?.Dispose(); }
-        var failureCode = shutdownFailure ?? operationalFailure;
+        using var deadline = new SupervisedKeycloakStopDeadline();
+        var (stopVerified, activeRetained) = await ShutdownAsync(app, deadline);
+        var failureCode = stopVerified ? operationalFailure : OwnedShutdownUnverified;
         var code = failureCode ?? "Completed";
         _terminalCode = code;
         if (failureCode is not null)
             System.Console.Error.WriteLine($"AppSurface Keycloak failed. Code: {code}. Owner: {OwnerId}. Active retained: {activeRetained}. Docs: docs/supervised-keycloak-execution.md.");
-        return new(failureCode is null ? 0 : 1, code, OwnerId, activeRetained, clock.Elapsed.TotalSeconds);
+        return new(failureCode is null ? 0 : 1, code, OwnerId, activeRetained, deadline.Elapsed.TotalSeconds);
+    }
+
+    private enum WorkloadStop
+    {
+        Verified,
+        Unverified,
+        WorkflowOwnsLease
+    }
+
+    /// <summary>Settles the workloads and host under one deadline, authorizing cleanup only after both verify.</summary>
+    private async Task<(bool StopVerified, bool ActiveRetained)> ShutdownAsync(
+        DistributedApplication app, SupervisedKeycloakStopDeadline deadline)
+    {
+        var workloadStop = WorkloadStop.Unverified;
+        var stopVerified = false;
+        var activeRetained = false;
+        var ownership = _ownership;
+        var lease = _lease;
+        try
+        {
+            workloadStop = ownership is null
+                ? WorkloadStop.Verified
+                : await StopOwnedWorkloadsAsync(ownership, lease, deadline.Token);
+            var hostStopped = await StopAspireHostAsync(app, deadline.Token);
+            if (workloadStop == WorkloadStop.Verified && hostStopped)
+            {
+                if (ownership is null)
+                    stopVerified = true;
+                else if (lease is not null)
+                {
+                    await CleanVerifiedRunAsync(ownership, lease, deadline);
+                    stopVerified = true;
+                }
+            }
+        }
+        catch
+        {
+            // Failure to verify or clean keeps the run out of the successful shutdown path.
+        }
+        finally
+        {
+            if (ownership is not null)
+            {
+                try { activeRetained = lease is null || lease.HasRetainedActiveMarker(); }
+                catch { activeRetained = true; }
+            }
+            if (workloadStop != WorkloadStop.WorkflowOwnsLease) lease?.Dispose();
+        }
+        return (stopVerified, activeRetained);
+    }
+
+    /// <summary>Fences the owner and settles the workflow before accepting stopped-state evidence.</summary>
+    private async Task<WorkloadStop> StopOwnedWorkloadsAsync(
+        SupervisedKeycloakOwnership ownership, SupervisedVolumeLease? lease, CancellationToken stop)
+    {
+        var fenced = false;
+        try
+        {
+            await ownership.FenceAsync(stop);
+            fenced = true;
+        }
+        catch
+        {
+            // A lost stop acknowledgement bars cleanup even if the workflow and host settle.
+        }
+
+        if (_workflow is { } workflow)
+        {
+            try { await workflow.WaitAsync(stop); }
+            catch
+            {
+                if (workflow.IsCompleted || lease is null) return WorkloadStop.Unverified;
+                // The late workflow can still write the marker. Give it custody of the lock until it settles.
+                _ = workflow.ContinueWith(task =>
+                {
+                    _ = task.Exception;
+                    lease.Dispose();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                return WorkloadStop.WorkflowOwnsLease;
+            }
+        }
+
+        if (!fenced || ownership.Active.LaunchUncertain) return WorkloadStop.Unverified;
+        try
+        {
+            if (_ownerConnection is not null) await _ownerConnection.ObserveStoppedAsync(stop);
+            await ownership.VerifyStoppedAsync(stop);
+            return WorkloadStop.Verified;
+        }
+        catch { return WorkloadStop.Unverified; }
+    }
+
+    /// <summary>Attempts both host shutdown operations even if one cannot be confirmed.</summary>
+    private static async Task<bool> StopAspireHostAsync(DistributedApplication app, CancellationToken stop)
+    {
+        var stopped = true;
+        try { await app.StopAsync(stop).WaitAsync(stop); }
+        catch { stopped = false; }
+        try { await app.DisposeAsync().AsTask().WaitAsync(stop); }
+        catch { return false; }
+        return stopped;
+    }
+
+    /// <summary>Rechecks stopped ownership around the observation barrier and clears the marker last.</summary>
+    private async Task CleanVerifiedRunAsync(
+        SupervisedKeycloakOwnership ownership, SupervisedVolumeLease lease, SupervisedKeycloakStopDeadline deadline)
+    {
+        var stop = deadline.Token;
+        await ownership.VerifyStoppedAsync(stop);
+        if (InjectUnverifiedStop) throw new IOException();
+        if (BeforeCleanObservation is not null) await BeforeCleanObservation(stop);
+        await ownership.VerifyStoppedAsync(stop);
+        await ownership.RemoveStoppedAsync(stop);
+        deadline.ThrowIfExpired();
+        if (_stager.HasVerifiedRunDirectoryForCleanup())
+        {
+            foreach (var directory in GetPrivateCleanupDirectories(RunDirectory))
+            {
+                deadline.ThrowIfExpired();
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        ClearVerifiedMarker(lease, deadline);
     }
 
     private async Task PrepareAsync(CancellationToken ct)
@@ -351,9 +453,15 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         var allowed = new HashSet<IResource>(ReferenceEqualityComparer.Instance) { _keycloak.Resource, RealmReady.Resource.Resource };
         foreach (var item in _workloads) allowed.Add(item.Handle.Resource);
         if (_builder.Resources.Any(r => (r is ContainerResource or ExecutableResource or ProjectResource) && !allowed.Contains(r))) throw SafeException();
-        if (_workloads.Count == 0 || _workloads.All(w => w.Web) || _workloads.Count(w => w.Web) != 1) throw SafeException();
+        if (_workloads.Count == 0 || _workloads.All(w => w.Layout.IsWeb) || _workloads.Count(w => w.Layout.IsWeb) != 1) throw SafeException();
+        var publicConfiguration = _stager.BuildPublicConfiguration(_publicInputs);
         var daemon = await _docker.DaemonAsync(ct);
-        var mounts = _keycloak.Resource.Annotations.OfType<ContainerMountAnnotation>().Where(m => m.Target == "/opt/keycloak/data").ToArray();
+        // Validate both exact image references before creating a durable owner reservation. Keep
+        // LaunchAsync's per-container image identity observation to detect changes after preflight.
+        _ = await _docker.ImageIdAsync(_execution.RuntimeImage, ct);
+        _ = await _docker.ImageIdAsync(_keycloakImage, ct);
+        var mounts = _keycloak.Resource.Annotations.OfType<ContainerMountAnnotation>()
+            .Where(m => m.Target == ServerDataDirectory).ToArray();
         if (mounts.Length > 1) throw SafeException();
         var volume = mounts.SingleOrDefault()?.Source;
         var persistent = volume is not null;
@@ -362,18 +470,18 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         var legacyNamedVolume = _options.UsePersistentDataVolume && _options.PersistentVolumeName is null;
         if (legacyNamedVolume && (volume is null || await _docker.VolumeAsync(volume, ct) is null))
             throw LegacyVolumeUnavailable();
-        _lease = await SupervisedVolumeLease.Acquire(_execution.LeaseRoot, daemon, volume ?? "disposable-" + OwnerId);
+        _lease = SupervisedVolumeLease.Acquire(_execution.LeaseRoot, daemon, volume ?? "disposable-" + OwnerId);
         if (_lease.HasActive) throw ExecutionFailure(OwnershipConflict);
         var existing = persistent ? await _docker.VolumeAsync(volume!, ct) : null;
         if (legacyNamedVolume && existing is null) throw LegacyVolumeUnavailable();
         using var self = Process.GetCurrentProcess();
-        var active = new ActiveRecord(3, OwnerId, daemon, volume, null, RunDirectory,
-            new("apphost", self.Id, self.StartTime.ToUniversalTime().Ticks), [], false, false, false);
+        var active = ActiveRecord.CreateReservation(
+            OwnerId, daemon, volume, RunDirectory, self.Id, self.StartTime.ToUniversalTime().Ticks);
         var ownership = new SupervisedKeycloakOwnership(_docker, _execution.RuntimeImage, _lease, active, SafeException, ObserveLifecycleAsync);
         _ownership = ownership;
         ownership.Reserve(); // durable reservation precedes directory staging, volume creation and value resolution
         await ObserveLifecycleAsync("reserved", ct);
-        _stager.StageWorker(_execution.RunRoot, _workerSource);
+        _stager.StageWorker(_workerSource);
         if (persistent)
         {
             var created = false;
@@ -384,14 +492,19 @@ public sealed class AppSurfaceKeycloakSupervisedRun
                 created = true;
             }
             if ((await _docker.AttachmentsAsync(volume!, ct)).Length != 0) throw SafeException();
-            var observePinnedDataOwnership = !created && _keycloakImage is QualifiedKeycloakImage or TaggedQualifiedKeycloakImage;
-            var observed = await ownership.ObserveVolumeAsync(existing, ct, selectServerUser: observePinnedDataOwnership);
-            ownership.RecordVolumeIdentity(observed.Identity);
-            _useHistoricalServerUser = SupervisedKeycloakContainerProfile.CanUseHistoricalServerUser(observed.Owner);
+            VolumeIdentity identity;
+            KeycloakWorkerVolumeOwnership? volumeOwnership = null;
+            if (!created && HasQualifiedKeycloakImageIdentity(_keycloakImage))
+                (identity, volumeOwnership) = await ownership.ObserveVolumeOwnershipAsync(existing, ct);
+            else
+                identity = await ownership.ObserveVolumeIdentityAsync(existing, ct);
+            ownership.RecordVolumeIdentity(identity);
+            _useHistoricalServerUser = SupervisedKeycloakContainerProfile.CanUseHistoricalServerUser(volumeOwnership);
             if (created) await ownership.InitializeNewVolumeAsync(volume!, ct);
         }
         _privateValues = await _stager.StageInputsAsync(
-            _bindings, _workloads.Select(item => item.Workload), _publicInputs, _useHistoricalServerUser, ct);
+            _bindings, _workloads.Select(item => (item.Workload, item.Layout)), publicConfiguration, _useHistoricalServerUser,
+            LifecycleObservation is { } observe ? token => observe("public-input-rejected", token) : null, ct);
         ownership.MarkStagingComplete();
         await ObserveLifecycleAsync("staged", ct);
     }
@@ -413,16 +526,14 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             }
 
             var confidential = _options.ClientMode == KeycloakClientMode.Confidential;
-            var ownerPort = _ownerPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var fence = confidential ? ClientReference : OwnerFence;
-            string[] anchorCommand = confidential
-                ? [KeycloakWorkerProtocol.FencedMemoryAnchor, AnchorInput.ContainerPath, fence.ContainerPath, ownerPort, OwnerId]
-                : [KeycloakWorkerProtocol.OwnerFence, fence.ContainerPath, ownerPort, OwnerId];
+            var anchorCommand = new KeycloakOwnerFenceCommand(fence.ContainerPath, _ownerPort, OwnerId,
+                confidential ? AnchorInput.ContainerPath : null);
             var anchorMounts = new List<OwnedMount>
                 { Mount(Worker), Mount(State, writable: true), Mount(EmptyNuGet) };
             if (confidential) anchorMounts.Add(Mount(AnchorPrivate));
             var anchor = await LaunchAsync(AnchorRole, _execution.RuntimeImage,
-                [WorkerAssembly.ContainerPath, .. anchorCommand],
+                [WorkerAssembly.ContainerPath, .. anchorCommand.ToArguments()],
                 anchorMounts, ct);
             var listeningFile = PathUtils.PathUnder(RunDirectory, fence.Mount.HostDirectory, KeycloakWorkerProtocol.ListeningMarkerPath(fence.Name));
             using (var listening = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -437,7 +548,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             await ObserveLifecycleAsync("fence-ready", ct);
             if (confidential && !File.Exists(ClientReference.HostPath(RunDirectory))) throw SafeException();
             var serverMounts = new List<OwnedMount> { Mount(ServerPrivate), Mount(Public) };
-            if (ownership.Active.VolumeName is { } volume) serverMounts.Add(new(volume, "/opt/keycloak/data", true, true));
+            if (ownership.Active.VolumeName is { } volume) serverMounts.Add(new(volume, ServerDataDirectory, true, true));
             var transport = _transportOrigin;
             var frontend = _options.Authority?.GetLeftPart(UriPartial.Authority) ?? transport;
             var serverCertificate = _useHistoricalServerUser ? HistoricalCertificate : PublicCertificate;
@@ -451,7 +562,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             if (frontend != transport) serverArgs.Add("--hostname-admin=" + transport);
             if (_theme is not null)
             {
-                serverMounts.Add(new(_theme.SourceDirectory, "/opt/keycloak/themes/" + _theme.Registration.Name, false, false));
+                serverMounts.Add(new(_theme.SourceDirectory, _theme.ContainerDirectory, false, false));
                 serverArgs.AddRange(["--spi-theme--static-max-age=-1", "--spi-theme--cache-themes=false", "--spi-theme--cache-templates=false"]);
             }
             var server = await LaunchAsync(ServerRole, _keycloakImage, serverArgs, serverMounts, ct);
@@ -468,13 +579,17 @@ public sealed class AppSurfaceKeycloakSupervisedRun
                         if (reply.IsSuccessStatusCode) break;
                     }
                     catch (HttpRequestException) { }
+                    catch (OperationCanceledException) when (!ready.IsCancellationRequested && !ct.IsCancellationRequested) { }
                     await Task.Delay(200, ready.Token);
                 }
             }
             await Publish(_keycloak.Resource, true, null);
+            var reconcileCommand = new KeycloakReconcileCommand(
+                DesiredPath: Desired.ContainerPath,
+                BindingsPath: WorkerBindings.ContainerPath,
+                ResultPath: WorkerReceipt.ContainerPath);
             var worker = await LaunchAsync(WorkerRole, _execution.RuntimeImage,
-                [WorkerAssembly.ContainerPath, KeycloakWorkerProtocol.Reconcile, Desired.ContainerPath,
-                    WorkerBindings.ContainerPath, WorkerReceipt.ContainerPath],
+                [WorkerAssembly.ContainerPath, .. reconcileCommand.ToArguments()],
                 [Mount(Worker), Mount(Public), Mount(WorkerPrivate), Mount(State, writable: true), Mount(EmptyNuGet)], ct);
             await CompleteAsync(worker, RealmReady.Resource.Resource,
                 KeycloakWorkerProtocol.ReconciliationTimeout + KeycloakWorkerProtocol.ReconciliationReceiptAllowance, ct);
@@ -482,13 +597,14 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             var runningContainers = new List<OwnedContainer> { anchor, server };
             foreach (var item in _workloads)
             {
-                if (item.Web) await ObserveLifecycleAsync("seeds-completed", ct);
-                var payload = WorkloadPayload(item.Workload.Name);
-                var mounts = new List<OwnedMount> { Mount(payload), Mount(Public), Mount(State, writable: !item.Web), Mount(EmptyNuGet) };
-                if (!item.Web) mounts.Add(Mount(WorkloadPrivate(item.Workload.Name)));
+                var layout = item.Layout;
+                if (layout.IsWeb) await ObserveLifecycleAsync("seeds-completed", ct);
+                var mounts = new List<OwnedMount>
+                    { Mount(layout.Payload), Mount(Public), Mount(State, writable: layout.StateWritable), Mount(EmptyNuGet) };
+                if (layout.PrivateInput is { } privateInput) mounts.Add(Mount(privateInput.Mount));
                 var container = await LaunchAsync(item.Workload.Name, _execution.RuntimeImage,
-                    [payload.ContainerFile(item.Workload.AssemblyName), .. item.Workload.Arguments], mounts, ct, item.Workload.Environment);
-                if (item.Web)
+                    [layout.Payload.ContainerFile(item.Workload.AssemblyName), .. item.Workload.Arguments], mounts, ct, item.Workload.Environment);
+                if (layout.IsWeb)
                 {
                     runningContainers.Add(container);
                     await Publish(item.Handle.Resource, true, null);
@@ -520,7 +636,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             var observed = await _docker.ContainerAsync(container.Name, container.Id, OwnerId, deadline.Token) ?? throw SafeException();
             if (!observed.Running)
             {
-                RequireStopped(observed);
+                observed.RequireStoppedState();
                 if (observed.Status != "exited" || observed.ExitCode is not { } exit) throw SafeException();
                 await Publish(handle, false, exit);
                 if (exit != 0) throw SafeException();
@@ -537,10 +653,9 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         string role, string image, IReadOnlyList<string> args, IReadOnlyList<OwnedMount> mounts,
         CancellationToken ct, IReadOnlyDictionary<string, string>? environment = null)
     {
-        var name = "appsurface-owned-" + OwnerId + "-" + role;
         var anchor = role == AnchorRole;
         var ports = anchor ? new[] { _options.KeycloakPort, _options.WebProofPort, _ownerPort } : [];
-        var container = await _ownership!.StartContainerAsync(role, name, image, mounts.ToArray(), ports,
+        var container = await _ownership!.StartContainerAsync(role, image, mounts.ToArray(), ports,
             anchor ? null : _anchorId, _useHistoricalServerUser, args, ct, environment, _privateValues);
         if (anchor) _anchorId = container.Id;
         return container;
@@ -550,20 +665,16 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         new(directory.HostPath(RunDirectory), directory.ContainerDirectory, writable, false);
     private Task ObserveLifecycleAsync(string phase, CancellationToken ct) => LifecycleObservation?.Invoke(phase, ct) ?? Task.CompletedTask;
 
-    private HttpClient Http()
-    {
-        if (_httpClient is not null) return _httpClient();
-        var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
-        KeycloakPinnedCertificate.Configure(handler, PublicCertificate.HostPath(RunDirectory));
-        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
-    }
+    private HttpClient Http() => _httpClient is not null
+        ? _httpClient()
+        : KeycloakPinnedCertificate.CreateHttpClient(PublicCertificate.HostPath(RunDirectory), TimeSpan.FromSeconds(3), useCookies: true);
+
     private static bool IsSupportedIssuer(AppSurfaceKeycloakOptions options) =>
         options.Authority is null || IsLocalIssuer(options, options.Authority) || IsSupportedPublicIssuer(options);
 
     private static bool IsLocalIssuer(AppSurfaceKeycloakOptions options, Uri issuer) =>
         issuer.IsAbsoluteUri && issuer.Scheme == Uri.UriSchemeHttps
-        && (issuer.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || issuer.Host.Equals("127.0.0.1", StringComparison.Ordinal))
+        && KeycloakWorkerProtocol.IsSupportedLoopbackHost(issuer.Host)
         && issuer.Port == options.KeycloakPort
         && issuer.AbsolutePath == "/realms/" + options.Realm
         && issuer.UserInfo.Length == 0 && issuer.Query.Length == 0 && issuer.Fragment.Length == 0;
@@ -596,9 +707,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     }
 
     private static bool IsApprovedOrigin(AppSurfaceKeycloakOptions options, string value) =>
-        options.ApprovedHttpsOrigins.Any(origin => origin.IsAbsoluteUri && origin.Scheme == Uri.UriSchemeHttps
-            && origin.IsDefaultPort && origin.AbsolutePath == "/" && origin.UserInfo.Length == 0
-            && origin.Query.Length == 0 && origin.Fragment.Length == 0
+        options.ApprovedHttpsOrigins.Any(origin => RealmReconciler.IsDefaultPortHttpsOrigin(origin)
             && origin.GetLeftPart(UriPartial.Authority) == value);
 
     private AppSurfaceKeycloakException SafeException() => ExecutionFailure(DiagnosticCode);

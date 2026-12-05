@@ -59,7 +59,7 @@ public sealed class AppSurfaceKeycloakOptions
 
     /// <summary>Gets or sets an explicit persistent volume name, preserving the named volume across runs.</summary>
     /// <remarks>
-    /// An explicit name selects persistent execution. It must be 1–128 characters, start with an ASCII letter or digit,
+    /// An explicit name selects persistent execution. It must be 2–128 characters, start with an ASCII letter or digit,
     /// and contain only ASCII letters, digits, periods, underscores, or hyphens. The legacy boolean never authorizes replacing missing data.
     /// </remarks>
     public string? PersistentVolumeName { get; set; }
@@ -147,7 +147,9 @@ public sealed class AppSurfaceKeycloakOptions
     /// </summary>
     public void Validate() => _ = ValidateCore(out _);
 
-    private KeycloakDesiredConfiguration ValidateCore(out AppSurfaceKeycloakThemeRegistrationState? theme)
+    private KeycloakDesiredConfiguration ValidateCore(
+        out AppSurfaceKeycloakThemeRegistrationState? theme,
+        AppSurfaceKeycloakSupervisedOptions? capturedExecution = null)
     {
         ValidateRealm();
         ValidateClient();
@@ -155,9 +157,10 @@ public sealed class AppSurfaceKeycloakOptions
         ValidatePath(SignedOutCallbackPath, nameof(SignedOutCallbackPath));
         ValidatePort(KeycloakPort, nameof(KeycloakPort));
         ValidatePort(WebProofPort, nameof(WebProofPort));
-        theme = SupervisedExecution is null
+        var execution = capturedExecution ?? SupervisedExecution?.Snapshot();
+        theme = execution is null
             ? LoginTheme?.CreateRegistration(AppContext.BaseDirectory)
-            : CreateSupervisedThemeRegistration(AppContext.BaseDirectory);
+            : LoginTheme?.CreateSupervisedRegistration(AppContext.BaseDirectory, execution);
 
         if (string.IsNullOrWhiteSpace(RealmImportDirectory))
         {
@@ -173,7 +176,7 @@ public sealed class AppSurfaceKeycloakOptions
         if (!Enum.IsDefined(ClientMode)) throw Invalid(nameof(ClientMode), "client mode is unsupported.");
         if (PersistentVolumeName is not null && !SupervisedDocker.IsSupportedVolumeName(PersistentVolumeName))
             throw Invalid(nameof(PersistentVolumeName),
-                "an explicit volume name must be 1–128 characters, start with an ASCII letter or digit, and use only ASCII letters, digits, periods, underscores, or hyphens.");
+                "an explicit volume name must be 2–128 characters, start with an ASCII letter or digit, and use only ASCII letters, digits, periods, underscores, or hyphens.");
         if (AdditionalLocalEnvironmentNames.Any(string.IsNullOrWhiteSpace))
             throw Invalid(nameof(AdditionalLocalEnvironmentNames), "local environment names cannot be blank.");
 
@@ -212,11 +215,8 @@ public sealed class AppSurfaceKeycloakOptions
     /// Builds the secret-safe configuration projection for the paired web proof.
     /// </summary>
     /// <returns>An immutable projection containing only allowlisted OIDC configuration.</returns>
-    public AppSurfaceKeycloakConfigurationProjection CreateConfigurationProjection()
-    {
-        Validate();
-        return CreateProjection((Authority ?? new Uri(AppSurfaceKeycloakDefaults.Authority(Realm, KeycloakPort))).AbsoluteUri);
-    }
+    public AppSurfaceKeycloakConfigurationProjection CreateConfigurationProjection() =>
+        CreateProjection(CreateDesiredConfiguration().Authority.AbsoluteUri);
 
     private AppSurfaceKeycloakConfigurationProjection CreateProjection(string authority) => new(
             authority,
@@ -241,22 +241,13 @@ public sealed class AppSurfaceKeycloakOptions
         LoginThemeName = LoginTheme?.Name,
     };
 
-    internal AppSurfaceKeycloakThemeRegistrationState? CreateSupervisedThemeRegistration(string sourceBaseDirectory)
-    {
-        var supervisedExecution = SupervisedExecution?.Snapshot()
-            ?? throw Invalid(nameof(SupervisedExecution), "supervised execution options are required for supervised theme registration.");
-        return LoginTheme?.CreateSupervisedRegistration(sourceBaseDirectory, supervisedExecution);
-    }
-
     /// <summary>Copies consumer options and derives the registration projections and theme manifest in one validation pass.</summary>
     internal AppSurfaceKeycloakRegistrationSnapshot CreateRegistrationSnapshot()
     {
         var options = CopyOptions();
-        var desired = options.ValidateCore(out var theme);
+        var desired = options.ValidateCore(out var theme, options.SupervisedExecution);
         return new(options, desired, options.CreateProjection(desired.Authority.AbsoluteUri), theme);
     }
-
-    internal AppSurfaceKeycloakOptions CreateValidatedSnapshot() => CreateRegistrationSnapshot().Options;
 
     private AppSurfaceKeycloakOptions CopyOptions()
     {
@@ -363,15 +354,15 @@ public sealed class AppSurfaceKeycloakOptions
 
     private void ValidateUris(IEnumerable<Uri> uris, string expectedPath, string optionName)
     {
-        if (uris.Any(uri => !IsSafeLocalhostUri(uri, expectedPath)))
+        if (uris.Any(uri => !IsAllowedCallbackUri(uri, expectedPath)))
         {
             throw Invalid(optionName, $"URI must be absolute loopback HTTP/HTTPS or an explicitly approved HTTPS origin, with path '{expectedPath}' and no query, fragment, user info, encoded slash, or encoded backslash.");
         }
     }
 
-    private bool IsSafeLocalhostUri(Uri? uri, string expectedPath) =>
+    private bool IsAllowedCallbackUri(Uri? uri, string expectedPath) =>
         uri is not null && uri.IsAbsoluteUri
-        && (IsAllowedLocalhost(uri) || uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
+        && (IsLoopbackHttpUri(uri) || uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
             && ApprovedHttpsOrigins.Any(origin => origin.IsAbsoluteUri && origin.GetLeftPart(UriPartial.Authority) == uri.GetLeftPart(UriPartial.Authority)))
         && string.Equals(uri.AbsolutePath, expectedPath, StringComparison.Ordinal)
         && string.IsNullOrEmpty(uri.Query)
@@ -380,9 +371,9 @@ public sealed class AppSurfaceKeycloakOptions
         && !uri.OriginalString.Contains("%2f", StringComparison.OrdinalIgnoreCase)
         && !uri.OriginalString.Contains("%5c", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsAllowedLocalhost(Uri uri) =>
+    private static bool IsLoopbackHttpUri(Uri uri) =>
         (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal) || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal))
-        && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase) || string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
+        && KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host);
 
     private static string CreateDefaultRealmImportDirectory() =>
         AppSurfaceKeycloakRealmImportPaths.GetDefaultImportDirectory();

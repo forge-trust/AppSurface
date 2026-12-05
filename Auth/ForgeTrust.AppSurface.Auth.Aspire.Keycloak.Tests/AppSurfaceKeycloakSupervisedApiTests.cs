@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using ForgeTrust.AppSurface.Auth.Keycloak;
@@ -8,6 +9,16 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 public sealed class AppSurfaceKeycloakSupervisedApiTests
 {
     [Theory]
+    [InlineData("sample$$word", @"sample\\$\\$word")]
+    [InlineData("sample${placeholder}", @"sample\\${placeholder}")]
+    [InlineData(@"value\text", @"value\\text")]
+    [InlineData("  value", @"\  value")]
+    public void KeycloakConfigPreservesPropertiesAndExpressionCharacters(string input, string encoded)
+    {
+        Assert.Equal(encoded, SupervisedKeycloakRunStager.EscapeKeycloakConfigValue(input));
+    }
+
+    [Theory]
     [InlineData("anchor")]
     [InlineData("server")]
     [InlineData("worker")]
@@ -15,11 +26,12 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     public void WorkloadPrivateMountLivesInADedicatedDirectory(string name)
     {
         using var run = new TempDirectory();
-        var workload = SupervisedKeycloakRunLayout.WorkloadPrivate(name);
-        var workloadPath = workload.HostPath(run.Path);
+        var layout = new SupervisedKeycloakRunLayout.WorkloadLayout(name, web: false);
+        var input = Assert.IsType<SupervisedKeycloakRunLayout.MountedFile>(layout.PrivateInput);
+        var workloadPath = input.Mount.HostPath(run.Path);
 
         Assert.Equal(TestPathUtils.PathUnder(run.Path, "private-workloads", name), workloadPath);
-        Assert.Equal("/proof/private", workload.ContainerDirectory);
+        Assert.Equal("/proof/private/input.json", input.ContainerPath);
         foreach (var reservedPath in new[]
                  {
                      SupervisedKeycloakRunLayout.AnchorPrivate,
@@ -55,6 +67,22 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         Assert.Equal(mayInitialize, arguments.Contains("FOWNER", StringComparer.Ordinal));
     }
 
+    [Fact]
+    public void ProfileMatchRequiresProofFromItsObservation()
+    {
+        var expected = new SupervisedKeycloakOwnership.OwnedContainer(
+            "observation", "fixture", "fixture-id", "fixture-image", "image-id", null, Init: true, Server: false, [], []);
+        var profile = new SupervisedKeycloakContainerProfile(expected);
+        var proof = new SupervisedContainerProfileProof(null, ["ALL"], ["no-new-privileges"], 256, 512L * 1024 * 1024, 0, [], []);
+        var observed = new SupervisedObservedContainer(
+            "fixture-id", "fixture", "fixture-image", "image-id", "private", "none",
+            Init: true, Running: false, Paused: false, Restarting: false, HostPid: 0, Status: "exited",
+            RestartPolicy: "no", Privileged: false, ReadonlyRoot: true, User: "0:0", ExitCode: 0, Profile: proof);
+
+        Assert.True(profile.Matches(observed));
+        Assert.False(profile.Matches(observed with { Profile = null }));
+    }
+
     [Theory]
     [InlineData(false, false, false, 0, "exited", true)]
     [InlineData(false, false, false, 0, "created", true)]
@@ -67,8 +95,8 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     {
         var snapshot = new SupervisedObservedContainer("id", "name", "image", "imageid", "", "", true,
             running, paused, restarting, pid, status, "no", false, true, "user", null, null);
-        if (accepted) SupervisedKeycloakOwnership.RequireStopped(snapshot);
-        else Assert.Throws<IOException>(() => SupervisedKeycloakOwnership.RequireStopped(snapshot));
+        if (accepted) snapshot.RequireStoppedState();
+        else Assert.Throws<IOException>(snapshot.RequireStoppedState);
     }
 
     [Theory]
@@ -136,11 +164,11 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     }
 
     [Theory]
-    [InlineData("public-with-secret")]
-    [InlineData("missing-seed")]
-    [InlineData("unbound-profile")]
-    [InlineData("bad-pin")]
-    public void UnsupportedProfilesFailWithoutCreatingResources(string invalid)
+    [InlineData("public-with-secret", AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, "credential bindings")]
+    [InlineData("missing-seed", AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, nameof(AppSurfaceKeycloakOptions.SeededUsers))]
+    [InlineData("unbound-profile", AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, nameof(AppSurfaceKeycloakOptions.SupervisedExecution))]
+    [InlineData("bad-pin", AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, "SupervisedExecution.RuntimeImage")]
+    public void UnsupportedProfilesFailWithoutCreatingResources(string invalid, string code, string setting)
     {
         using var folder = new TempDirectory();
         var builder = Builder();
@@ -148,7 +176,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var password = builder.AddParameter("password", () => "private", secret: true);
         var client = builder.AddParameter("client", () => "private-client", secret: true);
 
-        Assert.Throws<AppSurfaceKeycloakException>(() => builder.AddAppSurfaceKeycloak("identity", user, password, new() { ClientSecret = client }, o =>
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => builder.AddAppSurfaceKeycloak("identity", user, password, new() { ClientSecret = client }, o =>
         {
             var execution = new AppSurfaceKeycloakSupervisedOptions { LeaseRoot = folder.Path, RunRoot = folder.Path };
             Configure(o, execution);
@@ -157,15 +185,18 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
             if (invalid == "unbound-profile") o.SupervisedExecution = null;
             if (invalid == "bad-pin") execution.RuntimeImage = "example.invalid/image@sha256:bad";
         }));
+        Assert.Equal(code, error.Code);
+        Assert.Contains(setting, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("example.invalid/image@sha256:bad", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(builder.Resources, resource => resource is ContainerResource or ExecutableResource);
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
 
     [Theory]
-    [InlineData("invalid-name")]
-    [InlineData("seeded-users")]
-    [InlineData("missing-required-seed")]
-    public void DirectRegistrationRejectsUnsupportedSnapshotsBeforeAddingResources(string invalid)
+    [InlineData("invalid-name", "resource name", "ASCII letters, digits, or hyphens")]
+    [InlineData("seeded-users", nameof(AppSurfaceKeycloakOptions.SeededUsers), "Clear SeededUsers")]
+    [InlineData("missing-required-seed", nameof(AppSurfaceKeycloakOptions.RequireIdentitySeed), "Set RequireIdentitySeed to true")]
+    public void DirectRegistrationRejectsUnsupportedSnapshotsBeforeAddingResources(string invalid, string setting, string fix)
     {
         using var folder = new TempDirectory();
         var builder = Builder();
@@ -182,6 +213,10 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
             AppSurfaceKeycloakSupervisedRun.Register(builder, name, registration, bindings));
 
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+        Assert.Contains(setting, error.Message, StringComparison.Ordinal);
+        Assert.Contains(fix, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("identity_with_underscore", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixture-password", error.Message, StringComparison.Ordinal);
         Assert.Equal(resources, builder.Resources.ToArray());
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
@@ -210,6 +245,9 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
             AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings));
 
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+        Assert.Contains(nameof(AppSurfaceKeycloakOptions.Authority), error.Message, StringComparison.Ordinal);
+        Assert.Contains("approved HTTPS origin", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(authority, error.Message, StringComparison.Ordinal);
         Assert.Equal(resources, builder.Resources.ToArray());
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
@@ -277,6 +315,9 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         {
             var error = Assert.Throws<AppSurfaceKeycloakException>(() => Register());
             Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+            Assert.Contains("LoginTheme.SourceDirectory", error.Message, StringComparison.Ordinal);
+            Assert.Contains("without commas or control characters", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(source, error.Message, StringComparison.Ordinal);
             Assert.DoesNotContain(builder.Resources, resource => resource is ContainerResource or ExecutableResource);
         }
 
@@ -284,22 +325,22 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     }
 
     [Theory]
-    [InlineData("relative-lease")]
-    [InlineData("relative-run")]
-    [InlineData("comma-in-root")]
-    [InlineData("control-in-root")]
-    [InlineData("empty-image")]
-    [InlineData("image-with-space")]
-    [InlineData("image-with-control")]
-    [InlineData("image-without-name")]
-    [InlineData("image-without-digest")]
-    [InlineData("image-with-short-digest")]
-    [InlineData("image-with-invalid-digest")]
-    [InlineData("unbounded-ready-timeout")]
-    [InlineData("unbounded-seed-timeout")]
-    [InlineData("zero-ready-timeout")]
-    [InlineData("zero-seed-timeout")]
-    public void SupervisedExecutionRejectsUnsafeRootsImagesAndDeadlines(string input)
+    [InlineData("relative-lease", nameof(AppSurfaceKeycloakSupervisedOptions.LeaseRoot))]
+    [InlineData("relative-run", nameof(AppSurfaceKeycloakSupervisedOptions.RunRoot))]
+    [InlineData("comma-in-root", nameof(AppSurfaceKeycloakSupervisedOptions.RunRoot))]
+    [InlineData("control-in-root", nameof(AppSurfaceKeycloakSupervisedOptions.LeaseRoot))]
+    [InlineData("empty-image", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
+    [InlineData("image-with-space", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
+    [InlineData("image-with-control", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
+    [InlineData("image-without-name", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
+    [InlineData("image-without-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
+    [InlineData("image-with-short-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
+    [InlineData("image-with-invalid-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
+    [InlineData("unbounded-ready-timeout", nameof(AppSurfaceKeycloakSupervisedOptions.TransportReadyTimeout))]
+    [InlineData("unbounded-seed-timeout", nameof(AppSurfaceKeycloakSupervisedOptions.LocalSeedTimeout))]
+    [InlineData("zero-ready-timeout", nameof(AppSurfaceKeycloakSupervisedOptions.TransportReadyTimeout))]
+    [InlineData("zero-seed-timeout", nameof(AppSurfaceKeycloakSupervisedOptions.LocalSeedTimeout))]
+    public void SupervisedExecutionRejectsUnsafeRootsImagesAndDeadlines(string input, string optionName)
     {
         using var directory = new TempDirectory();
         var execution = new AppSurfaceKeycloakSupervisedOptions
@@ -311,13 +352,13 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         {
             case "relative-lease": execution.LeaseRoot = "leases"; break;
             case "relative-run": execution.RunRoot = "runs"; break;
-            case "comma-in-root": execution.RunRoot += ",suffix"; break;
-            case "control-in-root": execution.LeaseRoot += "\nsuffix"; break;
+            case "comma-in-root": execution.RunRoot += ",invalid-execution-value"; break;
+            case "control-in-root": execution.LeaseRoot += "\ninvalid-execution-value"; break;
             case "empty-image": execution.RuntimeImage = ""; break;
             case "image-with-space": execution.RuntimeImage += " "; break;
             case "image-with-control": execution.RuntimeImage += "\0"; break;
             case "image-without-name": execution.RuntimeImage = "@sha256:" + new string('a', 64); break;
-            case "image-without-digest": execution.KeycloakImage = "quay.io/keycloak/keycloak:26.6"; break;
+            case "image-without-digest": execution.KeycloakImage = "registry.invalid/invalid-execution-value:latest"; break;
             case "image-with-short-digest": execution.KeycloakImage = "quay.io/keycloak/keycloak@sha256:a"; break;
             case "image-with-invalid-digest": execution.KeycloakImage = "quay.io/keycloak/keycloak@sha256:" + new string('g', 64); break;
             case "unbounded-ready-timeout": execution.TransportReadyTimeout = TimeSpan.FromMinutes(11); break;
@@ -330,6 +371,17 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var error = Assert.Throws<AppSurfaceKeycloakException>(() => execution.Snapshot());
 
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+        Assert.Contains($"SupervisedExecution.{optionName} is invalid", error.Message, StringComparison.Ordinal);
+        var guidance = optionName switch
+        {
+            nameof(AppSurfaceKeycloakSupervisedOptions.LeaseRoot) or nameof(AppSurfaceKeycloakSupervisedOptions.RunRoot) =>
+                "fully qualified path",
+            nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage) or nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage) =>
+                "64 lowercase hexadecimal characters",
+            _ => "greater than zero and at most 10 minutes"
+        };
+        Assert.Contains(guidance, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("invalid-execution-value", error.Message, StringComparison.Ordinal);
         Assert.Empty(Directory.EnumerateFileSystemEntries(directory.Path));
     }
 
@@ -424,6 +476,26 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(TestPathUtils.PathUnder(destination, "nested", "data.bin")));
         Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(TestPathUtils.PathUnder(source, "nested", "data.bin")));
     }
+
+    [Fact]
+    public void PayloadCopyRejectsFifoWithoutWaitingForAWriter()
+    {
+        if (!OperatingSystem.IsMacOS() || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
+            return;
+        using var folder = new TempDirectory();
+        var source = TestPathUtils.PathUnder(folder.Path, "source");
+        var destination = TestPathUtils.PathUnder(folder.Path, "destination");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(destination);
+        var fifo = TestPathUtils.PathUnder(source, "leftover.pipe");
+        Assert.Equal(0, mkfifo(fifo, 0x180u));
+
+        Assert.Throws<IOException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
+    }
+
+    [DllImport("libSystem.B.dylib", EntryPoint = "mkfifo", SetLastError = true)]
+    private static extern int mkfifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
     [Theory]
     [InlineData("a:b.dll")]
@@ -542,6 +614,27 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         }));
         Assert.Same(handle.Resource, Assert.Single(run.WithWeb(Workload(folder.Path, "web"))
             .Resource.Annotations.OfType<WaitAnnotation>()).Resource);
+        Assert.False(Directory.Exists(run.RunDirectory));
+    }
+
+    [Theory]
+    [InlineData("NUGET_PACKAGES")]
+    [InlineData("HOME")]
+    public void PackageEnvironmentKeysAreRejectedBeforeRegisteringSeedsOrWeb(string key)
+    {
+        using var folder = new TempDirectory();
+        var builder = Builder();
+        var run = PublicRun(builder, folder.Path);
+        var environment = ImmutableDictionary<string, string>.Empty.Add(key, "fixture-value");
+        var seed = Workload(folder.Path, "required-seed");
+        var web = Workload(folder.Path, "real-web");
+
+        Assert.Throws<AppSurfaceKeycloakException>(() => run.WithSeed(seed with { Environment = environment }));
+        Assert.DoesNotContain(builder.Resources, resource => resource.Name == seed.Name);
+
+        run.WithSeed(seed);
+        Assert.Throws<AppSurfaceKeycloakException>(() => run.WithWeb(web with { Environment = environment }));
+        Assert.DoesNotContain(builder.Resources, resource => resource.Name == web.Name);
         Assert.False(Directory.Exists(run.RunDirectory));
     }
 

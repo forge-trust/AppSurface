@@ -9,7 +9,6 @@ import { execFileSync } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
 
 process.umask(0o077);
 
@@ -22,13 +21,47 @@ const browserProcesses = [];
 const sockets = new Set();
 const contexts = [];
 const servers = [];
+const pendingLaunches = new Set();
 const clients = [];
 const abort = new AbortController();
 const FLOW_BUDGET_MS = 48_000;
 const CLOSE_BUDGET_MS = 9_000;
+const TUNNEL_AUTHORITY_HOST = 'auth-dev.getskoolit.com';
+const TUNNEL_WEB_ORIGIN = 'https://app-dev.getskoolit.com';
+const fixtures = [
+    {
+        name: 'sample',
+        realm: 'sample',
+        clientId: 'sample-web',
+        clientMode: 'Confidential',
+        allowImplicitClientMode: true,
+        callbackPath: '/signin-oidc',
+        signedOutCallbackPath: '/signout-callback-oidc',
+        allowTunnel: false
+    },
+    {
+        name: 'appsurface',
+        realm: 'appsurface-dev',
+        clientId: 'appsurface-web',
+        clientMode: 'Public',
+        callbackPath: '/signin-appsurface-oidc',
+        signedOutCallbackPath: '/signout-callback-appsurface-oidc',
+        allowTunnel: true
+    },
+    {
+        name: 'skoolit',
+        realm: 'skoolit',
+        clientId: 'skoolit-web',
+        clientMode: 'Confidential',
+        callbackPath: '/signin-oidc',
+        signedOutCallbackPath: '/signout-callback-oidc',
+        allowTunnel: true
+    }
+];
 let stage = 'input-validation';
 let errorType = null;
 let resourcesClosed = false;
+let cleanupStarted = false;
 let deniedRequests = 0;
 let pageErrors = 0;
 let consoleErrors = 0;
@@ -41,7 +74,6 @@ let proxyClosed = false;
 let browserVersion = null;
 let playwrightVersion = null;
 let loginVerifiedSeconds = null;
-let publicConfig = null;
 let privateInput = null;
 let username = null;
 let userPassword = null;
@@ -68,9 +100,10 @@ function object(value) {
 
 function getCaseInsensitive(source, key) {
     if (!object(source)) fail('InvalidInput');
-    const matches = Object.keys(source).filter(name => name.toLowerCase() === key.toLowerCase());
-    if (matches.length !== 1) fail('InvalidInput');
-    return source[matches[0]];
+    const normalized = key.toLowerCase();
+    const matches = Object.keys(source).filter(name => name.toLowerCase() === normalized);
+    if (matches.length > 1) fail('InvalidInput');
+    return matches.length === 1 ? source[matches[0]] : undefined;
 }
 
 function requiredString(source, key) {
@@ -80,11 +113,7 @@ function requiredString(source, key) {
 }
 
 function optionalString(source, key) {
-    if (!object(source)) fail('InvalidInput');
-    const matches = Object.keys(source).filter(name => name.toLowerCase() === key.toLowerCase());
-    if (matches.length === 0) return null;
-    if (matches.length !== 1) fail('InvalidInput');
-    const value = source[matches[0]];
+    const value = getCaseInsensitive(source, key) ?? null;
     if (value !== null && typeof value !== 'string') fail('InvalidInput');
     return value;
 }
@@ -100,17 +129,17 @@ function requiredLocalUrl(value, protocol, baseOnly) {
     return { url, origin: url.origin, host: url.host, port };
 }
 
-function requiredAuthority(value, port) {
+function requiredAuthority(value, configuredPort) {
     let url;
     try { url = new URL(value); } catch { fail('InvalidInput'); }
-    if (url.protocol !== 'https:' || !['localhost', '127.0.0.1', 'auth-dev.getskoolit.com'].includes(url.hostname)
+    const loopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (url.protocol !== 'https:' || (!loopback && url.hostname !== TUNNEL_AUTHORITY_HOST)
         || url.username || url.password || url.search || url.hash
         || !/^\/realms\/[^/]+$/.test(url.pathname)) fail('InvalidInput');
+    const authorityPort = Number(url.port);
+    const port = configuredPort ?? authorityPort;
     if (!Number.isInteger(port) || port < 1 || port > 65535
-        || (url.hostname === 'localhost' || url.hostname === '127.0.0.1'
-            ? Number(url.port) !== port : url.port !== '')) fail('InvalidInput');
-    const realm = url.pathname.slice('/realms/'.length);
-    if (url.hostname === 'auth-dev.getskoolit.com' && !['appsurface-dev', 'skoolit'].includes(realm)) fail('InvalidInput');
+        || (loopback ? authorityPort !== port : url.port !== '')) fail('InvalidInput');
     return { url, origin: url.origin, host: url.host, port };
 }
 
@@ -164,13 +193,24 @@ function track(socket) {
     return socket;
 }
 
+function closeTrackedServer(entry) {
+    if (!entry.closePromise) {
+        entry.closePromise = Promise.resolve().then(() => entry.server.close());
+        // A late launch can start closing before cleanup awaits the original, possibly rejected promise.
+        entry.closePromise.catch(() => {});
+    }
+    return entry.closePromise;
+}
+
 function withinBudget(operation, deadline) {
+    const settledOperation = Promise.resolve(operation).then(() => true, () => false);
     const remaining = deadline - performance.now();
     if (remaining <= 0) return Promise.resolve(false);
-    return Promise.race([
-        Promise.resolve(operation).then(() => true, () => false),
-        delay(remaining).then(() => false)
-    ]);
+    let timer;
+    const timeout = new Promise(resolve => {
+        timer = setTimeout(() => resolve(false), remaining);
+    });
+    return Promise.race([settledOperation, timeout]).finally(() => clearTimeout(timer));
 }
 
 function withAbort(operation) {
@@ -188,7 +228,7 @@ function readInputs() {
     if (args.length !== 4) fail('InvalidArguments');
     const [publicPath, privatePath, enginePath, evidencePath] = args;
     const publicText = fs.readFileSync(publicPath, 'utf8');
-    publicConfig = JSON.parse(publicText);
+    const publicConfig = JSON.parse(publicText);
     const privateText = fs.readFileSync(privatePath, 'utf8');
     privateInput = JSON.parse(privateText);
 
@@ -199,37 +239,29 @@ function readInputs() {
     privateInput = null;
 
     let web = requiredLocalUrl(requiredString(publicConfig, 'WebBaseAddress'), 'http:', true);
-    const authority = requiredAuthority(requiredString(publicConfig, 'Authority'), publicConfig.KeycloakPort ?? Number(new URL(publicConfig.Authority).port));
+    const authority = requiredAuthority(requiredString(publicConfig, 'Authority'), getCaseInsensitive(publicConfig, 'KeycloakPort'));
     const publicWeb = optionalString(publicConfig, 'PublicWebOrigin');
     const themeCssPath = validateThemeCssPath(optionalString(publicConfig, 'ThemeCssPath'));
-    if (publicWeb !== null) {
-        if (publicWeb !== 'https://app-dev.getskoolit.com'
-            || authority.url.hostname !== 'auth-dev.getskoolit.com') fail('InvalidInput');
+
+    const clientId = requiredString(publicConfig, 'ClientId');
+    const realm = authority.url.pathname.slice('/realms/'.length);
+    const fixture = fixtures.find(candidate => candidate.realm === realm && candidate.clientId === clientId);
+    if (!fixture) fail('InvalidInput');
+
+    if (authority.url.hostname === TUNNEL_AUTHORITY_HOST) {
+        if (!fixture.allowTunnel || publicWeb !== TUNNEL_WEB_ORIGIN) fail('InvalidInput');
         const url = new URL(publicWeb);
         web = { url, origin: url.origin, host: url.host, port: web.port };
+    } else if (publicWeb !== null) {
+        fail('InvalidInput');
     }
+
     const callbackPath = requiredPath(requiredString(publicConfig, 'CallbackPath'));
     const signedOutCallbackPath = requiredPath(requiredString(publicConfig, 'SignedOutCallbackPath'));
-    const clientId = requiredString(publicConfig, 'ClientId');
-    const realm = authority.url.pathname.split('/').filter(Boolean).pop();
-    let fixture;
-    if (realm === 'sample' && clientId === 'sample-web') fixture = 'sample';
-    else if (realm === 'appsurface-dev' && clientId === 'appsurface-web') fixture = 'appsurface';
-    else if (realm === 'skoolit' && clientId === 'skoolit-web') fixture = 'skoolit';
-    else fail('InvalidInput');
-    const publicAuthority = authority.url.hostname === 'auth-dev.getskoolit.com';
-    if (publicAuthority !== (publicWeb !== null)
-        || publicAuthority && !['appsurface', 'skoolit'].includes(fixture)
-        || !publicAuthority && !['localhost', '127.0.0.1'].includes(authority.url.hostname)) fail('InvalidInput');
     const configuredClientMode = optionalString(publicConfig, 'ClientMode');
-    const clientMode = configuredClientMode ?? (fixture === 'sample' ? 'Confidential' : null);
-    const expectedClientMode = fixture === 'appsurface' ? 'Public' : 'Confidential';
-    const expectedCallbackPath = fixture === 'appsurface' ? '/signin-appsurface-oidc' : '/signin-oidc';
-    const expectedSignedOutCallbackPath = fixture === 'appsurface'
-        ? '/signout-callback-appsurface-oidc'
-        : '/signout-callback-oidc';
-    if (clientMode !== expectedClientMode || callbackPath !== expectedCallbackPath
-        || signedOutCallbackPath !== expectedSignedOutCallbackPath) fail('InvalidInput');
+    const clientMode = configuredClientMode ?? (fixture.allowImplicitClientMode ? fixture.clientMode : null);
+    if (clientMode !== fixture.clientMode || callbackPath !== fixture.callbackPath
+        || signedOutCallbackPath !== fixture.signedOutCallbackPath) fail('InvalidInput');
     const expectedSubject = requiredString(publicConfig, 'ExpectedSubject');
     const certificatePath = requiredString(publicConfig, 'CertificatePath');
     const resolvedEnginePath = path.resolve(enginePath);
@@ -247,7 +279,7 @@ function readInputs() {
         signedOutCallbackPath,
         callbackUrl: web.origin + callbackPath,
         signedOutCallbackUrl: web.origin + signedOutCallbackPath,
-        fixture,
+        fixture: fixture.name,
         clientMode,
         clientId,
         expectedSubject,
@@ -384,17 +416,29 @@ async function launch(role, certificateException) {
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost'
     ];
     if (certificateException) flags.push('--ignore-certificate-errors-spki-list=' + settings.spki.join(','));
-    const server = await chromium.launchServer({
+    const launching = chromium.launchServer({
         executablePath: settings.enginePath,
         headless: true,
         timeout: 8000,
         proxy: { server: 'http://127.0.0.1:' + proxyPort },
         args: flags
     });
-    servers.push({ role, server });
-    const child = server.process();
-    browserProcesses.push({ role, pid: child.pid ?? null, terminal: false });
-    const browser = await chromium.connect(server.wsEndpoint(), { timeout: 8000 });
+    let trackedLaunch;
+    trackedLaunch = launching.then(server => {
+        const entry = { role, server, closePromise: null };
+        servers.push(entry);
+        const child = server.process();
+        browserProcesses.push({ role, pid: child.pid ?? null, terminal: false });
+        if (cleanupStarted) void closeTrackedServer(entry);
+        return entry;
+    }).finally(() => pendingLaunches.delete(trackedLaunch));
+    pendingLaunches.add(trackedLaunch);
+    const entry = await trackedLaunch;
+    if (abort.signal.aborted) {
+        await closeTrackedServer(entry);
+        throw new HarnessFailure('Cancelled');
+    }
+    const browser = await chromium.connect(entry.server.wsEndpoint(), { timeout: 8000 });
     clients.push(browser);
     return browser;
 }
@@ -661,6 +705,7 @@ async function waitForChildExit(child, milliseconds) {
 }
 
 async function cleanup() {
+    cleanupStarted = true;
     const deadline = performance.now() + CLOSE_BUDGET_MS;
     const settle = async (operations, allotted) => {
         const stopAt = Math.min(deadline, performance.now() + allotted);
@@ -668,9 +713,10 @@ async function cleanup() {
         return results;
     };
 
+    await settle([...pendingLaunches], CLOSE_BUDGET_MS);
     await settle(contexts.map(context => context.close()), 1700);
     await settle(clients.map(client => client.close()), 1500);
-    await settle(servers.map(entry => entry.server.close()), 2600);
+    await settle(servers.map(closeTrackedServer), 2600);
 
     for (const entry of servers) {
         const child = entry.server.process();
@@ -706,7 +752,7 @@ async function cleanup() {
         const receiptEntry = browserProcesses.find(item => item.role === entry.role);
         if (receiptEntry) receiptEntry.terminal = terminal;
     }
-    resourcesClosed = browserProcesses.length === servers.length
+    resourcesClosed = pendingLaunches.size === 0 && browserProcesses.length === servers.length
         && browserProcesses.every(item => item.terminal)
         && sockets.size === 0 && proxyClosed && (!proxy || !proxy.listening) && (!appTls || !appTls.listening);
 }

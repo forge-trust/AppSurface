@@ -8,9 +8,10 @@ import re
 import subprocess
 import time
 
-from replay_environment import keycloak_fixture_image
+from replay_environment import FIXTURE_SDK_IMAGE as RUNTIME_IMAGE
+from replay_environment import is_stopped_container_state, is_stopped_process_census, keycloak_fixture_image
+from worker_payload import WORKER_OUTPUT_DIRECTORY
 
-RUNTIME_IMAGE = 'mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b'
 KEYCLOAK_IMAGE = keycloak_fixture_image(tagged=False)
 WORKER = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker.dll'
 
@@ -38,7 +39,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
         process = subprocess.run([*docker, *args], capture_output=True, text=True, timeout=seconds)
         if process.returncode != expected:
             raise RuntimeError('legacy bootstrap Docker operation failed: ' + args[0])
-        if args[0] == 'top' and (process.stdout.strip() or 'is not running' not in process.stderr.lower()):
+        if args[0] == 'top' and not is_stopped_process_census(process):
             raise RuntimeError('legacy bootstrap stopped census unavailable')
         return process.stdout.strip()
 
@@ -93,7 +94,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
                 if cli('image', 'inspect', KEYCLOAK_IMAGE, '--format', '{{.Config.User}}') != '1000':
                     raise IOError('pinned historical Keycloak image does not declare UID 1000')
             else:
-                work = closure / 'host/appsurface-keycloak-realm-ready'
+                work = closure / 'host' / WORKER_OUTPUT_DIRECTORY
                 initializer = create('initialize', RUNTIME_IMAGE,
                     ['--network', 'none', '--read-only', '--user', '0:0', '--cap-add', 'CHOWN', '--cap-add', 'FOWNER',
                      '--mount', f'type=volume,source={volume},target=/volume',
@@ -154,9 +155,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
                 if state['Running']:
                     cli('stop', '--time', '5', identifier)
                 state = attest(identifier, container['name'], container['image'])
-                if state['Running'] or state['Paused'] or state['Restarting'] or state['Pid'] != 0:
-                    raise IOError('legacy stop could not be verified')
-                if state['Status'] not in ('exited', 'created'):
+                if not is_stopped_container_state(state):
                     raise IOError('legacy stop could not be verified')
                 cli('top', identifier, expected=1)
                 stopped.append({'id': identifier, 'state': state['Status'], 'pid': 0})
@@ -173,7 +172,19 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
             import_path.unlink()
             if time.monotonic() >= deadline:
                 raise TimeoutError('legacy bootstrap cleanup exceeded 30 seconds')
+            marker_bytes = marker.read_bytes()
             marker.unlink()
+            if time.monotonic() >= deadline:
+                with marker.open('xb') as retained:
+                    retained.write(marker_bytes)
+                    retained.flush()
+                    os.fsync(retained.fileno())
+                descriptor = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                raise TimeoutError('legacy bootstrap cleanup exceeded 30 seconds')
     return {
         'volume': volume, 'label': volume_label, 'createdAt': initial_volume['CreatedAt'],
         'observedBeforeMigration': readback, 'stoppedBeforeClean': stopped,

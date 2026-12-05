@@ -38,6 +38,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
         Assert.Equal("web-client", capture.Reference.ClientId);
         Assert.Equal(Environment.ProcessId, capture.Reference.MemoryIdentity!.ProcessId);
         Assert.Equal(native.ProcessStartCounter, capture.Reference.MemoryIdentity.ProcessStartCounter);
+        Assert.Equal(15, native.LastRequestedSealMask);
         Assert.Equal(15, native.Fcntl(capture.Reference.MemoryIdentity.FileDescriptor, 1034, 0));
         Assert.Equal(1, native.ActiveHandleCount); // the capture retains only its holder descriptor
     }
@@ -88,7 +89,8 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             : CreateForOwnerLifetime(native, clock, value);
         native.TransformOwnerFrameForTest(transform);
 
-        Assert.Throws<InvalidDataException>(() => KeycloakClientCredentialMemoryCapture.Read(capture.Reference, native, clock));
+        var failure = Assert.Throws<InvalidDataException>(() => KeycloakClientCredentialMemoryCapture.Read(capture.Reference, native, clock));
+        if (mutation == "non-object") Assert.Equal("Sealed credential header was rejected.", failure.Message);
     }
 
     [Theory]
@@ -198,6 +200,17 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
 
         Assert.Throws<ArgumentException>(() => KeycloakClientCredentialMemoryCapture.Create(
             "not-a-guid", Authority, "web-client", "opaque", native, new MutableClock(Now)));
+
+        Assert.Equal(0, native.CreateCount);
+    }
+
+    [Fact]
+    public void RejectsWhitespacePaddedGuidNRunIdBeforeCreatingANativeResource()
+    {
+        var native = new FakeNative();
+
+        Assert.Throws<ArgumentException>(() => KeycloakClientCredentialMemoryCapture.Create(
+            " " + RunId, Authority, "web-client", "opaque", native, new MutableClock(Now)));
 
         Assert.Equal(0, native.CreateCount);
     }
@@ -616,9 +629,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
 
     [Theory]
     [InlineData("zero-header")]
-    [InlineData("oversized-header")]
     [InlineData("zero-secret")]
-    [InlineData("oversized-secret")]
     [InlineData("inconsistent-total")]
     public void RejectsMalformedFrameLengthsBeforeDecodingHeader(string mutation)
     {
@@ -631,14 +642,41 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             switch (mutation)
             {
                 case "zero-header": BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(4, 4), 0); break;
-                case "oversized-header": BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(4, 4), 4097); break;
                 case "zero-secret": BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(8, 4), 0); break;
-                case "oversized-secret": BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(8, 4), 4097); break;
                 case "inconsistent-total": BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(8, 4), 1); break;
                 default: throw new InvalidOperationException($"Unexpected frame mutation: {mutation}.");
             }
         });
 
+        var failure = Assert.Throws<InvalidDataException>(() => KeycloakClientCredentialMemoryCapture.Read(
+            capture.Reference, native, new MutableClock(Now)));
+
+        Assert.Equal("Sealed credential frame length was rejected.", failure.Message);
+        Assert.Equal(new[] { holder }, native.ActiveDescriptors);
+        Assert.Equal(new[] { holder + 1, holder + 2, holder + 3 }, native.ClosedDescriptors.Skip(closedBeforeRead).Order());
+    }
+
+    [Theory]
+    [InlineData("oversized-header")]
+    [InlineData("oversized-secret")]
+    public void RejectsOversizedFrameComponentWhileTotalFrameRemainsBounded(string mutation)
+    {
+        var native = new FakeNative();
+        using var capture = Create(native, new MutableClock(Now), new string('x', 4000));
+        var holder = capture.Reference.MemoryIdentity!.FileDescriptor;
+        var closedBeforeRead = native.ClosedDescriptors.Count;
+        if (mutation == "oversized-header")
+        {
+            native.TransformOwnerFrameForTest(header => header.PadRight(4097, ' '));
+        }
+        else
+        {
+            native.TransformFrameForTest(frame => BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(8, 4), 4097));
+            native.AppendOwnerFrameByteForTest((byte)'x');
+        }
+
+        Assert.True(native.GetOwnerFileLength() < 12 + 4096 + 4096,
+            "The malformed component must remain inside the maximum total frame size.");
         var failure = Assert.Throws<InvalidDataException>(() => KeycloakClientCredentialMemoryCapture.Read(
             capture.Reference, native, new MutableClock(Now)));
 
@@ -821,6 +859,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
         internal int FailGetSealsCall { get; set; }
         internal int? StopWritingAfterBytes { get; set; }
         internal int? GetSealsOverride { get; set; }
+        internal int LastRequestedSealMask { get; private set; }
         internal bool ReturnReplacementFile { get; set; }
         internal bool CorruptMagicAfterSeal { get; set; }
         internal bool CorruptHeaderAfterSeal { get; set; }
@@ -917,6 +956,8 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             if (command == 1033)
             {
                 if (AddSealsResult != 0) return AddSealsResult;
+                file.SealMask = argument;
+                LastRequestedSealMask = argument;
                 file.Sealed = true;
                 if (CorruptMagicAfterSeal) file.Bytes[0] ^= 0xff;
                 if (CorruptHeaderAfterSeal) file.Bytes[12] = 0xff;
@@ -927,7 +968,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             if (command == 1034)
             {
                 if (++_getSealsCallCount == FailGetSealsCall) return -1;
-                return GetSealsOverride ?? (file.Sealed ? 15 : 0);
+                return GetSealsOverride ?? file.SealMask;
             }
             return -1;
         }
@@ -940,7 +981,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             var file = owner.File;
             if (ReturnReplacementFile)
             {
-                var replacement = new FileObject(file.Inode + 1) { Mode = file.Mode, Sealed = true };
+                var replacement = new FileObject(file.Inode + 1) { Mode = file.Mode, Sealed = true, SealMask = file.SealMask };
                 replacement.Bytes.AddRange(file.Bytes);
                 file = replacement;
             }
@@ -985,6 +1026,8 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
 
         internal int GetOwnerFileLength() => _handles[_ownerDescriptor].File.Bytes.Count;
 
+        internal void AppendOwnerFrameByteForTest(byte value) => _handles[_ownerDescriptor].File.Bytes.Add(value);
+
         private static void TransformHeader(FileObject file, Func<string, string> transform)
         {
             var lengthBytes = file.Bytes.GetRange(4, 8).ToArray();
@@ -1003,7 +1046,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
                 if (lengthDelta > 0)
                     file.Bytes.RemoveRange(secretOffset + transformedSecretLength, lengthDelta);
                 else if (lengthDelta < 0)
-                    file.Bytes.InsertRange(secretOffset, Enumerable.Repeat((byte)0, -lengthDelta));
+                    file.Bytes.InsertRange(secretOffset, Enumerable.Repeat((byte)'x', -lengthDelta));
                 file.Bytes[4] = (byte)(transformedHeaderBytes.Length >> 24);
                 file.Bytes[5] = (byte)(transformedHeaderBytes.Length >> 16);
                 file.Bytes[6] = (byte)(transformedHeaderBytes.Length >> 8);
@@ -1032,6 +1075,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             internal ulong Inode { get; } = inode;
             internal ushort Mode { get; set; }
             internal bool Sealed { get; set; }
+            internal int SealMask { get; set; }
             internal List<byte> Bytes { get; } = [];
         }
     }

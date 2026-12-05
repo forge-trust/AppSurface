@@ -143,47 +143,16 @@ internal sealed class SupervisedDocker
     {
         try
         {
-            var json = await RunAsync(ct, "image", "inspect", image).ConfigureAwait(false);
-            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
-            var id = RequiredString(SingleInspectObject(document), "Id");
-            if (string.IsNullOrWhiteSpace(id) || id.Any(char.IsControl))
-                throw Failure();
-            return id;
+            return await ReadInspectAsync(ct, static item =>
+            {
+                var id = RequiredString(item, "Id");
+                if (string.IsNullOrWhiteSpace(id) || id.Any(char.IsControl))
+                    throw Failure();
+                return id;
+            }, "image", "inspect", image).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception) { throw Failure(); }
-    }
-
-    /// <summary>Inspects one full native container identifier and returns its complete Docker JSON document.</summary>
-    /// <param name="id">The 64-character lowercase hexadecimal container identifier.</param>
-    /// <param name="ct">Cancellation token for the bounded Docker command.</param>
-    /// <returns>A caller-owned document containing exactly one inspected container; the caller must dispose it.</returns>
-    /// <exception cref="OperationCanceledException">The caller cancelled an inventory command.</exception>
-    /// <exception cref="IOException">The container inspection could not be verified.</exception>
-    internal async Task<JsonDocument> InspectAsync(string id, CancellationToken ct)
-    {
-        try
-        {
-            if (!IsNativeId(id))
-                throw Failure();
-
-            var json = await RunAsync(ct, "inspect", id).ConfigureAwait(false);
-            var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
-            try
-            {
-                var container = SingleInspectObject(document);
-                if (RequiredString(container, "Id") != id)
-                    throw Failure();
-                return document;
-            }
-            catch
-            {
-                document.Dispose();
-                throw;
-            }
-        }
-        catch (OperationCanceledException) { throw; }
-        catch { throw Failure(); }
     }
 
     /// <summary>Returns a local Docker volume only after an exact list snapshot and matching inspect.</summary>
@@ -203,28 +172,8 @@ internal sealed class SupervisedDocker
             if (!snapshot.Split('\n', StringSplitOptions.RemoveEmptyEntries).Contains(name, StringComparer.Ordinal))
                 return null;
 
-            var json = await RunAsync(ct, "volume", "inspect", name).ConfigureAwait(false);
-            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
-            var volume = SingleInspectObject(document);
-            var observedName = RequiredString(volume, "Name");
-            var driver = RequiredString(volume, "Driver");
-            var scope = RequiredString(volume, "Scope");
-            var createdAt = RequiredString(volume, "CreatedAt");
-            var mountpoint = RequiredString(volume, "Mountpoint");
-            var options = RequiredProperty(volume, "Options");
-            var labels = RequiredProperty(volume, "Labels");
-
-            if (!string.Equals(observedName, name, StringComparison.Ordinal)
-                || !string.Equals(driver, "local", StringComparison.Ordinal)
-                || !string.Equals(scope, "local", StringComparison.Ordinal)
-                || string.IsNullOrEmpty(createdAt)
-                || !IsValidMountpoint(mountpoint)
-                || options.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object)
-                || options.ValueKind == JsonValueKind.Object && options.EnumerateObject().Any()
-                || labels.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
-                throw Failure();
-
-            return new SupervisedVolume(observedName, driver, scope, createdAt, mountpoint);
+            return await ReadInspectAsync(ct, item => ReadObservedVolume(item, name), "volume", "inspect", name)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) { throw; }
         catch { throw Failure(); }
@@ -243,8 +192,7 @@ internal sealed class SupervisedDocker
             if (!IsSupportedVolumeName(volumeName))
                 throw Failure();
 
-            var output = await RunAsync(ct, "ps", "-aq", "--no-trunc", "--filter", "volume=" + volumeName).ConfigureAwait(false);
-            return ParseIds(output);
+            return await ListContainerIdsAsync("volume=" + volumeName, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { throw; }
         catch { throw Failure(); }
@@ -268,7 +216,7 @@ internal sealed class SupervisedDocker
                 || expectedId is not null && !IsNativeId(expectedId))
                 throw Failure();
 
-            var byName = ParseIds(await RunAsync(ct, "ps", "-aq", "--no-trunc", "--filter", "name=^/" + name + "$").ConfigureAwait(false));
+            var byName = await ListContainerIdsAsync("name=^/" + name + "$", ct).ConfigureAwait(false);
             if (byName.Length > 1)
                 throw Failure();
 
@@ -277,7 +225,7 @@ internal sealed class SupervisedDocker
                 if (expectedId is null)
                     return null;
 
-                var byId = ParseIds(await RunAsync(ct, "ps", "-aq", "--no-trunc", "--filter", "id=" + expectedId).ConfigureAwait(false));
+                var byId = await ListContainerIdsAsync("id=" + expectedId, ct).ConfigureAwait(false);
                 if (byId.Length == 0)
                     return null;
 
@@ -288,9 +236,8 @@ internal sealed class SupervisedDocker
                 throw Failure();
 
             var id = expectedId ?? byName[0];
-            using var document = await InspectAsync(id, ct).ConfigureAwait(false);
-            var observed = ReadObservedContainer(SingleInspectObject(document), name, id, expectedRun, requireProfile);
-            return observed;
+            return await ReadInspectAsync(ct, item => ReadObservedContainer(item, name, id, expectedRun, requireProfile),
+                "inspect", id).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { throw; }
         catch { throw Failure(); }
@@ -407,7 +354,7 @@ internal sealed class SupervisedDocker
     }
 
     /// <summary>Checks the bounded volume name accepted by registration, leases, and volume inventory.</summary>
-    internal static bool IsSupportedVolumeName(string? value) => value is { Length: <= 128 } && IsDockerName(value);
+    internal static bool IsSupportedVolumeName(string? value) => value is { Length: >= 2 and <= 128 } && IsDockerName(value);
 
     private static bool IsDockerName(string? value) => !string.IsNullOrEmpty(value)
         && char.IsAsciiLetterOrDigit(value[0])
@@ -420,8 +367,10 @@ internal sealed class SupervisedDocker
         && value.StartsWith("/", StringComparison.Ordinal)
         && !value.Contains('\n') && !value.Contains('\r') && !value.Contains('\0') && !value.Contains(',');
 
-    private static string[] ParseIds(string output)
+    /// <summary>Lists and validates distinct full container identifiers for a single Docker filter.</summary>
+    private async Task<string[]> ListContainerIdsAsync(string filter, CancellationToken ct)
     {
+        var output = await RunAsync(ct, "ps", "-aq", "--no-trunc", "--filter", filter).ConfigureAwait(false);
         if (string.IsNullOrEmpty(output))
             return [];
 
@@ -431,18 +380,48 @@ internal sealed class SupervisedDocker
         return ids;
     }
 
-    private static JsonElement SingleInspectObject(JsonDocument document)
+    /// <summary>Reads one Docker inspect object and projects it while the JSON document is open.</summary>
+    /// <remarks>The projection must return a detached result because the document is disposed before this method returns.</remarks>
+    private async Task<T> ReadInspectAsync<T>(CancellationToken ct, Func<JsonElement, T> project, params string[] args)
     {
+        var json = await RunAsync(ct, args).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() != 1 || root[0].ValueKind != JsonValueKind.Object)
             throw Failure();
-        return root[0];
+        return project(root[0]);
+    }
+
+    private static SupervisedVolume ReadObservedVolume(JsonElement volume, string expectedName)
+    {
+        var name = RequiredString(volume, "Name");
+        var driver = RequiredString(volume, "Driver");
+        var scope = RequiredString(volume, "Scope");
+        var createdAt = RequiredString(volume, "CreatedAt");
+        var mountpoint = RequiredString(volume, "Mountpoint");
+        var options = RequiredProperty(volume, "Options");
+        var labels = RequiredProperty(volume, "Labels");
+
+        if (!string.Equals(name, expectedName, StringComparison.Ordinal)
+            || !string.Equals(driver, "local", StringComparison.Ordinal)
+            || !string.Equals(scope, "local", StringComparison.Ordinal)
+            || string.IsNullOrEmpty(createdAt)
+            || !IsValidMountpoint(mountpoint)
+            || options.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object)
+            || options.ValueKind == JsonValueKind.Object && options.EnumerateObject().Any()
+            || labels.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
+            throw Failure();
+
+        return new SupervisedVolume(name, driver, scope, createdAt, mountpoint);
     }
 
     private static SupervisedObservedContainer ReadObservedContainer(JsonElement item, string expectedName, string expectedId,
         string expectedRun, bool requireProfile)
     {
         var id = RequiredString(item, "Id");
+        if (id != expectedId)
+            throw Failure();
+
         var nativeName = RequiredString(item, "Name");
         var configuration = RequiredObject(item, "Config");
         var image = RequiredString(configuration, "Image");
@@ -471,8 +450,8 @@ internal sealed class SupervisedDocker
         var hostPid = RequiredInt32(state, "Pid");
         var status = RequiredString(state, "Status");
 
-        if (id != expectedId || nativeName != "/" + expectedName || run != expectedRun
-            || !IsNativeId(id) || string.IsNullOrEmpty(image) || string.IsNullOrEmpty(imageId) || string.IsNullOrEmpty(status))
+        if (nativeName != "/" + expectedName || run != expectedRun
+            || string.IsNullOrEmpty(image) || string.IsNullOrEmpty(imageId) || string.IsNullOrEmpty(status))
             throw Failure();
 
         return new SupervisedObservedContainer(id, expectedName, image, imageId, pidMode, networkMode, init,
@@ -482,17 +461,20 @@ internal sealed class SupervisedDocker
 
     private static SupervisedContainerProfileProof ReadProfile(JsonElement item, JsonElement host)
     {
-        var added = host.GetProperty("CapAdd");
-        var capAdd = added.ValueKind == JsonValueKind.Array
-            ? added.EnumerateArray().Select(OptionalElementString).ToArray()
-            : null;
+        var added = RequiredProperty(host, "CapAdd");
+        var capAdd = added.ValueKind switch
+        {
+            JsonValueKind.Null => null,
+            JsonValueKind.Array => added.EnumerateArray().Select(value => OptionalElementString(value) ?? throw Failure()).ToArray(),
+            _ => throw Failure()
+        };
         var capDrop = RequiredStringArray(host, "CapDrop");
         var securityOptions = RequiredStringArray(host, "SecurityOpt");
-        var mounts = item.GetProperty("Mounts").EnumerateArray().Select(mount => new SupervisedObservedMount(
+        var mounts = RequiredProperty(item, "Mounts").EnumerateArray().Select(mount => new SupervisedObservedMount(
             OptionalElementString(mount, "Type"), OptionalElementString(mount, "Source"),
             OptionalElementString(mount, "Name"), OptionalElementString(mount, "Destination"),
             OptionalElementBoolean(mount, "RW"))).ToArray();
-        var ports = host.GetProperty("PortBindings");
+        var ports = RequiredProperty(host, "PortBindings");
         SupervisedObservedPortBinding[] portBindings = ports.ValueKind switch
         {
             JsonValueKind.Null => [],
@@ -505,15 +487,15 @@ internal sealed class SupervisedDocker
         };
 
         return new SupervisedContainerProfileProof(capAdd, capDrop, securityOptions,
-            host.GetProperty("PidsLimit").GetInt64(), host.GetProperty("Memory").GetInt64(),
-            host.GetProperty("Devices").GetArrayLength(), mounts, portBindings);
+            RequiredProperty(host, "PidsLimit").GetInt64(), RequiredProperty(host, "Memory").GetInt64(),
+            RequiredProperty(host, "Devices").GetArrayLength(), mounts, portBindings);
     }
 
     private static string?[] RequiredStringArray(JsonElement parent, string name) =>
-        parent.GetProperty(name).EnumerateArray().Select(OptionalElementString).ToArray();
+        RequiredProperty(parent, name).EnumerateArray().Select(OptionalElementString).ToArray();
 
     private static string? OptionalElementString(JsonElement parent, string name) =>
-        parent.ValueKind == JsonValueKind.Object && parent.TryGetProperty(name, out var value)
+        parent.ValueKind == JsonValueKind.Object && TryGetOptionalProperty(parent, name, out var value)
             ? OptionalElementString(value)
             : null;
 
@@ -521,7 +503,7 @@ internal sealed class SupervisedDocker
         value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     private static bool? OptionalElementBoolean(JsonElement parent, string name) =>
-        parent.ValueKind == JsonValueKind.Object && parent.TryGetProperty(name, out var value)
+        parent.ValueKind == JsonValueKind.Object && TryGetOptionalProperty(parent, name, out var value)
             ? value.ValueKind switch
             {
                 JsonValueKind.True => true,
@@ -584,7 +566,7 @@ internal sealed class SupervisedDocker
     }
 
     private static int? OptionalInt32(JsonElement parent, string name) =>
-        parent.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+        TryGetOptionalProperty(parent, name, out var value) && value.ValueKind == JsonValueKind.Number
             && value.TryGetInt32(out var result)
                 ? result
                 : null;
@@ -630,10 +612,20 @@ internal sealed record SupervisedVolume(string Name, string Driver, string Scope
 /// <param name="Profile">Typed proof-only details, parsed for ownership verification.</param>
 internal sealed record SupervisedObservedContainer(string Id, string Name, string Image, string ImageId,
     string PidMode, string NetworkMode, bool Init, bool Running, bool Paused, bool Restarting, int HostPid, string Status,
-    string RestartPolicy, bool Privileged, bool ReadonlyRoot, string User, int? ExitCode, SupervisedContainerProfileProof? Profile);
+    string RestartPolicy, bool Privileged, bool ReadonlyRoot, string User, int? ExitCode, SupervisedContainerProfileProof? Profile)
+{
+    /// <summary>Requires an exited or created container with no live process, pause, or restart in progress.</summary>
+    /// <remarks>This checks the observed process state. Removal also requires verification against the recorded ownership profile.</remarks>
+    /// <exception cref="IOException">The observation does not establish a definite stopped state.</exception>
+    internal void RequireStoppedState()
+    {
+        if (Running || Paused || Restarting || HostPid != 0 || Status is not ("exited" or "created"))
+            throw new IOException("Owned stopped state could not be verified.");
+    }
+}
 
 /// <summary>Typed Docker details needed only for recorded-profile verification.</summary>
-internal sealed record SupervisedContainerProfileProof(string?[]? CapAdd, string?[] CapDrop, string?[] SecurityOptions,
+internal sealed record SupervisedContainerProfileProof(string[]? CapAdd, string?[] CapDrop, string?[] SecurityOptions,
     long ProcessLimit, long MemoryBytes, int DeviceCount, SupervisedObservedMount[] Mounts, SupervisedObservedPortBinding[] PortBindings);
 
 /// <summary>Typed details for one Docker mount.</summary>

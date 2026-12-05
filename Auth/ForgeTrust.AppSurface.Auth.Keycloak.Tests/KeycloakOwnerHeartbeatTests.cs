@@ -17,8 +17,8 @@ public sealed class KeycloakOwnerHeartbeatTests
     public async Task AcceptsAndAcknowledgesEachExactHeartbeatUntilEof()
     {
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailablePort();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, owner, TestTimeout, CancellationToken.None);
+        using var listener = StartLoopbackListener(out var port);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, TestTimeout, CancellationToken.None);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var stream = client.GetStream();
@@ -49,16 +49,22 @@ public sealed class KeycloakOwnerHeartbeatTests
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
             Assert.Equal((byte)'R', await ReadAcknowledgementAsync(stream));
 
-            var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
+            var firstPrefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondPrefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None, consumed =>
+            {
+                if (consumed >= 8) secondPrefixRead.TrySetResult();
+                else if (consumed >= 3) firstPrefixRead.TrySetResult();
+            });
             var acknowledgement = ReadAcknowledgementAsync(stream);
             var frame = Frame(owner);
             await stream.WriteAsync(frame.AsMemory(0, 3));
-            await Task.Delay(40);
+            await firstPrefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
             Assert.False(acknowledgement.IsCompleted, "A partial heartbeat must not receive an acknowledgement.");
             Assert.False(monitoring.IsCompleted, "Monitoring must keep the owner connection while the frame is incomplete.");
 
             await stream.WriteAsync(frame.AsMemory(3, 5));
-            await Task.Delay(40);
+            await secondPrefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
             Assert.False(acknowledgement.IsCompleted, "A heartbeat prefix must not receive an acknowledgement.");
 
             await stream.WriteAsync(frame.AsMemory(8));
@@ -75,8 +81,8 @@ public sealed class KeycloakOwnerHeartbeatTests
     {
         var expectedOwner = Guid.NewGuid().ToString("N");
         var differentOwner = Guid.NewGuid().ToString("N");
-        var port = GetAvailablePort();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, expectedOwner, TestTimeout, CancellationToken.None);
+        using var listener = StartLoopbackListener(out var port);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, expectedOwner, TestTimeout, CancellationToken.None);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         await client.GetStream().WriteAsync(Frame(differentOwner));
@@ -88,8 +94,8 @@ public sealed class KeycloakOwnerHeartbeatTests
     public async Task RejectedOwnerFrameClosesAcceptedClientAndReleasesListener()
     {
         var expectedOwner = Guid.NewGuid().ToString("N");
-        var port = GetAvailablePort();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, expectedOwner, TestTimeout, CancellationToken.None);
+        using var listener = StartLoopbackListener(out var port);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, expectedOwner, TestTimeout, CancellationToken.None);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var stream = client.GetStream();
@@ -105,9 +111,9 @@ public sealed class KeycloakOwnerHeartbeatTests
     [Fact]
     public async Task RejectsFirstFrameWhenOwnerClosesBeforeSendingACompleteFrame()
     {
-        var port = GetAvailablePort();
+        using var listener = StartLoopbackListener(out var port);
         var accepting = KeycloakOwnerHeartbeat.AcceptAsync(
-            port, Guid.NewGuid().ToString("N"), TestTimeout, CancellationToken.None);
+            listener, Guid.NewGuid().ToString("N"), TestTimeout, CancellationToken.None);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         client.Dispose();
@@ -118,9 +124,9 @@ public sealed class KeycloakOwnerHeartbeatTests
     [Fact]
     public async Task RejectsFirstFrameWhenPeerClosesAfterSendingOnlyAPrefix()
     {
-        var port = GetAvailablePort();
+        using var listener = StartLoopbackListener(out var port);
         var accepting = KeycloakOwnerHeartbeat.AcceptAsync(
-            port, Guid.NewGuid().ToString("N"), TestTimeout, CancellationToken.None);
+            listener, Guid.NewGuid().ToString("N"), TestTimeout, CancellationToken.None);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         await client.GetStream().WriteAsync(Frame(Guid.NewGuid().ToString("N")).AsMemory(0, 7));
@@ -133,24 +139,33 @@ public sealed class KeycloakOwnerHeartbeatTests
     public async Task FirstPartialFrameUsesBoundedDeadline()
     {
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailablePort();
+        using var listener = StartLoopbackListener(out var port);
+        var clock = new ManualTimeProvider();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var accepting = KeycloakOwnerHeartbeat.AcceptAsync(
-            port, owner, TimeSpan.FromMilliseconds(120), CancellationToken.None, () => ready.TrySetResult());
+            listener, owner, TimeSpan.FromMilliseconds(120), CancellationToken.None,
+            () => ready.TrySetResult(), clock, consumed => { if (consumed >= 5) prefixRead.TrySetResult(); });
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(1));
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
-        await client.GetStream().WriteAsync(Frame(owner).AsMemory(0, 5));
+        var frame = Frame(owner);
+        await client.GetStream().WriteAsync(frame.AsMemory(0, 5));
+        await prefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromMilliseconds(121));
+        await client.GetStream().WriteAsync(frame.AsMemory(5));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => accepting.WaitAsync(TimeSpan.FromSeconds(1)));
+        var completed = await Task.WhenAny(accepting, Task.Delay(TimeSpan.FromSeconds(1)));
+        Assert.Same(accepting, completed);
+        await Assert.ThrowsAsync<TimeoutException>(() => accepting);
     }
 
     [Fact]
     public async Task MalformedFirstFrameIsRejected()
     {
         var owner = Guid.NewGuid().ToString("N");
-        var port = GetAvailablePort();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, owner, TestTimeout, CancellationToken.None);
+        using var listener = StartLoopbackListener(out var port);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, TestTimeout, CancellationToken.None);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var malformed = Frame(owner);
@@ -180,9 +195,9 @@ public sealed class KeycloakOwnerHeartbeatTests
     [Fact]
     public async Task CancelledAcceptReleasesListenerWithoutTakingAnOwner()
     {
-        var port = GetAvailablePort();
+        using var listener = StartLoopbackListener(out var port);
         using var cancellation = new CancellationTokenSource();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, Guid.NewGuid().ToString("N"), TestTimeout, cancellation.Token);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, Guid.NewGuid().ToString("N"), TestTimeout, cancellation.Token);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => accepting);
 
@@ -190,11 +205,21 @@ public sealed class KeycloakOwnerHeartbeatTests
         replacement.Start();
     }
 
-    [Fact]
-    public async Task RequiresGuidNFormatAndBoundedTimeout()
+    [Theory]
+    [InlineData("not-a-guid")]
+    [InlineData(" 0123456789abcdef0123456789abcdef ")]
+    public async Task RejectsInvalidOwnerBeforeListening(string owner)
     {
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            KeycloakOwnerHeartbeat.AcceptAsync(12000, "not-a-guid", TestTimeout, CancellationToken.None));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+            KeycloakOwnerHeartbeat.AcceptAsync(12000, owner, TestTimeout, CancellationToken.None,
+                listenerReady: () => throw new InvalidOperationException("Invalid input must be rejected before listening.")));
+
+        Assert.Equal("expectedOwner", error.ParamName);
+    }
+
+    [Fact]
+    public async Task RequiresBoundedTimeout()
+    {
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
             KeycloakOwnerHeartbeat.AcceptAsync(12000, Guid.NewGuid().ToString("N"), TimeSpan.Zero, CancellationToken.None));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
@@ -218,26 +243,35 @@ public sealed class KeycloakOwnerHeartbeatTests
     {
         var owner = Guid.NewGuid().ToString("N");
         var timeout = TimeSpan.FromMilliseconds(250);
-        var port = GetAvailablePort();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, owner, timeout, CancellationToken.None);
-
-        await Task.Delay(150);
+        using var listener = StartLoopbackListener(out var port);
+        var clock = new ManualTimeProvider();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, timeout, CancellationToken.None,
+            () => ready.TrySetResult(), clock, consumed => { if (consumed >= 1) prefixRead.TrySetResult(); });
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromMilliseconds(200));
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
-        await client.GetStream().WriteAsync(Frame(owner).AsMemory(0, 1));
-        await Task.Delay(130);
+        var frame = Frame(owner);
+        await client.GetStream().WriteAsync(frame.AsMemory(0, 1));
+        await prefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.False(listener.Server.IsBound, "The listener closes before the first heartbeat frame is complete.");
+        clock.Advance(TimeSpan.FromMilliseconds(51));
+        await client.GetStream().WriteAsync(frame.AsMemory(1));
 
-        Assert.True(accepting.IsFaulted, "The first-frame deadline should include time spent waiting for the connection.");
+        var completed = await Task.WhenAny(accepting, Task.Delay(TimeSpan.FromSeconds(1)));
+        Assert.Same(accepting, completed);
         await Assert.ThrowsAsync<TimeoutException>(() => accepting);
     }
 
     [Fact]
     public async Task ExpiredInitialDeadlineStopsListenerAndDisposesPendingAccept()
     {
-        var port = GetAvailablePort();
+        using var listener = StartLoopbackListener(out var port);
         var listenerReady = false;
         var accepting = KeycloakOwnerHeartbeat.AcceptAsync(
-            port,
+            listener,
             Guid.NewGuid().ToString("N"),
             TimeSpan.FromMilliseconds(20),
             CancellationToken.None,
@@ -441,8 +475,8 @@ public sealed class KeycloakOwnerHeartbeatTests
         string owner,
         TimeSpan timeout)
     {
-        var port = GetAvailablePort();
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(port, owner, timeout, CancellationToken.None);
+        using var listener = StartLoopbackListener(out var port);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, timeout, CancellationToken.None);
         var client = new TcpClient();
         try
         {
@@ -468,10 +502,19 @@ public sealed class KeycloakOwnerHeartbeatTests
         return acknowledgement[0];
     }
 
-    private static int GetAvailablePort()
+    private static TcpListener StartLoopbackListener(out int port)
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
+        port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        return listener;
+    }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private long _ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+        internal void Advance(TimeSpan amount) => Interlocked.Add(ref _ticks, amount.Ticks);
     }
 }

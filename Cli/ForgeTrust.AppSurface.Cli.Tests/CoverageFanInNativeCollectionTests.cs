@@ -439,6 +439,55 @@ public sealed class CoverageFanInNativeCollectionTests
         AssertSuccess(await CoverageFanIn.VerifyAsync(fixture.Verify()));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IndexedPayloadOverflowIsRejectedBeforeCaptureOrCollectionStarts(bool collect)
+    {
+        using var fixture = await Fixture.Create();
+        var projectCount = CoverageFanInPublication.MaximumPayloadFiles - 4 - 2 + 1;
+        var projects = Enumerable.Range(0, projectCount)
+            .Select(index => $"checks/limit-{index:D4}.csproj").ToArray();
+        var policy = fixture.Policy with
+        {
+            Supplements = fixture.Policy.Supplements.Select(supplement => supplement with { TestProjects = projects }).ToArray(),
+            ContractVersion = 3,
+            ReportProfileId = CoverageFanInReportProfiles.CoverletCoberturaAsync
+        };
+        var assembly = TestPathUtils.PathUnder(fixture.Repository, "compiler-input/TestFixture.dll");
+        var collection = TestPathUtils.PathUnder(Path.GetDirectoryName(fixture.Native)!, "collection");
+        using var progress = new StringWriter();
+        CoverageFanInResult result;
+        if (collect)
+        {
+            var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.Native, collection, "native", 180)
+            {
+                CompilerSymbolAssemblies = [assembly]
+            };
+            result = await CoverageFanIn.CollectAndCaptureAsync(request, progress: progress);
+        }
+        else
+        {
+            var rawPaths = projects.Select((project, index) => new KeyValuePair<string, string>(project,
+                TestPathUtils.PathUnder(fixture.Repository, $"producer/limit-{index:D4}.xml")))
+                .ToDictionary(item => item.Key, item => item.Value, StringComparer.Ordinal);
+            result = await CoverageFanIn.CaptureAsync(fixture.NativeRequest() with
+            {
+                Policy = policy,
+                RawCoveragePaths = rawPaths,
+                CompilerSymbolAssemblies = [assembly]
+            });
+        }
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("limit-exceeded", diagnostic.Cause);
+        Assert.Equal("payload", diagnostic.Field);
+        Assert.Empty(progress.ToString());
+        Assert.False(Directory.Exists(collection));
+        Assert.False(Directory.Exists(fixture.Native));
+    }
+
     [Fact]
     public async Task Async_profile_retains_compiler_symbols_in_both_captures_and_rejects_tampered_transport()
     {

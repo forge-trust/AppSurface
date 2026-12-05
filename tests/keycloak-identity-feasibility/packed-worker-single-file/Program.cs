@@ -43,14 +43,19 @@ if (args is [_, "--expect-missing-runtimeconfig"])
 }
 
 var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve();
-if (worker.WorkingDirectory != executableWorkerDirectory)
+if (worker.Directory != executableWorkerDirectory)
     throw new InvalidOperationException("The AppHost selected the wrong external worker directory.");
 
-foreach (var extension in workerExtensions)
+foreach (var (extension, resolvedPath) in new[]
+{
+    ("dll", worker.AssemblyPath),
+    ("deps.json", worker.DependencyManifestPath),
+    ("runtimeconfig.json", worker.RuntimeConfigPath),
+})
 {
     var path = PathUtils.PathUnder(executableWorkerDirectory, $"{AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName}.{extension}");
-    if (!File.Exists(path) || !worker.Arguments.Contains(path, StringComparer.Ordinal))
-        throw new InvalidOperationException($"The invocation lacks the external worker {extension}.");
+    if (!File.Exists(path) || resolvedPath != path)
+        throw new InvalidOperationException($"The resolved payload lacks the external worker {extension}.");
 }
 
 Console.WriteLine($"{layout}: the native AppHost resolved the packed worker beside its executable from another directory.");

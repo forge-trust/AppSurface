@@ -176,19 +176,23 @@ public sealed class AppSurfaceKeycloakLinuxArm64WorkerTests
         {
             "missing" => files.FilePath("missing.json"),
             "empty" => files.Write("empty.json", ""),
-            "oversized" => files.Write("oversized.json", new string('x', 16 * 1024 + 1)),
+            "oversized" => files.Write("oversized.json", AnchorInput(RunId).PadRight(KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes + 1)),
             "group-readable" => files.Write("group-readable.json", AnchorInput(RunId), UnixFileMode.UserRead | UnixFileMode.GroupRead),
             "null-descriptor" => files.Write("null.json", "null"),
             "linked" => File.CreateSymbolicLink(files.FilePath("input-link.json"), files.Write("input.json", AnchorInput(RunId))).FullName,
             _ => throw new ArgumentOutOfRangeException(nameof(scenario))
         };
+        if (scenario == "oversized")
+            Assert.Equal((long)KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes + 1, new FileInfo(input).Length);
         var ready = files.FilePath("anchor-reference.json");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var error = new StringWriter();
 
         var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
             ["--appsurface-keycloak-memory-anchor", input, ready], _ => null,
-            TextWriter.Null, error, CancellationToken.None);
+            TextWriter.Null, error, cancellation.Token);
 
+        Assert.False(cancellation.IsCancellationRequested);
         Assert.Equal(1, exit);
         Assert.False(File.Exists(ready));
         Assert.False(File.Exists(ready + ".listening"));

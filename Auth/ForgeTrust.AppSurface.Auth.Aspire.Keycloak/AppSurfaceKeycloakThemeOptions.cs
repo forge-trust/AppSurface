@@ -138,11 +138,18 @@ public sealed class AppSurfaceKeycloakThemeOptions
 
         if (supervisedExecution is not null)
         {
-            var themeImage = NormalizeImmutableImage(BaseImage.Value, nameof(BaseImage));
-            var supervisedImage = NormalizeImmutableImage(
-                supervisedExecution.KeycloakImage,
-                $"{nameof(AppSurfaceKeycloakOptions.SupervisedExecution)}.{nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage)}");
-            if (!string.Equals(themeImage, supervisedImage, StringComparison.Ordinal))
+            string supervisedImage;
+            try
+            {
+                supervisedImage = AppSurfaceKeycloakImageReference.ParseRepositoryDigest(supervisedExecution.KeycloakImage);
+            }
+            catch (AppSurfaceKeycloakException)
+            {
+                throw Invalid(
+                    $"{nameof(AppSurfaceKeycloakOptions.SupervisedExecution)}.{nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage)}",
+                    "must be a valid fully-qualified immutable image reference with a SHA-256 digest.");
+            }
+            if (!string.Equals(BaseImage.RepositoryDigest, supervisedImage, StringComparison.Ordinal))
             {
                 throw Invalid(nameof(BaseImage), "the theme image must match the supervised Keycloak image by registry, repository, and SHA-256 digest.");
             }
@@ -156,43 +163,9 @@ public sealed class AppSurfaceKeycloakThemeOptions
             sourceDirectory,
             manifest,
             BaseImage,
+            Platform,
             templateBaselineDigest,
-            developmentOnlyResourcePaths,
-            new AppSurfaceKeycloakThemeRegistration(Name, BaseImage.Value, Platform, manifest.Digest, templateBaselineDigest));
-    }
-
-    private static string NormalizeImmutableImage(string? value, string optionName)
-    {
-        const string digestMarker = "@sha256:";
-        if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsWhiteSpace))
-        {
-            throw Invalid(optionName, "must be a fully-qualified immutable image reference with a SHA-256 digest.");
-        }
-
-        var digestIndex = value.IndexOf(digestMarker, StringComparison.Ordinal);
-        if (digestIndex <= 0 || value.IndexOf(digestMarker, digestIndex + digestMarker.Length, StringComparison.Ordinal) >= 0)
-        {
-            throw Invalid(optionName, "must be a fully-qualified immutable image reference with exactly one SHA-256 digest.");
-        }
-
-        var repositoryAndOptionalTag = value[..digestIndex];
-        var lastSlash = repositoryAndOptionalTag.LastIndexOf('/');
-        var lastColon = repositoryAndOptionalTag.LastIndexOf(':');
-        var parseValue = lastColon > lastSlash
-            ? value
-            : $"{repositoryAndOptionalTag}:appsurface{value[digestIndex..]}";
-
-        AppSurfaceKeycloakImageReference parsed;
-        try
-        {
-            parsed = AppSurfaceKeycloakImageReference.Parse(parseValue);
-        }
-        catch (AppSurfaceKeycloakException)
-        {
-            throw Invalid(optionName, "must be a valid fully-qualified immutable image reference with a SHA-256 digest.");
-        }
-
-        return $"{parsed.Registry}/{parsed.Image}@sha256:{parsed.Sha256}";
+            developmentOnlyResourcePaths);
     }
 
     internal AppSurfaceKeycloakThemeOptions CreateSnapshot()

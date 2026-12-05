@@ -2,7 +2,7 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
 internal static partial class CoverageFanInEngine
 {
-    private static async Task<CoverageFanInEngineResult> CollectAsync(CoverageFanInEngineRequest r,
+    private static async Task<CoverageFanInEngineResult> CollectAsync(CoverageFanInEngineRequest r, string[] projects,
         CoverageTextWriters writers, InvocationState state, CancellationToken token)
     {
         var producer = Producer(r);
@@ -18,9 +18,6 @@ internal static partial class CoverageFanInEngine
             : new CliWrapCoverageRunProcessRunner();
         var workflow = new CoverageRunWorkflow(runner,
             new CoverageFanInNormalization(new CoverageRunReportGenerator(runner, locator), r.Expected.Bounds, r.Budget), TimeProvider.System);
-        var projects = producer is { } native && native.TryGetProperty("testProjects", out var inventory)
-            && inventory.ValueKind == System.Text.Json.JsonValueKind.Array
-            ? inventory.EnumerateArray().Select(x => x.GetString()!).ToArray() : r.Expected.TestProjects;
         var filter = producer?.GetProperty("filter").GetString();
         var request = new CoverageRunRequest(r.SolutionPath, projects, [], collection, r.Expected.Configuration,
             r.Parallelism, CoverageRunScheduleMode.InputOrder, null, [], r.NoRestore, Build: true, NoBuild: false,
@@ -71,7 +68,7 @@ internal static partial class CoverageFanInEngine
             throw new InvalidDataException("Collected project-to-attachment timing binding changed before capture.");
         if (reportHashes is not null) VerifySelectedNativeReports(io, reportHashes);
         state.Observation = "CollectedExecution";
-        var files = Capture(captureRequest, io, state);
+        var files = Capture(captureRequest, projects, io, state);
         io.VerifyBindings();
         io.AdmitOutput(files.Values);
         await PublishAsync(r, "capture", files, state, token, io).ConfigureAwait(false);

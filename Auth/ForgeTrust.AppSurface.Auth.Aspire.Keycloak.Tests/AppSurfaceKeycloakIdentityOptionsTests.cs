@@ -84,7 +84,7 @@ public sealed class AppSurfaceKeycloakIdentityOptionsTests
     }
 
     [Fact]
-    public void CreateValidatedSnapshot_DeepCopiesIdentityCollectionsAndSeedClaims()
+    public void CreateRegistrationSnapshot_DeepCopiesIdentityCollectionsAndSeedClaims()
     {
         var options = CreateApprovedHttpsOptions();
         var mapper = new KeycloakClaimMapper("appsurface-role", "appsurface_role", "founder");
@@ -97,7 +97,7 @@ public sealed class AppSurfaceKeycloakIdentityOptionsTests
         var sourceUser = options.SeededUsers[0];
         sourceUser.Claims["custom_claim"] = "before";
 
-        var snapshot = options.CreateValidatedSnapshot();
+        var snapshot = options.CreateRegistrationSnapshot().Options;
 
         options.ApprovedHttpsOrigins.Clear();
         options.WebOrigins.Clear();
@@ -137,7 +137,7 @@ public sealed class AppSurfaceKeycloakIdentityOptionsTests
 
         options.RequireIdentitySeed = true;
         options.Validate();
-        Assert.Empty(options.CreateValidatedSnapshot().SeededUsers);
+        Assert.Empty(options.CreateRegistrationSnapshot().Options.SeededUsers);
     }
 
     [Fact]
@@ -154,7 +154,7 @@ public sealed class AppSurfaceKeycloakIdentityOptionsTests
         nullUser.SeededUsers.Clear();
         nullUser.SeededUsers.Add(null!);
         AssertInvalidOptions(nullUser.Validate);
-        AssertInvalidOptions(() => nullUser.CreateValidatedSnapshot());
+        AssertInvalidOptions(() => nullUser.CreateRegistrationSnapshot());
     }
 
     [Theory]

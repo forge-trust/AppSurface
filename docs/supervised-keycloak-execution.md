@@ -106,15 +106,21 @@ Call `RunAsync` with the `DistributedApplication` built from the same builder an
 | `TransportReadyTimeout` | 120 seconds | Must be greater than zero and at most 10 minutes. |
 | `LocalSeedTimeout` | 120 seconds per seed | Must be greater than zero and at most 10 minutes. |
 
-Both paths must be fully qualified and cannot contain control characters or commas. Both image references must use a lowercase 64-character SHA-256 digest. The Docker endpoint, lease root, run root, image digests, and exact physical volume name are part of the owner/recovery context; keep them unchanged when recovering a retained owner.
+Both paths must be fully qualified and cannot contain control characters or commas. Both image references must use a lowercase 64-character SHA-256 digest. For an invalid path, image, or timeout, the `ASKEYC027` diagnostic names the execution option and describes the accepted format or range. The Docker endpoint, lease root, run root, image digests, and exact physical volume name are part of the owner/recovery context; keep them unchanged when recovering a retained owner.
+
+Registration uses the same `ASKEYC027` code for an unsupported resource name, seed declaration, issuer, or supervised theme mount. Use the setting named in the diagnostic to correct the configuration. The message omits the supplied value.
+
+Before reserving persistent ownership, startup verifies that both pinned images are available on the selected local daemon. Load a missing pinned image into that daemon before retrying; launch still checks the image identity again when each container is created.
 
 Reconciliation has a 120-second execution budget that also limits retry admission. The adapter allows five additional seconds for receipt publication and process exit. After the worker and each required seed, the adapter requires an exited container with zero PID and exit code zero before starting the next workload.
 
-Each [`AppSurfaceKeycloakSupervisedWorkload`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedOptions.cs) uses an absolute payload directory and a simple `.dll` assembly filename. Payload files are copied after ownership acquisition; symlinks/reparse points are rejected and the copy is bounded to 4,096 entries. Arguments are nonsecret, bounded to 32 entries, and each must be at most 4,096 characters. Nonsecret environment has bounded names and values. Workload names must be unique lowercase Docker-style names from 3 to 63 characters. `PrivateInputs` are typed parameters from the same AppHost; secret parameters must be secret, except the same registered admin username may be bound under `AdminUsername`.
+Each [`AppSurfaceKeycloakSupervisedWorkload`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedOptions.cs) uses an absolute payload directory and a simple `.dll` assembly filename. Payload files are copied after ownership acquisition; symlinks/reparse points are rejected and the copy is bounded to 4,096 entries. Arguments are nonsecret, bounded to 32 entries, and each must be at most 4,096 characters. Nonsecret environment has bounded names and values. Workload names must be unique lowercase Docker-style names from 3 to 63 characters. `PrivateInputs` are typed parameters from the same AppHost; secret parameters must be secret, except the same registered admin username may be bound under `AdminUsername`. The admin username is limited to 256 UTF-16 code units. Passwords and secret values retain the 4,096-code-unit limit, including workload private inputs.
 
 `WithSeed` and `WithWeb` reject the reserved names `anchor`, `keycloak`, `worker`, `observation`, `initialization`, `initialize`, and `observe-` followed by a 32-digit hexadecimal GUID. These names belong to package-owned containers or their recorded roles. Use a workload-specific name such as `required-seed` or `app-web`.
 
-`WithPublicInputs` accepts at most 32 string fields, with keys up to 128 characters and values up to 4,096 characters. It cannot replace fields generated for identity, paths, or transport policy. Before publishing these fields, the owner rejects keys or values containing any resolved administrator password, client secret, or provider secret. This guard does not classify arbitrary consumer text or replace the consumer's input-hygiene obligations.
+The adapter sets `NUGET_PACKAGES` to the read-only empty cache mount and `HOME` to a directory under the container's temporary filesystem. `WithSeed` and `WithWeb` reserve those exact environment keys. Before creating a workload container, the adapter checks arguments and environment names and values for resolved secrets. Use a different key for consumer-specific settings and private typed bindings for credentials.
+
+`WithPublicInputs` accepts at most 32 string fields, with keys up to 128 characters and values up to 4,096 characters. Startup compares consumer keys with generated identity, path, and transport fields case-insensitively and rejects collisions before contacting Docker or reserving ownership. Before publishing these fields, the owner rejects keys or values containing any resolved administrator password, client secret, or provider secret. Keep arbitrary consumer text free of secrets as well.
 
 The required seed and secret administrator password apply to both client modes. For `Public`, leave `ClientSecret` unset in the typed bindings. The generated public workload configuration has `ClientMode` set to `"Public"` and `ReferencePath` set to null. Configure the web OIDC handler for PKCE without a client secret. For `Confidential`, supply a same-AppHost typed client-secret parameter. The configuration has `ClientMode` set to `"Confidential"` and a nonsecret `ReferencePath` to the sealed credential reference shared by the worker and web. In either mode, enabled identity-provider aliases require exactly matching same-AppHost typed secret bindings.
 
@@ -136,7 +142,7 @@ that name. Check the old app's exact volume before moving the AppHost. If the ge
 startup fails with `ASKEYC028` before bootstrap or credential resolution. Set `PersistentVolumeName` to the existing
 name to keep it after a move. Set a new explicit name when you intend to create a volume. Both paths use the same
 daemon-and-volume lease. Keep persistent data and use [guarded recovery](#shutdown-and-guarded-recovery) for a retained owner.
-Explicit volume names must be 1–128 characters long and start with an ASCII letter or digit. The remaining characters may
+Explicit volume names must be 2–128 characters long and start with an ASCII letter or digit. The remaining characters may
 also include periods, underscores, and hyphens.
 
 For the pinned Keycloak 26.7.2 image, a read-only observer checks the volume root and the existing H2 data
@@ -227,6 +233,8 @@ recovery restores the original active record bytes before deciding whether to cl
 uncertain, its intent remains in the record. A missing or replaced volume blocks clear. The lease rechecks both the
 active file identity and its bytes before clear, so an edit during verification or an identical-byte file replacement
 can invalidate the verified record. Keep the active marker and the volume in place after a refusal.
+
+The marker must explicitly record whether launch was uncertain. Recovery rejects missing required fields and duplicate JSON properties before observing the volume.
 
 Marker clearance and volume availability are separate results. A fresh run checks the volume's attachments,
 including stopped containers, and rejects an unexpected attachment. Retain the recorded ownership details for

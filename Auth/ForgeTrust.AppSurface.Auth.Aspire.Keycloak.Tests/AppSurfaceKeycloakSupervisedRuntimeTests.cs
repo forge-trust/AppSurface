@@ -21,14 +21,26 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
     private const string ContainerId = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private const string ImageId = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+    public enum AnchorLaunch
+    {
+        Acknowledged,
+        StartAcknowledgementLost,
+        MarkerSaveRefused,
+        AbsentAtVerification
+    }
+
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    public async Task RunAsyncFencesUncertainAnchorLaunchAndCleansOnlyAfterVerifiedStop(bool uncertain, bool refuseMarkerSave)
+    [InlineData(AnchorLaunch.StartAcknowledgementLost)]
+    [InlineData(AnchorLaunch.Acknowledged)]
+    [InlineData(AnchorLaunch.MarkerSaveRefused)]
+    [InlineData(AnchorLaunch.AbsentAtVerification)]
+    public async Task RunAsyncSettlesAnchorLaunchAndCleansOnlyAfterVerifiedStop(AnchorLaunch launch)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
 
+        var uncertain = launch == AnchorLaunch.StartAcknowledgementLost;
+        var refuseMarkerSave = launch == AnchorLaunch.MarkerSaveRefused;
+        var absent = launch == AnchorLaunch.AbsentAtVerification;
         using var directory = new TempDirectory();
         var physicalRoot = Directory.ResolveLinkTarget("/var", returnFinalTarget: true) is { } varDirectory
             && directory.Path.StartsWith("/var/", StringComparison.Ordinal)
@@ -69,6 +81,7 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
                 return Task.FromResult(InspectJson(runLabel!, nativeName!, nativeImage!, nativeUser!, nativeMounts!, nativePorts!, nativeStatus));
             if (args[0] == "start" && args[1] == ContainerId)
             {
+                if (nativeName is null) throw new IOException("Synthetic container is absent.");
                 if (uncertain) throw new IOException("Synthetic start acknowledgement was lost.");
                 if (refuseMarkerSave) nativeStatus = "running";
                 return Task.FromResult(ContainerId);
@@ -115,10 +128,10 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
             SupervisedExecution = execution
         };
         options.SeededUsers.Clear();
-        var snapshot = options.CreateValidatedSnapshot();
+        var registration = options.CreateRegistrationSnapshot();
         var bindings = new AppSurfaceKeycloakCredentialBindings().CreateSnapshot(
-            builder, snapshot.CreateDesiredConfiguration(), username, password);
-        var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", snapshot, bindings, docker);
+            builder, registration.Desired, username, password);
+        var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings, docker);
         var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
         run.WithSeed(new("seed-workload", payload, "App.dll", []));
         run.WithWeb(new("web-workload", payload, "App.dll", []));
@@ -129,6 +142,8 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         UnixFileMode? originalLeaseMode = null;
         run.LifecycleObservation = (phase, _) =>
         {
+            if (absent && phase == "anchor-created")
+                nativeName = null;
             if (refuseMarkerSave && phase == "anchor-start-ack")
             {
                 if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
@@ -145,6 +160,11 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         {
             beforeClean = true;
             Assert.DoesNotContain(commands, command => command[0] == "rm");
+            if (absent)
+            {
+                using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
+                Assert.False(marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
+            }
             return Task.CompletedTask;
         };
         var app = builder.Build();
@@ -171,11 +191,19 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         Assert.Contains(observed, command => command[0] == "info");
         Assert.Contains(observed, command => command[0] == "create" && command.Contains("appsurface.run=" + ownerId, StringComparer.Ordinal)
             && command.Contains("appsurface.supervised=1", StringComparer.Ordinal));
-        Assert.Contains(observed, command => command.SequenceEqual(["inspect", ContainerId]));
-        Assert.Contains(observed, command => command.SequenceEqual(["start", ContainerId]));
+        if (absent)
+        {
+            Assert.Contains(observed, command => command.SequenceEqual(["ps", "-aq", "--no-trunc", "--filter", "id=" + ContainerId]));
+            Assert.DoesNotContain(observed, command => command[0] is "inspect" or "start");
+        }
+        else
+        {
+            Assert.Contains(observed, command => command.SequenceEqual(["inspect", ContainerId]));
+            Assert.Contains(observed, command => command.SequenceEqual(["start", ContainerId]));
+        }
         if (refuseMarkerSave) Assert.Contains(observed, command => command.SequenceEqual(["stop", "--time", "1", ContainerId]));
         else Assert.DoesNotContain(observed, command => command[0] == "stop");
-        if (retained) Assert.DoesNotContain(observed, command => command[0] == "rm");
+        if (retained || absent) Assert.DoesNotContain(observed, command => command[0] == "rm");
         else Assert.Equal(["rm", ContainerId], observed[^1]);
         Assert.Equal(1, observed.Count(command => command[0] == "create"));
         Assert.Equal(retained, File.Exists(markerPath));

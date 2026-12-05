@@ -17,5 +17,6 @@
     <Reference Include="ForgeTrust.AppSurface.Auth.Keycloak" HintPath="references/ForgeTrust.AppSurface.Auth.Keycloak.dll" />
     <Reference Include="ForgeTrust.AppSurface.Core" HintPath="references/ForgeTrust.AppSurface.Core.dll" />
   </ItemGroup>
+  <Import Project="adapter/buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props" />
   <Import Project="adapter/buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets" />
 </Project>

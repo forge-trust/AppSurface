@@ -1,7 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <Import Project="../buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props" />
+
   <PropertyGroup>
-    <AssemblyName>ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker</AssemblyName>
+    <AssemblyName>$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)</AssemblyName>
     <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
     <IsPackable>false</IsPackable>
     <OutputType>Exe</OutputType>

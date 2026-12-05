@@ -7,6 +7,23 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 public sealed class AppSurfaceKeycloakReadinessProbeTests
 {
     [Fact]
+    public void ReadinessProbe_RejectsConfidentialModeBeforeAnyHttpRequest()
+    {
+        var options = new AppSurfaceKeycloakOptions { ClientMode = ForgeTrust.AppSurface.Auth.Keycloak.KeycloakClientMode.Confidential };
+        var requests = 0;
+        using var client = new HttpClient(new StubHandler(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => new AppSurfaceKeycloakReadinessProbe(options, client));
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, error.Code);
+        Assert.Equal(0, requests);
+    }
+
+    [Fact]
     public async Task CheckOnceAsync_WhenMetadataRealmAndChallengeValid_Succeeds()
     {
         using var directory = new TempDirectory();

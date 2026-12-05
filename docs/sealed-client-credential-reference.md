@@ -1,6 +1,6 @@
 # Sealed-memory Keycloak client credential reference
 
-This page describes the internal sealed-memory custody slice in [`ForgeTrust.AppSurface.Auth.Keycloak`](../Auth/ForgeTrust.AppSurface.Auth.Keycloak/README.md). It complements the existing [client credential reference](client-credential-reference.md), whose private-file profile remains available. The private [packaged worker anchor](#private-packaged-worker-anchor) exercises this component; normal adapter registration and public API acceptance remain pending.
+This page describes the internal sealed-memory custody slice in [`ForgeTrust.AppSurface.Auth.Keycloak`](../Auth/ForgeTrust.AppSurface.Auth.Keycloak/README.md). It complements the existing [client credential reference](client-credential-reference.md), whose private-file profile remains available. The confidential `SupervisedExecution` adapter path stages private anchor input, launches the anchor within the fenced worker lifecycle, and supplies its metadata-only reference to reconciliation and web configuration. The private [packaged worker anchor](#private-packaged-worker-anchor) remains a separate qualification fixture. Public package/API acceptance and real Linux ARM64 product qualification are still gated by the [supervised qualification](plans/issue-888-keycloak-identity-readiness.md#feasibility-results).
 
 ## Internal API and lifecycle
 
@@ -51,8 +51,13 @@ adapter graph or qualify real Keycloak reconciliation with the new anchor.
 The [preparation tool](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/prepare-worker-anchor.py) generates a project outside
 the checkout with one reference to the extracted pure DLL, cleared package feeds and fresh private caches. It
 preserves every relative path in the adapter's recursive worker closure and rejects a different pure DLL or any
-fixture output that would replace candidate bytes. Preparation and execution use the same [worker archive reader](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/worker_payload.py), which rejects invalid and duplicate worker paths. Keep it alongside the Python drivers when copying them. The [runtime driver](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/run-sealed-memory.py)
-uses read-only copied payloads, disabled networking and an empty read-only NuGet cache. Its worker/web readers are
+fixture output that would replace candidate bytes. Preparation and execution use the same [worker archive reader](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/worker_payload.py), which rejects invalid and duplicate worker paths. Keep it and the shared [memory fixture module](../tests/keycloak-identity-feasibility/memory_fixture.py) alongside the Python drivers when copying them. The [runtime driver](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/run-sealed-memory.py)
+uses read-only copied payloads, disabled networking and an empty read-only NuGet cache. In `--worker-anchor` mode,
+pass the successful preparation receipt with `--preparation` and its recorded root with `--prepared-root`. The
+driver checks the copied runtime inventory and hashes, the probe source, and both archive digests before launch.
+Its receipt hashes the exact preparation bytes it verified. Package digests identify the archive snapshots used
+for the independent byte comparisons, with null values for unread archives. Its source hashes cover the driver,
+shared fixture module, worker reader, probe and applicable production sources. Its worker/web readers are
 small public-`Read()` fixtures; their role names do not imply actual reconciliation or web/OIDC acceptance.
 
 After both readers have observed the original capture despite bootstrap-input rotation, a separate observer
@@ -65,10 +70,15 @@ deadline. Unavailable observation or an uncertain clear retains active state. Se
 requiring worker-anchor mode. The former records the exact injected observer code 75 and verifies retained active
 state and private input; the latter fails after marker unlink to exercise rollback. Both must exit nonzero and
 retain active state. Neither is a successful normal run. The separate
-[stopped-fixture cleanup tool](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/cleanup-stopped-memory-fixture.py) accepts only
+[stopped-fixture cleanup tool](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/cleanup-stopped-memory-fixture.py) imports the same shared fixture module and accepts only
 the exact observer-failure receipt and its retention checks, validates the private root and all four owned identities, reacquires the lease
 and requires fresh independent stopped observation before removing the containers and input. It never starts or
-stops a workload and leaves the failed marker and original receipt unchanged. It is not the product recovery API.
+stops a workload and leaves the failed marker and original receipt unchanged. The retention record hashes the exact
+receipt bytes the tool validated. Copy the cleanup driver with
+[memory_fixture.py](../tests/keycloak-identity-feasibility/memory_fixture.py) and
+[replay_environment.py](../tests/keycloak-identity-feasibility/replay_environment.py). The observer runs
+`memory_fixture.py` as a separate process under the original cleanup deadline. The cleanup receipt hashes all
+three files.
 
 ```sh
 python3 tests/keycloak-identity-feasibility/cleanup-stopped-memory-fixture.py \
@@ -79,6 +89,11 @@ Both paths are required; the evidence directory must not exist. Exit zero descri
 cleanup with `workloadsStarted=false`, `workloadsStopped=false` and `activeMarkerRetained=true`. A different failure
 kind, missing retention proof, changed owner/profile, live container or unavailable independent observation fails
 without granting workload termination or marker clear.
+
+A handled failure after a removal attempt exits nonzero and writes a `passed: false` cleanup receipt. It lists
+confirmed container removals, private-input removal status, the failed step, any unconfirmed removal, and the
+original run receipt digest and observed marker status. An unconfirmed removal may have completed before its
+acknowledgement was lost.
 
 ## Native Linux ARM64 behavior
 

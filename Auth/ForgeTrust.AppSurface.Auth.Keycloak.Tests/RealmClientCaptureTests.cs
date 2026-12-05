@@ -10,6 +10,8 @@ public sealed class RealmClientCaptureTests
 {
     [Theory]
     [InlineData("invalid-run", null, null, "Invalid capture run.")]
+    [InlineData(" 0123456789abcdef0123456789abcdef", null, null, "Invalid capture run.")]
+    [InlineData("0123456789abcdef0123456789abcdef ", null, null, "Invalid capture run.")]
     [InlineData(null, "https://identity.example/realms/demo", null, "Capture identity is incomplete.")]
     [InlineData(null, null, "client", "Capture identity is incomplete.")]
     public void InvalidIdentityDoesNotCreateCustody(string? runId, string? authority, string? clientId, string diagnostic)
@@ -22,12 +24,14 @@ public sealed class RealmClientCaptureTests
         Assert.False(Directory.Exists(missingRoot));
     }
 
-    [Fact]
-    public void QualifiedReadNeverFollowsARootLinkAndRejectsMalformedRunIdentifiers()
+    [Theory]
+    [InlineData("issue888-capture-")]
+    [InlineData("issue888-capture-凭据-")]
+    public void QualifiedReadNeverFollowsARootLinkAndRejectsMalformedRunIdentifiers(string rootPrefix)
     {
         if (!Supported()) return;
         using var folder = new PrivateCapture();
-        using var target = new PrivateCapture();
+        using var target = new PrivateCapture(rootPrefix);
         var run = Guid.NewGuid().ToString("N");
         RealmClientCapture.Capture(target.Path, run, "fixture-secret");
         var link = TestPathUtils.PathUnder(folder.Path, "linked-root");
@@ -36,6 +40,8 @@ public sealed class RealmClientCaptureTests
         Assert.Throws<IOException>(() => RealmClientCapture.Capture(link, run, "never-written"));
         Assert.Throws<IOException>(() => RealmClientCapture.Read(link, run));
         Assert.Throws<InvalidDataException>(() => RealmClientCapture.Read(target.Path, "malformed-run"));
+        var paddedRun = Assert.Throws<InvalidDataException>(() => RealmClientCapture.Read(link, " " + run));
+        Assert.Equal("Invalid capture run.", paddedRun.Message);
         Assert.Equal("fixture-secret", RealmClientCapture.Read(target.Path, run));
     }
 
@@ -70,6 +76,8 @@ public sealed class RealmClientCaptureTests
         Assert.Equal(value, new KeycloakClientCredentialReference(folder.Path, run, new Uri(authority), clientId).Read());
         var metadataJson = File.ReadAllText(TestPathUtils.PathUnder(folder.Path, "client-custody", "identity.json"));
         var metadata = JsonNode.Parse(metadataJson)!;
+        Assert.Equal(new[] { "Authority", "BirthNanoseconds", "BirthSeconds", "ClientId", "Device", "ExpiresUnixSeconds", "Inode", "RunId", "SecretByteLength" },
+            metadata.AsObject().Select(property => property.Key).OrderBy(name => name, StringComparer.Ordinal));
         Assert.Equal(Encoding.UTF8.GetByteCount(value), metadata["SecretByteLength"]!.GetValue<int>());
         Assert.Equal(authority, metadata["Authority"]!.GetValue<string>());
         Assert.Equal(clientId, metadata["ClientId"]!.GetValue<string>());
@@ -273,11 +281,13 @@ public sealed class RealmClientCaptureTests
         RealmClientCapture.UnsealForOwnedCleanup(folder.Path);
 
         var capture = TestPathUtils.PathUnder(folder.Path, "client-custody", "client.secret");
-        File.Delete(capture);
+        File.Move(capture, capture + ".original");
         File.WriteAllText(capture, new string('B', 64));
         File.SetUnixFileMode(capture, UnixFileMode.UserRead);
-
-        Assert.Throws<InvalidDataException>(() => RealmClientCapture.Read(folder.Path, run));
+        // The original inode remains under another name; the expected path has a sealed replacement.
+        Assert.Equal(0, SetFileFlags(capture, 2));
+        var error = Assert.Throws<InvalidDataException>(() => RealmClientCapture.Read(folder.Path, run));
+        Assert.Equal("Capture incarnation changed.", error.Message);
     }
 
     [Fact]
@@ -290,6 +300,7 @@ public sealed class RealmClientCaptureTests
         RealmClientCapture.UnsealForOwnedCleanup(folder.Path);
         var capture = TestPathUtils.PathUnder(folder.Path, "client-custody", "client.secret");
         File.SetUnixFileMode(capture, UnixFileMode.UserRead | UnixFileMode.GroupRead);
+        Assert.Equal(0, SetFileFlags(capture, 2));
 
         var error = Assert.Throws<InvalidDataException>(() => RealmClientCapture.Read(folder.Path, run));
 
@@ -364,8 +375,16 @@ public sealed class RealmClientCaptureTests
         File.WriteAllText(descriptor, node.ToJsonString());
         File.SetUnixFileMode(descriptor, UnixFileMode.UserRead);
         File.Move(capture, capture + ".original");
+        Assert.Equal(0, SetFileFlags(capture + ".original", 2));
         File.CreateSymbolicLink(capture, capture + ".original");
-        Assert.ThrowsAny<Exception>(() => RealmClientCapture.Read(folder.Path, run));
+        try
+        {
+            Assert.Throws<IOException>(() => RealmClientCapture.Read(folder.Path, run));
+        }
+        finally
+        {
+            Assert.Equal(0, SetFileFlags(capture + ".original", 0));
+        }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatformGuard("macos")]
@@ -376,10 +395,11 @@ public sealed class RealmClientCaptureTests
 
     private sealed class PrivateCapture : IDisposable
     {
-        internal string Path { get; } = TestPathUtils.PathUnder("/private/tmp", "issue888-capture-" + Guid.NewGuid().ToString("N"));
-        internal PrivateCapture()
+        internal string Path { get; }
+        internal PrivateCapture(string rootPrefix = "issue888-capture-")
         {
             if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
+            Path = TestPathUtils.PathUnder("/private/tmp", rootPrefix + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
         public void Dispose() { RealmClientCapture.UnsealForOwnedCleanup(Path); Directory.Delete(Path, true); }

@@ -58,8 +58,14 @@ public sealed class RealmBaselineVerifierTests
                 CancellationToken.None);
 
             Assert.Equal(2, handler.Requests.Count);
-            Assert.Contains(handler.Requests, request => request.PathAndQuery.StartsWith(
+            var authorizationRequest = Assert.Single(handler.Requests, request => request.PathAndQuery.StartsWith(
                 "/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal));
+            var query = authorizationRequest.PathAndQuery.Split('?', 2)[1]
+                .Split('&')
+                .Select(part => part.Split('=', 2))
+                .ToDictionary(pair => Uri.UnescapeDataString(pair[0]), pair => Uri.UnescapeDataString(pair[1]), StringComparer.Ordinal);
+            Assert.Equal("web-app", query["client_id"]);
+            Assert.Equal("http://localhost:5055/callback", query["redirect_uri"]);
         }
         finally
         {

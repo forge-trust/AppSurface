@@ -6,15 +6,31 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 public sealed class QualifiedLeaseDirectoryTests
 {
     [Fact]
-    public void NativeLeaseExcludesRetainsLockAndPersistsRecords()
+    public void PrivateRunDirectoryRejectsPaddedOwnerBeforeCreatingAnEntry()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
+
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
+            QualifiedLeaseDirectory.TryCreatePrivateRunDirectory(folder.Path, " 0123456789abcdef0123456789abcdef "));
+
+        Assert.Equal("UnsafeRunDirectory", failure.Kind);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("lease-租约")]
+    public void NativeLeaseExcludesRetainsLockAndPersistsRecords(string? rootName)
+    {
+        if (!Supported()) return;
+        using var folder = new PrivateFolder();
+        var root = rootName is null ? folder.Path : TestPathUtils.PathUnder(folder.Path, rootName);
         QualifiedLeaseDirectory.FileId lockId;
-        using (var first = new QualifiedLeaseDirectory(folder.Path, "key"))
+        using (var first = new QualifiedLeaseDirectory(root, "key"))
         {
             lockId = first.Identity("owner.lock");
-            var failure = Assert.Throws<QualifiedOwnershipFailure>(() => new QualifiedLeaseDirectory(folder.Path, "key"));
+            var failure = Assert.Throws<QualifiedOwnershipFailure>(() => new QualifiedLeaseDirectory(root, "key"));
             Assert.Equal("Contention", failure.Kind);
             Assert.False(first.Exists("active.json"));
             first.WriteNew("active.json", "{\"state\":1}"u8.ToArray());
@@ -26,7 +42,7 @@ public sealed class QualifiedLeaseDirectoryTests
             Assert.False(first.Exists("active.json"));
         }
 
-        using var next = new QualifiedLeaseDirectory(folder.Path, "key");
+        using var next = new QualifiedLeaseDirectory(root, "key");
         Assert.Equal(lockId, next.Identity("owner.lock"));
     }
 
@@ -79,9 +95,7 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Equal("MarkerPersistenceUncertain", failure.Kind);
         Assert.Empty(Directory.EnumerateDirectories(lease.Path));
         Assert.False(File.Exists(System.IO.Path.Combine(lease.Path, "missing-parent", "active.json")));
-        var staged = Assert.Single(Directory.GetFiles(lease.Path, ".staged-*"));
-        Assert.Equal(marker, File.ReadAllBytes(staged));
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(staged));
+        Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
     }
 
     [Fact]

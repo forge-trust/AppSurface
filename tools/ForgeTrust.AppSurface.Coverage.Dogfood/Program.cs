@@ -19,7 +19,6 @@ return args.Length > 0 && args[0] == "--package-proof"
 
 internal static class CoverageDogfood
 {
-    private const string CollectorPackageVersion = "10.0.1";
     private const string ShadowProofFileName = "shadow-proof.json";
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -93,6 +92,8 @@ internal static class CoverageDogfood
                 _ => null
             };
             var limits = new CoverageOperationLimits(TotalRecords: 4_000_000);
+            if (includeKeycloak)
+                limits = KeycloakCoverageCompilerInputs.ApplyFileByteLimit(limits);
             stage = "native-inputs";
             var collectionInputs = operationArguments is CollectionArguments collection
                 ? NativeCoverageCaptureInputs.FromCollection(collection.Root, selectedProducer!.TestProjects, checked((int)limits.JsonBytes))
@@ -133,8 +134,8 @@ internal static class CoverageDogfood
                 Limits: limits)
             {
                 ContractVersion = contractVersion,
-                ReportProfileId = contractVersion == 3 ? (includeKeycloak
-                    ? CoverageFanInReportProfiles.CoverletCoberturaAsync : CoverageFanInReportProfiles.CoverletCobertura) : null,
+                ReportProfileId = contractVersion == 3
+                    ? NativeCoverageProducerInventory.SelectV3ReportProfile(includeKeycloak) : null,
                 DiffPolicyId = diffPolicyId
             };
             if (contractVersion == 3)
@@ -301,9 +302,10 @@ internal static class CoverageDogfood
             new CoverageRunProject(path, Path.GetFullPath(path, root), "profile-" + index, false)).ToArray(), []);
         var started = Stopwatch.GetTimestamp();
         await CoverageRunDriverPreflight.ValidateAsync(CoverageRunDriver.Collector, configuration, resolution,
-            new CliWrapCoverageRunProcessRunner(), supervisor, deadline.Token, requiredCollectorVersion: CollectorPackageVersion);
+            new CliWrapCoverageRunProcessRunner(), supervisor, deadline.Token,
+            requiredCollectorVersion: NativeCoverageProducerInventory.V3CollectorPackageVersion);
         measurements.Record("collector-profile", Stopwatch.GetElapsedTime(started).TotalMilliseconds, null, 0);
-        measurements.VerifiedCollectorVersion = CollectorPackageVersion;
+        measurements.VerifiedCollectorVersion = NativeCoverageProducerInventory.V3CollectorPackageVersion;
     }
 
     private static async Task<string> Command(string root, string executable, string[] arguments,
@@ -526,7 +528,7 @@ internal static class CoverageDogfood
             operation,
             run = new { scope = policy.Run.RunScope, id = policy.Run.RunId, attempt = policy.Run.Attempt },
             source = new { commit = policy.Source.Commit, tree = policy.Source.Tree, sdk = policy.Source.Sdk, configuration = policy.Source.Configuration },
-            collector = new { packageId = "coverlet.collector", verifiedVersion = measurements.VerifiedCollectorVersion },
+            collector = new { packageId = NativeCoverageProducerInventory.V3CollectorPackageId, verifiedVersion = measurements.VerifiedCollectorVersion },
             runtime = new
             {
                 operatingSystem = RuntimeInformation.OSDescription,
@@ -544,6 +546,7 @@ internal static class CoverageDogfood
             limits = new { totalBytes = totalBytesLimit, operationSeconds = policy.Limits!.OperationSeconds, identitySeconds = policy.Limits.IdentitySeconds },
             accounting = new
             {
+                scopeId = NativeCoverageProducerInventory.V3AccountingScopeId,
                 scope = "UsedBytes is the existing logical operation budget for streams, distinct Git blob work, retained inputs, and staged publication; it does not measure XML DOM heap or peak staged storage.",
                 operations = accounting,
                 maximumOperationUsedBytes = accounting.Max(x => x.UsedBytes),

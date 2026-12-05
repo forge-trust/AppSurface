@@ -17,6 +17,8 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
     [InlineData("seed-missing", "ASKEYC028", 0, 0)]
     [InlineData("web-missing", "ASKEYC028", 0, 0)]
     [InlineData("foreign-executable", "ASKEYC028", 0, 0)]
+    [InlineData("public-input-collision", "ASKEYC028", 0, 0)]
+    [InlineData("image-missing", "ASKEYC028", 1, 0)]
     [InlineData("duplicate-volume", "ASKEYC028", 1, 0)]
     [InlineData("legacy-name-missing", "ASKEYC028", 1, 0)]
     [InlineData("legacy-volume-missing", "ASKEYC028", 1, 1)]
@@ -46,6 +48,9 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 return Task.FromResult(args switch
                 {
                     ["info", ..] => daemonId,
+                    ["image", "inspect", ..] when scenario == "image-missing" => "[]",
+                    ["image", "inspect", var image] when image == AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage => "[{\"Id\":\"fixture-keycloak-image\"}]",
+                    ["image", "inspect", "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b"] => "[{\"Id\":\"fixture-runtime-image\"}]",
                     ["volume", "ls", ..] => (++volumeLists == 1 && scenario == "legacy-volume-vanished") || scenario == "already-attached"
                         ? volumeName : "",
                     ["volume", "inspect", volumeName] => JsonSerializer.Serialize(new[]
@@ -70,18 +75,19 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 WebProofPort = ReservePort(),
                 RequireIdentitySeed = true,
                 UsePersistentDataVolume = legacy,
-                PersistentVolumeName = scenario == "existing-owner" || reservationRetained ? volumeName : null,
+                PersistentVolumeName = scenario is "existing-owner" or "public-input-collision" || reservationRetained ? volumeName : null,
                 SupervisedExecution = new() { LeaseRoot = leaseRoot, RunRoot = TestPathUtils.PathUnder(root, "runs") }
             };
             options.SeededUsers.Clear();
             if (scenario == "existing-owner")
             {
-                using var prior = await SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);
+                using var prior = SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);
                 prior.WriteNewActive(leaseOwner);
             }
 
-            var bindings = new AppSurfaceKeycloakCredentialBindings().CreateSnapshot(builder, options.CreateDesiredConfiguration(), username, password);
-            var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", options, bindings, docker);
+            var registration = options.CreateRegistrationSnapshot();
+            var bindings = new AppSurfaceKeycloakCredentialBindings().CreateSnapshot(builder, registration.Desired, username, password);
+            var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings, docker);
             if (legacy)
             {
                 // Reproduce the mount Aspire has resolved before its BeforeStart event.
@@ -96,8 +102,18 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             }
             if (scenario == "foreign-executable") builder.AddExecutable("foreign", "/usr/bin/false", root);
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
+            if (scenario == "image-missing")
+                run.WithPublicInputs(new Dictionary<string, string> { ["DeclaredPublic"] = "fixture-only-password" });
+            if (scenario == "public-input-collision")
+                run.WithPublicInputs(new Dictionary<string, string> { ["wEbBaSeAdDrEsS"] = "fixture-public-value" });
             if (scenario != "seed-missing") run.WithSeed(new("required-seed", root, "Fixture.dll", []));
             if (scenario is not ("seed-missing" or "web-missing")) run.WithWeb(new("fixture-web", root, "Fixture.dll", []));
+            var observations = new List<string>();
+            run.LifecycleObservation = (phase, _) =>
+            {
+                observations.Add(phase);
+                return Task.CompletedTask;
+            };
             var result = await run.RunAsync(builder.Build(), CancellationToken.None);
 
             Assert.Equal(1, result.ExitCode);
@@ -106,22 +122,29 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             Assert.Equal(reservationRetained, result.ActiveRetained);
             Assert.InRange(result.StopSeconds, 0, 30);
             Assert.Equal(0, resolved);
+            Assert.DoesNotContain("public-input-rejected", observations);
+            if (scenario == "public-input-collision")
+            {
+                Assert.Empty(calls);
+                Assert.Empty(observations);
+                Assert.False(Directory.Exists(leaseRoot));
+            }
             Assert.Equal(reservationRetained, Directory.Exists(run.RunDirectory));
             Assert.Equal(expectedDaemonReads, calls.Count(call => call[0] == "info"));
             Assert.Equal(expectedVolumeLists, volumeLists);
-            Assert.All(calls, call => Assert.True(call is ["info", ..] or ["volume", "ls" or "inspect", ..]
+            Assert.All(calls, call => Assert.True(call is ["info", ..] or ["image", "inspect", ..] or ["volume", "ls" or "inspect", ..]
                 || scenario == "already-attached" && call is ["ps", ..]
                 || scenario == "create-vanished" && call is ["volume", "create", volumeName]));
             Assert.Equal(scenario == "already-attached" ? 1 : 0, calls.Count(call => call[0] == "ps"));
             Assert.Equal(scenario == "create-vanished" ? 1 : 0, calls.Count(call => call is ["volume", "create", ..]));
             if (scenario == "existing-owner")
             {
-                using var prior = await SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);
+                using var prior = SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);
                 Assert.Equal(leaseOwner, prior.ReadActive());
             }
             else if (reservationRetained)
             {
-                using var retained = await SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);
+                using var retained = SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);
                 using var marker = JsonDocument.Parse(retained.ReadActive());
                 Assert.Equal(run.OwnerId, marker.RootElement.GetProperty("OwnerId").GetString());
                 Assert.False(marker.RootElement.GetProperty("StagingComplete").GetBoolean());
@@ -164,8 +187,11 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
     [InlineData("staged-cancellation", 3, false)]
     [InlineData("assembly-missing", 3, false)]
     [InlineData("assembly-drift", 3, false)]
-    [InlineData("public-input-collision", 3, false)]
+    [InlineData("public-input-seed-secret", 3, false)]
     [InlineData("seed-binding-invalid", 3, false)]
+    [InlineData("username-overlong", 1, false)]
+    [InlineData("client-secret-utf8-overlong", 3, false)]
+    [InlineData("client-secret-malformed-utf8", 3, false)]
     [InlineData("run-directory-collision", 0, false)]
     [InlineData("run-directory-replaced", 3, true)]
     public async Task StartFailureVerifiesOwnershipBeforeResolvingBindingsAndCleansOnlyAfterStop(string phase, int expectedResolutions, bool retained)
@@ -180,8 +206,27 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         {
             var registrations = 0;
             var builder = CreateBuilder(root);
-            var username = builder.AddParameter("test-admin", () => { registrations++; return "fixture-admin"; });
+            var username = builder.AddParameter("test-admin", () =>
+            {
+                registrations++;
+                return phase == "username-overlong"
+                    ? new string('u', KeycloakWorkerProtocol.MaximumAdminUsernameCharacters + 1)
+                    : "fixture-admin";
+            });
             var password = builder.AddParameter("test-password", () => { registrations++; return "fixture-password"; }, secret: true);
+            var invalidClientSecret = phase switch
+            {
+                "client-secret-utf8-overlong" => new string('é', KeycloakClientCredentialText.MaximumBytes / 2 + 1),
+                "client-secret-malformed-utf8" => new string('\uD800', 1),
+                _ => string.Empty
+            };
+            var clientSecret = phase is "client-secret-utf8-overlong" or "client-secret-malformed-utf8"
+                ? builder.AddParameter("test-client-secret", () =>
+                {
+                    registrations++;
+                    return invalidClientSecret;
+                }, secret: true)
+                : null;
             var seedSecret = builder.AddParameter("test-seed", () =>
             {
                 registrations++;
@@ -192,7 +237,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 KeycloakPort = ReservePort(),
                 WebProofPort = ReservePort(),
                 RequireIdentitySeed = true,
-                ClientMode = KeycloakClientMode.Public,
+                ClientMode = clientSecret is null ? KeycloakClientMode.Public : KeycloakClientMode.Confidential,
                 SupervisedExecution = new()
                 {
                     LeaseRoot = TestPathUtils.PathUnder(root, "leases"),
@@ -201,18 +246,24 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             };
             options.SeededUsers.Clear();
 
-            var commands = new List<string>();
+            var commands = new List<string[]>();
             var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) =>
             {
-                commands.Add(args[0]);
+                commands.Add(args);
                 if (args[0] == "info") return Task.FromResult("fixture-daemon");
+                if (args is ["image", "inspect", var image]
+                    && image is AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage
+                        or "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b")
+                    return Task.FromResult("[{\"Id\":\"fixture-image\"}]");
                 throw new InvalidOperationException("A staging failure must not reach a Docker mutation");
             });
-            var bindings = new AppSurfaceKeycloakCredentialBindings().CreateSnapshot(builder, options.CreateDesiredConfiguration(), username, password);
-            var wrapper = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", options, bindings, docker);
+            var declaredBindings = new AppSurfaceKeycloakCredentialBindings { ClientSecret = clientSecret };
+            var registration = options.CreateRegistrationSnapshot();
+            var bindings = declaredBindings.CreateSnapshot(builder, registration.Desired, username, password);
+            var wrapper = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings, docker);
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(wrapper.SupervisedRun);
-            if (phase == "public-input-collision")
-                run.WithPublicInputs(new Dictionary<string, string> { ["WebBaseAddress"] = "fixture-public-value" });
+            if (phase == "public-input-seed-secret")
+                run.WithPublicInputs(new Dictionary<string, string> { ["DeclaredPublic"] = "fixture-seed-token" });
             File.WriteAllText(TestPathUtils.PathUnder(folder.Path, "Fixture.dll"), "staging-only payload");
             if (phase == "assembly-drift")
                 File.WriteAllText(TestPathUtils.PathUnder(folder.Path, "ForgeTrust.AppSurface.Auth.Keycloak.dll"), "drifted assembly");
@@ -227,6 +278,8 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             var unownedRunDirectory = phase is "run-directory-collision" or "run-directory-replaced";
             var stagedOriginal = TestPathUtils.PathUnder(root, "staged-original");
             var unownedFile = TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "unowned.txt");
+            string? stagedPublicConfig = null;
+            string? stagedSeedToken = null;
             void CreateUnownedRunDirectory()
             {
                 if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
@@ -247,13 +300,18 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                     Assert.False(Directory.Exists(run.RunDirectory));
                     if (phase == "run-directory-collision") CreateUnownedRunDirectory();
                 }
+                if (stage == "public-input-rejected")
+                {
+                    Assert.Equal("public-input-seed-secret", phase);
+                    Assert.False(File.Exists(SupervisedKeycloakRunLayout.PublicConfig.HostPath(run.RunDirectory)));
+                }
                 if (stage == "staged")
                 {
                     Assert.Equal(3, registrations);
-                    var publicConfig = File.ReadAllText(TestPathUtils.PathUnder(run.RunDirectory, "public", "config.json"));
-                    Assert.DoesNotContain("fixture-seed-token", publicConfig, StringComparison.Ordinal);
-                    Assert.DoesNotContain("fixture-password", publicConfig, StringComparison.Ordinal);
-                    Assert.True(File.Exists(TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "required-seed", "input.json")));
+                    stagedPublicConfig = File.ReadAllText(TestPathUtils.PathUnder(run.RunDirectory, "public", "config.json"));
+                    using var seedInput = JsonDocument.Parse(File.ReadAllText(
+                        TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "required-seed", "input.json")));
+                    stagedSeedToken = seedInput.RootElement.GetProperty("SeedToken").GetString();
                     if (cancelDuringPreparation)
                     {
                         callerCancellation.Cancel();
@@ -268,6 +326,13 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             run.BeforeCleanObservation = _ =>
             {
                 Assert.Single(Directory.EnumerateFiles(options.SupervisedExecution.LeaseRoot, "active.json", SearchOption.AllDirectories));
+                if (phase is "public-input-seed-secret" or "seed-binding-invalid")
+                    Assert.False(File.Exists(SupervisedKeycloakRunLayout.PublicConfig.HostPath(run.RunDirectory)));
+                if (phase is "client-secret-utf8-overlong" or "client-secret-malformed-utf8")
+                {
+                    var anchorInput = SupervisedKeycloakRunLayout.AnchorInput.HostPath(run.RunDirectory);
+                    Assert.False(File.Exists(anchorInput));
+                }
                 if (phase == "run-directory-replaced")
                 {
                     Directory.Move(run.RunDirectory, stagedOriginal);
@@ -286,11 +351,24 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             Assert.Equal(retained, result.ActiveRetained);
             Assert.InRange(result.StopSeconds, 0, 30);
             Assert.Equal(expectedResolutions, registrations);
-            string[] expectedObservations = phase is "staged" or "staged-cancellation" or "run-directory-replaced"
-                ? ["reserved", "staged"] : ["reserved"];
+            string[] expectedObservations = phase switch
+            {
+                "staged" or "staged-cancellation" or "run-directory-replaced" => ["reserved", "staged"],
+                "public-input-seed-secret" => ["reserved", "public-input-rejected"],
+                _ => ["reserved"]
+            };
             Assert.Equal(expectedObservations, observations);
             Assert.True(beforeClean);
-            Assert.Equal(["info"], commands);
+            Assert.Single(commands, command => command is ["info", ..]);
+            Assert.Equal(2, commands.Count(command => command is ["image", "inspect", ..]));
+            Assert.All(commands, command => Assert.True(command is ["info", ..] or ["image", "inspect", ..]));
+            if (expectedObservations.Contains("staged", StringComparer.Ordinal))
+            {
+                var publicConfig = Assert.IsType<string>(stagedPublicConfig);
+                Assert.DoesNotContain("fixture-seed-token", publicConfig, StringComparison.Ordinal);
+                Assert.DoesNotContain("fixture-password", publicConfig, StringComparison.Ordinal);
+                Assert.Equal("fixture-seed-token", stagedSeedToken);
+            }
             var markers = Directory.EnumerateFiles(options.SupervisedExecution.LeaseRoot, "active.json", SearchOption.AllDirectories);
             if (retained) Assert.Single(markers);
             else Assert.Empty(markers);

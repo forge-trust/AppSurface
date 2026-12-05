@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
@@ -37,6 +38,7 @@ internal static class CoverageAsyncMethodMetadata
             }
 
             var assemblyName = metadata.GetString(metadata.GetAssemblyDefinition().Name);
+            var operands = new CoverageAsyncOperandIdentity(metadata);
             var results = new List<CoverageAsyncMethod>();
             foreach (var group in candidates.GroupBy(static candidate => candidate.Kickoff))
             {
@@ -64,10 +66,11 @@ internal static class CoverageAsyncMethodMetadata
                 var body = pe.GetMethodBody(moveNext.RelativeVirtualAddress);
                 var il = body.GetILBytes();
                 if (il is not { Length: > 0 }) continue;
+                var operandsShape = operands.Read(kickoff, moveNext, body, il);
+                if (operandsShape is null) continue;
 
                 var fingerprint = Fingerprint(assemblyName, sourceType, sourceMethod, stateMachineType, file,
-                    checksum, metadata.GetBlobBytes(kickoff.Signature), metadata.GetBlobBytes(moveNext.Signature),
-                    il, body, pointShape);
+                    checksum, operandsShape, body, pointShape);
                 results.Add(new CoverageAsyncMethod(assemblyName, sourceType, sourceMethod, stateMachineType,
                     file, lines, fingerprint));
             }
@@ -152,13 +155,13 @@ internal static class CoverageAsyncMethodMetadata
             var current = point.Document.IsNil ? info.Document : point.Document;
             if (current.IsNil || (!documentHandle.IsNil && current != documentHandle)) return false;
             documentHandle = current;
-            if (point.IsHidden) shape.Append(point.Offset).Append(":h;");
+            if (point.IsHidden) shape.Append(CultureInfo.InvariantCulture, $"{point.Offset}:h;");
             else
             {
                 if (point.StartLine <= 0 || point.EndLine < point.StartLine) return false;
                 visibleLines.Add(point.StartLine);
-                shape.Append(point.Offset).Append(':').Append(point.StartLine).Append(':').Append(point.StartColumn)
-                    .Append(':').Append(point.EndLine).Append(':').Append(point.EndColumn).Append(';');
+                shape.Append(CultureInfo.InvariantCulture,
+                    $"{point.Offset}:{point.StartLine}:{point.StartColumn}:{point.EndLine}:{point.EndColumn};");
             }
         }
 
@@ -194,18 +197,17 @@ internal static class CoverageAsyncMethodMetadata
     }
 
     private static string Fingerprint(string assembly, string type, string method, string stateMachine, string file,
-        string checksum, byte[] kickoffSignature, byte[] moveNextSignature, byte[] il, MethodBodyBlock body, string points)
+        string checksum, string operands, MethodBodyBlock body, string points)
     {
         var shape = new StringBuilder();
-        foreach (var value in new[] { assembly, type, method, stateMachine, file, checksum,
-                     Convert.ToHexString(kickoffSignature), Convert.ToHexString(moveNextSignature),
-                     Convert.ToHexString(SHA256.HashData(il)), points, ExceptionShape(body) })
-            shape.Append(value.Length).Append(':').Append(value).Append(';');
+        foreach (var value in new[] { assembly, type, method, stateMachine, file, checksum, operands, points, ExceptionShape(body) })
+            shape.Append(CultureInfo.InvariantCulture, $"{value.Length}:{value};");
         return "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(shape.ToString())));
     }
 
-    private static string ExceptionShape(MethodBodyBlock body) => string.Join(';', body.ExceptionRegions.Select(region =>
-        $"{(int)region.Kind}:{region.TryOffset}:{region.TryLength}:{region.HandlerOffset}:{region.HandlerLength}:{region.FilterOffset}:{MetadataTokens.GetToken(region.CatchType)}"));
+    private static string ExceptionShape(MethodBodyBlock body) => string.Join(';', body.ExceptionRegions.Select(static region =>
+        string.Create(CultureInfo.InvariantCulture,
+            $"{(int)region.Kind}:{region.TryOffset}:{region.TryLength}:{region.HandlerOffset}:{region.HandlerLength}:{region.FilterOffset}")));
 
     private static bool TryGetTypeName(MetadataReader metadata, TypeDefinitionHandle handle, out string name)
     {

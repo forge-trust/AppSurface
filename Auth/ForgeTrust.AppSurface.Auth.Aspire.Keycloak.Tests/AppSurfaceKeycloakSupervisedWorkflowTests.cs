@@ -25,6 +25,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
     private const string DaemonId = "synthetic-workflow-daemon";
     private const string ImageId = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     private const string VolumeName = "simulated-keycloak-data";
+    private const string SyntheticAdminPassword = "SyntheticAdminSecret888";
 
     [Theory]
     [InlineData(false, false, false, null)]
@@ -111,11 +112,18 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null, DelayedWebStop: true));
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task RefusesToPassAResolvedSecretToDockerBeforeCreatingTheSeed(bool environment)
+    [InlineData("argument")]
+    [InlineData("environment name")]
+    [InlineData("environment value")]
+    public Task RefusesToPassAResolvedSecretToDockerBeforeCreatingTheSeed(string field)
         => RunScenarioAsync(new WorkflowScenario(
-            Failure: environment ? WorkloadFailure.SeedSecretInEnvironment : WorkloadFailure.SeedSecretInArguments,
+            Failure: field switch
+            {
+                "argument" => WorkloadFailure.SeedSecretInArguments,
+                "environment name" => WorkloadFailure.SeedSecretInEnvironmentName,
+                "environment value" => WorkloadFailure.SeedSecretInEnvironmentValue,
+                _ => throw new ArgumentOutOfRangeException(nameof(field))
+            },
             Confidential: false, UnverifiedStop: false, Storage: null));
 
     [Fact]
@@ -138,6 +146,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
     public Task OwnerConnectionFailureRemainsLatchedWhenWorkflowFailsDuringShutdown()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.OwnerLossDuringWorkflow, Confidential: false, UnverifiedStop: false, Storage: null));
+
+    [Fact]
+    public Task FenceFailureRetainsMarkerAndSkipsCleanupAfterDockerAppliesStop()
+        => RunScenarioAsync(new WorkflowScenario(
+            Failure: WorkloadFailure.FenceFailureAfterStop, Confidential: false, UnverifiedStop: false, Storage: null));
 
     [Theory]
     [InlineData(false, false)]
@@ -183,8 +196,9 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
 
     private enum WorkloadFailure
     {
-        None, SeedNonzero, SeedTimeout, SeedCancelled, SeedSecretInArguments, SeedSecretInEnvironment,
+        None, SeedNonzero, SeedTimeout, SeedCancelled, SeedSecretInArguments, SeedSecretInEnvironmentName, SeedSecretInEnvironmentValue,
         WebExit, ServerExit, WorkerNonzero, MissingReference, AnchorStartAcknowledgement, TransportUnavailable, OwnerLossDuringWorkflow,
+        FenceFailureAfterStop,
         UnownedProject, CancelBeforeCreate, WorkerStillCreated, SeedStillCreated
     }
 
@@ -201,7 +215,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         bool HostStopFailure = false)
     {
         internal bool RetainActive => UnverifiedStop || InventoryDrift is not null
-            || Failure == WorkloadFailure.AnchorStartAcknowledgement || HostStopFailure && Failure != WorkloadFailure.UnownedProject;
+            || Failure is WorkloadFailure.AnchorStartAcknowledgement or WorkloadFailure.FenceFailureAfterStop
+            || HostStopFailure && Failure != WorkloadFailure.UnownedProject;
         internal string ExpectedCode => RetainActive || HostStopFailure || Failure == WorkloadFailure.OwnerLossDuringWorkflow ? "ASKEYC034"
             : Failure switch
             {
@@ -215,10 +230,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         internal bool StartsServer => Failure is not (
             WorkloadFailure.MissingReference or WorkloadFailure.AnchorStartAcknowledgement or WorkloadFailure.OwnerLossDuringWorkflow);
         internal bool StartsWorker => StartsServer && Failure != WorkloadFailure.TransportUnavailable;
-        internal bool ReachesReady => Failure is WorkloadFailure.None or WorkloadFailure.WebExit or WorkloadFailure.ServerExit;
-        internal bool ExpectsSeed => StartsWorker && Failure is not
-            (WorkloadFailure.WorkerNonzero or WorkloadFailure.WorkerStillCreated
-            or WorkloadFailure.SeedSecretInArguments or WorkloadFailure.SeedSecretInEnvironment);
+        internal bool ReachesReady => Failure is WorkloadFailure.None or WorkloadFailure.WebExit
+            or WorkloadFailure.ServerExit or WorkloadFailure.FenceFailureAfterStop;
+        internal bool RejectsSecretBeforeSeed => Failure is WorkloadFailure.SeedSecretInArguments
+            or WorkloadFailure.SeedSecretInEnvironmentName or WorkloadFailure.SeedSecretInEnvironmentValue;
+        internal bool ExpectsSeed => StartsWorker && !RejectsSecretBeforeSeed
+            && Failure is not (WorkloadFailure.WorkerNonzero or WorkloadFailure.WorkerStillCreated);
         internal bool ExpectsObservation => Storage is not null;
         internal bool ExpectsInitializer => Storage == "new";
         internal bool ExpectsWeb => ReachesReady;
@@ -298,7 +315,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             builder.Services.AddSingleton<IHostLifetime>(new RuntimeLifetime(scenario.HostStopFailure));
 
             var username = builder.AddParameter("test-user", () => "test-user");
-            var password = builder.AddParameter("test-password", () => "test-password", secret: true);
+            var password = builder.AddParameter("test-password", () => SyntheticAdminPassword, secret: true);
             var execution = new AppSurfaceKeycloakSupervisedOptions
             {
                 LeaseRoot = TestPathUtils.PathUnder(physicalRoot, "leases"),
@@ -339,11 +356,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 declaredBindings.IdentityProviderSecrets.Add("google",
                     builder.AddParameter("provider-secret", () => "fixture-private-provider", secret: true));
             }
-            var snapshot = options.CreateValidatedSnapshot();
-            var bindings = declaredBindings.CreateSnapshot(builder, snapshot.CreateDesiredConfiguration(), username, password);
+            var registration = options.CreateRegistrationSnapshot();
+            var bindings = declaredBindings.CreateSnapshot(builder, registration.Desired, username, password);
             var transport = new TransportReadinessHandler(publicThemeAndSeeds, transportUnavailable);
             using var http = new HttpClient(transport);
-            var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", snapshot, bindings, docker,
+            var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings, docker,
                 httpClient: usePinnedTransport ? null : () => http);
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
             run.InjectUnverifiedStop = scenario.UnverifiedStop;
@@ -361,9 +378,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 seed = seed with { PrivateInputs = seed.PrivateInputs.Add("SeedCredential", seedCredential) };
             }
             if (failure == WorkloadFailure.SeedSecretInArguments)
-                seed = seed with { Arguments = ["--fixture=test-password"] };
-            if (failure == WorkloadFailure.SeedSecretInEnvironment)
-                seed = seed with { Environment = ImmutableDictionary<string, string>.Empty.Add("FIXTURE_VALUE", "test-password") };
+                seed = seed with { Arguments = ["--fixture=" + SyntheticAdminPassword] };
+            if (failure == WorkloadFailure.SeedSecretInEnvironmentName)
+                seed = seed with { Environment = seed.Environment.Add("FIXTURE_" + SyntheticAdminPassword, "fixture-value") };
+            if (failure == WorkloadFailure.SeedSecretInEnvironmentValue)
+                seed = seed with { Environment = seed.Environment.Add("FIXTURE_VALUE", SyntheticAdminPassword) };
             run.WithSeed(seed);
             if (publicThemeAndSeeds)
                 run.WithSeed(seed with { Name = "second-seed" });
@@ -396,6 +415,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 }
                 if (phase == "ready")
                 {
+                    if (scenario.RejectsSecretBeforeSeed)
+                        appCancellation.Cancel();
                     if (failure == WorkloadFailure.WebExit)
                     {
                         lock (dockerFixture.ContainersLock)
@@ -435,6 +456,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         using var parsed = JsonDocument.Parse(privateInput);
                         Assert.Equal(seedCredentialValue, parsed.RootElement.GetProperty("SeedCredential").GetString());
                     }
+                    var webPrivateDirectory = TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "web-workload");
+                    Assert.False(Directory.Exists(webPrivateDirectory));
                     var publicInput = File.ReadAllText(TestPathUtils.PathUnder(run.RunDirectory, "public", "config.json"));
                     using var publicConfig = JsonDocument.Parse(publicInput);
                     Assert.Equal(publicWeb, publicConfig.RootElement.GetProperty("PublicWebOrigin").GetString());
@@ -454,6 +477,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         var mount = Assert.Single(seedContainer.Mounts, candidate => candidate.Destination == "/proof/private");
                         Assert.Equal(TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", seedContainer.Role), mount.Source);
                         Assert.False(mount.Writable);
+                        Assert.True(Assert.Single(seedContainer.Mounts, candidate => candidate.Destination == "/proof/state").Writable);
+                        if (!publicThemeAndSeeds)
+                        {
+                            using var emptyInputs = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(mount.Source, "input.json")));
+                            Assert.Empty(emptyInputs.RootElement.EnumerateObject());
+                        }
                     }
                     Assert.All(dockerFixture.Commands.Where(command => command[0] == "rm"),
                         command => Assert.Contains(dockerFixture.Containers[command[1]].Role, new[] { "observation", "initialize" }));
@@ -467,7 +496,17 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             {
                 using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
                 var milestone = scenario.AttachLifecycleObservation ? shutdownMilestone.Task : ObservePublicReadiness();
-                var first = await Task.WhenAny(milestone, running).WaitAsync(observation.Token);
+                Task first;
+                try
+                {
+                    first = await Task.WhenAny(milestone, running).WaitAsync(observation.Token);
+                }
+                catch (OperationCanceledException) when (observation.IsCancellationRequested)
+                {
+                    appCancellation.Cancel();
+                    await running.WaitAsync(TimeSpan.FromSeconds(30));
+                    throw;
+                }
                 if (first == running)
                 {
                     observation.Cancel();
@@ -478,7 +517,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 }
                 await milestone;
                 if (!scenario.AttachLifecycleObservation) Assert.Equal("Ready", run.DiagnosticCode);
-                if (failure == WorkloadFailure.None || cancelsDuringSeed) appCancellation.Cancel();
+                if (failure is WorkloadFailure.None or WorkloadFailure.FenceFailureAfterStop || cancelsDuringSeed)
+                    appCancellation.Cancel();
 
                 async Task ObservePublicReadiness()
                 {
@@ -524,7 +564,20 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 {
                     var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
                     Assert.Equal(expectedKeycloakImage, server.Image);
-                    Assert.Equal(storage is not null, server.Mounts.Any(mount => mount.Type == "volume" && mount.Source == VolumeName));
+                    const string disposableDataMount = "/opt/keycloak/data:rw,mode=1777,size=256m";
+                    var namedDataMounts = server.Mounts.Where(mount => mount.Type == "volume" && mount.Source == VolumeName);
+                    if (storage is null)
+                    {
+                        Assert.Empty(namedDataMounts);
+                        Assert.Contains(disposableDataMount, server.CreateArguments);
+                    }
+                    else
+                    {
+                        var dataMount = Assert.Single(namedDataMounts);
+                        Assert.Equal("/opt/keycloak/data", dataMount.Destination);
+                        Assert.True(dataMount.Writable);
+                        Assert.DoesNotContain(disposableDataMount, server.CreateArguments);
+                    }
                     if (storage is "uid1000" or "uid1000-empty")
                     {
                         Assert.Equal("1000:0", server.User);
@@ -547,20 +600,47 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 }
                 Assert.All(dockerFixture.Containers.Values, container =>
                 {
+                    Assert.StartsWith($"appsurface-owned-{run.OwnerId}-", container.Name, StringComparison.Ordinal);
                     Assert.False(container.Running);
                     Assert.Equal(scenario.ExpectsCleanup, container.Removed);
                 });
                 var anchor = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "anchor");
                 Assert.Equal(confidential, anchor.Mounts.Any(mount => mount.Destination == "/proof/private"));
+                if (scenario.StartsWorker)
+                {
+                    var worker = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "worker");
+                    var assemblyIndex = Array.IndexOf(worker.CreateArguments, SupervisedKeycloakRunLayout.WorkerAssembly.ContainerPath);
+                    Assert.True(assemblyIndex >= 0, "The reconciliation command must launch the packaged worker.");
+                    string[] expectedArgs =
+                        ["--appsurface-keycloak-reconcile", "/proof/public/desired.json", "/proof/private/bindings.json", "/proof/state/worker-result.json"];
+                    Assert.Equal(expectedArgs, worker.CreateArguments[(assemblyIndex + 1)..]);
+                }
                 if (reachesReady)
                 {
                     var web = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "web-workload");
                     Assert.DoesNotContain(web.Mounts, mount => mount.Destination == "/proof/private");
+                    Assert.False(Assert.Single(web.Mounts, mount => mount.Destination == "/proof/state").Writable);
                     Assert.Contains("APP_WORKLOAD=fixture-web", web.CreateArguments);
+                    Assert.Equal("NUGET_PACKAGES=/nuget", Assert.Single(web.CreateArguments,
+                        argument => argument.StartsWith("NUGET_PACKAGES=", StringComparison.Ordinal)));
+                    Assert.Equal("HOME=/tmp/home", Assert.Single(web.CreateArguments,
+                        argument => argument.StartsWith("HOME=", StringComparison.Ordinal)));
                 }
             }
 
             var observed = dockerFixture.Commands.ToArray();
+            if (scenario.ExpectsObservation)
+            {
+                var observationNamePrefix = $"appsurface-owned-{run.OwnerId}-observe-";
+                var volumeObservers = observed.Where(command => command[0] == "create"
+                    && ValueAfter(command, "--name").StartsWith(observationNamePrefix, StringComparison.Ordinal)).ToArray();
+                Assert.NotEmpty(volumeObservers);
+                Assert.All(volumeObservers, command =>
+                    Assert.True(Guid.TryParseExact(ValueAfter(command, "--name").AsSpan(observationNamePrefix.Length), "N", out _)));
+                Assert.Equal(scenario.ExpectsInitializer ? KeycloakWorkerProtocol.VolumeIncarnation
+                    : KeycloakWorkerProtocol.VolumeOwnership, volumeObservers[0][^1]);
+                Assert.All(volumeObservers.Skip(1), command => Assert.Equal(KeycloakWorkerProtocol.VolumeIncarnation, command[^1]));
+            }
             Assert.Contains(observed, command => command[0] == "create" && command.Contains("appsurface.run=" + dockerFixture.OwnerId, StringComparer.Ordinal)
                 && command.Contains("appsurface.supervised=1", StringComparer.Ordinal));
             Assert.Contains(observed, command => command[0] == "ps");
@@ -569,7 +649,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Assert.Equal(scenario.KeepsSeedRunning, dockerFixture.SeedWasRunningAtFence);
             Assert.Equal(scenario.DelayedWebStop, dockerFixture.ObservedWebStillStopping);
             Assert.DoesNotContain(observed.SelectMany(command => command),
-                argument => argument.Contains("test-password", StringComparison.Ordinal));
+                argument => argument.Contains(SyntheticAdminPassword, StringComparison.Ordinal));
             var firstRemove = Array.FindIndex(observed, command => command[0] == "rm"
                 && dockerFixture.Containers[command[1]].Role is not ("observation" or "initialize"));
             var stopIndex = Array.FindIndex(observed, command => command[0] == "stop");
@@ -723,17 +803,18 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 if (Containers[args[1]].Role == "anchor" && !_anchorStartUncertain)
                 {
                     var anchor = Containers[args[1]];
-                    var flag = Array.IndexOf(anchor.CreateArguments, _scenario.Confidential
-                        ? "--appsurface-keycloak-fenced-memory-anchor" : "--appsurface-keycloak-owner-fence");
-                    var portArgument = flag + (_scenario.Confidential ? 3 : 2);
-                    var port = int.Parse(anchor.CreateArguments[portArgument], System.Globalization.CultureInfo.InvariantCulture);
-                    var owner = anchor.CreateArguments[portArgument + 1];
+                    var assemblyIndex = Array.IndexOf(anchor.CreateArguments, SupervisedKeycloakRunLayout.WorkerAssembly.ContainerPath);
+                    Assert.True(assemblyIndex >= 0, "The anchor must launch the packaged worker.");
+                    var fence = KeycloakOwnerFenceCommand.ParseArguments(anchor.CreateArguments.AsSpan(assemblyIndex + 1));
+                    Assert.NotNull(fence);
+                    Assert.Equal(_scenario.Confidential, fence.InputPath is not null);
                     var stateRoot = anchor.Mounts.Single(mount => mount.Destination == "/proof/state").Source;
                     var marker = TestPathUtils.PathUnder(stateRoot, _scenario.Confidential ? "client-reference.json.listening" : "owner-fence.listening");
                     if (_scenario.Confidential && !_referenceMissing)
                         File.WriteAllText(TestPathUtils.PathUnder(stateRoot, "client-reference.json"), "{}");
-                    var disconnect = _scenario.Failure == WorkloadFailure.OwnerLossDuringWorkflow ? _disconnectOwner.Task : null;
-                    _heartbeatFixture = ServeOwnerAsync(port, owner, marker, _lifetime.Token, disconnect);
+                    var disconnect = _scenario.Failure is WorkloadFailure.OwnerLossDuringWorkflow or WorkloadFailure.FenceFailureAfterStop
+                        ? _disconnectOwner.Task : null;
+                    _heartbeatFixture = ServeOwnerAsync(fence.Port, fence.OwnerId, marker, _lifetime.Token, disconnect);
                 }
                 if (_tlsListener is not null && Containers[args[1]].Role == "keycloak")
                 {
@@ -821,6 +902,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         container.Running = false;
                         if (container.Status == "running") container.Status = "exited";
                     }
+                }
+                if (_scenario.Failure == WorkloadFailure.FenceFailureAfterStop)
+                {
+                    DisconnectOwner();
+                    throw new IOException("The fixture loses the stop acknowledgement after the daemon stops the anchor.");
                 }
                 return Task.FromResult(args[^1]);
             }

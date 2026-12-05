@@ -4,7 +4,6 @@ import argparse
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
-import hashlib
 import importlib.util
 import json
 import os
@@ -19,8 +18,10 @@ from typing import Optional
 import urllib.request
 import uuid
 
-from replay_environment import (docker_endpoint, dotnet_host, keycloak_fixture_image,
-                                verify_empty_cache, verify_prepared_closure)
+from replay_environment import (docker_endpoint, dotnet_host, is_stopped_container_state, is_stopped_process_census,
+                                keycloak_fixture_image,
+                                read_json_receipt, supervised_lease_directory, verify_empty_cache,
+                                verify_prepared_closure)
 
 _readback_spec = importlib.util.spec_from_file_location('managed_seed_readback', Path(__file__).with_name('managed-seed-readback.py'))
 readback = importlib.util.module_from_spec(_readback_spec)
@@ -48,6 +49,7 @@ class CaseExpectation:
 
 
 DEFAULT_CASES = ('success', 'restart', 'public-secret', 'seed-failure', 'uncertain-stop')
+STOP_BOUND_SECONDS = 30
 POST_SEED_CASES = ('post-seed-clean', 'drift-client', 'drift-mapper', 'drift-broker')
 ACCEPTANCE_CASES = {
     'neutral': ('neutral-fresh', 'neutral-repeat'),
@@ -61,7 +63,7 @@ ACCEPTANCE_CASES = {
 CASE_EXPECTATIONS = {
     'success': CaseExpectation(),
     'restart': CaseExpectation(),
-    'public-secret': CaseExpectation(StartupOutcome.PUBLIC_INPUT_REJECTED, 1),
+    'public-secret': CaseExpectation(StartupOutcome.PUBLIC_INPUT_REJECTED, 1, 'ASKEYC028'),
     'seed-failure': CaseExpectation(StartupOutcome.SEED_FAILED, 1),
     'uncertain-stop': CaseExpectation(exit_code=1, retains_owner=True),
     'post-seed-clean': CaseExpectation(),
@@ -88,6 +90,21 @@ KEYCLOAK_IMAGE = keycloak_fixture_image(tagged=False)
 KEYCLOAK_IMAGE_TAGGED = keycloak_fixture_image(tagged=True)
 
 
+def public_input_rejected_before_publication(case, host_result, diagnostic):
+    """Require screening to reject the same registered run before public config is written."""
+    if not host_result or host_result.get('Code') != diagnostic:
+        return False
+    registration = case/'registration.json'
+    if not registration.is_file():
+        return False
+    run_directory = json.loads(registration.read_text()).get('RunDirectory')
+    observed_rejection = case/'lifecycle-public-input-rejected.json'
+    return (bool(run_directory) and observed_rejection.is_file()
+            and observed_rejection.read_text() == run_directory
+            and Path(run_directory).is_dir()
+            and not (Path(run_directory)/'public/config.json').exists())
+
+
 def add_tunnel_theme_input(scenario, case, inputs):
     if scenario != 'skoolit-tunnel':
         return
@@ -98,6 +115,16 @@ def add_tunnel_theme_input(scenario, case, inputs):
     css.write_text('/* issue888-theme-first */\n')
     inputs['ThemeDirectory'] = str(theme)
     inputs['ThemeImageReference'] = KEYCLOAK_IMAGE_TAGGED
+
+
+def read_failure_host_result(path):
+    """Read optional AppHost output without replacing the original driver failure."""
+    try:
+        return json.loads(path.read_text()), None
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as error:
+        return None, type(error).__name__
 
 
 def main():
@@ -115,7 +142,9 @@ def main():
     historical_uid = a.acceptance == 'legacy-uid1000'
     legacy = a.acceptance in ('legacy', 'legacy-uid1000')
     a.evidence.mkdir(parents=True,exist_ok=False)
-    prepared=json.loads(a.preparation.read_text());closure=Path(prepared['root'])
+    preparation = read_json_receipt(a.preparation)
+    prepared = preparation.value
+    closure = Path(prepared['root'])
     dotnet = dotnet_host(a.sdk, prepared.get('sdk'))
     endpoint = docker_endpoint(a.docker_endpoint)
     neutral = a.acceptance in ('neutral', 'cold') or legacy
@@ -131,11 +160,13 @@ def main():
     values=[secrets.token_urlsafe(32) for _ in range(4)]
     cases=[];checks=[];fault=None
     children = []
+    stop_started_by_case = {}
+    stopped_observations = {}
     failure_shutdown = []
     bootstrap = None
     phase_times = {}
     legacy_project = moved_project = None
-    kinds = ['host', 'payload', 'browser', 'dcp', 'dashboard'] if a.acceptance else ['host', 'payload']
+    kinds = ['host', 'payload', 'browser', 'dcp', 'dashboard']
     for kind in kinds:
         verify_prepared_closure(closure/kind, prepared[kind+'Manifest'])
     verify_empty_cache(nuget)
@@ -147,7 +178,7 @@ def main():
         if r.returncode not in allowed:raise RuntimeError('tool unavailable: '+args[0])
         return r
     daemon=command(docker+['info','--format','{{.ID}}']).stdout.strip()
-    lease_directory = leases / hashlib.sha256((daemon+'\n'+volume).encode()).hexdigest()
+    lease_directory = supervised_lease_directory(leases, daemon, volume)
     def port():
         with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
     def launch(scenario,expected=None, project=None, label=None):
@@ -169,13 +200,25 @@ def main():
         proc=subprocess.Popen([dotnet,str(closure/'host/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.dll'),str(case),scenario],cwd=closure/'host',env=env,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
         children.append((case, inputs, proc, log))
         return case,inputs,proc,log
-    def release(path, value):
+    def stop_time_remaining(deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('normal replay stop deadline exhausted')
+        return remaining
+    def release(path, value, *, deadline=None):
+        if deadline is not None:
+            stop_time_remaining(deadline)
         pending = path.with_suffix('.pending')
         pending.write_text(value)
+        if deadline is not None:
+            stop_time_remaining(deadline)
         pending.replace(path)
     def theme_mount_matches(mount, source):
         return not mount['RW'] and mount['Source'] in (source, '/host_mnt'+source)
-    def observe(case,inputs):
+    def observe(case, inputs, deadline):
+        def stopped_command(*args, allowed=(0,)):
+            return command(docker + list(args), timeout=min(8, stop_time_remaining(deadline)), allowed=allowed)
+
         record=json.loads((case/'registration.json').read_text())
         directory = lease_directory
         check('private-inputs-present-before-clean',any(Path(record['RunDirectory']).glob('private-*/*')))
@@ -187,17 +230,18 @@ def main():
         check('preclean-exact-owner',marker['OwnerId']==record['OwnerId'] and marker['DaemonId']==daemon and marker['VolumeName']==volume)
         stopped=[]
         for resource in marker['Containers']:
-            names=command(docker+['ps','-aq','--no-trunc','--filter','name=^/'+resource['Name']+'$']).stdout.strip()
+            names=stopped_command('ps','-aq','--no-trunc','--filter','name=^/'+resource['Name']+'$').stdout.strip()
             if not names:
                 if a.acceptance:
                     check('preclean-recorded-container-absent', resource['Id'] is not None
-                          and not command(docker+['ps','-aq','--no-trunc','--filter','id='+resource['Id']]).stdout.strip())
+                          and not stopped_command('ps','-aq','--no-trunc','--filter','id='+resource['Id']).stdout.strip())
                 continue
             check('preclean-exact-id',resource['Id'] is None or resource['Id']==names)
-            item=json.loads(command(docker+['inspect',names]).stdout)[0]
-            check('preclean-stopped-owned',item['Config']['Labels']['appsurface.run']==record['OwnerId'] and not item['State']['Running'] and item['State']['Pid']==0 and item['State']['Status'] in ['exited','created'])
-            top=command(docker+['top',names],allowed=(0,1))
-            check('preclean-stopped-census',top.returncode==1 and 'is not running' in top.stderr.lower() and not top.stdout.strip())
+            item=json.loads(stopped_command('inspect',names).stdout)[0]
+            check('preclean-stopped-owned', item['Config']['Labels']['appsurface.run'] == record['OwnerId']
+                  and is_stopped_container_state(item['State']))
+            top=stopped_command('top',names,allowed=(0,1))
+            check('preclean-stopped-census', is_stopped_process_census(top))
             if a.acceptance:
                 def allowed_mount(mount):
                     if mount['Type'] == 'volume':
@@ -228,17 +272,32 @@ def main():
                     check('anchor-private-mount-only-for-confidential',
                           any(m['Destination'] == '/proof/private' for m in item['Mounts']) != neutral)
             stopped.append({'role':resource['Role'],'id':names,'pid':0})
-        (case/'preclean.release').write_text('independently-observed-stopped')
-        return {'leaseHeld':True,'activeHeld':True,'stopped':stopped, 'volumeIdentity':marker['Volume']}
-    def finish(case,inputs,proc,log,expect):
-        limit=time.monotonic()+150;observation=None
+        release(case / 'preclean.release', 'independently-observed-stopped', deadline=deadline)
+        stopped_observations[case] = {
+            'leaseHeld': True, 'activeHeld': True, 'stopped': stopped, 'volumeIdentity': marker['Volume'],
+        }
+    def wait_for_host(case, inputs, proc):
+        stop_started = stop_started_by_case.get(case)
+        limit = time.monotonic() + 150 if stop_started is None else stop_started + STOP_BOUND_SECONDS
         while proc.poll() is None:
-            if (case/'preclean.ready').exists() and observation is None:observation=observe(case,inputs)
-            if time.monotonic()>limit:raise TimeoutError('owned host did not terminate')
-            time.sleep(.05)
+            now = time.monotonic()
+            if now >= limit:
+                raise TimeoutError('owned host did not terminate')
+            if case not in stopped_observations and (case / 'preclean.ready').exists():
+                # The AppHost independently bounds shutdowns it starts itself.
+                stop_started = stop_started_by_case.setdefault(case, now)
+                limit = min(limit, stop_started + STOP_BOUND_SECONDS)
+                observe(case, inputs, limit)
+            delay = min(.05, limit - time.monotonic())
+            if delay > 0:
+                time.sleep(delay)
+    def finish(case,inputs,proc,log,expect):
+        wait_for_host(case, inputs, proc)
         log.close()
         check('host-exit:'+case.name,proc.returncode==expect)
-        if (case/'stop.request').exists():check('external-stop-under30:'+case.name,time.time()-(case/'stop.request').stat().st_mtime<30)
+        if (case / 'stop.request').exists():
+            check('external-stop-under30:' + case.name,
+                  time.monotonic() - stop_started_by_case[case] < STOP_BOUND_SECONDS)
         text=(case/'host.log').read_text();safe=text
         for v in values:safe=safe.replace(v,'[REDACTED]')
         (a.evidence/(case.name+'.log')).write_text(safe);check('secret-free-host-log',safe==text)
@@ -249,12 +308,12 @@ def main():
             check('host-no-checkout-or-shared-cache-probes',
                   not any(hint in trace for hint in ('/.codex/worktrees/', '/.nuget/packages/', '/.config/developer-caches/')))
         if result:
-            check('stop-under30:'+case.name,result['StopSeconds']<30)
+            check('stop-under30:'+case.name,result['StopSeconds'] < STOP_BOUND_SECONDS)
             registration=json.loads((case/'registration.json').read_text())
             data=Path(registration['RunDirectory'])
             if result['ActiveRetained'] and data.exists():check('uncertain-inputs-retained',any(data.glob('private-*/*')))
             elif data.exists():check('private-inputs-cleaned',not any(data.glob('private-*/*')))
-        entry={'scenario':case.name,'exit':proc.returncode,'result':result,'preclean':observation}
+        entry={'scenario':case.name,'exit':proc.returncode,'result':result,'preclean':stopped_observations.get(case)}
         cases.append(entry);return entry
 
     def assert_acceptance_declaration(baseline, inputs, scenario):
@@ -338,7 +397,7 @@ def main():
             moved_volume, _ = discover_legacy(moved_project, 'legacy-moved-name', keep_import=False)
             check('aspire-name-changes-on-move', volume != moved_volume)
             check('exact-proof-volume-names-absent-at-start', absent({volume, moved_volume}))
-            lease_directory = leases / hashlib.sha256((daemon+'\n'+volume).encode()).hexdigest()
+            lease_directory = supervised_lease_directory(leases, daemon, volume)
         for scenario in scenarios:
             launch_time = time.monotonic()
             timing = {}
@@ -351,7 +410,7 @@ def main():
                 result = finish(case, inputs, proc, log, expected_case.exit_code)
                 registration = json.loads((case/'registration.json').read_text())
                 missing = volume if scenario == 'legacy-missing' else moved_volume
-                missing_lease = leases / hashlib.sha256((daemon+'\n'+missing).encode()).hexdigest()
+                missing_lease = supervised_lease_directory(leases, daemon, missing)
                 check('missing-generated-name-does-not-create-or-stage',
                       absent({missing}) and result['result']['Code'] == expected_case.diagnostic
                       and not result['result']['ActiveRetained'] and result['preclean'] is None
@@ -491,7 +550,10 @@ def main():
                 browser=command(['node',str(closure/'browser/supervised-browser.mjs'),str(case/'browser.json'),str(case/'browser-private.json'),str(closure/'browser/engine/chrome-headless-shell-mac-arm64/chrome-headless-shell'),str(out)],timeout=75,
                                 cwd=closure/'browser', allowed=(0,1))
                 shutil.copytree(out,a.evidence/(case.name+'-browser'))
-                br=json.loads((out/'receipt.json').read_text());check('real-oidc-browser:'+scenario,br['status']=='passed' and br['resourcesClosed'])
+                check('browser-exited-successfully', browser.returncode == 0)
+                br = json.loads((out/'receipt.json').read_text())
+                check('real-oidc-browser:'+scenario, isinstance(br, dict) and br.get('status') == 'passed'
+                      and br.get('resourcesClosed') is True)
                 timing['loginLogoutVerified'] = time.monotonic() - launch_time
                 if a.acceptance == 'cold':
                     timing['loginVerified'] = timing['browserStarted'] + br['loginVerifiedSeconds']
@@ -510,7 +572,6 @@ def main():
                     (a.evidence/'theme-container.json').write_text(json.dumps(
                         {'before':theme_before,'after':theme_after,'readOnly':True}, indent=2)+'\n')
                 if a.acceptance:
-                    check('browser-exited-successfully', browser.returncode == 0)
                     check('copied-browser-processes-absent', not any(str(closure/'browser') in line for line in
                           command(['/bin/ps','-ax','-o','command=']).stdout.splitlines()))
                 if scenario in ('legacy-repeat', 'legacy-explicit'):
@@ -531,8 +592,23 @@ def main():
                     check('contender-did-not-stage',not Path(json.loads((other/'registration.json').read_text())['RunDirectory']).exists())
                     live,li,lp,ll=launch('recover-live',registration['OwnerId']);finish(live,li,lp,ll,33)
                     check('live-recovery-did-not-build-graph',not (live/'registration.json').exists())
+                stop_started_by_case[case] = time.monotonic()
                 (case/'stop.request').write_text('stop')
             result=finish(case,inputs,proc,log,expected_case.exit_code)
+            if expected_case.startup is StartupOutcome.PUBLIC_INPUT_REJECTED:
+                check('public-secret-rejected-before-publication',
+                      public_input_rejected_before_publication(case, result['result'], expected_case.diagnostic))
+            if expected_case.startup is StartupOutcome.SEED_FAILED:
+                data = Path(registration['RunDirectory']) if registration else None
+                seed_path = data/'state/seed-result.json' if data else None
+                seed = json.loads(seed_path.read_text()) if seed_path and seed_path.is_file() else {}
+                check('required-seed-ran-and-failed',
+                      (case/'lifecycle-required-seed-intent.json').exists()
+                      and not (case/'lifecycle-seeds-completed.json').exists()
+                      and seed.get('createdOrPreserved') is False
+                      and seed.get('code') == 'InjectedRequiredSeedFailure')
+                check('required-seed-failure-withholds-web',
+                      not (case/'lifecycle-real-web-intent.json').exists())
             if a.acceptance:
                 result['reconciliationSeconds'] = worker_seconds
                 phase_times[scenario] = timing
@@ -545,9 +621,6 @@ def main():
                     check('same-as-primed-volume', volume_identity['Name'] == bootstrap['volume']
                           and volume_identity['CreatedAt'] == bootstrap['createdAt']
                           and volume_identity['Root']['Inode'] == bootstrap['ownership']['root']['inode'])
-                if expected_case.startup is StartupOutcome.SEED_FAILED:
-                    check('required-seed-failure-withholds-web', baseline is not None and after_seed is None
-                          and not (case/'lifecycle-real-web-intent.json').exists())
             if drift:
                 check('post-seed-rejection-latched', rejection_started is not None and after_seed is not None
                       and result['result']['Code'] == expected_case.diagnostic and result['preclean'] is not None)
@@ -573,27 +646,35 @@ def main():
             check(assertion, True)
     except Exception as error:fault=type(error).__name__+': '+str(error)[:140]
     finally:
+        reported_cases = {entry['scenario'] for entry in cases}
         for case, inputs, proc, log in children:
+            stop_started = None
             if proc.poll() is None:
-                proc.terminate()
-                # On driver failure the host still owns the deadline. Observe a stopped barrier if it
-                # becomes available, then leave uncertain resources and markers intact.
-                stop_started = time.monotonic()
+                # Keep the deadline of a stop already in progress. Signal only when starting a stop here.
+                stop_started = stop_started_by_case.get(case)
                 try:
-                    while proc.poll() is None and time.monotonic() - stop_started < 30:
-                        if (case/'preclean.ready').exists() and not (case/'preclean.release').exists():
-                            observe(case, inputs)
-                        time.sleep(.05)
+                    if stop_started is None:
+                        stop_started = stop_started_by_case[case] = time.monotonic()
+                        proc.terminate()
+                    wait_for_host(case, inputs, proc)
                 except (OSError, ValueError, AssertionError, RuntimeError, subprocess.TimeoutExpired):
                     pass
-                finally:
-                    log.close()
-                result_path = case/'host-result.json'
-                failure_shutdown.append({
-                    'case': case.name, 'exit': proc.poll(), 'seconds': time.monotonic()-stop_started,
-                    'result': json.loads(result_path.read_text()) if result_path.is_file() else None,
-                })
-    receipt={'schema':1,'passed':fault is None,'fault':fault,'cases':cases,'assertions':checks,'root':str(root),'volume':volume,'daemon':daemon,'dockerEndpoint':endpoint,'preparationSha256':hashlib.sha256(a.preparation.read_bytes()).hexdigest()}
+            log.close()
+            if stop_started is None and case.name in reported_cases:
+                continue
+            stop_seconds = time.monotonic() - stop_started if stop_started is not None else None
+            observation = stopped_observations.get(case)
+            result, result_error = read_failure_host_result(case / 'host-result.json')
+            if stop_seconds is None and observation is None and result is None and result_error is None:
+                continue
+            entry = {
+                'case': case.name, 'exit': proc.poll(), 'seconds': stop_seconds,
+                'result': result, 'preclean': observation,
+            }
+            if result_error is not None:
+                entry['resultReadError'] = result_error
+            failure_shutdown.append(entry)
+    receipt={'schema':1,'passed':fault is None,'fault':fault,'cases':cases,'assertions':checks,'root':str(root),'volume':volume,'daemon':daemon,'dockerEndpoint':endpoint,'preparationSha256':preparation.sha256}
     if a.acceptance:
         receipt.update(fixture=a.acceptance,driverDirectory=str(Path(__file__).resolve().parent),
                        preparationPath=str(a.preparation.resolve()),closurePath=str(closure),phaseTimes=phase_times)

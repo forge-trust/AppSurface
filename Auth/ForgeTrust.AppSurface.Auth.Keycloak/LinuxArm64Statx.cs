@@ -20,6 +20,10 @@ internal readonly ref struct LinuxArm64Statx
     internal const uint SizeField = 0x200;
     internal const uint BirthTimeField = 0x800;
 
+    private const ushort FileTypeMask = 0xF000;
+    private const ushort DirectoryType = 0x4000;
+    private const ushort RegularFileType = 0x8000;
+
     private readonly ReadOnlySpan<byte> _bytes;
 
     /// <summary>Creates a view over a complete native result buffer.</summary>
@@ -42,6 +46,12 @@ internal readonly ref struct LinuxArm64Statx
 
     /// <summary>Checks whether the kernel supplied every requested field.</summary>
     internal bool HasFields(uint fields) => (Mask & fields) == fields;
+
+    /// <summary>Checks whether the returned mode identifies a directory.</summary>
+    internal static bool IsDirectory(ushort mode) => (mode & FileTypeMask) == DirectoryType;
+
+    /// <summary>Checks whether the returned mode identifies a regular file.</summary>
+    internal static bool IsRegularFile(ushort mode) => (mode & FileTypeMask) == RegularFileType;
 
     /// <summary>Reads metadata into a complete native buffer on a platform already qualified by the caller.</summary>
     /// <returns>Zero on success, or a failure result with the native error available to the caller.</returns>

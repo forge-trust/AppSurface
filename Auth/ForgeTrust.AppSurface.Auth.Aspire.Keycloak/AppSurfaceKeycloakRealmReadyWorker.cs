@@ -1,5 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using ForgeTrust.AppSurface.Auth.Keycloak;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
@@ -9,13 +8,10 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// </summary>
 [ExcludeFromCodeCoverage(
     Justification = "The worker resolver is executable-payload plumbing; graph and resolver tests exercise package, consumer-output, and project-reference invocations through the public realm-ready flow.")]
-internal static class AppSurfaceKeycloakRealmReadyWorker
+internal static partial class AppSurfaceKeycloakRealmReadyWorker
 {
-    private const string ConsumerOutputWorkerDirectoryName = "appsurface-keycloak-realm-ready";
-    private const string WorkerDirectoryName = "realm-ready";
-    internal const string WorkerAssemblyName = "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker";
-
-    internal static AppSurfaceKeycloakRealmReadyWorkerInvocation Resolve(string? assemblyPath = null)
+    /// <summary>Finds the worker payload in the AppHost's installed package, output, or bundled layout.</summary>
+    internal static AppSurfaceKeycloakRealmReadyWorkerPayload Resolve(string? assemblyPath = null)
     {
         var useProcessPath = assemblyPath is null;
         if (useProcessPath)
@@ -34,38 +30,30 @@ internal static class AppSurfaceKeycloakRealmReadyWorker
             throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
         }
 
-        var packageWorkerDirectory = Path.GetFullPath(Path.Combine(
-            assemblyDirectory,
-            "..",
-            "..",
-            "tools",
-            "net10.0",
-            "any",
-            WorkerDirectoryName));
-        var packageWorker = CreateInvocation(packageWorkerDirectory);
+        var packageRoot = Path.GetFullPath(Path.Combine(assemblyDirectory, "..", ".."));
+        var packageWorkerDirectory = PathUtils.PathUnder(packageRoot, WorkerPackageDirectory);
+        var packageWorker = FindPayload(packageWorkerDirectory);
         if (packageWorker is not null)
         {
             return packageWorker;
         }
 
-        var consumerOutputWorker = CreateConsumerOutputInvocation(assemblyDirectory);
+        var consumerOutputWorker = FindConsumerOutputPayload(assemblyDirectory);
         if (consumerOutputWorker is not null)
         {
             return consumerOutputWorker;
         }
 
-        var projectReferenceWorker = CreateInvocation(assemblyDirectory);
+        var projectReferenceWorker = FindPayload(assemblyDirectory);
         if (projectReferenceWorker is not null)
         {
             return projectReferenceWorker;
         }
 
         // Self-extracting bundles put both the adapter and AppContext.BaseDirectory in the extraction cache.
-        // The shared muxer loads hostfxr from its own host/fxr directory.
-        if (useProcessPath && Path.GetDirectoryName(Environment.ProcessPath) is { } executableDirectory
-            && !Directory.Exists(PathUtils.PathUnder(executableDirectory, "host", "fxr")))
+        if (useProcessPath && Environment.ProcessPath is { } processPath)
         {
-            return ResolveBundled(executableDirectory);
+            return ResolveBundledFromAppHost(processPath, Environment.GetCommandLineArgs().FirstOrDefault());
         }
 
         throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
@@ -73,32 +61,59 @@ internal static class AppSurfaceKeycloakRealmReadyWorker
 
     /// <summary>Resolves the external worker directory beside a bundled AppHost.</summary>
     /// <param name="appDirectory">The base directory of the bundled AppHost executable.</param>
-    /// <returns>The worker invocation when all required files are present.</returns>
+    /// <returns>The worker payload when all required files are present.</returns>
     /// <exception cref="AppSurfaceKeycloakException">A required worker file is missing.</exception>
-    internal static AppSurfaceKeycloakRealmReadyWorkerInvocation ResolveBundled(string appDirectory) =>
-        CreateConsumerOutputInvocation(appDirectory)
+    internal static AppSurfaceKeycloakRealmReadyWorkerPayload ResolveBundled(string appDirectory) =>
+        FindConsumerOutputPayload(appDirectory)
         ?? throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
 
-    private static AppSurfaceKeycloakRealmReadyWorkerInvocation? CreateConsumerOutputInvocation(string directory) =>
-        CreateInvocation(PathUtils.PathUnder(directory, ConsumerOutputWorkerDirectoryName));
-
-    private static AppSurfaceKeycloakRealmReadyWorkerInvocation? CreateInvocation(string workingDirectory)
+    private static bool IsSharedMuxerInvocation(string processPath, string? managedEntryPath)
     {
-        var workerAssemblyPath = Path.Join(workingDirectory, $"{WorkerAssemblyName}.dll");
-        var workerRuntimeConfigPath = Path.Join(workingDirectory, $"{WorkerAssemblyName}.runtimeconfig.json");
-        var workerDepsFilePath = Path.Join(workingDirectory, $"{WorkerAssemblyName}.deps.json");
+        if (!string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (string.IsNullOrWhiteSpace(managedEntryPath)) return false;
+
+        var processFullPath = Path.GetFullPath(processPath);
+        var entryFullPath = Path.GetFullPath(managedEntryPath);
+        if (string.Equals(processFullPath, entryFullPath,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            return false;
+
+        return string.Equals(Path.GetExtension(managedEntryPath), ".dll", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Resolves the external worker beside a native AppHost using its process and entry-point paths.</summary>
+    /// <remarks>A shared muxer is identified by its managed entry point. An AppHost can have an unrelated
+    /// <c>host/fxr</c> directory.</remarks>
+    /// <exception cref="AppSurfaceKeycloakException">The process is a shared muxer or the worker is unavailable.</exception>
+    internal static AppSurfaceKeycloakRealmReadyWorkerPayload ResolveBundledFromAppHost(string processPath, string? managedEntryPath)
+    {
+        if (IsSharedMuxerInvocation(processPath, managedEntryPath)
+            || Path.GetDirectoryName(processPath) is not { } executableDirectory)
+            throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
+
+        return ResolveBundled(executableDirectory);
+    }
+
+    private static AppSurfaceKeycloakRealmReadyWorkerPayload? FindConsumerOutputPayload(string directory) =>
+        FindPayload(PathUtils.PathUnder(directory, ConsumerOutputWorkerDirectoryName));
+
+    private static AppSurfaceKeycloakRealmReadyWorkerPayload? FindPayload(string directory)
+    {
+        var workerAssemblyPath = PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.dll");
+        var workerRuntimeConfigPath = PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.runtimeconfig.json");
+        var workerDepsFilePath = PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.deps.json");
         if (!File.Exists(workerAssemblyPath) || !File.Exists(workerRuntimeConfigPath) || !File.Exists(workerDepsFilePath))
         {
             return null;
         }
 
-        return new AppSurfaceKeycloakRealmReadyWorkerInvocation(
-            workingDirectory,
-            ["exec", "--runtimeconfig", workerRuntimeConfigPath, "--depsfile", workerDepsFilePath, workerAssemblyPath, KeycloakWorkerProtocol.RealmReady]);
+        return new AppSurfaceKeycloakRealmReadyWorkerPayload(directory, workerAssemblyPath, workerRuntimeConfigPath, workerDepsFilePath);
     }
 }
 
 /// <summary>
-/// Holds one resolved command invocation without exposing the local payload path as a public API.
+/// Holds the resolved local directory and the three files required to launch the worker.
 /// </summary>
-internal sealed record AppSurfaceKeycloakRealmReadyWorkerInvocation(string WorkingDirectory, string[] Arguments);
+internal sealed record AppSurfaceKeycloakRealmReadyWorkerPayload(
+    string Directory, string AssemblyPath, string RuntimeConfigPath, string DependencyManifestPath);

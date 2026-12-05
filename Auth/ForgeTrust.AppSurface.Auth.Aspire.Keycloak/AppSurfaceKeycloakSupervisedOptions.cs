@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Aspire.Hosting.ApplicationModel;
+using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
@@ -20,7 +21,7 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
     /// <summary>Gets or sets the stable private lease root shared by sibling worktrees.</summary>
     public string LeaseRoot { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppSurface", "Keycloak", "leases");
     /// <summary>Gets or sets an existing private parent for collision-resistant run directories.</summary>
-    public string RunRoot { get; set; } = Path.Combine(Path.GetTempPath(), "appsurface-keycloak-runs");
+    public string RunRoot { get; set; } = GetDefaultRunRoot();
     /// <summary>Gets or sets the exact per-user Docker Unix endpoint or <c>unix:///var/run/docker.sock</c>.</summary>
     public string DockerEndpoint { get; set; } = SupervisedDocker.GetUserSocketEndpoint();
     /// <summary>Gets or sets the pinned Linux ARM64 .NET image containing the worker's framework.</summary>
@@ -34,11 +35,15 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
 
     internal AppSurfaceKeycloakSupervisedOptions Snapshot()
     {
-        if (!Path.IsPathFullyQualified(LeaseRoot) || !Path.IsPathFullyQualified(RunRoot)
-            || new[] { LeaseRoot, RunRoot }.Any(p => p.Any(char.IsControl) || p.Contains(','))
-            || !Pinned(RuntimeImage) || !Pinned(KeycloakImage)
-            || !Valid(TransportReadyTimeout) || !Valid(LocalSeedTimeout))
-            throw AppSurfaceKeycloakCredentialBindings.Invalid();
+        const string pathFix = "Use a fully qualified path without commas or control characters.";
+        const string imageFix = "Use an image name followed by @sha256: and 64 lowercase hexadecimal characters.";
+        const string timeoutFix = "Use a duration greater than zero and at most 10 minutes.";
+        RequireOption(ValidRoot(LeaseRoot), nameof(LeaseRoot), pathFix);
+        RequireOption(ValidRoot(RunRoot), nameof(RunRoot), pathFix);
+        RequireOption(Pinned(RuntimeImage), nameof(RuntimeImage), imageFix);
+        RequireOption(Pinned(KeycloakImage), nameof(KeycloakImage), imageFix);
+        RequireOption(ValidTimeout(TransportReadyTimeout), nameof(TransportReadyTimeout), timeoutFix);
+        RequireOption(ValidTimeout(LocalSeedTimeout), nameof(LocalSeedTimeout), timeoutFix);
         return new()
         {
             LeaseRoot = Path.GetFullPath(LeaseRoot),
@@ -50,7 +55,46 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
             LocalSeedTimeout = LocalSeedTimeout
         };
     }
-    private static bool Valid(TimeSpan value) => value > TimeSpan.Zero && value <= TimeSpan.FromMinutes(10);
+
+    private static bool ValidRoot(string value) =>
+        Path.IsPathFullyQualified(value) && !value.Any(char.IsControl) && !value.Contains(',');
+
+    private static bool ValidTimeout(TimeSpan value) => value > TimeSpan.Zero && value <= TimeSpan.FromMinutes(10);
+
+    private static void RequireOption(bool valid, string optionName, string fix)
+    {
+        if (!valid) throw InvalidRegistration($"SupervisedExecution.{optionName} is invalid.", fix);
+    }
+
+    /// <summary>Describes a rejected supervised setting with safe guidance and the existing diagnostic code.</summary>
+    /// <remarks>Use fixed messages that name the setting without including supplied values.</remarks>
+    internal static AppSurfaceKeycloakException InvalidRegistration(string problem, string fix)
+    {
+        const string code = AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding;
+        return new(code,
+            $"Problem: {problem} Fix: {fix} Docs: docs/supervised-keycloak-execution.md#defaults-and-constraints. Code: {code}.");
+    }
+
+    internal static string GetDefaultRunRoot(string? temporaryDirectory = null) =>
+        PathUtils.PathUnder(ResolvePhysicalDirectory(temporaryDirectory ?? Path.GetTempPath()), "appsurface-keycloak-runs");
+
+    internal static string ResolvePhysicalDirectory(string directory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        var fullPath = Path.GetFullPath(directory);
+        var root = Path.GetPathRoot(fullPath) ?? throw new ArgumentException("The directory must have a path root.", nameof(directory));
+        var current = root;
+        foreach (var segment in fullPath[root.Length..].Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(current, segment);
+            var target = new DirectoryInfo(candidate).ResolveLinkTarget(returnFinalTarget: true);
+            current = target is null ? candidate : Path.GetFullPath(target.FullName);
+        }
+
+        return Path.GetFullPath(current);
+    }
+
     private static bool Pinned(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsWhiteSpace) || value.Any(char.IsControl)) return false;
@@ -68,7 +112,8 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
 public sealed record AppSurfaceKeycloakSupervisedWorkload(string Name, string PayloadDirectory, string AssemblyName,
     ImmutableArray<string> Arguments)
 {
-    /// <summary>Gets nonsecret environment settings; credentials belong in private typed bindings.</summary>
+    /// <summary>Gets nonsecret environment settings for the consumer workload.</summary>
+    /// <remarks>The runtime reserves <c>NUGET_PACKAGES</c> and <c>HOME</c>. Use private typed bindings for credentials.</remarks>
     public ImmutableDictionary<string, string> Environment { get; init; } = ImmutableDictionary<string, string>.Empty;
     /// <summary>Gets consumer-owned private JSON field to typed parameter bindings. Values are resolved only under the owner lease.</summary>
     public ImmutableDictionary<string, IResourceBuilder<ParameterResource>> PrivateInputs { get; init; } = ImmutableDictionary<string, IResourceBuilder<ParameterResource>>.Empty;

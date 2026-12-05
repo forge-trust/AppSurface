@@ -90,11 +90,12 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         ArgumentNullException.ThrowIfNull(native);
         ArgumentNullException.ThrowIfNull(clock);
 
-        if (!Guid.TryParseExact(runId, "N", out _)) throw new ArgumentException("The run identifier is invalid.", nameof(runId));
+        if (!KeycloakClientCredentialReference.IsValidRunId(runId))
+            throw new ArgumentException("The run identifier is invalid.", nameof(runId));
         if (!authority.IsAbsoluteUri) throw new ArgumentException("The authority must be absolute.", nameof(authority));
         var normalizedAuthority = KeycloakClientCredentialReference.NormalizeAuthority(authority.AbsoluteUri);
         KeycloakClientCredentialReference.ValidateClientId(clientId);
-        var secret = EncodeCredential(value);
+        var secret = KeycloakClientCredentialText.EncodeForCapture(value);
         var descriptor = -1;
         byte[]? frame = null;
         try
@@ -302,19 +303,6 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         finally { native.Close(descriptor); }
     }
 
-    private static byte[] EncodeCredential(string value)
-    {
-        byte[] bytes;
-        try { bytes = KeycloakClientCredentialText.Encode(value); }
-        catch (EncoderFallbackException) { throw new InvalidDataException("Credential text must be strict UTF-8."); }
-        if (bytes.Length is < 1 or > KeycloakClientCredentialText.MaximumBytes || !KeycloakClientCredentialText.IsValid(value))
-        {
-            CryptographicOperations.ZeroMemory(bytes);
-            throw new InvalidDataException("Credential text is outside the supported bounds.");
-        }
-        return bytes;
-    }
-
     private static byte[] CreateFrame(Header header, byte[] secret)
     {
         var headerBytes = JsonSerializer.SerializeToUtf8Bytes(header, JsonOptions);
@@ -397,7 +385,7 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
     private static void ValidateFileStatus(MemoryFileStatus status, uint effectiveUserId, int maximumSize)
     {
         if ((status.Mask & RequiredStatx) != RequiredStatx
-            || (status.Mode & 0xF000) != 0x8000
+            || !LinuxArm64Statx.IsRegularFile(status.Mode)
             || (status.Mode & 0xFFF) != 0x100
             || status.UserId != effectiveUserId
             || status.LinkCount != 0

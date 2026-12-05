@@ -56,6 +56,10 @@ public sealed class AppSurfaceKeycloakReadinessProbe
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(readAllText);
+        if (options.ClientMode != global::ForgeTrust.AppSurface.Auth.Keycloak.KeycloakClientMode.Public)
+            throw new AppSurfaceKeycloakException(
+                AppSurfaceKeycloakDiagnosticCodes.InvalidOptions,
+                $"Problem: the baseline Keycloak readiness probe supports public clients only. Cause: confidential-client readiness requires the supervised credential and reconciliation contract. Fix: use the typed supervised registration flow. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings. Code: {AppSurfaceKeycloakDiagnosticCodes.InvalidOptions}.");
         if (registrationProjection is null) options.Validate();
         _options = options;
         _registrationProjection = registrationProjection;

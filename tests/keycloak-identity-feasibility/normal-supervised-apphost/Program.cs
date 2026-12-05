@@ -4,6 +4,7 @@ using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -176,7 +177,20 @@ run.BeforeCleanObservation=async ct=>
     File.WriteAllText(Path.Join(root,"preclean.ready"),run.RunDirectory);
     while(!File.Exists(Path.Join(root,"preclean.release")))await Task.Delay(30,ct);
 };
-File.WriteAllText(Path.Join(root,"registration.json"),JsonSerializer.Serialize(new{run.OwnerId,run.RunDirectory,staged=Directory.Exists(run.RunDirectory),api="AddAppSurfaceKeycloak"}));
+// The driver polls this path while the AppHost is live. Publish only after closing the complete record.
+var registration = PathUtils.PathUnder(root, "registration.json");
+var pendingRegistration = Path.ChangeExtension(registration, ".pending");
+using (var file = new FileStream(pendingRegistration, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+{
+    JsonSerializer.Serialize(file, new
+    {
+        run.OwnerId,
+        run.RunDirectory,
+        staged = Directory.Exists(run.RunDirectory),
+        api = "AddAppSurfaceKeycloak",
+    });
+}
+AtomicFilePublication.Publish(pendingRegistration, registration);
 var app=builder.Build();
 using var cancel=new CancellationTokenSource();
 using var sig=System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM,c=>{c.Cancel=true;cancel.Cancel();});

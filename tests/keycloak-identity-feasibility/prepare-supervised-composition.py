@@ -7,13 +7,39 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import zipfile
 
-from replay_environment import dotnet_host, run_offline_build, verify_sdk_version
-from worker_payload import read_worker_payload, worker_payload_target
+from replay_environment import dotnet_host, prepared_file_manifest, run_offline_build, verify_sdk_version
+from worker_payload import (PURE_LIBRARY, PURE_LIBRARY_MEMBER, WORKER_ASSEMBLY, open_package_snapshot,
+                            read_paired_worker_payload, stage_payload_file, write_worker_payload)
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_success_receipt(evidence, root, dotnet, packages, payload, closure, outcomes):
+    browser_manifest = prepared_file_manifest(root / 'browser')
+    receipt = {
+        'schema': 1,
+        'passed': True,
+        'root': str(root),
+        'sdk': str(dotnet.parent),
+        'packages': packages,
+        'extractedAssemblies': payload,
+        'workerClosure': {name: hashlib.sha256(data).hexdigest() for name, data in closure.items()},
+        'commands': outcomes,
+        'emptyPackageCache': True,
+        'noPackageFeeds': True,
+        'projectReferences': [],
+        'codeManifest': prepared_file_manifest(root/'code'),
+        'sourceHashes': {
+            folder: sha(root/'source'/folder/'Program.cs')
+            for folder in ['supervised-web', 'supervised-seed']
+        },
+        'browserManifest': browser_manifest,
+        'browserScriptSha256': browser_manifest['supervised-browser.mjs'],
+    }
+    (evidence/'receipt.json').write_text(json.dumps(receipt, indent=2)+'\n')
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -35,30 +61,36 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     packages = {}
     payload = {}
-    def extract(path, member):
-        with zipfile.ZipFile(path) as z:
-            data = z.read(member)
+
+    def stage_extracted_member(path: Path, member: str, data: bytes) -> None:
+        """Stage one assembly and record the digest of the exact bytes copied."""
         name = Path(member).name
-        target = root/'code'/name
-        if target.exists() and target.read_bytes() != data:
-            raise ValueError('conflicting extracted assembly: '+name)
-        target.write_bytes(data)
-        payload[name] = {'package': path.name, 'member': member, 'sha256': sha(target)}
-        packages[path.name] = sha(path)
+        stage_payload_file(root / 'code', name, data, conflict_message=f'conflicting extracted assembly: {name}')
+        payload[name] = {'package': path.name, 'member': member, 'sha256': hashlib.sha256(data).hexdigest()}
+
+    def extract(path: Path, members: list[str]) -> None:
+        """Stage the selected assemblies and record provenance from one package snapshot."""
+        with open_package_snapshot(path) as (archive, package_sha256):
+            for member in members:
+                stage_extracted_member(path, member, archive.read(member))
+        packages[path.name] = package_sha256
+
     names = ['ForgeTrust.AppSurface.Core','ForgeTrust.AppSurface.Auth','ForgeTrust.AppSurface.Auth.AspNetCore',
-             'ForgeTrust.AppSurface.Auth.AspNetCore.Oidc','ForgeTrust.AppSurface.Auth.Keycloak']
+             'ForgeTrust.AppSurface.Auth.AspNetCore.Oidc']
     for name in names:
-        version = a.identity_version if name == 'ForgeTrust.AppSurface.Auth.Keycloak' and a.identity_version else a.version
-        extract(a.packages/(name+'.'+version+'.nupkg'), 'lib/net10.0/'+name+'.dll')
-    adapter = a.packages/('ForgeTrust.AppSurface.Auth.Aspire.Keycloak.'+(a.identity_version or a.version)+'.nupkg')
-    closure = read_worker_payload(adapter)
-    for name, data in closure.items():
-        target = worker_payload_target(root/'code', name)
-        if target.exists() and target.read_bytes()!=data:
-            raise ValueError('worker/pure candidate mismatch')
-        target.parent.mkdir(parents=True,exist_ok=True)
-        target.write_bytes(data)
-    packages[adapter.name]=sha(adapter)
+        extract(a.packages / f'{name}.{a.version}.nupkg', [f'lib/net10.0/{name}.dll'])
+    identity_version = a.identity_version or a.version
+    pure = a.packages / f'{Path(PURE_LIBRARY).stem}.{identity_version}.nupkg'
+    adapter = a.packages / f'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.{identity_version}.nupkg'
+    with (
+        open_package_snapshot(pure) as (pure_package, pure_sha256),
+        open_package_snapshot(adapter) as (adapter_package, adapter_sha256),
+    ):
+        pure_bytes, closure = read_paired_worker_payload(pure_package, adapter_package)
+    stage_extracted_member(pure, PURE_LIBRARY_MEMBER, pure_bytes)
+    write_worker_payload(root / 'code', closure, reject_existing_mismatch=True)
+    packages[pure.name] = pure_sha256
+    packages[adapter.name] = adapter_sha256
     assets = json.loads((repo/'Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/obj/project.assets.json').read_text())
     target = next(iter(assets['targets'].values()))
     package_cache = Path(os.environ['NUGET_PACKAGES'])
@@ -67,16 +99,16 @@ def main():
             continue
         package_dir = package_cache/assets['libraries'][library]['path']
         path = package_dir/(library.replace('/','.').lower()+'.nupkg')
-        for member in value.get('runtime',{}):
-            if member.endswith('.dll'):
-                extract(path,member)
+        members = [member for member in value.get('runtime', {}) if member.endswith('.dll')]
+        if members:
+            extract(path, members)
     outcomes=[]
     for folder,assembly,web in [('supervised-web','SupervisedWeb',True),('supervised-seed','SupervisedSeed',False)]:
         source=root/'source'/folder
         source.mkdir()
         shutil.copyfile(Path(__file__).with_name(folder)/'Program.cs',source/'Program.cs')
         refs=''.join('<Reference Include="'+dll.stem+'"><HintPath>'+str(dll)+'</HintPath></Reference>' for dll in (root/'code').glob('*.dll')
-                     if dll.stem!='ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker')
+                     if dll.stem!=WORKER_ASSEMBLY)
         project = source/'Fixture.csproj'
         project.write_text('<Project Sdk="Microsoft.NET.Sdk'+('.Web' if web else '')+'"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType><AssemblyName>'+assembly+'</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><UseAppHost>false</UseAppHost><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup><ItemGroup>'+refs+'</ItemGroup></Project>')
         cache = source/'build-cache'
@@ -85,23 +117,15 @@ def main():
         if result.failed_stage is not None:
             raise RuntimeError(folder+' '+result.failed_stage+' failed; inspect saved log')
         outcomes.extend({'command': step.command, 'exitCode': step.exit_code} for step in result.commands)
-        for path in (source/'publish').iterdir():
-            if path.suffix in ['.dll','.json']:
-                destination=root/'code'/path.name
-                if destination.exists() and destination.read_bytes()!=path.read_bytes():
-                    raise ValueError('fixture replaces candidate bytes')
-                shutil.copyfile(path,destination)
+        for path in (source / 'publish').iterdir():
+            if path.suffix in ('.dll', '.json'):
+                stage_payload_file(root / 'code', path.name, path.read_bytes(),
+                                   conflict_message='fixture replaces candidate bytes')
     for module in ['playwright','playwright-core']:
         shutil.copytree(a.playwright_modules/module,root/'browser/node_modules'/module)
     shutil.copytree(a.chromium_engine,root/'browser/engine')
     shutil.copyfile(Path(__file__).with_name('supervised-browser.mjs'),root/'browser/supervised-browser.mjs')
-    receipt={'schema':1,'passed':True,'root':str(root),'sdk':str(dotnet.parent),'packages':packages,'extractedAssemblies':payload,
-             'workerClosure':{name:hashlib.sha256(data).hexdigest() for name,data in closure.items()},
-             'commands':outcomes,'emptyPackageCache':True,'noPackageFeeds':True,'projectReferences':[],
-             'codeManifest':{p.relative_to(root/'code').as_posix():sha(p) for p in (root/'code').rglob('*') if p.is_file()},
-             'sourceHashes':{folder:sha(root/'source'/folder/'Program.cs') for folder in ['supervised-web','supervised-seed']},
-             'browserScriptSha256':sha(root/'browser/supervised-browser.mjs')}
-    (a.evidence/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+    write_success_receipt(a.evidence, root, dotnet, packages, payload, closure, outcomes)
     print(json.dumps({'passed':True,'root':str(root)}))
 
 if __name__=='__main__':

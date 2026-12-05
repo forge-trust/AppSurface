@@ -4,28 +4,43 @@ $script = Join-Path $PSScriptRoot '../../.github/scripts/write-keycloak-native-f
 $scratch = [IO.Directory]::CreateTempSubdirectory('native-failure-contract-').FullName
 $project = 'Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.csproj'
 $coreProject = 'Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/ForgeTrust.AppSurface.Auth.Keycloak.Tests.csproj'
-$projects = @($project, $coreProject)
+$adapterNamespace = 'Fixture.Keycloak.Adapter.Tests'
+$coreNamespace = 'ForgeTrust.AppSurface.Auth.Keycloak.Tests'
+$inventory = @{
+    producers = @(
+        @{ id = 'darwin'; keycloak = $false; testProjects = @($project) }
+        @{ id = 'darwin-arm64-keycloak'; keycloak = $true; testProjects = @($project, $coreProject) }
+        @{ id = 'linux-arm64-keycloak'; keycloak = $true; testProjects = @($project) }
+    )
+    keycloakFailureSummaryNamespaces = @{
+        $project = @($adapterNamespace)
+        $coreProject = @($coreNamespace, "$coreNamespace.Tests")
+    }
+}
+$inventoryJson = $inventory | ConvertTo-Json -Compress -Depth 5
 $timings = Join-Path $scratch 'timings.json'
 $report = Join-Path $scratch 'summary.json'
 
-function Assert-Summary($producer, $status, $exitCode, [string[]]$failedMethods = @()) {
-    & $script -CollectionDirectory $scratch -ProducerId $producer -TestProject $project -OutputPath $report
+function Assert-Summary($producer, $status, $exitCode, [string[]]$failedMethods = @(), $expectedProject = $project) {
+    & $script -CollectionDirectory $scratch -ProducerId $producer -InventoryJson $inventoryJson -OutputPath $report
     $actual = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json -AsHashtable
     if ($actual.Count -ne 6 -or $actual.schemaVersion -ne 2 -or $actual.producerId -cne $producer -or
-        $actual.project -cne $project -or $actual.executionStatus -cne $status -or $actual.exitCode -ne $exitCode -or
+        $actual.project -cne $expectedProject -or $actual.executionStatus -cne $status -or $actual.exitCode -ne $exitCode -or
         $actual.failedTestMethods -isnot [array] -or ($actual.failedTestMethods -join ',') -cne ($failedMethods -join ',')) {
         throw 'Unexpected Keycloak collection failure summary.'
     }
 }
 
-function Assert-MultiProjectSummary($producer, $expectedProject, $status, $exitCode, [string[]]$failedMethods = @()) {
-    & $script -CollectionDirectory $scratch -ProducerId $producer -TestProject $projects -OutputPath $report
-    $actual = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json -AsHashtable
-    if ($actual.Count -ne 6 -or $actual.schemaVersion -ne 2 -or $actual.producerId -cne $producer -or
-        $actual.project -cne $expectedProject -or $actual.executionStatus -cne $status -or $actual.exitCode -ne $exitCode -or
-        $actual.failedTestMethods -isnot [array] -or ($actual.failedTestMethods -join ',') -cne ($failedMethods -join ',')) {
-        throw 'Unexpected multi-project Keycloak collection failure summary.'
+function Assert-InventoryRejected($producer, $candidateInventory, $expectedReason) {
+    $invalidReport = Join-Path $scratch 'rejected-inventory.json'
+    $candidateJson = $candidateInventory | ConvertTo-Json -Compress -Depth 5
+    try {
+        & $script -CollectionDirectory $scratch -ProducerId $producer -InventoryJson $candidateJson -OutputPath $invalidReport
+    } catch {
+        if (!$_.Exception.Message.Contains($expectedReason) -or (Test-Path -LiteralPath $invalidReport)) { throw }
+        return
     }
+    throw 'The failure summary accepted an invalid producer declaration.'
 }
 
 try {
@@ -45,7 +60,7 @@ try {
 
     $junit = 'junit-coverage-1-ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests-0123abcd.xml'
     $junitPath = Join-Path $scratch $junit
-    $testClass = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.AppSurfaceKeycloakSupervisedWorkflowTests'
+    $testClass = "$adapterNamespace.AppSurfaceKeycloakSupervisedWorkflowTests"
     $result = @{ format = 'junit'; path = $junit; parserStatus = 'available' }
     $failed.testResults = @($result)
     $testCases = @"
@@ -55,6 +70,7 @@ try {
   <testcase classname="$testClass" name="RejectsInvalidInput"><failure /></testcase>
   <testcase classname="$testClass" name="Passing" />
   <testcase classname="$testClass" name="custom display name"><failure /></testcase>
+  <testcase classname="$coreNamespace.CoreTests" name="OtherProject"><failure /></testcase>
   <testcase classname="arbitrary.class" name="Other"><failure /></testcase>
 </testsuite></testsuites>
 "@
@@ -94,12 +110,16 @@ try {
     Remove-Item -LiteralPath $timings
     Assert-Summary 'darwin-arm64-keycloak' 'unavailable' $null
 
-    $coreClass = 'ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests.InfrastructureTests'
+    $coreClass = "$coreNamespace.Tests.InfrastructureTests"
     $coreMethod = "$coreClass.ReadsCoreConfiguration"
+    $rootCoreClass = "$coreNamespace.ConfigurationTests"
+    $rootCoreMethod = "$rootCoreClass.RejectsInvalidConfiguration"
     $coreJunit = 'junit-coverage-1-ForgeTrust.AppSurface.Auth.Keycloak.Tests-89abcdef.xml'
     Set-Content -LiteralPath (Join-Path $scratch $coreJunit) -Value @"
 <testsuite>
   <testcase classname="$coreClass" name="ReadsCoreConfiguration(seedValue: hidden)"><failure message="private detail" /></testcase>
+  <testcase classname="$rootCoreClass" name="RejectsInvalidConfiguration"><failure /></testcase>
+  <testcase classname="$testClass" name="OtherProject"><failure /></testcase>
   <testcase classname="arbitrary.class" name="Ignored"><failure /></testcase>
 </testsuite>
 "@
@@ -111,18 +131,48 @@ try {
         testResults = @(@{ format = 'junit'; path = $coreJunit; parserStatus = 'available' })
     }
     @{ projects = @($adapterEntry, $coreEntry) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
-    Assert-MultiProjectSummary 'darwin-arm64-keycloak' $coreProject 'completed' 17 @($coreMethod)
+    Assert-Summary 'darwin-arm64-keycloak' 'completed' 17 @($coreMethod, $rootCoreMethod) -expectedProject $coreProject
+    Assert-Summary 'linux-arm64-keycloak' 'completed' 0
 
     $adapterEntry.exitCode = 19
-    @{ projects = @($adapterEntry, $coreEntry) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
-    Assert-MultiProjectSummary 'darwin-arm64-keycloak' $project 'completed' 19
+    @{ projects = @($coreEntry, $adapterEntry) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+    Assert-Summary 'darwin-arm64-keycloak' 'completed' 19
 
     $adapterEntry.exitCode = 0
     $coreEntry.exitCode = 0
     @{ projects = @($adapterEntry, $coreEntry) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
-    Assert-MultiProjectSummary 'darwin-arm64-keycloak' $project 'completed' 0
+    Assert-Summary 'darwin-arm64-keycloak' 'completed' 0
 
-    Write-Output 'Passed 14 Keycloak native failure summary checks.'
+    foreach ($invalidExitCode in @([long]2147483648, [long]-2147483649)) {
+        $adapterEntry.exitCode = $invalidExitCode
+        @{ projects = @($adapterEntry, $coreEntry) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+        Assert-Summary 'darwin-arm64-keycloak' 'completed' $null
+    }
+    $adapterEntry.Remove('exitCode')
+    @{ projects = @($adapterEntry, $coreEntry) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+    Assert-Summary 'darwin-arm64-keycloak' 'completed' $null
+
+    $producerError = 'must identify exactly one Keycloak producer'
+    Assert-InventoryRejected 'unknown-producer' $inventory $producerError
+    Assert-InventoryRejected 'darwin' $inventory $producerError
+    $duplicate = $inventory.producers[1]
+    Assert-InventoryRejected 'darwin-arm64-keycloak' @{ producers = @($duplicate, $duplicate) } $producerError
+    Assert-InventoryRejected 'darwin-arm64-keycloak' @{
+        producers = @(@{ id = 'darwin-arm64-keycloak'; keycloak = $true; testProjects = @() })
+    } 'must declare one or two test projects'
+    Assert-InventoryRejected 'darwin-arm64-keycloak' @{
+        producers = @(@{ id = 'darwin-arm64-keycloak'; keycloak = $true; testProjects = @('Auth/../other.csproj') })
+    } 'must declare repository-relative test project paths under Auth'
+    Assert-InventoryRejected 'darwin-arm64-keycloak' @{
+        producers = $inventory.producers
+        keycloakFailureSummaryNamespaces = @{ $project = @($adapterNamespace) }
+    } 'must declare failure-summary namespaces'
+    Assert-InventoryRejected 'linux-arm64-keycloak' @{
+        producers = $inventory.producers
+        keycloakFailureSummaryNamespaces = @{ $project = @('Fixture.*') }
+    } 'has an invalid failure-summary namespace'
+
+    Write-Output 'Passed Keycloak native failure summary checks.'
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }

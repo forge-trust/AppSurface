@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
+using static ForgeTrust.AppSurface.Auth.Keycloak.DarwinArm64FileInterop;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
@@ -13,13 +14,7 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak;
 /// </remarks>
 internal static class RealmClientCapture
 {
-    private const int NoFollowAny = 0x20000000;
-    private const int NoFollow = 0x100;
-    private const int CloseOnExec = 0x1000000;
-    private const int DirectoryFlag = 0x100000;
     private const uint Immutable = 2;
-    private const ushort Regular = 0x8000;
-    private const ushort DirectoryType = 0x4000;
 
     /// <summary>Captures one opaque UTF-8 client credential under an already held run owner.</summary>
     internal static void Capture(string root, string runId, string value) => Capture(root, runId, value, null, null);
@@ -32,18 +27,18 @@ internal static class RealmClientCapture
         string? authority = null,
         string? clientId = null)
     {
-        var bytes = EncodeCredential(value);
-        if (!Guid.TryParseExact(runId, "N", out _)) throw new InvalidDataException("Invalid capture run.");
+        var bytes = KeycloakClientCredentialText.EncodeForCapture(value);
+        if (!KeycloakClientCredentialReference.IsValidRunId(runId)) throw new InvalidDataException("Invalid capture run.");
         if ((authority is null) != (clientId is null)) throw new InvalidDataException("Capture identity is incomplete.");
         var normalizedAuthority = authority is null ? null : KeycloakClientCredentialReference.NormalizeAuthority(authority);
         if (clientId is not null) KeycloakClientCredentialReference.ValidateClientId(clientId);
         if (!IsSupportedPlatform()) throw UnsupportedPlatform();
-        using var rootHandle = Open(root, NoFollowAny | DirectoryFlag);
+        using var rootHandle = Open(root, OpenNoFollowAny | OpenDirectoryOnly);
         ValidateDirectory(Inspect(rootHandle));
         var directory = Path.Combine(root, "client-custody");
         if (Path.Exists(directory) || new DirectoryInfo(directory).LinkTarget is not null) throw new IOException("Capture directory exists.");
         Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        using var directoryHandle = OpenRelative(rootHandle, "client-custody", DirectoryFlag);
+        using var directoryHandle = OpenRelative(rootHandle, "client-custody", OpenDirectoryOnly);
         ValidateDirectory(Inspect(directoryHandle));
         var path = Path.Combine(directory, "client.secret");
         using (var file = new FileStream(path, new FileStreamOptions
@@ -58,7 +53,7 @@ internal static class RealmClientCapture
             file.Flush(true);
         }
         File.SetUnixFileMode(path, UnixFileMode.UserRead);
-        using var handle = Open(path, NoFollowAny);
+        using var handle = Open(path, OpenNoFollowAny);
         if (fchflags(handle, Immutable) != 0) throw new IOException("Capture sealing failed.");
         var stat = Inspect(handle);
         ValidateFile(stat);
@@ -90,14 +85,14 @@ internal static class RealmClientCapture
     private static string ReadCore(string root, string runId, string? expectedAuthority, string? expectedClientId, bool verifyIdentity)
     {
         if (!IsSupportedPlatform()) throw UnsupportedPlatform();
-        if (!Guid.TryParseExact(runId, "N", out _)) throw new InvalidDataException("Invalid capture run.");
-        using var caseHandle = Open(root, NoFollowAny | DirectoryFlag);
+        if (!KeycloakClientCredentialReference.IsValidRunId(runId)) throw new InvalidDataException("Invalid capture run.");
+        using var caseHandle = Open(root, OpenNoFollowAny | OpenDirectoryOnly);
         ValidateDirectory(Inspect(caseHandle));
-        using var directory = OpenRelative(caseHandle, "client-custody", DirectoryFlag);
+        using var directory = OpenRelative(caseHandle, "client-custody", OpenDirectoryOnly);
         ValidateDirectory(Inspect(directory));
-        using var identityHandle = OpenRelative(directory, "identity.json", 0);
+        using var identityHandle = OpenRelative(directory, "identity.json", OpenReadOnly);
         var identityStat = Inspect(identityHandle);
-        if ((identityStat.Mode & 0xf000) != Regular || (identityStat.Mode & 0xfff) != 0x100
+        if (!identityStat.IsRegularFile || (identityStat.Mode & 0xfff) != 0x100
             || identityStat.Owner != getuid() || identityStat.Links != 1 || identityStat.Size > 16_384)
             throw new InvalidDataException("Capture descriptor rejected.");
         using var metadata = new FileStream(identityHandle, FileAccess.Read);
@@ -109,7 +104,7 @@ internal static class RealmClientCapture
         if (verifyIdentity && (!string.Equals(expected.Authority, expectedAuthority, StringComparison.Ordinal)
             || !string.Equals(expected.ClientId, expectedClientId, StringComparison.Ordinal)))
             throw new InvalidDataException("Capture belongs to a different client identity.");
-        using var fileHandle = OpenRelative(directory, "client.secret", 0);
+        using var fileHandle = OpenRelative(directory, "client.secret", OpenReadOnly);
         var before = Inspect(fileHandle);
         ValidateFile(before);
         if (expected.Device != before.Device || expected.Inode != before.Inode
@@ -141,52 +136,35 @@ internal static class RealmClientCapture
         var path = Path.Combine(root, "client-custody", "client.secret");
         if (new FileInfo(path).LinkTarget is not null) return; // Delete the owned link, never unseal its target.
         if (!File.Exists(path)) return;
-        using var file = Open(path, NoFollowAny);
+        using var file = Open(path, OpenNoFollowAny);
         var stat = Inspect(file);
-        if (stat.Owner != getuid() || (stat.Mode & 0xf000) != Regular) throw new InvalidDataException();
+        if (stat.Owner != getuid() || !stat.IsRegularFile) throw new InvalidDataException();
         if (fchflags(file, stat.Flags & ~Immutable) != 0) throw new IOException("Owned unseal failed.");
     }
 
     private static void ValidateFile(DarwinArm64FileMetadata stat)
     {
-        if ((stat.Mode & 0xf000) != Regular || (stat.Mode & 0xfff) != 0x100 || stat.Owner != getuid()
+        if (!stat.IsRegularFile || (stat.Mode & 0xfff) != 0x100 || stat.Owner != getuid()
             || stat.Links != 1 || stat.Size is < 1 or > KeycloakClientCredentialText.MaximumBytes || (stat.Flags & Immutable) == 0)
             throw new InvalidDataException("Capture file rejected.");
     }
 
-    private static byte[] EncodeCredential(string value)
-    {
-        if (value is null) throw new InvalidDataException("Capture credential is invalid.");
-        byte[] bytes;
-        try
-        {
-            bytes = KeycloakClientCredentialText.Encode(value);
-        }
-        catch (EncoderFallbackException)
-        {
-            throw new InvalidDataException("Capture credential is not valid UTF-8.");
-        }
-        if (bytes.Length is < 1 or > KeycloakClientCredentialText.MaximumBytes || !KeycloakClientCredentialText.IsValid(value))
-            throw new InvalidDataException("Capture credential is invalid.");
-        return bytes;
-    }
-
     private static void ValidateDirectory(DarwinArm64FileMetadata stat)
     {
-        if ((stat.Mode & 0xf000) != DirectoryType || (stat.Mode & 0xfff) != 0x1c0 || stat.Owner != getuid())
+        if (!stat.IsDirectory || (stat.Mode & 0xfff) != 0x1c0 || stat.Owner != getuid())
             throw new InvalidDataException("Private directory rejected.");
     }
 
     private static SafeFileHandle Open(string path, int flags)
     {
-        var fd = open(path, flags | CloseOnExec | 4); // O_NONBLOCK: reject FIFO by fstat without blocking.
+        var fd = OpenNative(path, flags | OpenCloseOnExec | OpenNonBlocking);
         if (fd < 0) throw new IOException("Capture open rejected.");
         return new SafeFileHandle((IntPtr)fd, true);
     }
 
     private static SafeFileHandle OpenRelative(SafeFileHandle parent, string name, int flags)
     {
-        var fd = openat(parent, name, flags | NoFollow | CloseOnExec | 4);
+        var fd = OpenAtNative(parent, name, flags | OpenNoFollow | OpenCloseOnExec | OpenNonBlocking);
         if (fd < 0) throw new IOException("Capture component rejected.");
         return new SafeFileHandle((IntPtr)fd, true);
     }
@@ -215,8 +193,6 @@ internal static class RealmClientCapture
         string? Authority,
         string? ClientId);
 
-    [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int open(string path, int flags);
-    [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int openat(SafeFileHandle parent, string path, int flags);
     [DllImport("libSystem.B.dylib", SetLastError = true)] private static extern int fchflags(SafeFileHandle fd, uint flags);
     [DllImport("libSystem.B.dylib")] private static extern uint getuid();
 }

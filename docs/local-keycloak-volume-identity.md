@@ -7,7 +7,9 @@ The returned record contains the filesystem device major and minor numbers, root
 `ReadOwnership()` also requires the numeric UID and GID fields from that same fixed root and returns them
 alongside the incarnation. `ParseOwnership` rejects a result missing either field. The
 [supervised migration path](supervised-keycloak-execution.md#legacy-volume-migration) uses the ownership pair
-to select the pinned image's compatible server identity. Recovery continues to compare the root incarnation.
+to select the pinned image's compatible server identity. This root ownership read is distinct from
+`ReadPinnedDatabaseOwnership`, which reads `h2/keycloakdb.mv.db` metadata to verify database-file ownership
+during migration. Recovery continues to compare only the root incarnation.
 
 ## When to use it
 

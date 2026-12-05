@@ -1,12 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <Import Project="buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props" />
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageDescription>AppHost-only local Keycloak proof conventions for AppSurface OpenID Connect authentication.</PackageDescription>
     <PackageTags>appsurface;dotnet;aspire;authentication;oidc;keycloak</PackageTags>
-    <RealmReadyWorkerAssemblyName>ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker</RealmReadyWorkerAssemblyName>
     <RealmReadyWorkerProject>$(MSBuildProjectDirectory)/realm-ready/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker.csproj</RealmReadyWorkerProject>
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddRealmReadyWorkerToPackage</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
@@ -23,21 +24,42 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets" Pack="true" PackagePath="buildTransitive/" />
+    <None Include="buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props;buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets" Pack="true" PackagePath="buildTransitive/" />
   </ItemGroup>
 
-  <Target Name="BuildRealmReadyWorker">
+  <Target Name="GenerateRealmReadyWorkerLayout" BeforeTargets="CoreCompile">
     <PropertyGroup>
-      <RealmReadyWorkerPackageClosureDirectory>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'realm-ready-package'))</RealmReadyWorkerPackageClosureDirectory>
-      <RealmReadyWorkerPublishDirectory>$(RealmReadyWorkerPackageClosureDirectory)publish/</RealmReadyWorkerPublishDirectory>
+      <_RealmReadyWorkerLayoutSource>$(IntermediateOutputPath)RealmReadyWorkerLayout.g.cs</_RealmReadyWorkerLayoutSource>
     </PropertyGroup>
+    <WriteLinesToFile
+      File="$(_RealmReadyWorkerLayoutSource)"
+      Lines="namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak { internal static partial class AppSurfaceKeycloakRealmReadyWorker { internal const string WorkerAssemblyName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)&quot;%3B private const string ConsumerOutputWorkerDirectoryName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerOutputDirectory)&quot;%3B private const string WorkerPackageDirectory = &quot;$(AppSurfaceKeycloakRealmReadyWorkerPackageDirectory)&quot;%3B } }"
+      Overwrite="true"
+      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_RealmReadyWorkerLayoutSource)" />
+      <FileWrites Include="$(_RealmReadyWorkerLayoutSource)" />
+    </ItemGroup>
+  </Target>
 
-    <RemoveDir Directories="$(RealmReadyWorkerPackageClosureDirectory)" />
-    <MakeDir Directories="$(RealmReadyWorkerPublishDirectory)" />
+  <Target Name="RestoreRealmReadyWorker" AfterTargets="Restore">
     <MSBuild
       Projects="$(RealmReadyWorkerProject)"
       Targets="Restore"
       Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)" />
+  </Target>
+
+  <!-- Let the offline smoke query the pack directory without running restore or publish. -->
+  <Target Name="ResolveRealmReadyWorkerPublishDirectory">
+    <PropertyGroup>
+      <RealmReadyWorkerPackageClosureDirectory>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'realm-ready-package'))</RealmReadyWorkerPackageClosureDirectory>
+      <RealmReadyWorkerPublishDirectory>$(RealmReadyWorkerPackageClosureDirectory)publish/</RealmReadyWorkerPublishDirectory>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="BuildRealmReadyWorker" DependsOnTargets="ResolveRealmReadyWorkerPublishDirectory">
+    <RemoveDir Directories="$(RealmReadyWorkerPackageClosureDirectory)" />
+    <MakeDir Directories="$(RealmReadyWorkerPublishDirectory)" />
     <MSBuild
       Projects="$(RealmReadyWorkerProject)"
       Targets="Publish"
@@ -53,18 +75,18 @@
       Condition="'@(_RealmReadyWorkerPublishedFile)' == ''"
       Text="The realm-ready worker publish closure is empty at '$(RealmReadyWorkerPublishDirectory)'." />
     <Error
-      Condition="!Exists('$(RealmReadyWorkerPublishDirectory)$(RealmReadyWorkerAssemblyName).dll')"
-      Text="The realm-ready worker publish closure is missing $(RealmReadyWorkerAssemblyName).dll." />
+      Condition="!Exists('$(RealmReadyWorkerPublishDirectory)$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName).dll')"
+      Text="The realm-ready worker publish closure is missing $(AppSurfaceKeycloakRealmReadyWorkerAssemblyName).dll." />
     <Error
-      Condition="!Exists('$(RealmReadyWorkerPublishDirectory)$(RealmReadyWorkerAssemblyName).deps.json')"
-      Text="The realm-ready worker publish closure is missing $(RealmReadyWorkerAssemblyName).deps.json." />
+      Condition="!Exists('$(RealmReadyWorkerPublishDirectory)$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName).deps.json')"
+      Text="The realm-ready worker publish closure is missing $(AppSurfaceKeycloakRealmReadyWorkerAssemblyName).deps.json." />
     <Error
-      Condition="!Exists('$(RealmReadyWorkerPublishDirectory)$(RealmReadyWorkerAssemblyName).runtimeconfig.json')"
-      Text="The realm-ready worker publish closure is missing $(RealmReadyWorkerAssemblyName).runtimeconfig.json." />
+      Condition="!Exists('$(RealmReadyWorkerPublishDirectory)$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName).runtimeconfig.json')"
+      Text="The realm-ready worker publish closure is missing $(AppSurfaceKeycloakRealmReadyWorkerAssemblyName).runtimeconfig.json." />
 
     <ItemGroup>
-      <TfmSpecificPackageFile Include="$(RealmReadyWorkerPublishDirectory)**/*">
-        <PackagePath>tools/$(TargetFramework)/any/realm-ready/</PackagePath>
+      <TfmSpecificPackageFile Include="@(_RealmReadyWorkerPublishedFile)">
+        <PackagePath>$(AppSurfaceKeycloakRealmReadyWorkerPackageDirectory)/</PackagePath>
       </TfmSpecificPackageFile>
     </ItemGroup>
   </Target>
