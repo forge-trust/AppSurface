@@ -350,6 +350,33 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
+    public async Task AllocationRejectsUnexpectedParentOwnerAndGroupBeforeSlotCreation()
+    {
+        using var parent = new ParentDirectory();
+        var mismatches = new[]
+        {
+            (ExpectedUid: DifferentId(parent.Identity.Uid), ExpectedGid: parent.Identity.Gid),
+            (ExpectedUid: parent.Identity.Uid, ExpectedGid: DifferentId(parent.Identity.Gid)),
+        };
+
+        foreach (var (expectedUid, expectedGid) in mismatches)
+        {
+            var operation = EvidenceLinuxArtifactAllocationOperation.None;
+            var error = Assert.Throws<IOException>(() => EvidenceLinuxArtifactRoot.Allocate(
+                parent.ParentPath, parent.Identity, "rejected", expectedUid, expectedGid, out operation));
+
+            Assert.Equal("Protected parent identity or policy changed.", error.Message);
+            Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CheckParentIdentity, operation);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(parent.ParentPath));
+        }
+
+        await using var root = parent.Allocate("accepted");
+        byte[] contents = [7, 3, 9];
+        await root.WriteAsync("nested/result.bin", contents, CancellationToken.None);
+        await root.VerifyAsync("nested/result.bin", contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
     public async Task AllocationRejectsALinkedParentEvenWithTheTargetsIdentity()
     {
         const int tooManySymbolicLinks = 40;
@@ -498,6 +525,8 @@ public sealed class EvidenceLinuxArtifactRootTests
         [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
 
     private static string Digest(byte[] contents) => Convert.ToHexString(SHA256.HashData(contents));
+
+    private static uint DifferentId(uint value) => value == uint.MaxValue ? value - 1 : value + 1;
 
     private static UnixFileMode GetUnixFileMode(string path)
     {
