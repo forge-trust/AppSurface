@@ -356,26 +356,53 @@ internal sealed partial class LinuxRunWorkspace
         private async Task CloseAccountsCoreAsync(Task dispatch, CancellationToken token)
         {
             await dispatch.ConfigureAwait(false);
-            var failed = false;
-            try
-            {
-                RequireAccountRelease(_accounts, _owner, _worker, token);
-                _insideAccountClose.Value = true;
-                At(LinuxCustodyOperation.AccountRelease, null);
-                await _accounts.CloseUnderCustodyAsync(this, token).ConfigureAwait(false);
-            }
-            catch (Exception error) when (Recoverable(error))
-            { Capture(SupervisionCustodyFailure.None, error); ReportTransferFailure(error); failed = true; }
-            finally { _insideAccountClose.Value = false; }
-            try { RequireAccountRelease(_accounts, _owner, _worker, token); }
-            catch (Exception error) when (Recoverable(error))
-            { Capture(SupervisionCustodyFailure.None, error); ReportTransferFailure(error); failed = true; }
-            if (failed)
+            if (!await CloseAndRecheckAccountsAsync(() => RequireAccountRelease(_accounts, _owner, _worker, token),
+                CloseOriginalAccountsAsync, RecordFailure).ConfigureAwait(false))
             {
                 lock (_sync) _failed = true;
                 _workspace.Quarantine();
                 throw LinuxWorkspaceLayout.Invalid();
             }
+
+            async Task CloseOriginalAccountsAsync()
+            {
+                try
+                {
+                    _insideAccountClose.Value = true;
+                    At(LinuxCustodyOperation.AccountRelease, null);
+                    await _accounts.CloseUnderCustodyAsync(this, token).ConfigureAwait(false);
+                }
+                finally { _insideAccountClose.Value = false; }
+            }
+
+            void RecordFailure(Exception error)
+            {
+                Capture(SupervisionCustodyFailure.None, error);
+                ReportTransferFailure(error);
+            }
+        }
+
+        /// <summary>Checks the original custody, joins account closure, and rechecks the retained tree.</summary>
+        /// <param name="requireRelease">The original owner, tree, and account checks for this release.</param>
+        /// <param name="closeAccounts">The original custody-owned account close operation.</param>
+        /// <param name="recordFailure">Retains each recoverable failure without replacing the first diagnostic.</param>
+        /// <returns>Whether all three operations succeeded.</returns>
+        /// <remarks>A failed initial check skips account closure. A recoverable error still allows the original final recheck.</remarks>
+        internal static async Task<bool> CloseAndRecheckAccountsAsync(Action requireRelease, Func<Task> closeAccounts,
+            Action<Exception> recordFailure)
+        {
+            var failed = false;
+            try
+            {
+                requireRelease();
+                await closeAccounts().ConfigureAwait(false);
+            }
+            catch (Exception error) when (Recoverable(error))
+            { recordFailure(error); failed = true; }
+            try { requireRelease(); }
+            catch (Exception error) when (Recoverable(error))
+            { recordFailure(error); failed = true; }
+            return !failed;
         }
 
         /// <summary>Requires the private native account-close procedure's retained dispatch, not possession of metadata.</summary>

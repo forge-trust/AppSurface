@@ -2,7 +2,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Tests detached custody inventory decisions without constructing a native custody holder.</summary>
+/// <summary>Tests custody inventory decisions and the original account-close sequence.</summary>
 public sealed class LinuxRunWorkspaceCustodyTests
 {
     [Theory]
@@ -38,5 +38,69 @@ public sealed class LinuxRunWorkspaceCustodyTests
             ["worker", "output"], ["worker", "raw-results"]));
         Assert.False(LinuxRunWorkspace.CustodyInventoriesMatch(
             ["worker", "worker"], ["worker", "output"]));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task FinalCustodyCheckWaitsForTheOriginalAccountClose(bool closeFails, bool recheckFails)
+    {
+        var wait = TimeSpan.FromSeconds(5);
+        var closeFailure = new IOException("original account close");
+        var recheckFailure = new IOException("final custody check");
+        var closeAccounts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observations = new List<string>();
+        var failures = new List<Exception>();
+        var checks = 0;
+        var cleanup = LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(() =>
+        {
+            observations.Add(++checks == 1 ? "initial check" : "final check");
+            if (checks == 2 && recheckFails) throw recheckFailure;
+        }, () =>
+        {
+            observations.Add("account close");
+            return closeAccounts.Task;
+        }, failures.Add);
+
+        try
+        {
+            Assert.Equal(["initial check", "account close"], observations);
+            Assert.Empty(failures);
+            Assert.False(cleanup.IsCompleted);
+
+            if (closeFails) closeAccounts.SetException(closeFailure);
+            else closeAccounts.SetResult();
+
+            Assert.Equal(!closeFails && !recheckFails, await cleanup.WaitAsync(wait));
+        }
+        finally
+        {
+            closeAccounts.TrySetResult();
+            await cleanup.WaitAsync(wait);
+        }
+
+        Assert.Equal(["initial check", "account close", "final check"], observations);
+        Assert.Equal((closeFails, recheckFails), (failures.Contains(closeFailure), failures.Contains(recheckFailure)));
+        Assert.Equal((closeFails ? 1 : 0) + (recheckFails ? 1 : 0), failures.Count);
+        if (closeFails && recheckFails) Assert.Equal([closeFailure, recheckFailure], failures);
+    }
+
+    [Fact]
+    public async Task FailedInitialCustodyCheckSkipsAccountCloseAndStillRunsTheFinalCheck()
+    {
+        var custodyFailure = new IOException("initial custody check");
+        var checks = 0;
+        var failures = new List<Exception>();
+
+        var closed = await LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(() =>
+        {
+            if (++checks == 1) throw custodyFailure;
+        }, () => throw new InvalidOperationException("account close must be skipped"), failures.Add);
+
+        Assert.False(closed);
+        Assert.Equal(2, checks);
+        Assert.Same(custodyFailure, Assert.Single(failures));
     }
 }
