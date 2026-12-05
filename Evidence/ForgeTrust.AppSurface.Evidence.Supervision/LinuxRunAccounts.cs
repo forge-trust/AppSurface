@@ -534,7 +534,17 @@ internal static partial class LinuxRunAccountNss
 {
     private const int MaximumBufferBytes = 65_536;
     private const int MaximumSupplementaryGroups = 64;
+    private const int RangeErrorCode = 34;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    /// <summary>Returns whether libc reported ERANGE; all other errors remain closed NSS failures.</summary>
+    /// <remarks>This classifies detached errno data only; it does not inspect NSS records or establish identity.</remarks>
+    internal static bool MustRetryLookup(int errorCode)
+    {
+        if (errorCode == RangeErrorCode) return true;
+        if (errorCode != 0) throw NssFailed();
+        return false;
+    }
 
     /// <summary>Reads five generated accounts, their reverse numeric mappings and both group lists.</summary>
     /// <returns>Copied consistent data only; no created account owner or admission.</returns>
@@ -694,8 +704,7 @@ internal static partial class LinuxRunAccountNss
                 var code = number.HasValue
                     ? GetPwUid(number.Value, out entry, bufferPointer, (nuint)size, out result)
                     : GetPwName(namePointer, out entry, bufferPointer, (nuint)size, out result);
-                if (code == 34) continue; // Linux ERANGE; do not invent an absent record on failure.
-                if (code != 0) throw NssFailed();
+                if (MustRetryLookup(code)) continue; // Never treat ERANGE as absence.
                 if (result == 0) return null;
                 return LinuxRunAccountUser.Parse(Text(entry.Name, bufferPointer, size, 32), entry.Uid, entry.Gid,
                     Text(entry.Directory, bufferPointer, size, 4096), Text(entry.Shell, bufferPointer, size, 128));
@@ -718,11 +727,10 @@ internal static partial class LinuxRunAccountNss
                 var code = number.HasValue
                     ? GetGrGid(number.Value, out entry, bufferPointer, (nuint)size, out result)
                     : GetGrName(namePointer, out entry, bufferPointer, (nuint)size, out result);
-                if (code == 34) continue;
-                if (code != 0) throw NssFailed();
+                if (MustRetryLookup(code)) continue;
                 if (result == 0) return null;
                 // These are new private groups; even a single registered supplementary member rejects.
-                if (entry.Members == 0 || !Contains(entry.Members, sizeof(nint), bufferPointer, size)
+                if (entry.Members == 0 || !ContainsBufferField((nuint)bufferPointer, size, (nuint)entry.Members, sizeof(nint))
                     || *(nint*)entry.Members != 0) throw Mismatch();
                 return LinuxRunAccountGroup.Parse(Text(entry.Name, bufferPointer, size, 32), entry.Gid, []);
             }
@@ -739,8 +747,15 @@ internal static partial class LinuxRunAccountNss
         fixed (uint* values = groups)
         {
             var result = GetGroupList(name, user.Gid, values, ref count);
-            if (result < 0 || count != 1 || result != 1 || groups[0] != user.Gid) throw Mismatch();
+            RequirePrimaryGroupResult(result, count, groups[0], user.Gid);
         }
+    }
+
+    /// <summary>Requires the native group-list result to contain exactly the selected primary group.</summary>
+    /// <remarks>The returned count, result and first group are detached comparison data.</remarks>
+    internal static void RequirePrimaryGroupResult(int result, int count, uint firstGroup, uint expectedGroup)
+    {
+        if (result < 0 || count != 1 || result != 1 || firstGroup != expectedGroup) throw Mismatch();
     }
 
     private static byte[] NameBytes(string name)
@@ -751,8 +766,8 @@ internal static partial class LinuxRunAccountNss
 
     private static unsafe string Text(nint address, byte* buffer, int size, int maximum)
     {
-        if (!Contains(address, 1, buffer, size)) throw NssFailed();
-        var available = (int)((nuint)buffer + (nuint)size - (nuint)address);
+        if (!ContainsBufferField((nuint)buffer, size, (nuint)address, 1)) throw NssFailed();
+        var available = size - (int)((nuint)address - (nuint)buffer);
         var bytes = new ReadOnlySpan<byte>((void*)address, Math.Min(available, maximum + 1));
         return DecodeBoundedText(bytes);
     }
@@ -770,8 +785,11 @@ internal static partial class LinuxRunAccountNss
         catch (DecoderFallbackException) { throw NssFailed(); }
     }
 
-    private static unsafe bool Contains(nint address, int length, byte* buffer, int size) =>
-        (nuint)address >= (nuint)buffer && (nuint)address <= (nuint)buffer + (nuint)size - (nuint)length;
+    /// <summary>Checks that a complete field fits within the byte count of the pinned NSS buffer.</summary>
+    /// <remarks>Only pointer-sized numbers are compared. The original lookup owns the pinned buffer and dereferences fields.</remarks>
+    internal static bool ContainsBufferField(nuint buffer, int bufferBytes, nuint field, int fieldBytes) =>
+        fieldBytes > 0 && fieldBytes <= bufferBytes && field >= buffer
+        && field - buffer <= (nuint)(bufferBytes - fieldBytes);
 
     private static void RequirePlatform()
     {

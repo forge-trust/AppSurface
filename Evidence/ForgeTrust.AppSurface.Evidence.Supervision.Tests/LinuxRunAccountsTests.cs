@@ -272,6 +272,46 @@ public sealed class LinuxRunAccountsTests
         AssertNssFailed(() => LinuxRunAccountNss.DecodeBoundedText(bytes));
     }
 
+    [Fact]
+    public void NssLookupRetriesRangeErrorsAndContinuesOnSuccess()
+    {
+        Assert.True(LinuxRunAccountNss.MustRetryLookup(34));
+        Assert.False(LinuxRunAccountNss.MustRetryLookup(0));
+    }
+
+    [Fact]
+    public void NssLookupRejectsErrnosOtherThanSuccessOrRangeRetry() =>
+        AssertNssFailed(() => LinuxRunAccountNss.MustRetryLookup(5));
+
+    [Theory]
+    [InlineData(100, 1, true)]
+    [InlineData(108, 8, true)]
+    [InlineData(115, 1, true)]
+    [InlineData(99, 1, false)]
+    [InlineData(108, 9, false)]
+    [InlineData(116, 1, false)]
+    [InlineData(100, 0, false)]
+    [InlineData(100, 17, false)]
+    public void NssFieldMustFitCompletelyWithinItsPinnedBuffer(uint field, int width, bool contained) =>
+        Assert.Equal(contained, LinuxRunAccountNss.ContainsBufferField(100, 16, field, width));
+
+    [Fact]
+    public void PrimaryOnlyGroupResultRequiresTheSelectedGroup() =>
+        LinuxRunAccountNss.RequirePrimaryGroupResult(1, 1, 65011, 65011);
+
+    [Theory]
+    [InlineData(-1, 1, 65011u)]
+    [InlineData(1, 2, 65011u)]
+    [InlineData(0, 1, 65011u)]
+    [InlineData(1, 1, 65012u)]
+    public void PrimaryOnlyGroupResultRejectsFailedAdditionalOrMismatchedGroups(int result, int count, uint group)
+    {
+        var error = Assert.Throws<LinuxRunAccountException>(() =>
+            LinuxRunAccountNss.RequirePrimaryGroupResult(result, count, group, 65011));
+        Assert.Equal(LinuxRunAccountFailure.IdentityMismatch, error.Failure);
+        Assert.Null(error.InnerException);
+    }
+
     private static IdentityData Data()
     {
         var names = LinuxRunAccountNames.Create(Run);
