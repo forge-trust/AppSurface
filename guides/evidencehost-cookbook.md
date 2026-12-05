@@ -75,7 +75,7 @@ export PATH="$DOTNET_ROOT:$PATH"
 
 Look for `Selection: named profile "full" from policy "named-profile-fixture"` and the overall thresholds in the explanation. A passing manifest reports `TargetedComplete`. An intact incomplete run can pass ordinary integrity verification and fails gate admission. If a different profile or policy produced the artifact, verification reports `ASEVD203`. Regenerate the expected plan from the trusted checkout and rerun the intended attempt. See [verification and artifact layout](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence).
 
-Use `--profile` on `explain` and `run` by itself as the selection input. Combining it with `--path` or `--diff-file` produces `ASEVD220`. Blank or oversized IDs produce `ASEVD121`, unknown IDs produce `ASEVD150`, and profiles that require patch coverage produce `ASEVD151`.
+Use `--profile` on `explain` and `run` by itself as the selection input. Combining it with `--path` or `--diff-file` produces `ASEVD220`. Blank or oversized IDs produce `ASEVD121`, unknown IDs produce `ASEVD162`, and profiles that require patch coverage produce `ASEVD163`.
 
 ### Schedule and manual workflow
 
@@ -224,6 +224,24 @@ appsurface evidence run --diff-file artifacts/changed.patch --solution App.slnx
 The selected coverage producer runs the existing `coverage gate` evaluator with its `coverageGate` values from the checked-in profile. Keep both outputs: the manifest makes profile selection and missing capabilities legible, while `coverage-gate.md` names the exact uncovered patch targets. The existing standalone `coverage gate` command remains available for a consumer that has not adopted EvidenceHost.
 
 If CI intentionally selects only part of the test suite, call that a targeted observation or create a policy profile whose declared obligations match that selection. Do not run a repository-wide threshold and call the outcome “full coverage.”
+
+## Scoped patch coverage for one package
+
+When a pull request touches one package, running every test project for coverage can cost far more than the evidence is worth. A [scoped coverage producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#scoped-patch-coverage) runs only the test projects you declare and scores only the changed lines under the source patterns you declare, from the assemblies you name.
+
+1. List the test projects that cover the package and the package's assembly name, as it appears in the Cobertura `package` element.
+2. Add a `Targeted` profile with the scoped producer and an obligation for `appsurface/coverage/patch-scoped@1`. Keep any other producers the path needs, such as package checks.
+3. Route only paths under the declared sources and test project directories to that profile, and add a policy test that says so. The planner does not check routing.
+4. Keep the repository-wide coverage producer on an unconditional route, such as every push to the default branch. A scoped claim never looks at overall coverage.
+5. Run it once and read the receipt under `artifacts/<producer id>/coverage-scope/`:
+
+   ```bash
+   appsurface evidence explain --path src/Orders/SubmitOrder.cs
+   appsurface evidence run --diff-file artifacts/changed.patch --solution App.slnx
+   appsurface evidence verify TestResults/evidence/evidence-manifest.json
+   ```
+
+Pitfall: a line covered only by a test project you did not declare counts as uncovered, and a declared assembly missing from the report fails the run. Both are deliberate; they mean the project list is incomplete.
 
 ## Tests-only evidence for tooling paths
 

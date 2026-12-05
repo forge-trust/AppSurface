@@ -64,9 +64,9 @@ public sealed class EvidenceNamedPlanTests
     [InlineData(null, "ASEVD121")]
     [InlineData("", "ASEVD121")]
     [InlineData(" \t", "ASEVD121")]
-    [InlineData("FULL", "ASEVD150")]
-    [InlineData(" full ", "ASEVD150")]
-    [InlineData("secret-not-a-profile", "ASEVD150")]
+    [InlineData("FULL", "ASEVD162")]
+    [InlineData(" full ", "ASEVD162")]
+    [InlineData("secret-not-a-profile", "ASEVD162")]
     public void RejectsMalformedAndUnknownRequestsWithSafeDiagnostics(string? profileId, string code)
     {
         var exception = Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(CreatePolicy(FullProfile()), profileId!));
@@ -180,11 +180,30 @@ public sealed class EvidenceNamedPlanTests
         var patchGate = line ? coverageGate with { MinPatchLinePercent = 0 } : coverageGate with { MinPatchBranchPercent = 0 };
         var patchProfile = full with { Producers = [producer with { CoverageGate = patchGate }] };
         var policy = CreatePolicy(patchProfile);
-        Assert.Equal("ASEVD151", Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(policy, "full")).Code);
+        Assert.Equal("ASEVD163", Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(policy, "full")).Code);
         Assert.NotNull(_planner.ResolvePatch(policy, "diff --git a/src/a.cs b/src/a.cs\n--- a/src/a.cs\n+++ b/src/a.cs\n"u8.ToArray()).PatchSha256);
 
         var customProfile = patchProfile with { Producers = [patchProfile.Producers[0] with { Kind = "custom" }] };
         Assert.Equal("full", _planner.ResolveProfile(CreatePolicy(customProfile), "full").RequestedProfileId);
+    }
+
+    [Fact]
+    public void RejectsNamedScopedCoverageWhilePreservingItInOtherProfiles()
+    {
+        var scopedProducer = EvidenceScopedCoveragePlannerTests.CreateProducer();
+        var scopedPolicy = EvidenceScopedCoveragePlannerTests.CreatePolicy(scopedProducer);
+        var scoped = Assert.Single(scopedPolicy.Profiles);
+        var full = FullProfile();
+        var policy = CreatePolicy(full) with { Profiles = [full, scoped] };
+
+        Assert.Equal("ASEVD163", Assert.Throws<EvidencePlanningException>(() => _planner.ResolveProfile(policy, scoped.Id)).Code);
+        var named = _planner.ResolveProfile(policy, full.Id);
+        var restored = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(named));
+        var restoredScoped = Assert.Single(restored.PolicySnapshot!.Profiles, profile => profile.Id == scoped.Id);
+        Assert.NotNull(Assert.Single(restoredScoped.Producers).CoverageScope);
+
+        var patch = "diff --git a/src/a.cs b/src/a.cs\n--- a/src/a.cs\n+++ b/src/a.cs\n"u8.ToArray();
+        Assert.NotNull(_planner.ResolvePatch(scopedPolicy, patch).PatchSha256);
     }
 
     [Theory]
@@ -319,7 +338,7 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
-    public void Version12SchemaPreservesTheSixteenSharedVersion11Definitions()
+    public void Version12SchemaPreservesTheSharedVersion11Definitions()
     {
         using var version11 = ReadSchema("1.1");
         using var version12 = ReadSchema("1.2");
@@ -335,7 +354,6 @@ public sealed class EvidenceNamedPlanTests
             .OrderBy(definition => definition.Name, StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Equal(16, inheritedDefinitions.Length);
         Assert.Equal(expectedInheritedNames, inheritedDefinitions.Select(definition => definition.Name));
         foreach (var definition in inheritedDefinitions)
         {

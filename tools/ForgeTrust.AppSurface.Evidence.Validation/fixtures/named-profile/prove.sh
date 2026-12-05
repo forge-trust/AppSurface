@@ -170,13 +170,13 @@ run fresh-attempt-gate "$cli" evidence verify "$output/fresh-attempt/evidence-ma
 
 refuse missing-selection ASEVD207 "$cli" evidence explain --policy evidence.policy.json --output "$output/invalid-plan"
 refuse mixed-selection ASEVD220 "$cli" evidence run --policy evidence.policy.json --profile full --path docs/readme.md --output "$output/invalid-plan"
-refuse unknown-profile ASEVD150 "$cli" evidence run --policy evidence.policy.json --profile FULL --output "$output/invalid-plan"
+refuse unknown-profile ASEVD162 "$cli" evidence run --policy evidence.policy.json --profile FULL --output "$output/invalid-plan"
 refuse blank-profile ASEVD121 "$cli" evidence explain --policy evidence.policy.json --profile '' --output "$output/invalid-plan"
 jq '.rules[0].profileId = "missing"' evidence.policy.json > "$output/invalid-policy.json"
 refuse invalid-policy ASEVD106 "$cli" evidence explain --policy "$output/invalid-policy.json" --profile full --output "$output/invalid-plan"
 jq '(.profiles[] | select(.id == "full") | .producers[] | select(.kind == "coverage") |
   .coverageGate.minPatchLinePercent) = 50' evidence.policy.json > "$output/patch-policy.json"
-refuse patch-profile ASEVD151 "$cli" evidence run --policy "$output/patch-policy.json" --profile full --output "$output/invalid-plan"
+refuse patch-profile ASEVD163 "$cli" evidence run --policy "$output/patch-policy.json" --profile full --output "$output/invalid-plan"
 test ! -e "$output/invalid-plan"
 
 run docs-path "$cli" evidence run --policy evidence.policy.json --path docs/readme.md --output "$output/docs-path"

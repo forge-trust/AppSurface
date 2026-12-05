@@ -434,7 +434,18 @@ public sealed class EvidenceReceiptQuotaCapacityTests
                     TimeSpan.FromSeconds(5), cancellation.Token,
                     onIndexContentionForTests: () => acquisitionContended.TrySetResult()));
                 ownedTasks.Add(cancellationOperation);
-                await acquisitionContended.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // A loaded runner can delay Task.Run past a short fixed wait, and an operation that fails before it
+                // reaches the index lock never signals. Wait for whichever comes first, so a delay gets a generous
+                // budget and an early failure surfaces as itself instead of as a timeout.
+                var first = await Task.WhenAny(acquisitionContended.Task, cancellationOperation)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                if (first != acquisitionContended.Task)
+                {
+                    await cancellationOperation;
+                    Assert.Fail("Acquisition completed without observing root-index contention.");
+                }
+
                 cancellation.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancellationOperation);
             }
