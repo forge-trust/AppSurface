@@ -474,26 +474,18 @@ internal sealed class LinuxRunAccounts
             _owner.BeginRootTeardown();
             _owner.RequireCleanup(token);
             RequireCustody(custody, token);
-            if (_utilities.Any(static utility => !utility.PhysicallySettled)) throw Failed();
+            RequireUtilitiesSettled();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _owner.RootTeardownToken);
-            foreach (var command in _reservations.ReverseCleanup())
+            failed = !await CloseReservedAccountsAsync(_reservations.ReverseCleanup(), command =>
             {
-                try
-                {
-                    stage = LinuxAccountPreparationStage.CleanupNameCheck;
-                    _owner.RequireCleanup(deadline.Token);
-                    RequireCustody(custody, deadline.Token);
-                    // userdel may already remove its private group. Only actual absence allows skipping,
-                    // and an existing known identity must still match its created forward/reverse mapping.
-                    if (!await LinuxRunAccountNss.IsCleanupNameAbsentAsync(_owner, command, _identities,
-                        deadline.Token).ConfigureAwait(false))
-                        await RunUtilityAsync(command, cleanup: true, deadline.Token).ConfigureAwait(false);
-                    RequireCustody(custody, deadline.Token);
-                }
-                catch (Exception error)
-                { _failures.Capture(stage, LinuxAccountUtilityStage.Unknown, command.Operation, error); failed = true; }
-                if (_utilities.Any(static utility => !utility.PhysicallySettled)) throw Failed();
-            }
+                stage = LinuxAccountPreparationStage.CleanupNameCheck;
+                _owner.RequireCleanup(deadline.Token);
+                RequireCustody(custody, deadline.Token);
+                // userdel may already remove its private group. Only actual absence allows skipping,
+                // and an existing known identity must still match its created forward/reverse mapping.
+                return LinuxRunAccountNss.IsCleanupNameAbsentAsync(_owner, command, _identities, deadline.Token);
+            }, command => RunUtilityAsync(command, cleanup: true, deadline.Token),
+                () => RequireCustody(custody, deadline.Token), RequireUtilitiesSettled, _failures).ConfigureAwait(false);
             stage = LinuxAccountPreparationStage.FinalNamesAbsent;
             await LinuxRunAccountNss.RequireNamesAbsentAfterCleanupAsync(_owner, deadline.Token).ConfigureAwait(false);
             stage = LinuxAccountPreparationStage.FinalOwnershipCheck;
@@ -507,6 +499,45 @@ internal sealed class LinuxRunAccounts
             lock (_gate) _quarantined = true;
             throw new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, _failures.First);
         }
+    }
+
+    /// <summary>Joins each owned deletion in reverse reservation order before advancing to the next name.</summary>
+    /// <param name="commands">The original account owner's reverse cleanup obligations.</param>
+    /// <param name="checkAbsent">Checks the original owner and custody, then observes the reserved name in NSS.</param>
+    /// <param name="delete">Runs and joins the original selected utility when the name is present.</param>
+    /// <param name="recheckCustody">Checks the original holder again after a successful name step.</param>
+    /// <param name="requireUtilitiesSettled">Rejects further deletion when any original utility did not settle.</param>
+    /// <param name="failures">The original sticky account diagnostic latch.</param>
+    /// <returns>Whether all retained obligations were checked or deleted successfully.</returns>
+    /// <remarks>The caller retains the initial and final owner, custody, and NSS checks. An unsettled utility stops
+    /// the sequence even when its name step already reported failure.</remarks>
+    internal static async Task<bool> CloseReservedAccountsAsync(ImmutableArray<LinuxRunAccountCommand> commands,
+        Func<LinuxRunAccountCommand, Task<bool>> checkAbsent, Func<LinuxRunAccountCommand, Task> delete,
+        Action recheckCustody, Action requireUtilitiesSettled, LinuxAccountFailureLatch failures)
+    {
+        var succeeded = true;
+        foreach (var command in commands)
+        {
+            try
+            {
+                if (!await checkAbsent(command).ConfigureAwait(false))
+                    await delete(command).ConfigureAwait(false);
+                recheckCustody();
+            }
+            catch (Exception error)
+            {
+                failures.Capture(LinuxAccountPreparationStage.CleanupNameCheck, LinuxAccountUtilityStage.Unknown,
+                    command.Operation, error);
+                succeeded = false;
+            }
+            requireUtilitiesSettled();
+        }
+        return succeeded;
+    }
+
+    private void RequireUtilitiesSettled()
+    {
+        if (_utilities.Any(static utility => !utility.PhysicallySettled)) throw Failed();
     }
 
     private void RequireCustody(LinuxRunWorkspace.RootCustody? custody, CancellationToken token)
