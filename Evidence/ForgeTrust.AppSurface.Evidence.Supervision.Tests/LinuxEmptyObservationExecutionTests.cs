@@ -185,6 +185,28 @@ public sealed class LinuxEmptyObservationExecutionTests
         Assert.True(resourceCloser.Failed);
     }
 
+    [Fact]
+    public async Task ServerCancellationFailureDoesNotDetachTheOriginalWorkerJoin()
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, errors.Add);
+        var cancelFailure = new AggregateException("The cancellation callback failed.", new IOException("callback"));
+        var joinCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        closer.Close(EvidenceNativeObservationPhase.ServerCancel, () => throw cancelFailure);
+        var join = closer.CloseAsync(EvidenceNativeObservationPhase.WorkerJoin,
+            () => new ValueTask(joinCompletion.Task)).AsTask();
+
+        var completedBeforeWorker = join.IsCompleted;
+        joinCompletion.SetResult();
+        Assert.False(completedBeforeWorker);
+        Assert.True(await join);
+        Assert.True(closer.Failed);
+        Assert.Equal([EvidenceNativeObservationPhase.ServerCancel, EvidenceNativeObservationPhase.WorkerJoin], phases);
+        Assert.Same(cancelFailure, Assert.Single(errors));
+    }
+
     private sealed class Clock : TimeProvider
     {
         private long _timestamp;

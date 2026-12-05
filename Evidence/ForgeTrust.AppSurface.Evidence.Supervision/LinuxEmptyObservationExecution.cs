@@ -133,21 +133,24 @@ internal static partial class LinuxEmptyObservationExecution
         {
             if (owner is not null)
             {
-                try { phase = EvidenceNativeObservationPhase.CleanupBegin; owner.BeginRootTeardown(); cleanupToken = owner.RootTeardownToken; }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+                resourceCloser.Close(EvidenceNativeObservationPhase.CleanupBegin, () =>
+                {
+                    owner.BeginRootTeardown();
+                    cleanupToken = owner.RootTeardownToken;
+                });
             }
             // Interrupt actual I/O before joining original tasks. This code runs outside every handler.
-            try { phase = EvidenceNativeObservationPhase.ServerCancel; serverLifetime?.Cancel(); }
-            catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            resourceCloser.Close(EvidenceNativeObservationPhase.ServerCancel, () => serverLifetime?.Cancel());
             if (listener is not null)
-                try { phase = EvidenceNativeObservationPhase.ListenerClose; await listener.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.ListenerClose,
+                    listener.DisposeAsync).ConfigureAwait(false);
             if (serverTask is not null)
                 try { phase = EvidenceNativeObservationPhase.ServerJoin; await serverTask.ConfigureAwait(false); }
                 catch (Exception error) when (Recoverable(error)) { Record(error); failed = true; }
             if (worker is not null)
-                try { phase = EvidenceNativeObservationPhase.WorkerJoin; await worker.StopAndJoinAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+                await resourceCloser.CloseAsync(EvidenceNativeObservationPhase.WorkerJoin,
+                    () => new ValueTask(worker.StopAndJoinAsync())).ConfigureAwait(false);
+            cleanupFailed |= resourceCloser.Failed;
             if (failed && worker is not null && owner is not null
                 && (EvidenceNativeQualification.Current == EvidenceNativeQualificationKind.None
                     || EvidenceNativeQualification.DescendantEnabled))
