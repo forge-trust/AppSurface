@@ -377,15 +377,7 @@ internal sealed class LinuxEmptyObservationControlServer
         }
         finally
         {
-            var closed = true;
-            if (_n04 is not null)
-                try { await _n04.CloseAndJoinAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error))
-                { _failures.Capture(LinuxControlFailureStage.HandlerJoin, null, error); closed = false; _sequence.RecordFailure(); }
-            if (_n07 is not null)
-                try { await _n07.CloseAndJoinAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error))
-                { _failures.Capture(LinuxControlFailureStage.HandlerJoin, null, error); closed = false; _sequence.RecordFailure(); }
+            var closed = await CloseCheckpointOwnersAsync().ConfigureAwait(false);
             Interlocked.Exchange(ref _n07LocalCloseAttemptCompleted, 1);
             try { _replyOrder.Dispose(); }
             catch (Exception error) when (Recoverable(error))
@@ -488,12 +480,7 @@ internal sealed class LinuxEmptyObservationControlServer
                 try { accepts.Cancel(); }
                 catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); _sequence.RecordFailure(); }
                 // Interrupt and join original root-rendezvous I/O before joining its parent handlers.
-                if (_n04 is not null)
-                    ioJoined &= await _failureRecorder.JoinAsync(() => _n04.CloseAndJoinAsync(),
-                        LinuxControlFailureStage.HandlerJoin).ConfigureAwait(false);
-                if (_n07 is not null)
-                    ioJoined &= await _failureRecorder.JoinAsync(() => _n07.CloseAndJoinAsync(),
-                        LinuxControlFailureStage.HandlerJoin).ConfigureAwait(false);
+                ioJoined &= await CloseCheckpointOwnersAsync().ConfigureAwait(false);
                 // Valid EXIT intent retains live handlers through their writes. Failure without EXIT still
                 // closes all results first to interrupt their original I/O, as before.
                 var exitIntent = _exitIntent.Task.IsCompleted;
@@ -543,6 +530,18 @@ internal sealed class LinuxEmptyObservationControlServer
         }
         catch (Exception error) when (Recoverable(error))
         { _failures.Capture(stage, null, error); throw; }
+    }
+
+    private async Task<bool> CloseCheckpointOwnersAsync()
+    {
+        var joined = true;
+        if (_n04 is { } n04)
+            joined &= await _failureRecorder.JoinAsync(n04.CloseAndJoinAsync, LinuxControlFailureStage.HandlerJoin)
+                .ConfigureAwait(false);
+        if (_n07 is { } n07)
+            joined &= await _failureRecorder.JoinAsync(n07.CloseAndJoinAsync, LinuxControlFailureStage.HandlerJoin)
+                .ConfigureAwait(false);
+        return joined;
     }
 
     /// <summary>Reclaims completed handlers or waits for an original task to wake a full accept loop.</summary>
