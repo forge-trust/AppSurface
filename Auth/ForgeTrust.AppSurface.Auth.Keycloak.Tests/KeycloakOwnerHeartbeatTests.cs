@@ -242,7 +242,8 @@ public sealed class KeycloakOwnerHeartbeatTests
     public async Task InitialAcceptAndPartialFrameShareOneDeadlineFromListenStart()
     {
         var owner = Guid.NewGuid().ToString("N");
-        var timeout = TimeSpan.FromMilliseconds(250);
+        // Keep real socket timers well beyond the watchdogs. The manual clock expires the deadline.
+        var timeout = TimeSpan.FromSeconds(250);
         using var listener = StartLoopbackListener(out var port);
         var clock = new ManualTimeProvider();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -250,14 +251,14 @@ public sealed class KeycloakOwnerHeartbeatTests
         var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, timeout, CancellationToken.None,
             () => ready.TrySetResult(), clock, consumed => { if (consumed >= 1) prefixRead.TrySetResult(); });
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        clock.Advance(TimeSpan.FromMilliseconds(200));
+        clock.Advance(TimeSpan.FromSeconds(200));
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
         var frame = Frame(owner);
         await client.GetStream().WriteAsync(frame.AsMemory(0, 1));
         await prefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.False(listener.Server.IsBound, "The listener closes before the first heartbeat frame is complete.");
-        clock.Advance(TimeSpan.FromMilliseconds(51));
+        clock.Advance(TimeSpan.FromSeconds(51));
         await client.GetStream().WriteAsync(frame.AsMemory(1));
 
         var completed = await Task.WhenAny(accepting, Task.Delay(TimeSpan.FromSeconds(1)));

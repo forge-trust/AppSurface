@@ -662,7 +662,8 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
     public void RejectsOversizedFrameComponentWhileTotalFrameRemainsBounded(string mutation)
     {
         var native = new FakeNative();
-        using var capture = Create(native, new MutableClock(Now), new string('x', 4000));
+        var secretLength = mutation == "oversized-secret" ? 4096 : 4000;
+        using var capture = Create(native, new MutableClock(Now), new string('x', secretLength));
         var holder = capture.Reference.MemoryIdentity!.FileDescriptor;
         var closedBeforeRead = native.ClosedDescriptors.Count;
         if (mutation == "oversized-header")
