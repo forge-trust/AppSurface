@@ -64,19 +64,7 @@ internal static class EvidenceProcessEntryPoint
         }
         catch (EvidenceNativeObservationException error) when (supervisorSelected)
         {
-            try
-            {
-                await console.Error.WriteLineAsync(error.Failure.ToJson());
-                if (error.RootCleanupJson is { } cleanup)
-                    await console.Error.WriteLineAsync(cleanup);
-#if EVIDENCE_PRIVATE_N16
-                if (error.N16ProgressSnapshot is { } progress)
-                    await console.Error.WriteLineAsync(Encoding.UTF8.GetString(
-                        LinuxN16ProgressDiagnostic.EncodeDetached(progress)));
-#endif
-            }
-            catch (Exception) { } // Diagnostic output cannot replace the original fixed negative outcome.
-            await console.Error.WriteLineAsync(error.Message);
+            await WriteSupervisorFailureAsync(console.Error, error).ConfigureAwait(false);
             return 1;
         }
         catch (EvidenceAdmissionException error)
@@ -94,6 +82,27 @@ internal static class EvidenceProcessEntryPoint
             await console.Error.WriteLineAsync("ASEVD402: Protected process execution was cancelled.");
             return 1;
         }
+    }
+
+    /// <summary>Writes detached supervisor failure records followed by the fixed execution error.</summary>
+    /// <param name="output">The caller-owned standard error writer.</param>
+    /// <param name="error">Closed failure data from the protected supervisor.</param>
+    /// <remarks>Diagnostic writes are best effort. A failed diagnostic write still attempts the fixed error.</remarks>
+    internal static async Task WriteSupervisorFailureAsync(TextWriter output, EvidenceNativeObservationException error)
+    {
+        try
+        {
+            await output.WriteLineAsync(error.Failure.ToJson()).ConfigureAwait(false);
+            if (error.RootCleanupJson is { } cleanup)
+                await output.WriteLineAsync(cleanup).ConfigureAwait(false);
+#if EVIDENCE_PRIVATE_N16
+            if (error.N16ProgressSnapshot is { } progress)
+                await output.WriteLineAsync(Encoding.UTF8.GetString(
+                    LinuxN16ProgressDiagnostic.EncodeDetached(progress))).ConfigureAwait(false);
+#endif
+        }
+        catch (Exception) { } // Diagnostic output cannot replace the original fixed negative outcome.
+        await output.WriteLineAsync(error.Message).ConfigureAwait(false);
     }
 
     /// <summary>Formats the fixed, informational supervisor output fields in canonical order.</summary>

@@ -24,6 +24,36 @@ public sealed class EvidenceProcessEntryPointTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WriteSupervisorFailureAsync_EmitsDiagnosticsInOrderBeforeTheFixedError(bool cleanupCompleted)
+    {
+        using var output = new StringWriter();
+        var error = SupervisorFailure(cleanupCompleted);
+
+        await EvidenceProcessEntryPoint.WriteSupervisorFailureAsync(output, error);
+
+        var records = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        if (cleanupCompleted)
+            Assert.Equal([error.Failure.ToJson(), Assert.IsType<string>(error.RootCleanupJson), error.Message], records);
+        else
+            Assert.Equal([error.Failure.ToJson(), error.Message], records);
+        Assert.StartsWith("ASEVD410:", records[^1], StringComparison.Ordinal);
+        Assert.DoesNotContain("unpublished detail", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WriteSupervisorFailureAsync_StillWritesTheFixedErrorWhenDiagnosticsFail()
+    {
+        using var output = new FailFirstWrite();
+        var error = SupervisorFailure(cleanupCompleted: true);
+
+        await EvidenceProcessEntryPoint.WriteSupervisorFailureAsync(output, error);
+
+        Assert.Equal(error.Message + Environment.NewLine, output.ToString());
+    }
+
+    [Theory]
     [InlineData(
         "worker",
         "Usage: ForgeTrust.AppSurface.Evidence.Observation.Qualification evidence worker --control <protected-unix-socket>")]
@@ -103,6 +133,25 @@ public sealed class EvidenceProcessEntryPointTests
         finally
         {
             directory.Delete(recursive: true);
+        }
+    }
+
+    private static EvidenceNativeObservationException SupervisorFailure(bool cleanupCompleted)
+    {
+        var failure = new EvidenceNativeObservationFailureLatch();
+        failure.Capture(EvidenceNativeObservationPhase.ServerRun, new IOException("unpublished detail"));
+        return cleanupCompleted ? failure.Rejected(Guid.NewGuid(), 2003) : failure.Rejected();
+    }
+
+    private sealed class FailFirstWrite : StringWriter
+    {
+        private bool _failed;
+
+        public override Task WriteLineAsync(string? value)
+        {
+            if (_failed) return base.WriteLineAsync(value);
+            _failed = true;
+            return Task.FromException(new IOException("Diagnostic output unavailable."));
         }
     }
 }
