@@ -1,4 +1,4 @@
-"""Retain the exact Coverlet close-write event from the joined N01 worker."""
+"""Retain exact Coverlet close-write events from the selected joined worker."""
 
 import base64
 import ctypes
@@ -18,6 +18,11 @@ import binding
 MODULE = "ForgeTrust.AppSurface.Evidence.Supervision"
 QUALIFICATION_MODULE = "ForgeTrust.AppSurface.Evidence.Observation.Qualification"
 MODULES = (MODULE, QUALIFICATION_MODULE)
+WORKER_REPLAY_MODULES = {"None": MODULES, "N12": (MODULE,)}
+FIXTURE_SCHEMAS = {
+    "None": "issue779-native-n01-n02-n03-fixture-v1",
+    "N12": "issue779-native-n12-fixture-v1",
+}
 HIT_NAME_PATTERNS = {
     module: re.compile(re.escape(module) + r"_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
     for module in MODULES
@@ -87,12 +92,13 @@ def retain_events(observer, leaves, retained):
                 raise ValueError("The native coverage observer received no file descriptor.")
             name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}")).removesuffix(" (deleted)")
             # Ignore non-tracker files (including Coverlet's backup files).
-            # A different nonce with the exact tracker shape for either
-            # instrumented module is foreign custody and must fail closed.
-            module = next((candidate for candidate in leaves
-                           if HIT_NAME_PATTERNS[candidate].fullmatch(name)), None)
+            # Tracker-shaped names must match the selected module and its nonce.
+            module = next((candidate for candidate, pattern in HIT_NAME_PATTERNS.items()
+                           if pattern.fullmatch(name)), None)
             if module is None:
                 continue
+            if module not in leaves:
+                raise ValueError("The worker closed a tracker outside the selected modules.")
             if name != leaves[module]:
                 raise ValueError("The worker closed an unexpected nonce tracker.")
             if module in retained:
@@ -107,21 +113,22 @@ def retain_events(observer, leaves, retained):
                 os.close(fd)
 
 
-def read_joined_hits(pid, fd, live, fixture):
+def read_joined_hits(pid, fd, live, fixture, selector):
     unit = fixture["worker_unit"]
     if (type(pid) is not int or pid <= 1 or pid != live["pid"]
             or live["cgroup"] != "0::/system.slice/" + unit
             or not re.fullmatch(r"[1-9][0-9]*", live["start_time_ticks"])
             or live["post_exec_image_pinned"] is not True or live["exact_worker_arguments"] is not True
+            or fixture["schema"] != FIXTURE_SCHEMAS[selector]
             or fixture["owned_process_groups_joined"] is not True or fixture["n01_exit"] != 0):
-        raise ValueError("The coverage event does not belong to the joined N01 worker.")
+        raise ValueError("The coverage event does not belong to the selected joined worker.")
     before = os.fstat(fd)
     if (not stat.S_ISREG(before.st_mode) or before.st_mode & 0o022 or before.st_nlink not in (0, 1)
             or before.st_uid == 0 or before.st_gid == 0
             or live["uid4"] != ":".join([str(before.st_uid)] * 4)
             or live["gid4"] != ":".join([str(before.st_gid)] * 4)
             or not 8 <= before.st_size <= MAX_HITS):
-        raise ValueError("Invalid custody for the N01 worker hit descriptor.")
+        raise ValueError("Invalid custody for the worker hit descriptor.")
     with os.fdopen(os.dup(fd), "rb") as stream:
         raw = stream.read(MAX_HITS + 1)
     after = os.fstat(fd)
@@ -132,32 +139,33 @@ def read_joined_hits(pid, fd, live, fixture):
                 after.st_size, after.st_mtime_ns) !=
                (before.st_dev, before.st_ino, before.st_mode, before.st_uid, before.st_gid,
                 before.st_size, before.st_mtime_ns)):
-        raise ValueError("The N01 worker hit descriptor changed during transfer.")
+        raise ValueError("The worker hit descriptor changed during transfer.")
     validate_hits(raw)
     return raw
 
 
-def validate_expected_leaves(leaves):
-    if (type(leaves) is not dict or set(leaves) != set(MODULES)
-            or any(type(leaves[module]) is not str for module in MODULES)
-            or len(set(leaves.values())) != len(MODULES)
-            or any(not HIT_NAME_PATTERNS[module].fullmatch(leaves[module]) for module in MODULES)):
+def validate_expected_leaves(leaves, selector):
+    modules = WORKER_REPLAY_MODULES[selector]
+    if (type(leaves) is not dict or set(leaves) != set(modules)
+            or any(type(leaves[module]) is not str for module in modules)
+            or len(set(leaves.values())) != len(modules)
+            or any(not HIT_NAME_PATTERNS[module].fullmatch(leaves[module]) for module in modules)):
         raise ValueError("The native worker requires one exact tracker name per instrumented module.")
 
 
-def validate_tracker_set(leaves, retained):
-    validate_expected_leaves(leaves)
-    if set(retained) != set(MODULES):
+def validate_tracker_set(leaves, retained, selector):
+    validate_expected_leaves(leaves, selector)
+    if set(retained) != leaves.keys():
         raise ValueError("The native replay must produce one joined worker hit file per module.")
     if len({pid for pid, _ in retained.values()}) != 1:
         raise ValueError("Worker trackers were written by different processes.")
 
 
-def observe(supervision_leaf, qualification_leaf, plan, native, workflow):
-    leaves = {MODULE: supervision_leaf, QUALIFICATION_MODULE: qualification_leaf}
-    if sys.platform != "linux" or os.geteuid() != 0:
+def observe(selector, plan, native, workflow, *leaf_names):
+    if sys.platform != "linux" or os.geteuid() != 0 or selector not in WORKER_REPLAY_MODULES:
         raise ValueError("The hit observer requires the native Linux replay and a pinned hit name.")
-    validate_expected_leaves(leaves)
+    leaves = dict(zip(WORKER_REPLAY_MODULES[selector], leaf_names, strict=True))
+    validate_expected_leaves(leaves, selector)
     retained = {}
     observer = open_observer()
     try:
@@ -182,16 +190,17 @@ def observe(supervision_leaf, qualification_leaf, plan, native, workflow):
             if time.monotonic() >= deadline:
                 raise ValueError("The native coverage observer did not drain.")
             retain_events(observer, leaves, retained)
-        validate_tracker_set(leaves, retained)
+        validate_tracker_set(leaves, retained, selector)
         output = Path(native)
         live = binding.decode(binding.read(output / "retained" / "worker-live.json", 4096, deadline=deadline))
         fixture = binding.decode(binding.read(output / "retained" / "fixture-result.json", 4096, deadline=deadline))
         result = binding.decode(binding.read(output / "result.json", deadline=deadline))
-        raw = {module: read_joined_hits(*retained[module], live, fixture) for module in MODULES}
+        binding.require(result["selector"] == selector, "coverage-worker-selector")
+        raw = {module: read_joined_hits(*retained[module], live, fixture, selector) for module in leaves}
         sys.stdout.buffer.write(binding.canonical({
             "result": result,
-            "hits": {module: base64.b64encode(raw[module]).decode("ascii") for module in MODULES},
-            "hitsSha256": {module: binding.digest(raw[module]) for module in MODULES},
+            "hits": {module: base64.b64encode(raw[module]).decode("ascii") for module in raw},
+            "hitsSha256": {module: binding.digest(raw[module]) for module in raw},
         }))
     finally:
         for _, fd in retained.values():

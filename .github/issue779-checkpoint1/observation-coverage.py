@@ -71,6 +71,10 @@ OWNER_DEATH_SELECTORS = ("N13", "N14", "N15")
 # These probes are reached only after successful worker authentication.
 WORKER_NAMESPACE = "ForgeTrust.AppSurface.Evidence.Contracts"
 WORKER_TYPES = ("EvidenceAdmissionResult", "EvidenceLinuxArtifactRoot", "EvidenceWorkerExecution")
+N12_WORKER_TYPE = "LinuxN12WorkerLaunch"
+N12_WORKER_LAUNCH_STATE_MACHINE = re.compile(
+    re.escape(f"{MODULE}.{N12_WORKER_TYPE}") + r"/<StartCoreAsync>d__[0-9]+"
+)
 QUALIFICATION_NAMESPACE = worker_hits.QUALIFICATION_MODULE
 QUALIFICATION_EXECUTION_CLASS = QUALIFICATION_NAMESPACE + ".EvidenceObservationWorkerExecution"
 QUALIFICATION_WORKER_INCLUDE = f"[{QUALIFICATION_NAMESPACE}]{QUALIFICATION_EXECUTION_CLASS}*"
@@ -113,31 +117,24 @@ def capture():
     work.mkdir(mode=0o700)
     hits = work / "hits"
     hits.mkdir(mode=0o700)
-    if selector == "None":
-        supervisor = work / "supervisor.json"
-        measure(inputs, "supervisor", "json", supervisor, hits, MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
-        verify_replay(work, pristine, selector)
-        binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
-        worker = work / "worker"
-        worker.mkdir(mode=0o700)
-        report = worker / "coverage.cobertura.xml"
-        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
-                (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", "--single-hit",
-                "--merge-with", str(supervisor), additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
-                additional_excluded_files=WORKER_REPLAY_EXCLUDED_FILES)
-        replay_raw = verify_replay(worker, pristine, selector)
-        flushed = True
-    else:
-        report = work / "coverage.cobertura.xml"
-        measure(inputs, "supervisor", "cobertura", report, hits, MODULE,
-                SELECTOR_ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
-        replay_raw = verify_replay(work, pristine, selector)
-        # The root-owned dispatch completed even for intentional owner death.
-        # A missing flush is accounted for explicitly, without any inferred hits.
+    measures_worker = selector in worker_hits.WORKER_REPLAY_MODULES
+    report_format = "json" if measures_worker else "cobertura"
+    report = work / ("supervisor.json" if measures_worker else "coverage.cobertura.xml")
+    root_types = ROOT_TYPES if selector == "None" else SELECTOR_ROOT_TYPES
+    measure(inputs, "supervisor", report_format, report, hits, MODULE, root_types + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
+    replay_raw = verify_replay(work, pristine, selector)
+    flushed = True
+    if selector != "None":
+        # An intentional owner death may prevent Coverlet from flushing.
         flushed = binding.read(work / "supervisor-flush", 2, deadline=time.monotonic() + 5)
         binding.require(flushed == b"1" or (flushed == b"0" and selector in OWNER_DEATH_SELECTORS),
                         "coverage-supervisor-flush")
         flushed = flushed == b"1"
+
+    if measures_worker:
+        binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
+        report = measure_worker_replay(inputs, report, selector)
+        replay_raw = verify_replay(report.parent, pristine, selector)
 
     deadline = time.monotonic() + 90
     binding.verify_build(build, pristine, source, selector, deadline=deadline)
@@ -178,6 +175,22 @@ def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
     fixture_hash = binding.digest(binding.read(fixture, 4096, deadline=deadline))
     subprocess.run([*SUDO, SCRIPT, "retain-completed-fixture", fixture_hash],
                    check=True, timeout=10, stdin=subprocess.DEVNULL)
+
+
+def measure_worker_replay(inputs, supervisor_report, selector):
+    """Merge one joined worker's closed instrumentation scope with its supervisor replay."""
+    worker = supervisor_report.parent / "worker"
+    worker.mkdir(mode=0o700)
+    report = worker / "coverage.cobertura.xml"
+    options = ("--single-hit", "--merge-with", str(supervisor_report))
+    if selector == "None":
+        measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
+                (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", *options,
+                additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
+                additional_excluded_files=WORKER_REPLAY_EXCLUDED_FILES)
+    else:
+        measure(inputs, "worker", "cobertura", report, Path("/tmp"), MODULE, (N12_WORKER_TYPE,), *options)
+    return report
 
 
 def measure(inputs, role, format_name, report, temp, namespace, types, *options,
@@ -244,6 +257,8 @@ def verify_report(raw, selector):
                 raise ValueError(f"The native report must contain positive hits for {name}.")
         if not any(QUALIFICATION_AUTHENTICATED_STATE_MACHINE.fullmatch(name) for name in positive_classes):
             raise ValueError("The native report must contain positive post-authentication worker execution hits.")
+    if selector == "N12" and not any(N12_WORKER_LAUNCH_STATE_MACHINE.fullmatch(name) for name in positive_classes):
+        raise ValueError("The N12 native report must contain positive joined worker launch hits.")
 
 
 def replay(role):
@@ -253,7 +268,8 @@ def replay(role):
         work = work / "worker"
     source = os.environ["C1_SOURCE"]
     selector = os.environ["C1_SELECTOR"]
-    binding.require(selector in binding.SELECTORS and (role != "worker" or selector == "None"),
+    binding.require(selector in binding.SELECTORS
+                    and (role != "worker" or selector in worker_hits.WORKER_REPLAY_MODULES),
                     "coverage-selector")
     deadline = time.monotonic() + 90
     tool = inputs / "tool"
@@ -266,11 +282,9 @@ def replay(role):
     changed = {name for name, file in instrumented["files"].items() if file != original["files"][name]}
     qualification_dll = worker_hits.QUALIFICATION_MODULE + ".dll"
     required = {MODULE + ".dll"}
-    if role == "worker":
+    if role == "worker" and selector == "None":
         required.add(qualification_dll)
-    allowed = {MODULE + ".dll", MODULE + ".pdb"}
-    if role == "worker":
-        allowed.update({qualification_dll, worker_hits.QUALIFICATION_MODULE + ".pdb"})
+    allowed = required | {dll.removesuffix(".dll") + ".pdb" for dll in required}
     if not required <= changed or not changed <= allowed:
         raise ValueError("Coverage instrumentation changed an unexpected published file.")
     build["tool"] = instrumented
@@ -286,7 +300,7 @@ def replay(role):
     native = str(work / "native")
     if role == "worker":
         replay_worker(["timeout", "--signal=KILL", "915", *SUDO],
-                      work, tool, plan, native, workflow)
+                      work, tool, plan, native, workflow, selector)
         return
     subprocess.run(["timeout", "--signal=KILL", "900", *SUDO,
                     DRIVER, "run", "--plan", plan, "--output", native,
@@ -323,33 +337,28 @@ def return_selector_hits(work, tool, hits, selector, workflow):
         state.write(b"1" if payload["flushed"] else b"0")
 
 
-def replay_worker(root_command, work, tool, plan, native, workflow):
-    supervision_image = binding.read(tool / (MODULE + ".dll"), maximum=MAX_REPORT,
-                                     deadline=time.monotonic() + 5)
-    qualification_image = binding.read(tool / (worker_hits.QUALIFICATION_MODULE + ".dll"),
-                                       maximum=MAX_REPORT, deadline=time.monotonic() + 5)
-    leaves = {
-        MODULE: worker_hits.hit_leaf(supervision_image),
-        worker_hits.QUALIFICATION_MODULE: worker_hits.hit_leaf(
-            qualification_image, module=worker_hits.QUALIFICATION_MODULE),
-    }
+def replay_worker(root_command, work, tool, plan, native, workflow, selector):
+    modules = worker_hits.WORKER_REPLAY_MODULES[selector]
+    leaves = {}
+    for module in modules:
+        image = binding.read(tool / (module + ".dll"), maximum=MAX_REPORT, deadline=time.monotonic() + 5)
+        leaves[module] = worker_hits.hit_leaf(image, module=module)
     receipt = work / "worker-hit-transfer.json"
     with receipt.open("xb") as transfer:
-        subprocess.run([*root_command, WORKER_OBSERVER, leaves[MODULE],
-                        leaves[worker_hits.QUALIFICATION_MODULE], plan, native, workflow],
+        subprocess.run([*root_command, WORKER_OBSERVER, selector, plan, native, workflow, *leaves.values()],
                        check=True, timeout=920, stdin=subprocess.DEVNULL, stdout=transfer)
     payload = binding.decode(binding.read(receipt, deadline=time.monotonic() + 5))
     binding.exact(payload, ("result", "hits", "hitsSha256"), "coverage-worker-transfer")
-    binding.exact(payload["hits"], worker_hits.MODULES, "coverage-worker-hit-modules")
-    binding.exact(payload["hitsSha256"], worker_hits.MODULES, "coverage-worker-hit-digests")
+    binding.exact(payload["hits"], modules, "coverage-worker-hit-modules")
+    binding.exact(payload["hitsSha256"], modules, "coverage-worker-hit-digests")
     raw_by_module = {}
-    for module in worker_hits.MODULES:
+    for module in modules:
         raw = base64.b64decode(payload["hits"][module], validate=True)
         worker_hits.validate_hits(raw)
         binding.require(binding.digest(raw) == payload["hitsSha256"][module],
                         "coverage-worker-hit-digest")
         raw_by_module[module] = raw
-    for module in worker_hits.MODULES:
+    for module in modules:
         # Input to the same Coverlet invocation that generated the nonce. This
         # exclusive create rejects any stray file written outside the worker.
         with (Path("/tmp") / leaves[module]).open("xb") as hit:
@@ -380,9 +389,10 @@ def return_hits(directory, leaf, uid, gid, selector="None", workflow=None):
                         and re.fullmatch(r"github-actions-[1-9][0-9]*-[1-9][0-9]*", workflow or "")
                         and execution["workflow_identity"] == workflow, "coverage-replay-workflow")
     flushed = release_root_hit(root, leaf, uid, gid, selector in OWNER_DEATH_SELECTORS)
-    if selector == "None":
+    if selector in worker_hits.WORKER_REPLAY_MODULES:
         fixture = binding.read(native / "retained" / "fixture-result.json", 4096, deadline=deadline)
-        retain_completed_fixture(binding.digest(fixture))
+        retain_completed_fixture(binding.digest(fixture), selector)
+    if selector == "None":
         sys.stdout.buffer.write(result)
     else:
         sys.stdout.buffer.write(binding.canonical({"result": parsed, "flushed": flushed}))
@@ -415,10 +425,11 @@ def release_root_hit(root, leaf, uid, gid, allow_absent):
         os.close(anchor)
 
 
-def retain_completed_fixture(expected_hash):
+def retain_completed_fixture(expected_hash, selector="None"):
     """Preserve one verified, completed fixture outside the next run's reserved path."""
     parent = FIXTURE_PARENT
-    if os.geteuid() != 0 or not binding.HEX64.fullmatch(expected_hash):
+    if (os.geteuid() != 0 or not binding.HEX64.fullmatch(expected_hash)
+            or selector not in worker_hits.FIXTURE_SCHEMAS):
         raise ValueError("Unsupported native fixture retention.")
     if parent.resolve(strict=True) != parent:
         raise ValueError("Noncanonical native fixture path.")
@@ -436,7 +447,7 @@ def retain_completed_fixture(expected_hash):
     raw = binding.read(leaf, 4096, deadline=time.monotonic() + 5)
     outcome = binding.decode(raw)
     if (binding.digest(raw) != expected_hash or outcome["generation"] != fixture.name
-            or outcome["schema"] != "issue779-native-n01-n02-n03-fixture-v1"
+            or outcome["schema"] != worker_hits.FIXTURE_SCHEMAS[selector]
             or outcome["n01_exit"] != 0 or outcome["owned_process_groups_joined"] is not True):
         raise ValueError("The native fixture does not match the completed replay.")
     destination = parent.with_name("appsurface-evidence-coverage-retained-" + fixture.name)

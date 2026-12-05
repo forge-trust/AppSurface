@@ -82,7 +82,7 @@ public sealed class LinuxN12DescendantTests
     [Fact]
     public async Task OrdinaryImageRejectsBothPrivateDescendantOperations()
     {
-        var start = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => LinuxN12Descendant.StartAfterWorkerAsync(default));
+        var start = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => LinuxN12WorkerLaunch.StartAfterWorkerAsync(default));
         var hold = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => LinuxN12Descendant.HoldOutputAsync("123", default));
 
         Assert.Equal("ASEVD410", start.Code);

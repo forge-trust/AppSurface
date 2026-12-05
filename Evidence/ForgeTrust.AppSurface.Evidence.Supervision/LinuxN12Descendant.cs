@@ -56,44 +56,6 @@ internal static partial class LinuxN12Descendant
         return start;
     }
 
-    /// <summary>Starts only the current image after the genuine worker procedure returned, then publishes the acknowledged PID.</summary>
-    /// <remarks>
-    /// The process object is retained before Start. A five-second ACK cap is linked to the original caller;
-    /// the already armed original worker-unit/job deadline remains the independent bound. Neither deadline
-    /// is renewed. On rejection the original root still owns and stops the complete unit; Dispose closes
-    /// only local process/ACK handles and never claims physical child exit. On success the child deliberately
-    /// outlives this leader, so the root's ordinary stop/group/pump joins must finish containment.
-    /// </remarks>
-    internal static async Task StartAfterWorkerAsync(CancellationToken token)
-    {
-        try { await StartCoreAsync(token).ConfigureAwait(false); }
-        catch (OperationCanceledException) { throw; }
-        catch (EvidenceAdmissionException) { throw; }
-        catch (Exception error) when (SupervisionOutputPipeOwnership.Recoverable(error)) { throw Rejected(); }
-    }
-
-    private static async Task StartCoreAsync(CancellationToken token)
-    {
-        RequirePrivatePlatform();
-        token.ThrowIfCancellationRequested();
-        using var child = new Process
-        {
-            StartInfo = CreateStartInfo(Environment.ProcessPath ?? throw Rejected(),
-                Assembly.GetEntryAssembly()?.Location ?? throw Rejected(), Environment.ProcessId)
-        };
-        if (!child.Start()) throw Rejected();
-        using var acknowledgement = CancellationTokenSource.CreateLinkedTokenSource(token);
-        acknowledgement.CancelAfter(TimeSpan.FromSeconds(5));
-        await ReadReadyAsync(child.StandardError.BaseStream, child.Id, acknowledgement.Token).ConfigureAwait(false);
-        if (child.HasExited) throw Rejected();
-        token.ThrowIfCancellationRequested();
-        using var error = Console.OpenStandardError();
-        var frame = Encoding.ASCII.GetBytes(FramePrefix + child.Id.ToString(CultureInfo.InvariantCulture) + "\n");
-        await error.WriteAsync(frame, token).ConfigureAwait(false);
-        await error.FlushAsync(token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
-    }
-
     /// <summary>Reads one bounded child ACK from the parent-owned private pipe; cancellation/error never supplies an ACK.</summary>
     internal static async Task ReadReadyAsync(Stream stream, int expectedPid, CancellationToken token)
     {
@@ -145,7 +107,10 @@ internal static partial class LinuxN12Descendant
         await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
     }
 
-    private static void RequirePrivatePlatform()
+    /// <summary>Requires the private N12 image and a Linux x64 process with non-root user and group IDs.</summary>
+    /// <remarks>Both process roles check these prerequisites before performing their native work.</remarks>
+    /// <exception cref="EvidenceAdmissionException">The image, platform or identity is outside the private N12 role.</exception>
+    internal static void RequirePrivatePlatform()
     {
         if (!EvidenceNativeQualification.DescendantEnabled || !OperatingSystem.IsLinux()
             || RuntimeInformation.ProcessArchitecture != Architecture.X64 || RuntimeInformation.OSArchitecture != Architecture.X64
@@ -157,6 +122,49 @@ internal static partial class LinuxN12Descendant
     [LibraryImport("libc", EntryPoint = "getppid")] private static partial int GetParentPid();
     [LibraryImport("libc", EntryPoint = "getuid")] private static partial uint GetUid();
     [LibraryImport("libc", EntryPoint = "getgid")] private static partial uint GetGid();
+}
+
+/// <summary>Launches and acknowledges the N12 output holder from the original authenticated worker.</summary>
+/// <remarks>A separate top-level type lets Coverlet instrument the launcher without instrumenting the supervisor or the child.</remarks>
+internal static class LinuxN12WorkerLaunch
+{
+    /// <summary>Starts only the current image after the genuine worker procedure returned, then publishes the acknowledged PID.</summary>
+    /// <remarks>
+    /// The process object is retained before Start. A five-second ACK cap is linked to the original caller;
+    /// the already armed original worker-unit/job deadline remains the independent bound. Neither deadline
+    /// is renewed. On rejection the original root still owns and stops the complete unit; Dispose closes
+    /// only local process/ACK handles and never claims physical child exit. On success the child deliberately
+    /// outlives this leader, so the root's ordinary stop/group/pump joins must finish containment.
+    /// </remarks>
+    internal static async Task StartAfterWorkerAsync(CancellationToken token)
+    {
+        try { await StartCoreAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (EvidenceAdmissionException) { throw; }
+        catch (Exception error) when (SupervisionOutputPipeOwnership.Recoverable(error)) { throw LinuxN12Descendant.Rejected(); }
+    }
+
+    private static async Task StartCoreAsync(CancellationToken token)
+    {
+        LinuxN12Descendant.RequirePrivatePlatform();
+        token.ThrowIfCancellationRequested();
+        using var child = new Process
+        {
+            StartInfo = LinuxN12Descendant.CreateStartInfo(Environment.ProcessPath ?? throw LinuxN12Descendant.Rejected(),
+                Assembly.GetEntryAssembly()?.Location ?? throw LinuxN12Descendant.Rejected(), Environment.ProcessId)
+        };
+        if (!child.Start()) throw LinuxN12Descendant.Rejected();
+        using var acknowledgement = CancellationTokenSource.CreateLinkedTokenSource(token);
+        acknowledgement.CancelAfter(TimeSpan.FromSeconds(5));
+        await LinuxN12Descendant.ReadReadyAsync(child.StandardError.BaseStream, child.Id, acknowledgement.Token).ConfigureAwait(false);
+        if (child.HasExited) throw LinuxN12Descendant.Rejected();
+        token.ThrowIfCancellationRequested();
+        using var error = Console.OpenStandardError();
+        var frame = Encoding.ASCII.GetBytes(LinuxN12Descendant.FramePrefix + child.Id.ToString(CultureInfo.InvariantCulture) + "\n");
+        await error.WriteAsync(frame, token).ConfigureAwait(false);
+        await error.FlushAsync(token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+    }
 }
 
 /// <summary>Bounded first stderr-frame data from the original received-byte-charged pump, never a second reader.</summary>

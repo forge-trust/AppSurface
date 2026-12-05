@@ -302,6 +302,14 @@ path embedded by Coverlet. N13–N15 can complete without flushing a tracker
 when an owner is killed or stopped. That outcome retains the selector result
 and supplies no coverage hits.
 
+N12 also runs a separate worker replay that instruments only the
+[worker's descendant launcher](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxN12Descendant.cs).
+The supervisor and output holder use the original shared helpers outside this
+measurement. The observer verifies the single tracker against the PID and
+credentials in the joined N12 fixture. The launcher must report positive
+hits before its measurements can be published with the existing N12
+Supervision report.
+
 The [solution collector](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers)
 accepts the exact, same-attempt selector inventory. Its receipt binds each
 report and completed result to the source capture. The collector merges

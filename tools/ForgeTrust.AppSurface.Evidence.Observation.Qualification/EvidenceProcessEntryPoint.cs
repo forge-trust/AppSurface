@@ -59,7 +59,7 @@ internal static class EvidenceProcessEntryPoint
 
             await new EvidenceWorkerCommand { ControlChannel = selected.Path }.ExecuteAsync(console).ConfigureAwait(false);
             if (EvidenceNativeQualification.DescendantEnabled)
-                await LinuxN12Descendant.StartAfterWorkerAsync(console.RegisterCancellationHandler()).ConfigureAwait(false);
+                await LinuxN12WorkerLaunch.StartAfterWorkerAsync(console.RegisterCancellationHandler()).ConfigureAwait(false);
             return 0;
         }
         catch (EvidenceNativeObservationException error) when (supervisorSelected)

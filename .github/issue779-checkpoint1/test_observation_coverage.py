@@ -37,6 +37,10 @@ NONE_COMPOSED_REPORT = b"""<coverage><packages>
 NEGATIVE_SUPERVISOR_REPORT = b"""<coverage><packages><package name="ForgeTrust.AppSurface.Evidence.Supervision"><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>
 </classes></package></packages></coverage>"""
+N12_COMPOSED_REPORT = NEGATIVE_SUPERVISOR_REPORT.replace(
+    b"</classes>",
+    b'<class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxN12WorkerLaunch/&lt;StartCoreAsync&gt;d__1">'
+    b'<lines><line hits="1"/></lines></class></classes>')
 
 SUPERVISOR_REPLAY_TYPES = (
     "EvidenceEmptyObservationPlan",
@@ -105,28 +109,32 @@ class ObservationCoverageTests(unittest.TestCase):
         excludes = [args[index + 1] for index, arg in enumerate(args) if arg == "--exclude-by-file"]
         prefix = "[ForgeTrust.AppSurface.Evidence.Supervision]ForgeTrust.AppSurface.Evidence."
         if worker:
-            namespace = "Contracts"
-            types = WORKER_REPLAY_TYPES
+            namespace, types = (("Contracts", WORKER_REPLAY_TYPES) if selector == "None"
+                                else ("Supervision", ("LinuxN12WorkerLaunch",)))
         else:
             namespace = "Supervision"
             selected = SUPERVISOR_REPLAY_TYPES if selector == "None" else NEGATIVE_SUPERVISOR_REPLAY_TYPES
             types = selected + ROOT_TYPES_REQUIRED_IN_NONE_REPORT
         expected_includes = [f"{prefix}{namespace}.{name}*" for name in types]
-        if worker:
+        qualification_worker = worker and selector == "None"
+        if qualification_worker:
             expected_includes.append(coverage.QUALIFICATION_WORKER_INCLUDE)
         self.assertEqual(expected_includes, includes,
                          "Replay instrumentation filters")
-        self.assertEqual(worker, "--include-test-assembly" in args)
+        self.assertEqual(qualification_worker, "--include-test-assembly" in args)
         self.assertEqual(worker, "--single-hit" in args)
         expected_excludes = ["**/obj/**/LibraryImports.g.cs", "**/LinuxEmptyObservationExecution.Entry.cs",
                              "**/LinuxProtectedDeployment.Platform.cs",
                              "**/Worker/EvidenceLinuxWorkerSupervisor.cs"]
-        if worker:
+        if qualification_worker:
             expected_excludes.append("**/EvidenceObservationWorkerExecution.Entry.cs")
         self.assertEqual(expected_excludes, excludes)
         if worker:
             self.assertEqual(str(self.replay / "supervisor.json"), args[args.index("--merge-with") + 1])
-            report = NONE_COMPOSED_REPORT
+            report = NONE_COMPOSED_REPORT if selector == "None" else N12_COMPOSED_REPORT
+        elif selector == "N12":
+            (self.replay / "supervisor-flush").write_bytes(b"1")
+            report = b"{}"
         else:
             report = b"{}" if selector == "None" else NEGATIVE_SUPERVISOR_REPORT
         artifact.write_bytes(report)
@@ -185,6 +193,28 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertEqual(binding.digest(report), receipt["reportSha256"])
         self.assertEqual(binding.digest((self.replay / "result.json").read_bytes()), receipt["replayResultSha256"])
 
+    def test_n12_binds_the_joined_worker_launch_to_the_existing_supervision_report(self):
+        with (patch.dict(os.environ, {"C1_SELECTOR": "N12"}),
+              patch.object(binding, "verify_build"),
+              patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=self.fake_coverlet) as command):
+            coverage.capture()
+
+        self.assertEqual(2, command.call_count)
+        report = (self.artifact / "coverage.cobertura.xml").read_bytes()
+        receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
+        self.assertEqual(N12_COMPOSED_REPORT, report)
+        self.assertEqual("N12", receipt["selector"])
+        self.assertEqual(binding.digest(report), receipt["reportSha256"])
+        self.assertEqual(binding.digest((self.replay / "worker" / "result.json").read_bytes()),
+                         receipt["replayResultSha256"])
+
+    def test_n12_rejects_a_report_without_positive_launch_body_hits(self):
+        wrapper_only = N12_COMPOSED_REPORT.replace(b"StartCoreAsync", b"StartAfterWorkerAsync")
+        for report in (NEGATIVE_SUPERVISOR_REPORT, wrapper_only):
+            with self.subTest(report=report), self.assertRaisesRegex(ValueError, "positive joined worker launch"):
+                coverage.verify_report(report, "N12")
+
     def test_owner_death_without_a_flush_records_no_coverage_report(self):
         self.capture_negative_selector("N13", b"0")
         receipt = binding.decode((self.artifact / "receipt.json").read_bytes())
@@ -222,13 +252,6 @@ class ObservationCoverageTests(unittest.TestCase):
 
     def test_completed_fixture_is_retained_only_with_exact_joined_receipt(self):
         parent = self.root.resolve() / "appsurface-evidence-fixture"
-        generation = "f" * 32
-        child = parent / generation
-        parent.mkdir(mode=0o700)
-        child.mkdir(mode=0o700)
-        fixture = child / "fixture-result.json"
-        good = {"schema": "issue779-native-n01-n02-n03-fixture-v1", "generation": generation,
-                "n01_exit": 0, "owned_process_groups_joined": True}
         original_lstat = Path.lstat
 
         def root_lstat(path):
@@ -241,18 +264,30 @@ class ObservationCoverageTests(unittest.TestCase):
         # exercised in binding tests, while this case tests retention policy.
         with (patch.object(coverage, "FIXTURE_PARENT", parent), patch.object(os, "geteuid", return_value=0),
               patch.object(Path, "lstat", root_lstat), patch.object(binding, "read", side_effect=lambda path, *a, **kw: path.read_bytes())):
-            for data in ({**good, "owned_process_groups_joined": False}, {**good, "n01_exit": 1}):
-                fixture.write_bytes(binding.canonical(data))
-                fixture.chmod(0o600)
-                with self.assertRaisesRegex(ValueError, "does not match"):
-                    coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()))
-            fixture.write_bytes(binding.canonical(good))
-            with self.assertRaisesRegex(ValueError, "does not match"):
-                coverage.retain_completed_fixture("d" * 64)
-            coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()))
-        self.assertFalse(parent.exists())
-        retained = self.root / ("appsurface-evidence-coverage-retained-" + generation) / generation / fixture.name
-        self.assertEqual(good, binding.decode(retained.read_bytes()))
+            fixtures = (("None", "issue779-native-n01-n02-n03-fixture-v1", "f" * 32),
+                        ("N12", "issue779-native-n12-fixture-v1", "e" * 32))
+            for selector, schema, generation in fixtures:
+                with self.subTest(selector=selector):
+                    parent.mkdir(mode=0o700)
+                    child = parent / generation
+                    child.mkdir(mode=0o700)
+                    fixture = child / "fixture-result.json"
+                    good = {"schema": schema, "generation": generation, "n01_exit": 0,
+                            "owned_process_groups_joined": True}
+                    errors = ({**good, "owned_process_groups_joined": False}, {**good, "n01_exit": 1},
+                              {**good, "schema": "other-fixture"})
+                    for data in errors:
+                        fixture.write_bytes(binding.canonical(data))
+                        fixture.chmod(0o600)
+                        with self.assertRaisesRegex(ValueError, "does not match"):
+                            coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()), selector)
+                    fixture.write_bytes(binding.canonical(good))
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        coverage.retain_completed_fixture("d" * 64, selector)
+                    coverage.retain_completed_fixture(binding.digest(fixture.read_bytes()), selector)
+                    self.assertFalse(parent.exists())
+                    retained = self.root / ("appsurface-evidence-coverage-retained-" + generation) / generation / fixture.name
+                    self.assertEqual(good, binding.decode(retained.read_bytes()))
 
     def test_replay_rejects_changed_payload_outside_supervision_before_dispatch(self):
         image = {"directories": {"added": "0755"}, "files": self.build["tool"]["files"]}
@@ -271,6 +306,18 @@ class ObservationCoverageTests(unittest.TestCase):
         }}
         (self.replay / "worker").mkdir(parents=True)
         with (patch.object(binding, "inventory", return_value=instrumented),
+              patch.object(subprocess, "run") as command):
+            with self.assertRaisesRegex(ValueError, "changed an unexpected published file"):
+                coverage.replay("worker")
+        command.assert_not_called()
+
+    def test_n12_worker_replay_rejects_qualification_instrumentation(self):
+        instrumented = {"directories": {}, "files": {
+            name: {"sha256": "instrumented"} for name in self.build["tool"]["files"]
+        }}
+        (self.replay / "worker").mkdir(parents=True)
+        with (patch.dict(os.environ, {"C1_SELECTOR": "N12"}),
+              patch.object(binding, "inventory", return_value=instrumented),
               patch.object(subprocess, "run") as command):
             with self.assertRaisesRegex(ValueError, "changed an unexpected published file"):
                 coverage.replay("worker")
@@ -371,7 +418,8 @@ class WorkerHitCustodyTests(unittest.TestCase):
     def test_descriptor_survives_unlink_but_requires_the_exact_joined_worker(self):
         live = {"pid": 42, "cgroup": "0::/system.slice/" + self.unit, "start_time_ticks": "1234",
                 "post_exec_image_pinned": True, "exact_worker_arguments": True}
-        fixture = {"worker_unit": self.unit, "owned_process_groups_joined": True, "n01_exit": 0}
+        fixture = {"worker_unit": self.unit, "owned_process_groups_joined": True, "n01_exit": 0,
+                   "schema": "issue779-native-n01-n02-n03-fixture-v1"}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / self.leaf
             path.write_bytes(self.raw)
@@ -382,14 +430,17 @@ class WorkerHitCustodyTests(unittest.TestCase):
                     "st_mode", "st_nlink", "st_size", "st_dev", "st_ino", "st_mtime_ns")})
                 live.update(uid4="123:123:123:123", gid4="456:456:456:456")
                 with patch.object(os, "fstat", return_value=info):
-                    self.assertEqual(worker_hits.read_joined_hits(42, stream.fileno(), live, fixture), self.raw)
-                    with self.assertRaisesRegex(ValueError, "joined N01 worker"):
-                        worker_hits.read_joined_hits(43, stream.fileno(), live, fixture)
-                    with self.assertRaisesRegex(ValueError, "joined N01 worker"):
+                    self.assertEqual(worker_hits.read_joined_hits(42, stream.fileno(), live, fixture, "None"), self.raw)
+                    with self.assertRaisesRegex(ValueError, "joined worker"):
+                        worker_hits.read_joined_hits(43, stream.fileno(), live, fixture, "None")
+                    with self.assertRaisesRegex(ValueError, "joined worker"):
                         worker_hits.read_joined_hits(42, stream.fileno(), live,
-                                                     {**fixture, "owned_process_groups_joined": False})
+                                                     {**fixture, "owned_process_groups_joined": False}, "None")
+                    with self.assertRaisesRegex(ValueError, "selected joined worker"):
+                        worker_hits.read_joined_hits(42, stream.fileno(), live, fixture, "N12")
                     with self.assertRaisesRegex(ValueError, "Invalid custody"):
-                        worker_hits.read_joined_hits(42, stream.fileno(), {**live, "uid4": "876:876:876:876"}, fixture)
+                        worker_hits.read_joined_hits(42, stream.fileno(), {**live, "uid4": "876:876:876:876"},
+                                                     fixture, "None")
 
     def test_close_events_retain_both_exact_trackers_from_one_worker_and_ignore_backups(self):
         leaves = {coverage.MODULE: self.leaf,
@@ -397,7 +448,7 @@ class WorkerHitCustodyTests(unittest.TestCase):
         retained = self.observe_events(
             (self.leaf, self.qualification_leaf, self.leaf + ".backup"), leaves)
         try:
-            worker_hits.validate_tracker_set(leaves, retained)
+            worker_hits.validate_tracker_set(leaves, retained, "None")
             self.assertEqual(set(worker_hits.MODULES), set(retained))
             self.assertEqual({42}, {pid for pid, _ in retained.values()})
             for _, fd in retained.values():
@@ -405,6 +456,20 @@ class WorkerHitCustodyTests(unittest.TestCase):
         finally:
             for _, fd in retained.values():
                 os.close(fd)
+
+    def test_n12_requires_only_the_one_supervision_tracker(self):
+        leaves = {coverage.MODULE: self.leaf}
+        retained = self.observe_events((self.leaf,), leaves)
+        try:
+            worker_hits.validate_tracker_set(leaves, retained, "N12")
+            with self.assertRaisesRegex(ValueError, "one exact tracker name per instrumented module"):
+                worker_hits.validate_tracker_set(leaves, retained, "None")
+        finally:
+            for _, fd in retained.values():
+                os.close(fd)
+        unexpected = self.observe_events((self.qualification_leaf,), leaves,
+                                         expected_error="outside the selected modules")
+        self.assertEqual({}, unexpected)
 
     def test_foreign_exact_nonce_and_duplicate_module_flush_fail_closed(self):
         foreign = coverage.MODULE + "_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -515,16 +580,35 @@ class WorkerHitTransferTests(unittest.TestCase):
         self.commands.append(command)
         kwargs["stdout"].write(binding.canonical(self.payload))
 
-    def replay(self):
+    def replay(self, selector="None"):
         coverage.replay_worker(["sudo", "-n"], self.worker, self.root / "tool",
-                               "plan", "native", "workflow")
+                               "plan", "native", "workflow", selector)
 
     def test_replay_restores_both_hash_bound_counter_files_exclusively(self):
         self.replay()
-        self.assertEqual([coverage.WORKER_OBSERVER, *self.leaves, "plan", "native", "workflow"],
+        self.assertEqual([coverage.WORKER_OBSERVER, "None", "plan", "native", "workflow", *self.leaves],
                          self.commands[0][2:])
         self.assertEqual(self.supervision_raw, (self.temp / self.leaves[0]).read_bytes())
         self.assertEqual(self.qualification_raw, (self.temp / self.leaves[1]).read_bytes())
+        self.assertEqual(self.payload["result"], binding.decode((self.worker / "result.json").read_bytes()))
+
+    def test_n12_rejects_an_extra_module_in_the_worker_transfer(self):
+        with self.assertRaisesRegex(binding.Rejected, "coverage-worker-hit-modules"):
+            self.replay("N12")
+        self.assertFalse((self.temp / self.leaves[0]).exists())
+        self.assertFalse((self.temp / self.leaves[1]).exists())
+        self.assertFalse((self.worker / "result.json").exists())
+
+    def test_n12_restores_only_the_hash_bound_supervision_counters(self):
+        del self.payload["hits"][worker_hits.QUALIFICATION_MODULE]
+        del self.payload["hitsSha256"][worker_hits.QUALIFICATION_MODULE]
+        self.payload["result"]["selector"] = "N12"
+        self.replay("N12")
+
+        self.assertEqual([coverage.WORKER_OBSERVER, "N12", "plan", "native", "workflow", self.leaves[0]],
+                         self.commands[0][2:])
+        self.assertEqual(self.supervision_raw, (self.temp / self.leaves[0]).read_bytes())
+        self.assertFalse((self.temp / self.leaves[1]).exists())
         self.assertEqual(self.payload["result"], binding.decode((self.worker / "result.json").read_bytes()))
 
     def test_existing_tracker_blocks_transfer_without_publishing_the_result(self):
