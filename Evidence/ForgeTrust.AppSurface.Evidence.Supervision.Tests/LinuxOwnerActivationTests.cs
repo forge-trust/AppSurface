@@ -1,4 +1,6 @@
+using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
 using Tmds.DBus.Protocol;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -22,6 +24,32 @@ public sealed class LinuxOwnerActivationTests
         Assert.Equal(6, sample.Environment.Count);
         Require(sample);
     }
+
+    [Fact]
+    public void OwnerUnitNameDecodesTheGeneratedIdentity() =>
+        Assert.Equal(Run, LinuxOwnerFacts.ParseOwnerGeneration(LinuxUnitName.Create(LinuxUnitRole.Owner, Run).Value));
+
+    [Theory]
+    [InlineData("appsurface-evidence-worker-00112233445566778899aabbccddeeff.service")]
+    [InlineData("appsurface-evidence-owner-00112233445566778899aabbccddeeff.scope")]
+    [InlineData("appsurface-evidence-owner-canary.service")]
+    public void OwnerUnitNameRequiresItsRoleSuffixAndGeneration(string unitName) =>
+        AssertClosed(() => LinuxOwnerFacts.ParseOwnerGeneration(unitName));
+
+    [Theory]
+    [InlineData(0L, 0L, 0ul)]
+    [InlineData(2L, 1987L, 2_000_001ul)]
+    [InlineData(2L, 999_999_999L, 2_999_999ul)]
+    public void MonotonicClockConversionKeepsWholeMicroseconds(long seconds, long nanoseconds, ulong expected) =>
+        Assert.Equal(expected, LinuxOwnerActivation.ToMonotonicMicroseconds(0, seconds, nanoseconds));
+
+    [Theory]
+    [InlineData(-1, 2L, 0L)]
+    [InlineData(0, -1L, 0L)]
+    [InlineData(0, 2L, -1L)]
+    [InlineData(0, 2L, 1_000_000_000L)]
+    public void FailedOrMalformedMonotonicClockSampleRejects(int result, long seconds, long nanoseconds) =>
+        AssertClosed(() => LinuxOwnerActivation.ToMonotonicMicroseconds(result, seconds, nanoseconds));
 
     [Theory]
     [InlineData("Conditions", false)]
@@ -198,6 +226,50 @@ public sealed class LinuxOwnerActivationTests
             _ => value with { Inode = 0 }
         };
         AssertClosed(() => LinuxOwnerGuard.RequireMarker(value));
+    }
+
+    [Fact]
+    public void MarkerParentRequiresTheExactPrivateDirectoryMetadata()
+    {
+        var parent = Marker() with { Mode = 0x41c0 };
+        LinuxOwnerGuard.RequireMarkerParent(parent);
+
+        AssertClosed(() => LinuxOwnerGuard.RequireMarkerParent(parent with { Uid = 123 }));
+        AssertClosed(() => LinuxOwnerGuard.RequireMarkerParent(parent with { Gid = 123 }));
+        AssertClosed(() => LinuxOwnerGuard.RequireMarkerParent(parent with { Mode = 0x41e8 }));
+        AssertClosed(() => LinuxOwnerGuard.RequireMarkerParent(parent with { Inode = 0 }));
+    }
+
+    [Fact]
+    public void MarkerComparisonUsesTheExactBytesAndOriginalToken()
+    {
+        var expected = Encoding.ASCII.GetBytes(Run.ToString("N") + "\n");
+        using var file = OpenMarkerSample();
+        file.Write(expected);
+        file.Flush();
+        LinuxOwnerGuard.RequireMarkerBytes(file.SafeFileHandle, expected, CancellationToken.None);
+
+        RandomAccess.Write(file.SafeFileHandle, "a"u8, 0);
+        AssertClosed(() => LinuxOwnerGuard.RequireMarkerBytes(file.SafeFileHandle, expected, CancellationToken.None));
+
+        var token = new CancellationToken(canceled: true);
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            LinuxOwnerGuard.RequireMarkerBytes(file.SafeFileHandle, expected, token));
+        Assert.Equal(token, error.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(32)]
+    [InlineData(34)]
+    public void MarkerComparisonRejectsTruncationAndTrailingBytes(int length)
+    {
+        var expected = Encoding.ASCII.GetBytes(Run.ToString("N") + "\n");
+        using var file = OpenMarkerSample();
+        file.Write(expected);
+        file.Flush();
+        file.SetLength(length);
+
+        AssertClosed(() => LinuxOwnerGuard.RequireMarkerBytes(file.SafeFileHandle, expected, CancellationToken.None));
     }
 
     [Fact]
@@ -408,6 +480,14 @@ public sealed class LinuxOwnerActivationTests
 
     private static LinuxOwnerFacts Sample() { var (unit, service) = Properties(); return LinuxOwnerFacts.Parse(unit, service); }
     private static LinuxProtectedMetadata Marker() => new(0, 1, 7, 0, 0, 0x8180, 1, 33, 1, 0, 1, 0);
+
+    private static FileStream OpenMarkerSample()
+    {
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-marker-sample-{Guid.NewGuid():N}");
+        return new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096,
+            FileOptions.DeleteOnClose);
+    }
+
     private static void AssertClosed(Action action)
     {
         var error = Assert.Throws<EvidenceAdmissionException>(action);

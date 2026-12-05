@@ -51,13 +51,13 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
                 directories[^1] = (next, LinuxProtectedMetadata.From(StatFd(next)), name);
             }
             RequireDirectories(directories);
-            RequireParent(directories[^1].Item2);
+            RequireMarkerParent(directories[^1].Item2);
             var directory = Fd(directories[^1].Item1);
             file = OpenAt2(directory, "armed", 0x80000 | 0x800, 0, Resolution | 1);
             var before = LinuxProtectedMetadata.From(StatFd(file));
             RequireMarker(before);
             var expected = Encoding.ASCII.GetBytes(id.ToString("N") + "\n");
-            ReadMarker(file, expected, token);
+            RequireMarkerBytes(file, expected, token);
             using (var named = OpenAt2(directory, "armed", PathFlags, 0, Resolution | 1))
                 if (LinuxProtectedMetadata.From(StatFd(named)) != before) throw LinuxOwnerFacts.Invalid();
             token.ThrowIfCancellationRequested();
@@ -87,13 +87,13 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
         if (Volatile.Read(ref _closed) != 0) throw LinuxOwnerFacts.Invalid();
         token.ThrowIfCancellationRequested();
         RequireDirectories(_directories);
-        RequireParent(_directories[^1].Metadata);
+        RequireMarkerParent(_directories[^1].Metadata);
         var directory = Fd(_directories[^1].Handle);
         if (LinuxProtectedMetadata.From(StatFd(_file)) != _metadata) throw LinuxOwnerFacts.Invalid();
         using (var named = OpenAt2(directory, "consumed", PathFlags, 0, Resolution | 1))
             if (LinuxProtectedMetadata.From(StatFd(named)) != _metadata) throw LinuxOwnerFacts.Invalid();
         RequireArmedAbsent(directory);
-        ReadMarker(_file, _expected, token);
+        RequireMarkerBytes(_file, _expected, token);
         if (LinuxProtectedMetadata.From(StatFd(_file)) != _metadata) throw LinuxOwnerFacts.Invalid();
         RequireDirectories(_directories);
         token.ThrowIfCancellationRequested();
@@ -113,7 +113,8 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
         && before.LinkCount == after.LinkCount && before.Length == after.Length
         && before.ModifySeconds == after.ModifySeconds && before.ModifyNanoseconds == after.ModifyNanoseconds;
 
-    private static void RequireParent(LinuxProtectedMetadata value)
+    /// <summary>Requires the generation directory's root ownership, exact 0700 mode and nonzero inode.</summary>
+    internal static void RequireMarkerParent(LinuxProtectedMetadata value)
     {
         if (value.Uid != 0 || value.Gid != 0 || value.Mode != 0x41c0 || value.Inode == 0) throw LinuxOwnerFacts.Invalid();
     }
@@ -134,7 +135,9 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
         }
     }
 
-    private static void ReadMarker(SafeFileHandle file, byte[] expected, CancellationToken token)
+    /// <summary>Requires the exact marker bytes using a one-byte overflow probe.</summary>
+    /// <remarks>The caller retains the already authenticated file handle and checks its name and metadata separately.</remarks>
+    internal static void RequireMarkerBytes(SafeFileHandle file, byte[] expected, CancellationToken token)
     {
         var bytes = new byte[34];
         var length = 0;

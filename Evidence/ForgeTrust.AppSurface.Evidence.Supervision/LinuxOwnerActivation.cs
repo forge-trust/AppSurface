@@ -159,6 +159,16 @@ internal sealed record LinuxOwnerFacts(LinuxUnitProperties Unit, string Restart,
     /// <summary>Gets the fixed per-generation path consumed before any dependent start.</summary>
     internal static string GuardPath(Guid id) => $"/run/appsurface-evidence-owners/{id:N}/armed";
 
+    /// <summary>Reads the generation from the sampled systemd owner unit name.</summary>
+    /// <remarks>The caller still verifies the exact canonical name, live identity and retained launch inputs.</remarks>
+    internal static Guid ParseOwnerGeneration(string unitName)
+    {
+        const string prefix = "appsurface-evidence-owner-";
+        if (!unitName.StartsWith(prefix, StringComparison.Ordinal) || !unitName.EndsWith(".service", StringComparison.Ordinal)
+            || !Guid.TryParseExact(unitName[prefix.Length..^8], "N", out var id)) throw Invalid();
+        return id;
+    }
+
     /// <summary>Gets the six fixed assignments required in both service environment and bootstrap argv.</summary>
     /// <remarks>Service Environment metadata alone does not prove that all inherited variables were cleared.</remarks>
     internal static IReadOnlyList<string> FixedEnvironment { get; } = System.Array.AsReadOnly(new[]
@@ -323,9 +333,7 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
         LinuxProtectedDeployment.RequirePlatform();
         input.Recheck(token);
         var facts = await backend.ReadOwnerAsync(token).ConfigureAwait(false);
-        const string prefix = "appsurface-evidence-owner-";
-        if (!facts.Unit.Id.StartsWith(prefix, StringComparison.Ordinal) || !facts.Unit.Id.EndsWith(".service", StringComparison.Ordinal)
-            || !Guid.TryParseExact(facts.Unit.Id[prefix.Length..^8], "N", out var id)) throw LinuxOwnerFacts.Invalid();
+        var id = LinuxOwnerFacts.ParseOwnerGeneration(facts.Unit.Id);
         var request = input.Request;
         facts.Require(id, (uint)System.Environment.ProcessId, request.RuntimeHost, request.EntryPath, input.RequestPath,
             MonotonicMicroseconds(), input.Remaining);
@@ -435,11 +443,15 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
         }
     }
 
-    private static ulong MonotonicMicroseconds()
+    private static ulong MonotonicMicroseconds() =>
+        ToMonotonicMicroseconds(ClockGetTime(1, out var time), time.Seconds, time.Nanoseconds);
+
+    /// <summary>Checks the sampled monotonic clock result and converts it to whole microseconds.</summary>
+    internal static ulong ToMonotonicMicroseconds(int result, long seconds, long nanoseconds)
     {
-        if (ClockGetTime(1, out var time) != 0 || time.Seconds < 0 || time.Nanoseconds is < 0 or >= 1_000_000_000)
+        if (result != 0 || seconds < 0 || nanoseconds is < 0 or >= 1_000_000_000)
             throw LinuxOwnerFacts.Invalid();
-        return checked((ulong)time.Seconds * 1_000_000 + (ulong)time.Nanoseconds / 1000);
+        return checked((ulong)seconds * 1_000_000 + (ulong)nanoseconds / 1000);
     }
     [StructLayout(LayoutKind.Sequential)] private struct NativeTime { internal long Seconds; internal long Nanoseconds; }
     [LibraryImport("libc", EntryPoint = "clock_gettime", SetLastError = true)]
