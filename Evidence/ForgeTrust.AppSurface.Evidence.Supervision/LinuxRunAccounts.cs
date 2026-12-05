@@ -393,14 +393,37 @@ internal sealed class LinuxRunAccounts
         }
         catch (Exception error)
         {
-            _failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error);
-            _reservations.MarkFailed();
-            try { await CloseAsync(CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception) { lock (_gate) _quarantined = true; }
-            if (IsQuarantined) throw new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, _failures.First);
-            if (token.IsCancellationRequested) throw new LinuxRunAccountCancelledException(token, _failures.First);
-            throw new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, _failures.First);
+            throw await RollBackFailedPreparationAsync(_reservations, _failures, stage, error,
+                CloseFailedPreparationAsync, token).ConfigureAwait(false);
         }
+    }
+
+    private async Task<bool> CloseFailedPreparationAsync()
+    {
+        try { await CloseAsync(CancellationToken.None).ConfigureAwait(false); }
+        catch (Exception) { lock (_gate) _quarantined = true; }
+        return IsQuarantined;
+    }
+
+    /// <summary>Latches the preparation failure, joins the original rollback and selects the terminal error.</summary>
+    /// <param name="reservations">The preparation ledger retaining every previously reserved account.</param>
+    /// <param name="failures">The account owner's first-failure latch.</param>
+    /// <param name="stage">The preparation stage where the original failure occurred.</param>
+    /// <param name="error">The original failure, reduced to fixed diagnostic data.</param>
+    /// <param name="closeAndCheckQuarantine">The owned rollback, returning whether cleanup retained quarantine.</param>
+    /// <param name="token">The original caller token, sampled after cleanup to preserve terminal precedence.</param>
+    /// <returns>The fixed cleanup failure, caller cancellation or preparation failure.</returns>
+    /// <remarks>The production caller supplies the original close operation and its independent cleanup allowance.</remarks>
+    internal static async Task<Exception> RollBackFailedPreparationAsync(LinuxRunAccountReservations reservations,
+        LinuxAccountFailureLatch failures, LinuxAccountPreparationStage stage, Exception error,
+        Func<Task<bool>> closeAndCheckQuarantine, CancellationToken token)
+    {
+        failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error);
+        reservations.MarkFailed();
+        if (await closeAndCheckQuarantine().ConfigureAwait(false))
+            return new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, failures.First);
+        if (token.IsCancellationRequested) return new LinuxRunAccountCancelledException(token, failures.First);
+        return new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, failures.First);
     }
 
     /// <summary>Closes identity admission before one strict reverse cleanup on the original cleanup allowance.</summary>
