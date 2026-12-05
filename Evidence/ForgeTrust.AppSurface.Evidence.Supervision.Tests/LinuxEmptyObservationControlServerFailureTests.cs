@@ -1,16 +1,17 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Portable checks for original server-drain joins and their failure projection.</summary>
-public sealed class LinuxEmptyObservationControlServerDrainTests
+/// <summary>Portable checks for original handler and server-drain failure behavior.</summary>
+public sealed class LinuxEmptyObservationControlServerFailureTests
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(5);
 
     [Fact]
     public async Task DrainJoinWaitsForTheOriginalOperationBeforeReportingIoJoined()
     {
-        var (joiner, failures, sequence) = CreateJoiner();
+        var (joiner, failures, sequence) = CreateRecorder();
         var originalJoin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
         var drain = joiner.JoinAsync(() =>
@@ -40,7 +41,7 @@ public sealed class LinuxEmptyObservationControlServerDrainTests
     [Fact]
     public async Task FailedListenerJoinKeepsItsEarlierObservationAndStillRunsLaterJoins()
     {
-        var (joiner, failures, sequence) = CreateJoiner();
+        var (joiner, failures, sequence) = CreateRecorder();
         var listenerFailure = LinuxControlFailure.Capture(
             LinuxControlFailureStage.ListenerNativeAcceptInterrupted, null, new IOException("listener-private"));
         LinuxControlFailure? observedListenerFailure = null;
@@ -83,7 +84,7 @@ public sealed class LinuxEmptyObservationControlServerDrainTests
     [Fact]
     public async Task CleanupJoinReportsTheOriginalFailureAtItsOwnStage()
     {
-        var (cleanupJoiner, cleanupFailures, cleanupSequence) = CreateJoiner();
+        var (cleanupJoiner, cleanupFailures, cleanupSequence) = CreateRecorder();
         var cleanupJoinSucceeded = await cleanupJoiner.JoinAsync(
             () => Task.FromException(new IOException("stop-private")),
             LinuxControlFailureStage.DescendantsStop).WaitAsync(Guard);
@@ -96,7 +97,7 @@ public sealed class LinuxEmptyObservationControlServerDrainTests
     [Fact]
     public async Task ExpectedOriginalSignalCancellationJoinsWithoutLatchingFailure()
     {
-        var (joiner, failures, sequence) = CreateJoiner();
+        var (joiner, failures, sequence) = CreateRecorder();
         using var signalLifetime = new CancellationTokenSource();
         signalLifetime.Cancel();
 
@@ -113,7 +114,7 @@ public sealed class LinuxEmptyObservationControlServerDrainTests
     [Fact]
     public async Task UnexpectedSignalCancellationRecordsFailureWhenTheOriginalLifetimeIsStillLive()
     {
-        var (joiner, failures, sequence) = CreateJoiner();
+        var (joiner, failures, sequence) = CreateRecorder();
         using var signalLifetime = new CancellationTokenSource();
         using var unrelated = new CancellationTokenSource();
         unrelated.Cancel();
@@ -126,8 +127,44 @@ public sealed class LinuxEmptyObservationControlServerDrainTests
         Assert.True(sequence.Failed);
     }
 
-    private static (LinuxEmptyObservationControlServer.FailureLatchedDrainJoin Joiner,
-        LinuxControlFailureLatch Failures, SupervisionControlSequence Sequence) CreateJoiner()
+    [Fact]
+    public void HandlerWriteFailureLatchesTheOriginalStageAndRejectsReplyCommit()
+    {
+        var (recorder, failures, sequence) = CreateRecorder();
+        var claim = sequence.ClaimReady();
+
+        recorder.RecordHandlerFailure(LinuxControlFailureStage.PostWriteCheck, EvidenceControlOperation.Ready,
+            new IOException("handler-private"), claim, previousFailure: null);
+
+        Assert.True(sequence.Failed);
+        Assert.True(sequence.IsWorkAdmissionClosed);
+        Assert.False(sequence.ReadyAcknowledged);
+        Assert.Throws<EvidenceAdmissionException>(() => sequence.CompleteWrite(claim, true));
+        var first = Assert.IsType<LinuxControlFailure>(failures.First);
+        Assert.Equal(LinuxControlFailureStage.PostWriteCheck, first.Stage);
+        Assert.Equal(EvidenceControlOperation.Ready, first.Operation);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, first.ErrorKind);
+        Assert.Null(first.DiagnosticCode);
+    }
+
+    [Fact]
+    public void HandlerFailureBeforeReplyClaimRetainsEarlierListenerFailure()
+    {
+        var (recorder, failures, sequence) = CreateRecorder();
+        var listenerFailure = LinuxControlFailure.Capture(
+            LinuxControlFailureStage.ListenerNativeAcceptInterrupted, null, new IOException("listener-private"));
+
+        recorder.RecordHandlerFailure(LinuxControlFailureStage.ListenerClose, operation: null,
+            new IOException("close-private"), claim: null, previousFailure: listenerFailure);
+
+        Assert.Same(listenerFailure, failures.First);
+        Assert.True(sequence.Failed);
+        Assert.True(sequence.IsWorkAdmissionClosed);
+        Assert.Throws<EvidenceAdmissionException>(() => sequence.ClaimReady());
+    }
+
+    private static (LinuxEmptyObservationControlServer.ControlFailureRecorder Joiner,
+        LinuxControlFailureLatch Failures, SupervisionControlSequence Sequence) CreateRecorder()
     {
         var failures = new LinuxControlFailureLatch();
         var sequence = new SupervisionControlSequence(new SupervisionWorkRegistry(),
