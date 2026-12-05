@@ -9,6 +9,43 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 /// <summary>Endpoint data controls and unprivileged local socket regressions; never root custody acceptance.</summary>
 public sealed class LinuxOwnedUnixEndPointTests
 {
+#if EVIDENCE_ORDINARY_IMAGE
+    [UnixSocketFact]
+    public async Task OrdinaryWorkerRejectsAChangedBrokerWithoutExchangingBytes()
+    {
+        var directory = FreshDirectory();
+        var socketPath = TestPathUtils.PathUnder(directory, "control.sock");
+        try
+        {
+            using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            listener.Bind(new LinuxOwnedUnixEndPoint(socketPath));
+            listener.Listen(1);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var worker = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await worker.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), deadline.Token);
+            using var replacement = await listener.AcceptAsync(deadline.Token);
+            byte[] offered = [42];
+            Assert.Equal(1, await replacement.SendAsync(offered.AsMemory(), SocketFlags.None, deadline.Token));
+
+            var rejection = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+                EvidenceLinuxWorkerSupervisor.RejectChangedRootPeerAsync(worker, 123, deadline.Token).AsTask());
+
+            Assert.Equal("ASEVD402", rejection.Code);
+            Assert.Null(rejection.InnerException);
+            var received = new byte[1];
+            Assert.Equal(1, await worker.ReceiveAsync(received.AsMemory(), SocketFlags.None, deadline.Token));
+            Assert.Equal(offered, received);
+            worker.Shutdown(SocketShutdown.Send);
+            Assert.Equal(0, await replacement.ReceiveAsync(received.AsMemory(), SocketFlags.None, deadline.Token));
+        }
+        finally
+        {
+            File.Delete(socketPath);
+            Directory.Delete(directory);
+        }
+    }
+#endif
+
     [UnixSocketFact]
     public void BoundEndpointCheckRequiresTheExactUnixSocketPath()
     {
