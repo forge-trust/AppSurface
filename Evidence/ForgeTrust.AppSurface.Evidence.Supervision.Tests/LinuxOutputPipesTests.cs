@@ -401,6 +401,83 @@ public sealed class LinuxOutputPipesTests
     }
 
     [Fact]
+    public async Task FatalWriterCloseStillClosesBothWritersAndPreservesTheFirstFailure()
+    {
+        var firstError = new OutOfMemoryException("first write close");
+        var first = new CountedWriteCloser(error: firstError);
+        var second = new CountedWriteCloser(error: new AccessViolationException("second write close"));
+        var stdout = new GatedReadStream(disposeError: new AccessViolationException("later read close"));
+        var stderr = new GatedReadStream();
+        stdout.ReleaseEof();
+        stderr.ReleaseEof();
+        var owner = new SupervisionOutputPipeOwnership(stdout, stderr, first, second);
+        var collection = owner.BeginCollectAsync(default);
+
+        Assert.Same(firstError, Assert.Throws<OutOfMemoryException>(owner.CloseWriteCopies));
+        var disposal = owner.DisposeAsync().AsTask();
+
+        Assert.Same(firstError, await Assert.ThrowsAsync<OutOfMemoryException>(() => disposal.WaitAsync(Guard)));
+        Assert.Same(disposal, owner.DisposeAsync().AsTask());
+        Assert.True((await collection.WaitAsync(Guard)).Successful);
+        Assert.Equal(1, first.CloseCount);
+        Assert.Equal(1, second.CloseCount);
+        Assert.Equal(1, stdout.DisposeCount);
+        Assert.Equal(1, stderr.DisposeCount);
+    }
+
+    [Fact]
+    public async Task FatalReaderCloseStillClosesBothReadersAndPreservesTheFirstFailure()
+    {
+        var firstError = new OutOfMemoryException("first read close");
+        var first = new GatedReadStream(disposeError: firstError);
+        var second = new GatedReadStream(disposeError: new AccessViolationException("second read close"));
+        first.ReleaseEof();
+        second.ReleaseEof();
+        var writes = Writes();
+        var owner = new SupervisionOutputPipeOwnership(first, second, writes.First, writes.Second);
+        var collection = owner.BeginCollectAsync(default);
+
+        var disposal = owner.DisposeAsync().AsTask();
+
+        Assert.Same(firstError, await Assert.ThrowsAsync<OutOfMemoryException>(() => disposal.WaitAsync(Guard)));
+        Assert.Same(disposal, owner.DisposeAsync().AsTask());
+        Assert.True((await collection.WaitAsync(Guard)).Successful);
+        Assert.Equal(1, writes.First.CloseCount);
+        Assert.Equal(1, writes.Second.CloseCount);
+        Assert.Equal(1, first.DisposeCount);
+        Assert.Equal(1, second.DisposeCount);
+    }
+
+    [Fact]
+    public async Task FatalCollectorFailureWaitsForBothPumpsAndSurvivesReaderCloseFailure()
+    {
+        var collectorError = new OutOfMemoryException("output collection");
+        var stdout = new GatedReadStream(disposeError: new AccessViolationException("later read close"),
+            readError: collectorError);
+        var stderr = new GatedReadStream();
+        stdout.ReleaseEof();
+        var writes = Writes();
+        var owner = new SupervisionOutputPipeOwnership(stdout, stderr, writes.First, writes.Second);
+        var collection = owner.BeginCollectAsync(default);
+        var disposal = owner.DisposeAsync().AsTask();
+
+        try
+        {
+            await stdout.Returned.Task.WaitAsync(Guard);
+            await stderr.Entered.Task.WaitAsync(Guard);
+            Assert.False(disposal.IsCompleted);
+            Assert.Equal(0, stdout.DisposeCount);
+            Assert.Equal(0, stderr.DisposeCount);
+        }
+        finally { stderr.ReleaseEof(); }
+
+        Assert.Same(collectorError, await Assert.ThrowsAsync<OutOfMemoryException>(() => collection.WaitAsync(Guard)));
+        Assert.Same(collectorError, await Assert.ThrowsAsync<OutOfMemoryException>(() => disposal.WaitAsync(Guard)));
+        Assert.Equal(1, stdout.DisposeCount);
+        Assert.Equal(1, stderr.DisposeCount);
+    }
+
+    [Fact]
     public async Task OwnedRawPipeReadWrappingUsesHandleModeAndJoinsBothEofs()
     {
         var stdout = PortablePipe();
@@ -497,12 +574,13 @@ public sealed class LinuxOutputPipesTests
         Assert.DoesNotContain("private-canary", error.ToString());
     }
 
-    private sealed class CountedWriteCloser(bool fail = false) : IDisposable
+    private sealed class CountedWriteCloser(bool fail = false, Exception? error = null) : IDisposable
     {
         internal int CloseCount { get; private set; }
         public void Dispose()
         {
             CloseCount++;
+            if (error is not null) throw error;
             if (fail) throw new IOException("private-canary");
         }
     }
@@ -523,7 +601,7 @@ public sealed class LinuxOutputPipesTests
         }
     }
 
-    private class GatedReadStream(bool failRead = false) : Stream
+    private class GatedReadStream(bool failRead = false, Exception? disposeError = null, Exception? readError = null) : Stream
     {
         private readonly TaskCompletionSource _eof = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -542,6 +620,7 @@ public sealed class LinuxOutputPipesTests
             Entered.TrySetResult();
             await _eof.Task.ConfigureAwait(false); // Deliberately ignores cancellation; actual pump ownership is tested.
             Returned.TrySetResult();
+            if (readError is not null) throw readError;
             if (failRead) throw new IOException("private-canary");
             return 0;
         }
@@ -549,6 +628,7 @@ public sealed class LinuxOutputPipesTests
         {
             if (disposing) DisposeCount++;
             base.Dispose(disposing);
+            if (disposing && disposeError is not null) throw disposeError;
         }
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override void Flush() => throw new NotSupportedException();

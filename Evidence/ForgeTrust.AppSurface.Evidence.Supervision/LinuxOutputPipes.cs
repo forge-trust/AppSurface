@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
@@ -218,6 +219,7 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
     private bool _disposing;
     private bool _writesClosed;
     private bool _writeCloseFailed;
+    private Exception? _fatalWriteCloseFailure;
     private readonly SupervisionN07PrecleanupObservation? _n07;
 
     /// <summary>Takes ownership of two distinct readable streams and two distinct local write closers.</summary>
@@ -279,6 +281,7 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
     }
 
     /// <summary>Closes both local writers synchronously once; concurrent callers wait for actual close completion.</summary>
+    /// <remarks>Both closes are attempted before the first nonrecoverable exception is rethrown and retained.</remarks>
     internal void CloseWriteCopies()
     {
         lock (_writeSync)
@@ -290,8 +293,10 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
                 {
                     try { writer.Dispose(); }
                     catch (Exception error) when (Recoverable(error)) { _writeCloseFailed = true; }
+                    catch (Exception error) { _fatalWriteCloseFailure ??= error; }
                 }
             }
+            if (_fatalWriteCloseFailure is { } fatalWriteClose) ExceptionDispatchInfo.Throw(fatalWriteClose);
             if (_writeCloseFailed) throw Rejected(SupervisionOutputPipeFailure.CloseFailed);
         }
     }
@@ -324,32 +329,27 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
     {
         await dispatch.ConfigureAwait(false);
         SupervisionOutputPipeFailure? failure = null;
-        try
+        Exception? fatalFailure = null;
+        try { CloseWriteCopies(); }
+        catch (Exception error) when (Recoverable(error)) { failure = SupervisionOutputPipeFailure.CloseFailed; }
+        catch (Exception error) { fatalFailure = error; }
+
+        // Even a fatal write-close failure does not bypass the original pump join.
+        if (collection is not null)
         {
-            try
-            {
-                try { CloseWriteCopies(); }
-                catch (Exception error) when (Recoverable(error)) { failure = SupervisionOutputPipeFailure.CloseFailed; }
-            }
-            finally
-            {
-                // Even a fatal write-close failure does not bypass the original pump join.
-                if (collection is not null)
-                {
-                    try { await collection.ConfigureAwait(false); }
-                    catch (Exception error) when (Recoverable(error)) { failure ??= SupervisionOutputPipeFailure.CollectionFailed; }
-                }
-            }
+            try { await collection.ConfigureAwait(false); }
+            catch (Exception error) when (Recoverable(error)) { failure ??= SupervisionOutputPipeFailure.CollectionFailed; }
+            catch (Exception error) { fatalFailure ??= error; }
         }
-        finally
+
+        // Both pumps are settled (or none dispatched) before any read disposal begins.
+        foreach (var reader in new[] { _stdout, _stderr })
         {
-            // Both pumps are settled (or none dispatched) before any read disposal begins.
-            foreach (var reader in new[] { _stdout, _stderr })
-            {
-                try { await reader.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { failure ??= SupervisionOutputPipeFailure.CloseFailed; }
-            }
+            try { await reader.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) when (Recoverable(error)) { failure ??= SupervisionOutputPipeFailure.CloseFailed; }
+            catch (Exception error) { fatalFailure ??= error; }
         }
+        if (fatalFailure is not null) ExceptionDispatchInfo.Throw(fatalFailure);
         if (failure is not null) throw Rejected(failure.Value);
     }
 
