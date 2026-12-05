@@ -251,6 +251,9 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("metadata URI", "cannot reference external resources")]
     [InlineData("metadata file URI", "cannot reference external resources")]
     [InlineData("metadata network path", "cannot reference external resources")]
+    [InlineData("relative href attribute", "cannot reference external resources")]
+    [InlineData("relative schemaLocation attribute", "cannot reference external resources")]
+    [InlineData("relative noNamespaceSchemaLocation attribute", "cannot reference external resources")]
     [InlineData("source URI", "source paths cannot be external URIs")]
     public async Task ComposeAsync_RejectsExternalReferencesInReplayReports(string reference, string diagnostic)
     {
@@ -274,6 +277,15 @@ public sealed class ObservationCoverageSupplementTests
                 break;
             case "metadata network path":
                 root.SetAttributeValue("metadata", "//example.invalid/coverage");
+                break;
+            case "relative href attribute":
+                root.SetAttributeValue(XName.Get("href", "urn:coverage-test"), "coverage.xml");
+                break;
+            case "relative schemaLocation attribute":
+                root.SetAttributeValue(XName.Get("schemaLocation", "urn:coverage-test"), "coverage.xsd");
+                break;
+            case "relative noNamespaceSchemaLocation attribute":
+                root.SetAttributeValue(XName.Get("noNamespaceSchemaLocation", "urn:coverage-test"), "coverage.xsd");
                 break;
             case "source URI":
                 root.Descendants("source").Single().Value = externalUri;
@@ -912,6 +924,47 @@ public sealed class ObservationCoverageSupplementTests
         await fixture.AssertInputRejectedAsync(diagnostic);
     }
 
+    [Fact]
+    public async Task ComposeAsync_RejectsMissingQualificationCandidateSource()
+    {
+        using var fixture = new Fixture(syntheticRepositoryRoot: true);
+        File.Delete(fixture.QualificationSourcePath);
+
+        await fixture.AssertInputRejectedAsync("existing Qualification candidate source file");
+    }
+
+    [UnixDirectoryLinkFact]
+    public async Task ComposeAsync_RejectsLinkedQualificationCandidateSource()
+    {
+        using var fixture = new Fixture(syntheticRepositoryRoot: true);
+        var target = TestPathUtils.PathUnder(fixture.Root, "qualification-source-target.cs");
+        await File.WriteAllTextAsync(target, "test-owned source target");
+        File.Delete(fixture.QualificationSourcePath);
+        File.CreateSymbolicLink(fixture.QualificationSourcePath, target);
+
+        await fixture.AssertInputRejectedAsync("paths cannot contain symbolic links or reparse points");
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsAmbiguousSupervisionCandidateSource()
+    {
+        using var fixture = new Fixture(syntheticRepositoryRoot: true);
+        var alternateSourceRoot = TestPathUtils.PathUnder(fixture.SupervisionSourceRoot, "alternate");
+        Directory.CreateDirectory(alternateSourceRoot);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(alternateSourceRoot, "LinuxWorkerProcess.cs"),
+            "second test-owned candidate source");
+
+        var report = XDocument.Load(fixture.InputReport);
+        var root = report.Root!;
+        root.Element("sources")!.ReplaceNodes(
+            new XElement("source", Path.GetRelativePath(fixture.RepositoryRoot, fixture.SupervisionSourceRoot).Replace('\\', '/')),
+            new XElement("source", Path.GetRelativePath(fixture.RepositoryRoot, alternateSourceRoot).Replace('\\', '/')));
+        fixture.SupervisionPackage(report).Descendants("class").Single().SetAttributeValue("filename", "LinuxWorkerProcess.cs");
+        await fixture.WriteBoundReportAsync(report);
+
+        await fixture.AssertInputRejectedAsync("one existing Supervision candidate source file per class");
+    }
+
     [Theory]
     [InlineData(false, "existing Supervision candidate source file per class")]
     [InlineData(true, "source roots must remain in the current checkout")]
@@ -1151,6 +1204,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("relative", "must be absolute after resolution")]
     [InlineData("extra artifact", "does not contain exactly the timings-attested raw reports")]
     [InlineData("unsafe project slug", "unique canonical project shards")]
+    [InlineData("overlong project slug", "unique canonical project shards")]
     public async Task ComposeAsync_RequiresCanonicalAttestedProjectArtifacts(string defect, string diagnostic)
     {
         using var fixture = new Fixture();
@@ -1173,13 +1227,14 @@ public sealed class ObservationCoverageSupplementTests
             File.WriteAllText(TestPathUtils.PathUnder(directory, ObservationCoverageSupplement.ReportFileName),
                 fixture.BaselineReport);
         }
-        else if (defect == "unsafe project slug")
+        else if (defect is "unsafe project slug" or "overlong project slug")
         {
             var originalDirectory = Path.GetDirectoryName(fixture.RawReports[0])!;
-            var unsafeDirectory = TestPathUtils.PathUnder(fixture.ProjectRoot, "Project with spaces");
-            Directory.Move(originalDirectory, unsafeDirectory);
+            var slug = defect == "unsafe project slug" ? "Project with spaces" : new string('a', 129);
+            var rejectedDirectory = TestPathUtils.PathUnder(fixture.ProjectRoot, slug);
+            Directory.Move(originalDirectory, rejectedDirectory);
             reports = fixture.RawReports.Skip(1)
-                .Append(TestPathUtils.PathUnder(unsafeDirectory, ObservationCoverageSupplement.ReportFileName)).ToArray();
+                .Append(TestPathUtils.PathUnder(rejectedDirectory, ObservationCoverageSupplement.ReportFileName)).ToArray();
         }
 
         var mergeCalled = false;
@@ -1339,16 +1394,17 @@ public sealed class ObservationCoverageSupplementTests
         private readonly string _sourceRelativePath;
         private readonly string _qualificationSourceRelativePath;
 
-        internal Fixture(string runId = RunId, int replayBranchesCovered = 2)
+        internal Fixture(string runId = RunId, int replayBranchesCovered = 2, bool syntheticRepositoryRoot = false)
         {
             _parent = CreatePhysicalTempDirectory();
             _inputRunId = runId;
-            RepositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+            RepositoryRoot = syntheticRepositoryRoot
+                ? TestPathUtils.PathUnder(_parent, "repository")
+                : TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
             _supervisionRoot = TestPathUtils.PathUnder(RepositoryRoot, "Evidence", SupervisionModule);
             var sourceFile = TestPathUtils.PathUnder(_supervisionRoot, SourceFilename);
             _sourceRelativePath = Path.GetRelativePath(RepositoryRoot, sourceFile).Replace('\\', '/');
-            var qualificationSourceFile = TestPathUtils.PathUnder(RepositoryRoot, "tools", QualificationModule,
-                QualificationSourceFile);
+            var qualificationSourceFile = QualificationSourcePath;
             _qualificationSourceRelativePath = Path.GetRelativePath(RepositoryRoot, qualificationSourceFile).Replace('\\', '/');
             Root = _parent;
             CoverageDirectory = TestPathUtils.PathUnder(_parent, "coverage");
@@ -1362,6 +1418,13 @@ public sealed class ObservationCoverageSupplementTests
             Identity = new SolutionCoverageIdentity(Commit, Tree, ObservationCoverageSupplement.RequiredSdk);
             Run = RunWith(runId);
 
+            if (syntheticRepositoryRoot)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(sourceFile)!);
+                File.WriteAllText(sourceFile, "test-owned Supervision source");
+                Directory.CreateDirectory(Path.GetDirectoryName(qualificationSourceFile)!);
+                File.WriteAllText(qualificationSourceFile, "test-owned Qualification source");
+            }
             Directory.CreateDirectory(ProjectRoot);
             Directory.CreateDirectory(InputDirectory);
             BaselineReport = BuildReport(RepositoryRoot, _sourceRelativePath, [new(1, true, 1, 2), new(2, false), new(3, true)])
@@ -1397,6 +1460,9 @@ public sealed class ObservationCoverageSupplementTests
 
         internal string Root { get; }
         internal string RepositoryRoot { get; }
+        internal string SupervisionSourceRoot => _supervisionRoot;
+        internal string QualificationSourcePath => TestPathUtils.PathUnder(RepositoryRoot, "tools", QualificationModule,
+            QualificationSourceFile);
         internal string CoverageDirectory { get; }
         internal string ProjectRoot { get; }
         internal string InputDirectory { get; }
