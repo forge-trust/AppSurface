@@ -462,11 +462,19 @@ internal sealed class LinuxProcessIdentity : IDisposable
         return new(last, ids.Uids, ids.Gids, group);
     }
 
-    private static byte[] ReadBounded(SafeFileHandle handle, int maximum, CancellationToken token)
+    /// <summary>Reads a positional snapshot with a one-byte overflow probe from a caller-owned descriptor.</summary>
+    /// <param name="handle">The open descriptor to sample without transferring its ownership.</param>
+    /// <param name="maximum">The fixed byte limit for the selected proc record, from 1 to <see cref="LinuxProcessData.MaximumStatusBytes"/>.</param>
+    /// <param name="token">The original sampling cancellation token.</param>
+    /// <returns>The bytes read through EOF within the limit.</returns>
+    /// <remarks>The caller authenticates the proc descriptor. This read alone grants no live process identity.</remarks>
+    internal static byte[] ReadBounded(SafeFileHandle handle, int maximum, CancellationToken token)
     {
+        if (maximum is < 1 or > LinuxProcessData.MaximumStatusBytes)
+            throw new ArgumentOutOfRangeException(nameof(maximum));
         var bytes = new byte[maximum + 1];
         var offset = 0;
-        while (offset < bytes.Length)
+        while (true)
         {
             token.ThrowIfCancellationRequested();
             var count = RandomAccess.Read(handle, bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset);
@@ -475,7 +483,6 @@ internal sealed class LinuxProcessIdentity : IDisposable
             offset += count;
             if (offset > maximum) throw Rejected();
         }
-        throw Rejected();
     }
 
     private static ProcNodeMetadata InspectRetainedProcess(SafeFileHandle handle, ref LinuxControlFailureStage stage)

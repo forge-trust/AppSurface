@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
+using Microsoft.Win32.SafeHandles;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -239,6 +241,78 @@ public sealed class LinuxProcessIdentityTests
         Reject(() => LinuxProcessData.RequireSameIdentity(before,
             after with { ControlGroup = before.ControlGroup + "/child" }));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(LinuxProcessData.MaximumStatBytes - 1)]
+    [InlineData(LinuxProcessData.MaximumStatBytes)]
+    public void PositionalReadReturnsEveryByteThroughEofAtOrBelowLimit(int length)
+    {
+        var expected = new byte[length];
+        for (var index = 0; index < expected.Length; index++)
+            expected[index] = (byte)(index % 251);
+        using var file = OpenSample();
+        file.Write(expected);
+        file.Flush();
+
+        var read = LinuxProcessIdentity.ReadBounded(file.SafeFileHandle, LinuxProcessData.MaximumStatBytes,
+            CancellationToken.None);
+
+        Assert.Equal(expected, read);
+        Assert.Equal(length, file.Position);
+    }
+
+    [Fact]
+    public void PositionalReadRejectsTheFirstByteBeyondTheLimit()
+    {
+        using var file = OpenSample();
+        file.SetLength(LinuxProcessData.MaximumStatBytes + 1);
+
+        Reject(() => LinuxProcessIdentity.ReadBounded(file.SafeFileHandle,
+            LinuxProcessData.MaximumStatBytes, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(LinuxProcessData.MaximumStatusBytes + 1)]
+    [InlineData(int.MaxValue)]
+    public void PositionalReadRejectsAnInvalidLimitBeforeAllocatingOrReading(int maximum)
+    {
+        using var handle = new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+
+        Assert.Throws<ArgumentOutOfRangeException>("maximum", () =>
+            LinuxProcessIdentity.ReadBounded(handle, maximum, CancellationToken.None));
+    }
+
+    [Fact]
+    public void CancelledCapturePreservesTheOriginalTokenBeforeSampling()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var error = Assert.ThrowsAny<OperationCanceledException>(() =>
+            LinuxProcessIdentity.CaptureOwner((uint)Environment.ProcessId, Owner, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+    }
+
+    [Fact]
+    public void CancelledReadPreservesTheOriginalTokenWithoutReadingTheDescriptor()
+    {
+        using var handle = new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var error = Assert.ThrowsAny<OperationCanceledException>(() =>
+            LinuxProcessIdentity.ReadBounded(handle, LinuxProcessData.MaximumStatBytes, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+    }
+
+    private static FileStream OpenSample() =>
+        new(TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-proc-sample-" + Guid.NewGuid().ToString("N")),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096, FileOptions.DeleteOnClose);
 
     private static void RequireWorker(LinuxProcessSample sample) =>
         LinuxProcessData.RequireExpected(sample, 123, 65010, 65011, Worker, LinuxProcessSamplingRole.Worker);
