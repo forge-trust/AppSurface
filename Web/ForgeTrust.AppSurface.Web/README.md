@@ -38,6 +38,31 @@ Modules that want to participate in the web startup lifecycle should implement t
 
 The base class for the application bootstrapping logic. While `WebApp` uses a generic version of this internally, you can extend it if you need deep customization of the host builder or service configuration logic.
 
+#### Short-lived test hosts
+
+In suites that create a `WebStartup` host per test, dispose the client, await host stop, and dispose the host on
+every test path. `TestServer` selects the in-process transport. Apps choose their own environment and startup
+settings. The Docs lifecycle follows the [same shutdown contract](../ForgeTrust.AppSurface.Docs/README.md#harvest-and-host-lifetime)
+in Development and in production.
+
+Downstream integrations can extend the lifetime of a test host. ASP.NET Core's app-configured `UseRateLimiter`
+creates an endpoint limiter with a periodic timer. The supported .NET 10.0.13 and 10.0.15 and the .NET 11.0.0
+sources still have no middleware disposal path for that limiter. Apps that call `IHttpClientFactory.CreateClient`
+can keep a disposed provider reachable during handler expiry and cleanup. The default handler lifetime is two minutes,
+and cleanup also relies on handler liveness. Measure these integrations independently when diagnosing retained providers.
+[ASP.NET Core rate-limiter issue](https://github.com/dotnet/aspnetcore/issues/66434) ·
+[HTTP client factory lifetime management](https://learn.microsoft.com/en-us/dotnet/core/extensions/httpclient-factory#httpclient-lifetime-management)
+
+Separate `TestServer` diagnostics on .NET 10.0.13 and TestHost 10.0.2 exercised 12 Development hosts per integration.
+With `UseRateLimiter`, all 12 providers survived the bounded collection immediately after disposal and again five
+seconds later. The process had 12 additional active timers. With a factory client created and disposed on each host,
+all 12 providers survived immediate collection and collection two minutes and twenty seconds later. The observed
+handler lifetime was two minutes. [HTTP factory cleanup implementation](https://github.com/dotnet/runtime/blob/v10.0.13/src/libraries/Microsoft.Extensions.Http/src/DefaultHttpClientFactory.cs)
+
+Suites that only need Docs on demand can choose `AppSurfaceDocs:Harvest:StartupMode=Disabled`. That defers the
+initial harvest to a Docs read, and strict startup still takes precedence. A startup CPU comparison should hold the
+Development environment constant and measure the first Docs and Razor responses as well as build and start.
+
 ## Features
 
 ### Theme pairs quickstart

@@ -241,9 +241,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     needs: [coverage-evidence-plan, coverage-cli-candidate]
     if: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
-    # Leave time for the native suite, candidate installation, and evidence upload.
+    # Leave time for the native suites, candidate installation, and evidence upload.
     # CLI tests retain their two-minute hang detector. Keycloak collection has its own deadline.
-    timeout-minutes: ${{ (matrix.nativePlatform == 'Darwin' || matrix.nativePlatform == 'Windows') && 40 || 20 }}
+    timeout-minutes: ${{ (matrix.nativePlatform == 'Darwin' || matrix.nativePlatform == 'Windows') && 45 || 25 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.coverage-evidence-plan.outputs.native_coverage_inventory).matrix }}
@@ -295,6 +295,8 @@ jobs:
           cache-dependency-path: |
             Aspire/ForgeTrust.AppSurface.Aspire.Tests/packages.lock.json
             Cli/ForgeTrust.AppSurface.Cli.Tests/packages.lock.json
+            Caching/ForgeTrust.AppSurface.Caching.Tests/packages.lock.json
+            Web/ForgeTrust.AppSurface.Docs.Tests/packages.lock.json
             Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/packages.*.lock.json
             Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/packages.*.lock.json
             examples/auth-aspire-keycloak-apphost/packages.*.lock.json

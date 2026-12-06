@@ -60,6 +60,20 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
     ];
 
+    private static readonly string[] ExpectedDocsAndCachingSelectors =
+    [
+        "FullyQualifiedName~ForgeTrust.AppSurface.Caching.Tests.MemoTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestShutdownTests",
+        "FullyQualifiedName~AppSurfaceDocsSnapshotCommitTests",
+        "FullyQualifiedName~AppSurfaceDocsInstancesTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestCoordinatorTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestProgressReporterTests",
+        "FullyQualifiedName~DocAggregatorTests",
+        "FullyQualifiedName~AppSurfaceDocsWebModuleTests",
+        "FullyQualifiedName~AppSurfaceDocsHarvestFailurePreflightServiceTests",
+        "FullyQualifiedName~RecommendationSnapshotTests",
+    ];
+
     private readonly YamlMappingNode _workflow;
     private readonly YamlMappingNode _buildWorkflow;
     private readonly YamlMappingNode _packageWorkflow;
@@ -299,10 +313,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             .Concat(ExpectedSharedCliSelectors.Take(2))
             .Concat(ExpectedCoverageSecurityOnlySelectors.Skip(8))
             .Concat(ExpectedSharedCliSelectors.Skip(2))
+            .Concat(ExpectedDocsAndCachingSelectors)
             .ToArray();
 
         Assert.Equal(expected, selectors);
-        Assert.Equal(2187, System.Text.Encoding.UTF8.GetByteCount(string.Join("|", selectors)));
         var lockedRestoreStep = FindStep(securitySteps, "Restore selected native coverage tests (locked)");
         var lockedRestore = lockedRestoreStep["run"].AsScalar();
         const string loadProjects = "$projects = @(ConvertFrom-Json -AsHashtable $env:COVERAGE_TEST_PROJECTS)";
@@ -581,7 +595,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageSecurity["if"].AsScalar());
         Assert.Equal("${{ fromJSON(needs.coverage-evidence-plan.outputs.native_coverage_inventory).matrix }}",
             coverageSecurity["strategy"].AsMapping()["matrix"].AsScalar());
-        Assert.Equal("${{ (matrix.nativePlatform == 'Darwin' || matrix.nativePlatform == 'Windows') && 40 || 20 }}",
+        Assert.Equal("${{ (matrix.nativePlatform == 'Darwin' || matrix.nativePlatform == 'Windows') && 45 || 25 }}",
             coverageSecurity["timeout-minutes"].AsScalar());
         Assert.Equal("Coverage security contracts (${{ matrix.runner }})", coverageSecurity["name"].AsScalar());
         Assert.Equal("${{ matrix.keycloak }}",

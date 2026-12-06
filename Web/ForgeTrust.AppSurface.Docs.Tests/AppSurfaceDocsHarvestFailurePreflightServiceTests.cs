@@ -2,9 +2,12 @@ using FakeItEasy;
 using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -53,6 +56,91 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
 
         A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
             .MustNotHaveHappened();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectHostDisposal_ShouldApplyTheHostBudgetToAFactoryRegisteredAggregatorBeforeStartup(
+        bool budgetExpiredAtEntry)
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workJoin = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var harvester = A.Fake<IDocHarvester>();
+        A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
+            .ReturnsLazily((string _, CancellationToken token) => HoldHarvestAsync(token));
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = Path.GetTempPath()
+        });
+        if (budgetExpiredAtEntry)
+        {
+            builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.Zero);
+        }
+
+        builder.Services.AddControllersWithViews();
+        builder.Services.AddSingleton(services =>
+        {
+            var aggregator = new DocAggregator(
+                [harvester],
+                services.GetRequiredService<AppSurfaceDocsOptions>(),
+                services.GetRequiredService<IWebHostEnvironment>(),
+                services.GetRequiredService<IMemo>(),
+                services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>(),
+                services.GetRequiredService<ILogger<DocAggregator>>());
+            aggregator.HarvestLifetime.ObserveNextWorkJoin(workJoin);
+            return aggregator;
+        });
+        builder.Services.AddAppSurfaceDocs();
+        var app = builder.Build();
+
+        Task? disposal = null;
+        try
+        {
+            var coordinator = app.Services.GetRequiredService<AppSurfaceDocsHarvestCoordinator>();
+            var read = app.Services.GetRequiredService<DocAggregator>().GetDocsAsync();
+            await started.Task.WaitAsync(timeout);
+
+            disposal = Task.Run(async () => await app.DisposeAsync());
+            await cancellationObserved.Task.WaitAsync(timeout);
+            var joinedWork = await workJoin.Task.WaitAsync(timeout);
+            Assert.False(joinedWork.IsCompleted);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => coordinator.RequestRebuildAsync(CancellationToken.None).AsTask());
+            if (budgetExpiredAtEntry)
+            {
+                await disposal.WaitAsync(timeout);
+                Assert.False(joinedWork.IsCompleted);
+            }
+            else
+            {
+                Assert.False(disposal.IsCompleted);
+            }
+
+            release.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(timeout));
+            await disposal.WaitAsync(timeout);
+        }
+        finally
+        {
+            release.TrySetResult();
+            disposal ??= Task.Run(async () => await app.DisposeAsync());
+            await disposal.WaitAsync(timeout);
+        }
+
+        async Task<IReadOnlyList<DocNode>> HoldHarvestAsync(CancellationToken token)
+        {
+            using var registration = token.Register(() => cancellationObserved.TrySetResult());
+            started.TrySetResult();
+            await release.Task;
+            token.ThrowIfCancellationRequested();
+            return [];
+        }
     }
 
     [Fact]
@@ -212,15 +300,19 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task StartAsync_ShouldThrowRedactedException_WhenStrictModeIsEnabledAndHarvestFailed(bool includeCoordinator)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StartAsync_ShouldThrowRedactedException_WhenStrictModeIsEnabledAndHarvestFailed(
+        bool includeCoordinator,
+        bool throwOnCritical)
     {
         var harvester = A.Fake<IDocHarvester>();
         A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
             .Throws(new InvalidOperationException("raw failure"));
         var aggregator = CreateAggregator([harvester], repositoryRoot: "/tmp/private-repo");
-        var service = CreateService(aggregator, failOnFailure: true, includeCoordinator: includeCoordinator);
+        var logger = new RecordingLogger<AppSurfaceDocsHarvestFailurePreflightService>(throwOnCritical);
+        var service = CreateService(aggregator, failOnFailure: true, includeCoordinator: includeCoordinator, logger: logger);
 
         var exception = await Assert.ThrowsAsync<AppSurfaceDocsHarvestFailedException>(
             async () => await service.StartAsync(CancellationToken.None));
@@ -234,7 +326,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         Assert.Contains(DocHarvestDiagnosticCodes.HarvesterFailed, exception.Message, StringComparison.Ordinal);
         Assert.Contains(DocHarvestDiagnosticCodes.AllFailed, exception.Message, StringComparison.Ordinal);
         Assert.All(exception.Summary.Diagnostics, diagnostic => Assert.False(string.IsNullOrWhiteSpace(diagnostic.Fix)));
-        AssertCriticalLogIncludesException(_preflightLogger, exception);
+        AssertCriticalLogIncludesException(logger, exception);
     }
 
     [Fact]
@@ -366,7 +458,8 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         DocAggregator aggregator,
         bool failOnFailure,
         AppSurfaceDocsHarvestStartupMode startupMode = AppSurfaceDocsHarvestStartupMode.Disabled,
-        bool includeCoordinator = true)
+        bool includeCoordinator = true,
+        ILogger<AppSurfaceDocsHarvestFailurePreflightService>? logger = null)
     {
         return new AppSurfaceDocsHarvestFailurePreflightService(
             new AppSurfaceDocsOptions
@@ -378,7 +471,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
                 }
             },
             aggregator,
-            _preflightLogger,
+            logger ?? _preflightLogger,
             includeCoordinator ? CreateCoordinator(aggregator) : null);
     }
 
@@ -418,7 +511,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
                     StringComparison.Ordinal) ?? false));
     }
 
-    private sealed class RecordingLogger<T> : ILogger<T>
+    private sealed class RecordingLogger<T>(bool throwOnCritical = false) : ILogger<T>
     {
         private readonly List<LogEntry> _entries = [];
 
@@ -443,6 +536,10 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
             Func<TState, Exception?, string> formatter)
         {
             _entries.Add(new LogEntry(logLevel, formatter(state, exception), exception));
+            if (throwOnCritical && logLevel == LogLevel.Critical)
+            {
+                throw new InvalidOperationException("The logger failed to write a critical error.");
+            }
         }
 
         public sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);
