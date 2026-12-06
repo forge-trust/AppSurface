@@ -1,0 +1,10 @@
+<Project>
+  <!-- Preserve the build-property path used by the native N01–N03 runner. -->
+  <PropertyGroup>
+    <EvidencePrivateQualification Condition="'$(EvidencePrivateQualification)' == ''">None</EvidencePrivateQualification>
+  </PropertyGroup>
+  <Target Name="ValidateEvidencePrivateQualification" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(EvidencePrivateQualification)' != 'None'"
+           Text="EvidencePrivateQualification must be None." />
+  </Target>
+</Project>

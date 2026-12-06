@@ -1,0 +1,113 @@
+# Linux qualification for the empty Observation worker
+
+The [Linux qualification workflow](../workflows/issue779-checkpoint1-worker.yml)
+runs the ordinary N01–N03 baseline from the current checkout. N01 runs the
+root supervisor and authenticated nonroot worker to completion. N02 and N03
+exercise rejection at the entry and peer checks. The worker accepts only the
+empty Observation plan and produces informational evidence. Full
+[#779](https://github.com/forge-trust/AppSurface/issues/779) qualification also
+requires N04–N16.
+
+The workflow checks out the exact source commit with credential persistence
+disabled. The protected fixture requires Linux x64, systemd, root-owned
+isolated inputs, and distinct worker credentials. The ordinary
+[Supervision library](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md)
+and its [private qualification executable](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
+own admission, execution, and final workspace and account custody. A portable
+test, prepared plan, or coverage report cannot close the native qualification.
+
+## Source, build, and native execution
+
+1. [Capture the source](capture-source.py) from the clean checkout. The capture
+   binds the current commit, tree, modes, and exact file hashes. The workflow
+   rechecks the same source after build and the original native procedure.
+2. [Prepare the runtime](prepare-runtime.py) in a fresh private output tree.
+   Use the actual distribution-matched, framework-dependent runtime closure.
+   The separate pinned .NET SDK 10.0.402 compiles the qualifier and is excluded
+   from the protected runtime. Build and runtime sources are disjoint.
+3. [Publish the qualifier](publish.py) and the fixed [peer helper](publish-helpers.py)
+   with locked restore and Release publish. The build receipt records the
+   original successful command exits and bounded log hashes, the tool and
+   runtime inventories, and the current source capture. Source and build
+   records are prerequisites for the native procedure.
+4. [Prepare and run the fixed procedure](run-native.py). Preparation validates
+   all prerequisite bytes and starts no native work. The root entry runs on a
+   fresh GitHub Ubuntu runner with a cleared environment. Its original
+   900-second bound covers verification, staging, execution, cleanup, and
+   retention. Product, fixture, and containment operations keep their own
+   existing deadlines.
+
+The driver uses the following interface. Use `None` for the ordinary
+baseline. Preparation and native output paths must be fresh. The workflow
+owns invocation of the protected driver.
+
+```text
+run-native.py prepare --source-capture FILE --source HEAD --selector None
+  --tool TOOL --runtime RUNTIME --build-receipt FILE --output FRESH_PLAN_DIR
+run-native.py run --plan PLAN_DIR/plan.json --output FRESH_NATIVE_DIR
+  --workflow-identity github-actions-RUN-ATTEMPT
+```
+
+The dispatcher prepares private copies of `plan.json`, `source.json`,
+`build-receipt.json`, `procedure-inventory.json`, and `execution.json`. The
+execution record binds the original workflow identity and input generation.
+The driver loads the [fixed slot adapter](procedures/slot/adapter.py) and
+[bridge](procedures/slot/bridge.py) from the hash-checked source capture.
+The adapter executes the procedure and independently reads back the fixed
+retained files under the original deadline. Verified case rows must match the
+original result, in N01, N02, N03 order. Each row binds its procedure and
+evidence hashes and requires a passed, unskipped case. The driver publishes
+a successful `result.json` after all three records verify.
+
+Only retain the bounded result, receipts, and diagnostic files. Sealed input
+trees and installed images remain outside the artifact output. The
+[retention check](check-retention.py) runs after the original operations join
+and before upload. Native failures emit the closed
+`issue779-checkpoint1-driver-failure-v1` record. It reports the category, stage,
+error kind, and optional numeric errno. Unresolved or ambiguous runtime
+dependencies can also produce a bounded, private
+`native/os-audit-dependency.json` diagnostic. Preserve the original failed
+result when using either record for diagnosis.
+
+The [runtime materializer](prepare-runtime.py) and
+[image inventory helper](binding.py) check ownership, modes, identities,
+hashes, and complete node inventories. Build children use umask `022` inside
+owner-private parents to create files with the required canonical modes.
+Promoting a failed or partially prepared image is prohibited. Start with a
+fresh output after a preparation failure.
+
+## Native coverage and the Build gate
+
+After pristine qualification succeeds, the [coverage driver](observation-coverage.py)
+runs separate supervisor and worker replays of the same N01–N03 procedure.
+The worker replay measures the authenticated body and selected Supervision
+code. The [worker observer](observation_worker_hits.py) verifies the original
+credential and process sample against the joined worker result and binds the
+tracker output to that process. Both modules must report hits, including the
+authenticated Qualification state machine.
+
+The workflow publishes `observation-coverage-None-{runId}-{runAttempt}`.
+Its receipt binds the current source capture, completed replay result, and
+Cobertura bytes to the current run and attempt. The
+[solution collector](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers)
+validates that single supplement and merges it with the original solution
+shards. The existing solution and combined patch coverage gates then use the
+selected reports.
+
+Check **Combined patch coverage** in [Build](../workflows/build.yml) for the
+exact line and branch counts and any missing measurement. The
+`coverage-gate-reports` artifact carries the same-attempt evidence. Use archived
+or local-only measurements to identify targets and report which inputs they
+used. A passing CI result requires the fresh, verified combined reports.
+
+## Portable checks
+
+Run the retained Python tests from a development checkout:
+
+```bash
+python3 -B -m unittest discover -s .github/issue779-checkpoint1 -p 'test_*.py'
+```
+
+These tests verify source and inventory bindings, protocol records, shell
+materialization, and bounded artifacts. The protected Linux workflow exercises
+the actual UID, peer, process, and custody boundaries.
