@@ -798,10 +798,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var transport = download["with"].AsMapping();
         var artifact = upload["with"].AsMapping()["name"].AsScalar();
         Assert.Equal("observation-coverage-None-${{ github.run_id }}-${{ github.run_attempt }}", artifact);
-        Assert.Equal(artifact, transport["pattern"].AsScalar());
+        Assert.Equal(artifact, transport["name"].AsScalar());
+        Assert.Equal("${{ runner.temp }}/observation-coverage/" + artifact, transport["path"].AsScalar());
         Assert.DoesNotContain(new YamlScalarNode("merge-multiple"), transport.Children.Keys);
         Assert.DoesNotContain(new YamlScalarNode("run-id"), transport.Children.Keys);
-        Assert.Contains("--observation-coverage-directory", collect["run"].AsScalar());
+        Assert.Contains("--observation-coverage-directory \"$RUNNER_TEMP/observation-coverage\"", collect["run"].AsScalar());
     }
 
     [Fact]
