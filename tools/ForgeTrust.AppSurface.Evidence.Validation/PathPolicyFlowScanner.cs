@@ -81,7 +81,11 @@ internal static partial class PathPolicyRules
                 var point = pending.Dequeue();
                 var block = blocks[point.Ordinal];
                 var output = incoming[point].Clone();
-                var handlers = ExceptionRoutes(graph.Root, block.EnclosingRegion, point, framework.ExceptionType, null).ToArray();
+                var search = point.ExceptionSearch;
+                var handlers = search is null
+                    ? ExceptionRoutes(graph.Root, block.EnclosingRegion, ExceptionTypes.AssignableTo(framework.ExceptionType),
+                        point.Context).ToArray()
+                    : ExceptionRoutesAfterFilter(graph.Root, search).ToArray();
                 var thrownObject = block.FallThroughSuccessor?.Semantics == ControlFlowBranchSemantics.Throw
                     && block.BranchValue is { } thrownValue ? Unwrap(thrownValue) as IObjectCreationOperation : null;
                 foreach (var operation in block.Operations)
@@ -115,17 +119,29 @@ internal static partial class PathPolicyRules
                         return;
                     if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow)
                     {
-                        var exceptionHandlers = thrownObject?.Type is INamedTypeSymbol thrownType
-                            ? ExceptionRoutes(graph.Root, block.EnclosingRegion, point, framework.ExceptionType, thrownType)
+                        ExceptionTypes? thrownTypes = branch.Semantics switch
+                        {
+                            ControlFlowBranchSemantics.Rethrow => point.Context.Caught?.Types,
+                            _ when thrownObject?.Type is INamedTypeSymbol thrownType => ExceptionTypes.Exact(thrownType),
+                            _ => null,
+                        };
+                        var exceptionHandlers = search is null && thrownTypes is { } types
+                            ? ExceptionRoutes(graph.Root, block.EnclosingRegion, types, point.Context)
                             : handlers;
                         foreach (var handler in exceptionHandlers)
                             Enqueue(handler, output);
                         return;
                     }
-                    if (branch.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling
-                        && point.FinallyRegion?.LastBlockOrdinal == block.Ordinal && point.Resume is { } continuation)
+                    if (branch.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling && search is not null)
                     {
-                        Enqueue(continuation, output);
+                        foreach (var handler in handlers)
+                            Enqueue(handler, output);
+                        return;
+                    }
+                    if (branch.Semantics == ControlFlowBranchSemantics.StructuredExceptionHandling
+                        && point.Context.Finally is { } frame && frame.Region.LastBlockOrdinal == block.Ordinal)
+                    {
+                        Enqueue(frame.Resume, output);
                         return;
                     }
                     if (branch.Destination is not { } destination)
@@ -134,7 +150,15 @@ internal static partial class PathPolicyRules
                     var state = output.Clone();
                     if (block.BranchValue is { } condition)
                         RefineRelativeLocals(condition, state, conditionIsTrue);
-                    Enqueue(ViaFinally(point.MoveTo(destination.Ordinal), branch.FinallyRegions), state);
+
+                    if (search is not null && IsWithin(search.CatchRegion, destination.Ordinal))
+                    {
+                        var catchPoint = EnterCatch(search.CatchRegion, destination.Ordinal, search.MatchedTypes, search.Origin);
+                        Enqueue(ViaFinally(catchPoint, search.PendingFinalizers, search.Origin), state);
+                        return;
+                    }
+
+                    Enqueue(ViaFinally(point.MoveTo(destination.Ordinal), branch.FinallyRegions, point.Context), state);
                 }
             }
 
@@ -173,12 +197,14 @@ internal static partial class PathPolicyRules
         }
 
         private static IEnumerable<FlowPoint> ExceptionRoutes(
-            ControlFlowRegion root, ControlFlowRegion enclosing, FlowPoint source,
-            INamedTypeSymbol exceptionType, INamedTypeSymbol? thrownType)
+            ControlFlowRegion root,
+            ControlFlowRegion enclosing,
+            ExceptionTypes exceptionTypes,
+            FlowContext origin,
+            PendingFinally? pendingFinalizers = null,
+            ControlFlowRegion? afterHandler = null)
         {
-            // Roslyn has implicit exception edges. Follow the protected regions
-            // outward and apply any intervening finally blocks before a handler.
-            var finalizers = new List<ControlFlowRegion>();
+            // Search catch clauses and filters before running intervening finally blocks.
             // Lambda and local-function graphs link their root to the containing
             // graph's region. Their basic-block ordinals are independent.
             for (var region = enclosing; region != root && region.EnclosingRegion is { } parent; region = parent)
@@ -187,26 +213,72 @@ internal static partial class PathPolicyRules
                     continue;
                 if (parent.Kind == ControlFlowRegionKind.TryAndCatch)
                 {
-                    foreach (var handler in parent.NestedRegions.Skip(1))
+                    var candidates = parent.NestedRegions.Skip(1);
+                    if (afterHandler is not null && ReferenceEquals(afterHandler.EnclosingRegion, parent))
                     {
-                        var catchType = handler.ExceptionType;
-                        if (thrownType is not null && catchType is not null && !IncludesType(catchType, thrownType))
+                        var handlerIndex = parent.NestedRegions.IndexOf(afterHandler);
+                        candidates = parent.NestedRegions.Skip(handlerIndex + 1);
+                    }
+
+                    foreach (var handler in candidates)
+                    {
+                        if (exceptionTypes.MatchCatch(handler.ExceptionType as INamedTypeSymbol) is not { } matched)
                             continue;
-                        yield return ViaFinally(source.MoveTo(handler.FirstBlockOrdinal), finalizers);
-                        if (handler.Kind == ControlFlowRegionKind.Catch
-                            && (thrownType is not null || catchType is null || IncludesType(catchType, exceptionType)))
+
+                        yield return RouteToHandler(handler, matched, pendingFinalizers, origin);
+
+                        if (matched == exceptionTypes)
                             yield break;
+
+                        // The remaining routes describe exceptions that never entered this clause.
+                        exceptionTypes = exceptionTypes.Excluding(matched.UpperBound);
                     }
                 }
                 else if (parent.Kind == ControlFlowRegionKind.TryAndFinally)
                 {
-                    finalizers.Add(parent.NestedRegions[1]);
+                    pendingFinalizers = new PendingFinally(parent.NestedRegions[1], pendingFinalizers);
                 }
             }
 
-            if (finalizers.Count > 0)
-                yield return ViaFinally(source.MoveTo(-1), finalizers);
+            if (pendingFinalizers is not null)
+                yield return ViaFinally(FlowPoint.Exit, pendingFinalizers, origin);
         }
+
+        private static IEnumerable<FlowPoint> ExceptionRoutesAfterFilter(
+            ControlFlowRegion root,
+            ExceptionSearchContext search)
+        {
+            var tryRegion = search.Handler.EnclosingRegion!.NestedRegions[0];
+            return ExceptionRoutes(root, tryRegion, search.MatchedTypes, search.Origin,
+                search.PendingFinalizers, search.Handler);
+        }
+
+        private static FlowPoint RouteToHandler(
+            ControlFlowRegion handler,
+            ExceptionTypes matchedTypes,
+            PendingFinally? pendingFinalizers,
+            FlowContext origin)
+        {
+            if (handler.Kind == ControlFlowRegionKind.FilterAndHandler)
+            {
+                var filter = handler.NestedRegions.First(region => region.Kind == ControlFlowRegionKind.Filter);
+                var catchRegion = handler.NestedRegions.First(region => region.Kind == ControlFlowRegionKind.Catch);
+                var search = new ExceptionSearchContext(handler, catchRegion, matchedTypes, pendingFinalizers, origin);
+                return new FlowPoint(filter.FirstBlockOrdinal, origin.At(filter.FirstBlockOrdinal), search);
+            }
+
+            var catchPoint = EnterCatch(handler, handler.FirstBlockOrdinal, matchedTypes, origin);
+            return ViaFinally(catchPoint, pendingFinalizers, origin);
+        }
+
+        private static FlowPoint EnterCatch(ControlFlowRegion region, int ordinal, ExceptionTypes types, FlowContext origin)
+        {
+            var context = origin.At(ordinal);
+            return new(ordinal, context with { Caught = new CatchContext(region, types, context.Caught) });
+        }
+
+        private static bool IsWithin(ControlFlowRegion region, int ordinal) =>
+            ordinal >= region.FirstBlockOrdinal && ordinal <= region.LastBlockOrdinal;
 
         private static bool IncludesType(ITypeSymbol possibleBase, INamedTypeSymbol type)
         {
@@ -216,15 +288,28 @@ internal static partial class PathPolicyRules
             return false;
         }
 
-        private static FlowPoint ViaFinally(FlowPoint destination, IReadOnlyList<ControlFlowRegion> finalizers)
+        private static FlowPoint ViaFinally(
+            FlowPoint destination, IReadOnlyList<ControlFlowRegion> finalizers, FlowContext origin)
         {
             for (var index = finalizers.Count - 1; index >= 0; index--)
-            {
-                var region = finalizers[index];
-                destination = new FlowPoint(region.FirstBlockOrdinal, region, destination);
-            }
+                destination = EnterFinally(finalizers[index], destination, origin);
 
             return destination;
+        }
+
+        private static FlowPoint ViaFinally(FlowPoint destination, PendingFinally? pending, FlowContext origin)
+        {
+            for (var step = pending; step is not null; step = step.Inner)
+                destination = EnterFinally(step.Region, destination, origin);
+
+            return destination;
+        }
+
+        private static FlowPoint EnterFinally(ControlFlowRegion region, FlowPoint continuation, FlowContext origin)
+        {
+            var ordinal = region.FirstBlockOrdinal;
+            var context = origin.At(ordinal);
+            return new(ordinal, context with { Finally = new FinallyContext(region, continuation, context.Finally) });
         }
 
         private bool MayThrow(IOperation operation) => operation switch
@@ -243,6 +328,7 @@ internal static partial class PathPolicyRules
         private ILocalSymbol? AssignedLocal(IOperation operation) => Unwrap(operation) switch
         {
             ILocalReferenceOperation local => local.Local,
+            IDeclarationExpressionOperation declaration => AssignedLocal(declaration.Expression),
             // The graph captures a local assignment target when the right side branches.
             IFlowCaptureReferenceOperation capture => model.GetSymbolInfo(capture.Syntax).Symbol as ILocalSymbol,
             _ => null,
@@ -274,19 +360,29 @@ internal static partial class PathPolicyRules
                             Evaluate(assignment.Target, state, report);
                         return value;
                     }
+                case IDeconstructionAssignmentOperation assignment:
+                    {
+                        var writes = new List<(ILocalSymbol Local, PathValue Value)>();
+                        EvaluateDeconstruction(assignment.Target, assignment.Value, state, report, writes);
+                        foreach (var (local, value) in writes)
+                            state.SetLocal(local, value);
+                        return PathValue.Unknown;
+                    }
                 case ICompoundAssignmentOperation assignment when assignment.OperatorKind == BinaryOperatorKind.Add
                     && assignment.OperatorMethod is null && assignment.Type?.SpecialType == SpecialType.System_String
                     && AssignedLocal(assignment.Target) is { } target:
                     {
                         var left = state.GetLocal(target);
                         var right = Evaluate(assignment.Value, state, report);
-                        var combined = PathValue.Merge(left, right);
+                        var combined = PathValue.Concatenate(left, right);
                         var value = ConcatenationValue(assignment.Syntax, combined, state);
                         state.SetLocal(target, value);
                         return value;
                     }
-                case IConversionOperation conversion:
+                case IConversionOperation { OperatorMethod: null } conversion:
                     return Evaluate(conversion.Operand, state, report);
+                case IParenthesizedOperation parenthesized:
+                    return Evaluate(parenthesized.Operand, state, report);
                 case IInvocationOperation invocation:
                     return EvaluateInvocation(invocation, state, report);
                 case IObjectCreationOperation creation:
@@ -298,6 +394,43 @@ internal static partial class PathPolicyRules
                 default:
                     return EvaluateChildren(operation, state, report);
             }
+        }
+
+        private void EvaluateDeconstruction(
+            IOperation target,
+            IOperation? source,
+            State state,
+            bool report,
+            List<(ILocalSymbol Local, PathValue Value)> writes)
+        {
+            target = Unwrap(target);
+            if (target is IDeclarationExpressionOperation declaration)
+                target = declaration.Expression;
+
+            if (target is ITupleOperation tuple)
+            {
+                if (source is not null && Unwrap(source) is ITupleOperation values
+                    && values.Elements.Length == tuple.Elements.Length)
+                {
+                    for (var index = 0; index < tuple.Elements.Length; index++)
+                        EvaluateDeconstruction(tuple.Elements[index], values.Elements[index], state, report, writes);
+                }
+                else
+                {
+                    // A user-defined Deconstruct or an opaque tuple can overwrite every target.
+                    if (source is not null)
+                        Evaluate(source, state, report);
+                    foreach (var element in tuple.Elements)
+                        EvaluateDeconstruction(element, null, state, report, writes);
+                }
+                return;
+            }
+
+            var value = source is null ? PathValue.Unknown : Evaluate(source, state, report);
+            if (AssignedLocal(target) is { } local)
+                writes.Add((local, value));
+            else
+                Evaluate(target, state, report);
         }
 
         private PathValue EvaluateInvocation(
@@ -313,11 +446,13 @@ internal static partial class PathPolicyRules
                 values[argument] = Evaluate(argument.Value, state, report);
 
             var method = invocation.TargetMethod;
-            if (report && IsTwoArgumentFullPath(method, framework))
+            var fullPath = framework.IsPathMethod(method, "GetFullPath")
+                && method.ReturnType.SpecialType == SpecialType.System_String
+                ? values[FindArgument(invocation, 0)] : PathValue.Unknown;
+            if (report && IsTwoArgumentFullPath(method, framework) && fullPath.IsRelative)
             {
                 var child = FindArgument(invocation, 0);
-                if (values[child].IsRelative)
-                    AddFinding(findings, CreateFullPathFinding(invocation, child));
+                AddFinding(findings, CreateFullPathFinding(invocation, child));
             }
 
             if (report && framework.IsFileSystemMethod(method))
@@ -337,30 +472,30 @@ internal static partial class PathPolicyRules
                 }
             }
 
-            InvalidateOutLocals(invocation.Arguments, state);
-            return PathValue.Unknown;
+            InvalidateWritableArguments(invocation.Arguments, state);
+            return fullPath.WithoutProofs();
         }
 
         private PathValue EvaluateObjectCreation(IObjectCreationOperation creation, State state, bool report)
         {
-            var value = PathValue.Unknown;
             foreach (var argument in creation.Arguments)
-                value = PathValue.Merge(value, Evaluate(argument.Value, state, report));
+                Evaluate(argument.Value, state, report);
 
-            InvalidateOutLocals(creation.Arguments, state);
-            return creation.Initializer is { } initializer
-                ? PathValue.Merge(value, Evaluate(initializer, state, report))
-                : value;
+            InvalidateWritableArguments(creation.Arguments, state);
+            if (creation.Initializer is { } initializer)
+                Evaluate(initializer, state, report);
+            return PathValue.Unknown;
         }
 
-        private void InvalidateOutLocals(ImmutableArray<IArgumentOperation> arguments, State state)
+        private void InvalidateWritableArguments(ImmutableArray<IArgumentOperation> arguments, State state)
         {
             // All arguments can still read the prior local value before the call returns.
             foreach (var argument in arguments)
             {
-                if (argument.Parameter?.RefKind == RefKind.Out
+                if (argument.Parameter?.RefKind is RefKind.Out or RefKind.Ref
                     && AssignedLocal(argument.Value) is { } local)
-                    state.SetLocal(local, PathValue.Unknown);
+                    state.SetLocal(local, argument.Parameter.RefKind == RefKind.Out
+                        ? PathValue.Unknown : state.GetLocal(local).WithoutProofs());
             }
         }
 
@@ -377,11 +512,7 @@ internal static partial class PathPolicyRules
                 || !TryParseInterpolated(expression, model, framework, out var shape))
                 return new PathValue(false, nestedOrigins);
 
-            var relative = shape.HasRelativePrefix
-                && shape.Components.All(component => IsRelativeExpression(component, state));
-            var origin = new PathOrigin(operation.Syntax, InterpolationRule, shape.Segments);
-            nestedOrigins.Add(origin);
-            return new PathValue(relative, nestedOrigins);
+            return CreateHandBuiltValue(operation.Syntax, InterpolationRule, shape, state, nestedOrigins);
         }
 
         private PathValue EvaluateConcatenation(
@@ -391,7 +522,7 @@ internal static partial class PathPolicyRules
         {
             var left = Evaluate(operation.LeftOperand, state, report);
             var right = Evaluate(operation.RightOperand, state, report);
-            var combined = PathValue.Merge(left, right);
+            var combined = PathValue.Concatenate(left, right);
 
             return IsMaximalConcatenation(operation.Syntax, model)
                 ? ConcatenationValue(operation.Syntax, combined, state)
@@ -403,10 +534,19 @@ internal static partial class PathPolicyRules
             if (!TryParseConcatenation((ExpressionSyntax)syntax, model, framework, out var shape))
                 return combined;
 
+            return CreateHandBuiltValue(syntax, ConcatenationRule, shape, state, combined.Origins);
+        }
+
+        private PathValue CreateHandBuiltValue(SyntaxNode syntax, string rule, HandBuiltShape shape, State state,
+            IEnumerable<PathOrigin> nestedOrigins)
+        {
             var relative = shape.HasRelativePrefix
-                && shape.Components.All(component => IsRelativeExpression(component, state));
-            var origin = new PathOrigin(syntax, ConcatenationRule, shape.Segments);
-            return new PathValue(relative, combined.Origins.Append(origin));
+                && shape.Components.All(component => ReadStringProof(component, state).IsRelative);
+            var mayExposeRoot = relative && shape.PrefixRequiringNonEmpty is { } prefix
+                && !ReadStringProof(prefix, state).IsNonEmpty;
+            var origin = new PathOrigin(syntax, rule, mayExposeRoot ? [] : shape.Segments);
+            // A recognized shape contains a separator, even if every operand is empty.
+            return new PathValue(relative && !mayExposeRoot, nestedOrigins.Append(origin), isNonEmpty: true);
         }
 
         private PathValue EvaluateChildren(
@@ -414,17 +554,15 @@ internal static partial class PathPolicyRules
             State state,
             bool report)
         {
-            var value = operation.ConstantValue is { HasValue: true, Value: string text }
-                ? new PathValue(IsRelativePathText(text), [])
-                : PathValue.Unknown;
-
             foreach (var child in operation.ChildOperations)
             {
                 if (child is ILocalFunctionOperation or IFlowAnonymousFunctionOperation)
                     continue;
-                value = PathValue.Merge(value, Evaluate(child, state, report));
+                Evaluate(child, state, report);
             }
-            return value;
+            return operation.ConstantValue is { HasValue: true, Value: string text }
+                ? new PathValue(IsRelativePathText(text), [], isNonEmpty: text.Length > 0)
+                : PathValue.Unknown;
         }
 
         private void RefineRelativeLocals(IOperation condition, State state, bool conditionalTruth)
@@ -462,29 +600,120 @@ internal static partial class PathPolicyRules
             }
         }
 
-        private bool IsRelativeExpression(ExpressionSyntax expression, State state)
+        private (bool IsRelative, bool IsNonEmpty) ReadStringProof(ExpressionSyntax expression, State state)
         {
             expression = StripParentheses(expression);
             if (TryGetStringConstant(expression, model, out var text))
-                return IsRelativePathText(text);
+                return (IsRelativePathText(text), text.Length > 0);
 
-            if (model.GetOperation(expression) is ILocalReferenceOperation local)
-                return state.GetLocal(local.Local).IsRelative;
+            if (model.GetOperation(expression) is not ILocalReferenceOperation local)
+                return default;
 
-            return false;
+            var value = state.GetLocal(local.Local);
+            return (value.IsRelative, value.IsNonEmpty);
         }
 
         private static void AddOrigin(Dictionary<OriginKey, PathOrigin> origins, PathOrigin origin) =>
             origins.TryAdd(new(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule), origin);
 
-        private sealed record FlowPoint(int Ordinal, ControlFlowRegion? FinallyRegion = null, FlowPoint? Resume = null)
+        private readonly record struct ExceptionTypes(
+            INamedTypeSymbol UpperBound, bool IsExact, ExcludedExceptionType? Exclusions = null)
         {
-            internal FlowPoint MoveTo(int destination)
+            internal static ExceptionTypes Exact(INamedTypeSymbol type) => new(type, IsExact: true);
+            internal static ExceptionTypes AssignableTo(INamedTypeSymbol type) => new(type, IsExact: false);
+
+            internal ExceptionTypes? MatchCatch(INamedTypeSymbol? catchType)
             {
-                if (FinallyRegion is null || destination >= FinallyRegion.FirstBlockOrdinal && destination <= FinallyRegion.LastBlockOrdinal)
-                    return this with { Ordinal = destination };
-                return Resume!.MoveTo(destination);
+                if (catchType is null || IncludesType(catchType, UpperBound))
+                    return this;
+
+                if (IsExact || !IncludesType(UpperBound, catchType))
+                    return null;
+
+                for (var exclusion = Exclusions; exclusion is not null; exclusion = exclusion.Previous)
+                    if (IncludesType(exclusion.Type, catchType))
+                        return null;
+
+                return this with { UpperBound = catchType };
             }
+
+            internal ExceptionTypes Excluding(INamedTypeSymbol type) =>
+                this with { Exclusions = new ExcludedExceptionType(type, Exclusions) };
+        }
+
+        // Structural equality lets the worklist merge equivalent filter continuations.
+        private sealed record ExcludedExceptionType(INamedTypeSymbol Type, ExcludedExceptionType? Previous);
+
+        private sealed record ExceptionSearchContext(
+            ControlFlowRegion Handler,
+            ControlFlowRegion CatchRegion,
+            ExceptionTypes MatchedTypes,
+            PendingFinally? PendingFinalizers,
+            FlowContext Origin);
+
+        private readonly record struct FlowContext(FinallyContext? Finally, CatchContext? Caught)
+        {
+            internal FlowContext At(int ordinal) => new(Finally?.At(ordinal), Caught?.At(ordinal));
+        }
+
+        // An interrupted unwind discards its resume target but can return to a still-active enclosing finally.
+        private sealed record FinallyContext
+        {
+            private readonly int _hashCode;
+            private FinallyContext? Outer { get; }
+
+            internal FinallyContext(ControlFlowRegion region, FlowPoint resume, FinallyContext? outer)
+            {
+                Region = region;
+                Resume = resume;
+                Outer = outer;
+                // Resume and Outer can share the same enclosing frames.
+                _hashCode = HashCode.Combine(region, resume, outer);
+            }
+
+            internal ControlFlowRegion Region { get; }
+            internal FlowPoint Resume { get; }
+
+            public bool Equals(FinallyContext? other) =>
+                ReferenceEquals(this, other) || other is not null
+                    && ReferenceEquals(Region, other.Region) && Resume == other.Resume && Outer == other.Outer;
+
+            public override int GetHashCode() => _hashCode;
+
+            internal FinallyContext? At(int ordinal)
+            {
+                for (FinallyContext? context = this; context is not null; context = context.Outer)
+                    if (IsWithin(context.Region, ordinal))
+                        return context;
+                return null;
+            }
+        }
+
+        private sealed record CatchContext(ControlFlowRegion Region, ExceptionTypes Types, CatchContext? Outer)
+        {
+            internal CatchContext? At(int ordinal)
+            {
+                for (CatchContext? context = this; context is not null; context = context.Outer)
+                    if (IsWithin(context.Region, ordinal))
+                        return context;
+                return null;
+            }
+        }
+
+        // Exception search discovers regions from inner to outer. Folding this chain
+        // around the destination runs the innermost region first. Record equality
+        // keeps equivalent filter continuations at the same worklist point.
+        private sealed record PendingFinally(ControlFlowRegion Region, PendingFinally? Inner);
+
+        private sealed record FlowPoint(
+            int Ordinal,
+            FlowContext Context = default,
+            ExceptionSearchContext? ExceptionSearch = null)
+        {
+            internal static FlowPoint Exit { get; } = new(-1);
+
+            internal FlowPoint MoveTo(int destination) =>
+                this with { Ordinal = destination, Context = Context.At(destination) };
         }
         private readonly record struct OriginKey(SyntaxTree Tree, int Start, string Rule);
         private sealed record PathOrigin(SyntaxNode Source, string Rule, IReadOnlyList<string> Segments);
@@ -493,9 +722,10 @@ internal static partial class PathPolicyRules
         {
             internal static PathValue Unknown { get; } = new(false, []);
 
-            internal PathValue(bool isRelative, IEnumerable<PathOrigin> origins)
+            internal PathValue(bool isRelative, IEnumerable<PathOrigin> origins, bool isNonEmpty = false)
             {
                 IsRelative = isRelative;
+                IsNonEmpty = isNonEmpty;
                 var unique = new Dictionary<OriginKey, PathOrigin>();
                 foreach (var origin in origins)
                     AddOrigin(unique, origin);
@@ -503,13 +733,18 @@ internal static partial class PathPolicyRules
             }
 
             internal bool IsRelative { get; }
+            internal bool IsNonEmpty { get; }
             internal ImmutableArray<PathOrigin> Origins { get; }
             internal bool HasOrigins => !Origins.IsDefaultOrEmpty;
 
-            internal PathValue WithRelative() => IsRelative ? this : new PathValue(true, Origins);
+            internal PathValue WithRelative() => IsRelative ? this : new PathValue(true, Origins, IsNonEmpty);
+            internal PathValue WithoutProofs() => IsRelative || IsNonEmpty ? new PathValue(false, Origins) : this;
 
             internal static PathValue Merge(PathValue left, PathValue right) =>
-                new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins));
+                new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty && right.IsNonEmpty);
+
+            internal static PathValue Concatenate(PathValue left, PathValue right) =>
+                new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty || right.IsNonEmpty);
         }
 
         private sealed class State
@@ -561,6 +796,7 @@ internal static partial class PathPolicyRules
 
             private static bool Equivalent(PathValue left, PathValue right) =>
                 left.IsRelative == right.IsRelative
+                && left.IsNonEmpty == right.IsNonEmpty
                 && left.Origins.Select(origin => new OriginKey(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule))
                     .ToHashSet().SetEquals(right.Origins.Select(origin =>
                         new OriginKey(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule)));

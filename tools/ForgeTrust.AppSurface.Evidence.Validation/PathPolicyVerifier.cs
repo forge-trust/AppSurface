@@ -5,6 +5,7 @@ using ForgeTrust.AppSurface.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -56,18 +57,16 @@ internal static partial class PathPolicyVerifier
             .Where(path => IsSource(path) && headFiles.ContainsKey(path)).ToArray();
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
-        var (discoveredSources, changedOwners) = await ExpandAffectedSourcesAsync(
+        var (discoveredSources, changedOwners, partialTypes) = await ExpandAffectedSourcesAsync(
             repository, range, headFiles, baseFiles, cancellationToken);
         var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
-        var afterPaths = pathsToCompare.Concat(requiredPaths)
-            .Distinct(StringComparer.Ordinal).ToArray();
 
         foreach (var path in requiredPaths)
             if (!headFiles.ContainsKey(path) || !IsSource(path))
                 throw new InvalidOperationException($"Path policy exception refers to a missing C# source '{path}'.");
 
-        if (afterPaths.Length == 0 && headOwners.Count == 0)
+        if (pathsToCompare.Count == 0 && requiredPaths.Count == 0 && headOwners.Count == 0 && partialTypes.Count == 0)
         {
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
             Console.WriteLine("C# path policy passed with no affected source or exception entries.");
@@ -84,10 +83,13 @@ internal static partial class PathPolicyVerifier
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
             await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, range.HeadCommit, headFiles,
                 headRoot, scratch, cancellationToken);
-            var head = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken);
+            if (partialTypes.Count > 0)
+                await AddPartialTypeSourcesAsync(headRoot, headFiles.Keys, partialTypes, pathsToCompare, cancellationToken);
+            var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
+            var (head, expandedHeadPaths) = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
+                lateSourceCandidates: requiredPaths);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
-            pathsToCompare.UnionWith(head.Where(item => headOwners.Contains(item.Owner.EntryPath))
-                .Select(item => item.Path).Where(headFiles.ContainsKey));
+            pathsToCompare.UnionWith(expandedHeadPaths);
             // Pairing only needs base contexts for files with head findings to account for.
             var beforePaths = head.Select(item => item.Path)
                 .Where(path => pathsToCompare.Contains(path) && !added.Contains(path))
@@ -102,7 +104,7 @@ internal static partial class PathPolicyVerifier
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, range.BaseCommit, baseFiles,
                     baseRoot, scratch, cancellationToken);
-                before = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
+                (before, _) = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
             }
 
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
@@ -116,7 +118,7 @@ internal static partial class PathPolicyVerifier
                 var old = added.Contains(file.Key) ? [] : baseByPath[oldName].ToArray();
                 HashSet<Occurrence> matching = old.Length == 0
                     ? []
-                    : await PairAsync(repository, range, oldName, file.Key, old, file.ToArray(), renamed,
+                    : await PairAsync(repository, scratch, range, oldName, file.Key, old, file.ToArray(), renamed,
                         baseFiles[oldName].ObjectId == headFiles[file.Key].ObjectId, cancellationToken);
                 violations.AddRange(file.Where(item => !matching.Contains(item) && !approved.Contains(item.BoundPosition)));
             }
@@ -186,13 +188,14 @@ internal static partial class PathPolicyVerifier
             throw new InvalidOperationException("Checked-out HEAD changed while the path policy was running. Rerun from the new head.");
     }
 
-    private static async Task<(HashSet<string> Sources, HashSet<string> Owners)> ExpandAffectedSourcesAsync(
+    private static async Task<(HashSet<string> Sources, HashSet<string> Owners, HashSet<string> PartialTypes)> ExpandAffectedSourcesAsync(
         string repository, RepositoryChangeSet range,
         IReadOnlyDictionary<string, RepositoryTreeBlob> headFiles, IReadOnlyDictionary<string, RepositoryTreeBlob> baseFiles,
         CancellationToken cancellationToken)
     {
         var sources = new HashSet<string>(StringComparer.Ordinal);
         var owners = new HashSet<string>(StringComparer.Ordinal);
+        var partialTypes = new HashSet<string>(StringComparer.Ordinal);
         var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
             ? new[] { change.Path, previous } : new[] { change.Path }).Distinct(StringComparer.Ordinal);
         foreach (var path in changed)
@@ -217,8 +220,12 @@ internal static partial class PathPolicyVerifier
                 sources.UnionWith(scopedFiles.Where(IsSource));
                 // Directory build inputs also affect linked sources and includes outside their owners' directories.
                 if (directoryBuildInput)
+                {
+                    // Projects can explicitly import these files from outside the convention's directory scope.
+                    sources.UnionWith(headFiles.Keys.Where(IsSource));
                     owners.UnionWith(scopedFiles.Where(candidate => IsSource(candidate)
                         || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
+                }
                 continue;
             }
 
@@ -227,11 +234,19 @@ internal static partial class PathPolicyVerifier
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.BaseCommit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.HeadCommit, path, cancellationToken) : "";
-            if (PathPolicyCompilation.HasLeadingFileBasedDirective(after.Split('\n'))) owners.Add(path);
-            if (!BindingDeclarations(before).SequenceEqual(BindingDeclarations(after), StringComparer.Ordinal))
+            if (PathPolicyCompilation.HasLeadingFileBasedDirective(SourceText.From(after).Lines.Select(line => line.ToString())))
+                owners.Add(path);
+            var previous = BindingDeclarations(before);
+            var current = BindingDeclarations(after);
+            if (!previous[string.Empty].SequenceEqual(current[string.Empty], StringComparer.Ordinal))
                 sources.UnionWith(headFiles.Keys.Where(IsSource));
+            foreach (var scope in previous.Select(group => group.Key).Union(current.Select(group => group.Key), StringComparer.Ordinal))
+            {
+                if (scope.Length > 0 && !previous[scope].SequenceEqual(current[scope], StringComparer.Ordinal))
+                    partialTypes.Add(scope);
+            }
         }
-        return (sources, owners);
+        return (sources, owners, partialTypes);
     }
 
     private static bool IsRepositoryWideCompilerInput(string path, string extension, bool directoryBuildInput) =>
@@ -239,47 +254,141 @@ internal static partial class PathPolicyVerifier
         || extension is ".props" or ".targets" && !directoryBuildInput
         || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
 
-    private static IEnumerable<string> BindingDeclarations(string text)
+    private static async Task AddPartialTypeSourcesAsync(string headRoot, IEnumerable<string> paths,
+        IReadOnlySet<string> partialTypes, HashSet<string> sources, CancellationToken cancellationToken)
     {
-        var root = CSharpSyntaxTree.ParseText(text).GetRoot();
-        return ReadBindingDeclarations(root).Concat(root.DescendantTrivia()
-            .Where(trivia => trivia.IsKind(SyntaxKind.DisabledTextTrivia))
-            .SelectMany(trivia => ReadBindingDeclarations(CSharpSyntaxTree.ParseText(trivia.ToFullString()).GetRoot())));
-    }
-
-    private static IEnumerable<string> ReadBindingDeclarations(SyntaxNode root)
-    {
-        foreach (var directive in root.DescendantNodes().OfType<UsingDirectiveSyntax>()
-                     .Where(item => item.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword)))
-            yield return Tokens(directive);
-
-        // A project type can shadow the framework even when its consumers never change.
-        foreach (var declaration in root.DescendantNodes().OfType<BaseTypeDeclarationSyntax>()
-                     .Where(item => item.Identifier.ValueText is "Path" or "File" or "Directory"))
+        foreach (var path in paths.Where(IsSource).Where(path => !sources.Contains(path)))
         {
-            var enclosingNames = declaration.Ancestors().Select(ancestor => ancestor switch
-            {
-                BaseNamespaceDeclarationSyntax ns => Tokens(ns.Name),
-                BaseTypeDeclarationSyntax type => type.Identifier.ValueText,
-                _ => "",
-            });
-            yield return string.Join("|", enclosingNames.Append(Tokens(declaration)));
+            var text = await File.ReadAllTextAsync(PathUtils.PathUnder(headRoot, path.Split('/')), cancellationToken);
+            var root = CSharpSyntaxTree.ParseText(text, cancellationToken: cancellationToken).GetRoot(cancellationToken);
+            if (ContainsPartialType(root, partialTypes)
+                || root.DescendantTrivia().Where(item => item.IsKind(SyntaxKind.DisabledTextTrivia))
+                    .Any(item => ContainsPartialType(ParseDisabledText(item), partialTypes)))
+                sources.Add(path);
         }
     }
 
-    private static async Task<List<Occurrence>> ScanAsync(string root, IReadOnlyCollection<string> paths,
+    private static bool ContainsPartialType(SyntaxNode root, IReadOnlySet<string> partialTypes) =>
+        root.DescendantNodes().OfType<TypeDeclarationSyntax>()
+            .Any(type => IsPartial(type) && partialTypes.Contains(PartialTypeName(type)));
+
+    private static ILookup<string, string> BindingDeclarations(string text)
+    {
+        var root = CSharpSyntaxTree.ParseText(text).GetRoot();
+        var trivia = root.DescendantTrivia().ToArray();
+        var directives = trivia.Select(item => item.GetStructure())
+            .Where(item => item is ConditionalDirectiveTriviaSyntax or DefineDirectiveTriviaSyntax or UndefDirectiveTriviaSyntax)
+            .Select(item => PathPolicySyntaxIdentity.ExactTokens(item!)).ToArray();
+        var active = ReadBindingDeclarations(root).Select(item => (item.Scope, Signature: "active|" + item.Signature));
+        var inactive = trivia.Where(item => item.IsKind(SyntaxKind.DisabledTextTrivia))
+            .SelectMany(ReadInactiveBindingDeclarations).Select(item => (item.Scope, Signature: "inactive|" + item.Signature));
+        return active.Concat(inactive).GroupBy(item => item.Scope, StringComparer.Ordinal)
+            .SelectMany(group => group.Select(item => item.Signature).Concat(directives)
+                .Select(signature => (Scope: group.Key, Signature: signature)))
+            .ToLookup(item => item.Scope, item => item.Signature, StringComparer.Ordinal);
+    }
+
+    private static IEnumerable<(string Scope, string Signature)> ReadInactiveBindingDeclarations(SyntaxTrivia trivia)
+    {
+        foreach (var item in ReadBindingDeclarations(ParseDisabledText(trivia)))
+            yield return item;
+
+        // A disabled fragment inside a partial body may consist of bare member declarations.
+        var enclosingType = trivia.Token.Parent?.AncestorsAndSelf().OfType<TypeDeclarationSyntax>()
+            .FirstOrDefault(type => type.Span.Contains(trivia.Span));
+        if (enclosingType is not null && IsPartial(enclosingType))
+        {
+            var fragment = CSharpSyntaxTree.ParseText("partial class Fragment {\n" + trivia.ToFullString() + "\n}")
+                .GetCompilationUnitRoot();
+            var wrapper = fragment.Members.OfType<ClassDeclarationSyntax>().First();
+            var scope = PartialTypeName(enclosingType);
+            // Nested declarations were handled by the standalone parse above.
+            foreach (var member in wrapper.DescendantNodes(node => node == wrapper || node is not BaseTypeDeclarationSyntax))
+                if (IsPathBindingName(MemberIdentifier(member)))
+                    yield return (scope, PathPolicySyntaxIdentity.ExactTokens(member));
+        }
+    }
+
+    private static SyntaxNode ParseDisabledText(SyntaxTrivia trivia) =>
+        CSharpSyntaxTree.ParseText(trivia.ToFullString()).GetRoot();
+
+    private static bool IsPartial(TypeDeclarationSyntax type) => type.Modifiers.Any(SyntaxKind.PartialKeyword);
+
+    private static bool IsPathBindingName(SyntaxToken token) => token.ValueText is "Path" or "File" or "Directory";
+
+    private static SyntaxToken MemberIdentifier(SyntaxNode member) => member switch
+    {
+        PropertyDeclarationSyntax property => property.Identifier,
+        EventDeclarationSyntax @event => @event.Identifier,
+        MethodDeclarationSyntax method => method.Identifier,
+        VariableDeclaratorSyntax { Parent.Parent: BaseFieldDeclarationSyntax } field => field.Identifier,
+        ParameterSyntax { Parent.Parent: TypeDeclarationSyntax } parameter => parameter.Identifier,
+        _ => default,
+    };
+
+    private static string PartialTypeName(TypeDeclarationSyntax type) =>
+        string.Join(".", type.AncestorsAndSelf().Reverse().Select(node => node switch
+        {
+            BaseNamespaceDeclarationSyntax ns => string.Concat(ns.Name.DescendantTokens().Select(token => token.ValueText)),
+            TypeDeclarationSyntax declaration => FormattableString.Invariant(
+                $"{declaration.Identifier.ValueText}#{declaration.TypeParameterList?.Parameters.Count ?? 0}"),
+            _ => ""
+        }).Where(part => part.Length > 0));
+
+    private static IEnumerable<(string Scope, string Signature)> ReadBindingDeclarations(SyntaxNode root)
+    {
+        foreach (var directive in root.DescendantNodes().OfType<UsingDirectiveSyntax>()
+                     .Where(item => item.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword)))
+            yield return (string.Empty, PathPolicySyntaxIdentity.ExactTokens(directive));
+
+        // A type or a member in another partial declaration can change how an unchanged use binds.
+        foreach (var declaration in root.DescendantNodes())
+        {
+            SyntaxToken name = declaration switch
+            {
+                BaseTypeDeclarationSyntax type => type.Identifier,
+                DelegateDeclarationSyntax type => type.Identifier,
+                _ => MemberIdentifier(declaration),
+            };
+            if (!IsPathBindingName(name))
+                continue;
+
+            if (declaration is not (BaseTypeDeclarationSyntax or DelegateDeclarationSyntax))
+            {
+                var containingType = declaration.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
+                if (containingType is not null && IsPartial(containingType))
+                    yield return (PartialTypeName(containingType), PathPolicySyntaxIdentity.ExactTokens(declaration));
+                continue;
+            }
+
+            var enclosingNames = declaration.Ancestors().Select(ancestor => ancestor switch
+            {
+                BaseNamespaceDeclarationSyntax ns => PathPolicySyntaxIdentity.ExactTokens(ns.Name),
+                BaseTypeDeclarationSyntax type => type.Identifier.ValueText,
+                _ => "",
+            });
+            yield return (string.Empty,
+                string.Join("|", enclosingNames.Append(PathPolicySyntaxIdentity.ExactTokens(declaration))));
+        }
+    }
+
+    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string root, IReadOnlyCollection<string> paths,
         IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IReadOnlyCollection<string>? lateSourceCandidates = null)
     {
         // A new compiler owner can make an existing source relevant for the first time. Broad edits also
         // discover files that remain unowned. The explicitly changed sources and exceptions still need owners.
-        var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, scratch, cancellationToken, expandOwners);
+        var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, scratch, cancellationToken,
+            expandOwners, lateSourceCandidates);
         var missing = requiredPaths.Except(contexts.Select(context => context.Path), StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
         if (missing is not null)
             throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
         var result = new List<Occurrence>();
+        var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
         foreach (var context in contexts)
         {
+            if (context.ExpandedOwner || expandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
+                expandedPaths.Add(context.Path);
             // MSBuild decides whether this owner can use test helpers. The source role
             // further limits when its diagnostics can recommend a relative fixture path.
             var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
@@ -296,9 +405,12 @@ internal static partial class PathPolicyVerifier
                 var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
                     ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
                 var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
-                var pairingKey = string.Join("|", finding.Rule, finding.Binding, Member(context.Model, finding.Source, cancellationToken),
-                    Tokens(finding.Source), finding.Sink is null ? "" : Tokens(finding.Sink));
-                var site = (Site(finding.Source), finding.Sink is null ? "" : Site(finding.Sink));
+                var pairingKey = new PairingKey(finding.Rule, finding.Binding,
+                    FindContainingMember(context.Model, finding.Source, cancellationToken),
+                    SourceTokens: PathPolicySyntaxIdentity.ExactTokens(finding.Source),
+                    SinkTokens: finding.Sink is null ? null : PathPolicySyntaxIdentity.ExactTokens(finding.Sink));
+                var site = (PathPolicySyntaxIdentity.PairingSite(finding.Source),
+                    finding.Sink is null ? "" : PathPolicySyntaxIdentity.PairingSite(finding.Sink));
                 var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
                 result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor,
                     PairingKey: pairingKey, ApiBinding: finding.Binding, site,
@@ -307,65 +419,19 @@ internal static partial class PathPolicyVerifier
                     finding.Segments));
             }
         }
-        return result;
+        return (result, expandedPaths);
     }
 
-    private static string Member(SemanticModel model, SyntaxNode source, CancellationToken cancellationToken)
+    private static (string? DeclarationId, string NestedSymbolName) FindContainingMember(
+        SemanticModel model, SyntaxNode source, CancellationToken cancellationToken)
     {
         var symbol = model.GetEnclosingSymbol(source.SpanStart, cancellationToken);
         for (var enclosing = symbol; enclosing is not null; enclosing = enclosing.ContainingSymbol)
         {
             if (enclosing.GetDocumentationCommentId() is { } id)
-                return id + "|" + (SymbolEqualityComparer.Default.Equals(enclosing, symbol) ? "" : symbol?.Name);
+                return (id, SymbolEqualityComparer.Default.Equals(enclosing, symbol) ? "" : symbol?.Name ?? "");
         }
-        return "";
-    }
-
-    private static string Tokens(SyntaxNode node)
-    {
-        var builder = new StringBuilder();
-        foreach (var token in node.DescendantTokens())
-            builder.Append(token.RawKind.ToString(CultureInfo.InvariantCulture)).Append(':')
-                .Append(token.Text.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(token.Text);
-        return builder.ToString();
-    }
-
-    private static string Site(SyntaxNode expression)
-    {
-        var result = new StringBuilder();
-        for (var child = expression; child.Parent is { } node; child = node)
-        {
-            if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax
-                or AnonymousFunctionExpressionSyntax or GlobalStatementSyntax)
-                break;
-            if (node is not (StatementSyntax or ElseClauseSyntax or SwitchSectionSyntax or SwitchExpressionArmSyntax
-                or ConditionalExpressionSyntax or CatchClauseSyntax or FinallyClauseSyntax or ArrowExpressionClauseSyntax))
-                continue;
-
-            result.Append(node.RawKind).Append(':');
-            if (node is SwitchSectionSyntax section)
-                foreach (var label in section.Labels)
-                    result.Append(Tokens(label));
-            if (node is ConditionalExpressionSyntax ternary)
-                result.Append(ternary.WhenTrue == child ? "true:" : ternary.WhenFalse == child ? "false:" : "condition:");
-
-            SyntaxNode? context = node switch
-            {
-                IfStatementSyntax conditional => conditional.Condition,
-                WhileStatementSyntax loop => loop.Condition,
-                DoStatementSyntax loop => loop.Condition,
-                ForStatementSyntax loop => loop.Condition,
-                ForEachStatementSyntax loop => loop.Expression,
-                SwitchStatementSyntax selection => selection.Expression,
-                ConditionalExpressionSyntax conditionalExpression => conditionalExpression.Condition,
-                CatchClauseSyntax handler => (SyntaxNode?)handler.Filter ?? handler.Declaration,
-                SwitchExpressionArmSyntax arm => arm.Pattern,
-                _ => null,
-            };
-            if (context is not null)
-                result.Append(Tokens(context));
-        }
-        return result.ToString();
+        return (null, "");
     }
 
     private static HashSet<BoundPosition> ValidateExceptions(PathPolicyExceptions exceptions, IEnumerable<Occurrence> occurrences)
@@ -386,7 +452,7 @@ internal static partial class PathPolicyVerifier
         return approved;
     }
 
-    private static async Task<HashSet<Occurrence>> PairAsync(string repository, RepositoryChangeSet range, string oldPath,
+    private static async Task<HashSet<Occurrence>> PairAsync(string repository, string scratch, RepositoryChangeSet range, string oldPath,
         string newPath, Occurrence[] before, Occurrence[] after, IReadOnlyDictionary<string, string> renamed,
         bool unchangedText, CancellationToken cancellationToken)
     {
@@ -399,7 +465,7 @@ internal static partial class PathPolicyVerifier
             if (old.Count == 0) continue;
             var pending = current.ToList();
             var repeated = old.Count > 1 || pending.Count > 1;
-            hunks ??= await ReadHunksAsync(repository, range, oldPath, newPath, cancellationToken);
+            hunks ??= await ReadHunksAsync(repository, scratch, range, oldPath, newPath, cancellationToken);
             foreach (var item in pending.ToArray())
             {
                 var mapped = MapLine(item.Line, hunks);
@@ -450,14 +516,24 @@ internal static partial class PathPolicyVerifier
             && after >= hunk.NewStart && after < hunk.NewStart + hunk.NewCount);
     }
 
-    private static async Task<IReadOnlyList<Hunk>> ReadHunksAsync(string repository, RepositoryChangeSet range, string oldPath,
+    private static async Task<IReadOnlyList<Hunk>> ReadHunksAsync(string repository, string scratch, RepositoryChangeSet range, string oldPath,
         string newPath, CancellationToken cancellationToken)
     {
-        var diff = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "--no-replace-objects", "diff", "--no-ext-diff",
-            "--no-textconv", "--no-color", "--diff-algorithm=myers", "--unified=0",
-            range.BaseCommit + ":" + oldPath, range.HeadCommit + ":" + newPath);
+        var beforePath = PathUtils.PathUnder(scratch, "pairing-before.txt");
+        var afterPath = PathUtils.PathUnder(scratch, "pairing-after.txt");
+        await WriteComparisonTextAsync(range.BaseCommit, oldPath, beforePath);
+        await WriteComparisonTextAsync(range.HeadCommit, newPath, afterPath);
+        var diff = await RepositoryGitChanges.DiffPathPolicyLinesAsync(scratch, beforePath, afterPath, cancellationToken);
         return diff.Split('\n').Select(line => HunkHeader().Match(line)).Where(match => match.Success)
             .Select(match => new Hunk(Number(match, 1, 0), Number(match, 2, 1), Number(match, 3, 0), Number(match, 4, 1))).ToArray();
+
+        async Task WriteComparisonTextAsync(string commit, string path, string destination)
+        {
+            var text = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, cancellationToken);
+            // Use the same line boundaries as Roslyn's source positions before taking Git's line diff.
+            var lines = SourceText.From(text).Lines.Select(line => line.ToString());
+            await File.WriteAllTextAsync(destination, string.Join('\n', lines), cancellationToken);
+        }
     }
 
     private static int Number(Match match, int group, int fallback) =>
@@ -517,10 +593,12 @@ internal static partial class PathPolicyVerifier
     private readonly record struct BoundPosition(Position Position, string ApiBinding);
     private readonly record struct OccurrenceAnchor(string Rule, PathPolicySyntaxIdentity Source,
         (string Tokens, string Statement)? Sink, string? SinkBinding);
+    private readonly record struct PairingKey(string Rule, string ApiBinding,
+        (string? DeclarationId, string NestedSymbolName) ContainingMember, string SourceTokens, string? SinkTokens);
     private enum PathHelper { ProductionPathUnder, TestPathUnder, TestRelativePath }
     private sealed record Occurrence(string Path, PathPolicyOwner Owner, PathHelper Helper, string Rule, string ExceptionKey,
         string? CompatibilityKey, OccurrenceAnchor Anchor,
-        string PairingKey, string ApiBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
+        PairingKey PairingKey, string ApiBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
         IReadOnlyList<string>? Segments)
     {
         internal Position Position => new(Path, Start, SinkStart, Rule);

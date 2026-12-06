@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis.CSharp;
@@ -27,16 +28,21 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Theory]
-    [InlineData("--unexpected", "value")]
-    [InlineData("--event-name", "workflow_dispatch")]
-    [InlineData("--event-file", "unneeded.json")]
-    public async Task Operation_RejectsUnsupportedOrConflictingOptions(string option, string value)
+    [InlineData("--unexpected", "value", "Unknown or duplicate validation option")]
+    [InlineData("--event-name", "workflow_dispatch", "Choose --base")]
+    [InlineData("--event-file", "unneeded.json", "Choose --base")]
+    public async Task Operation_RejectsUnsupportedOrConflictingOptions(string option, string value, string diagnostic)
     {
-        var exit = await Program.RunAsync(
-            ["--operation", "path-policy", "--repository", _root, "--base", "main", option, value],
-            CancellationToken.None);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var result = await Cli.Wrap(TestDotnetHost.ResolveExisting())
+            .WithArguments([typeof(Program).Assembly.Location, "--operation", "path-policy", "--repository", _root,
+                "--base", "main", option, value])
+            .WithWorkingDirectory(_root)
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(deadline.Token);
 
-        Assert.Equal(2, exit);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(diagnostic, result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -104,6 +110,46 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Assert.Equal(keys, GetKeys("// Added lines\n\n" + source));
     }
 
+    [Fact]
+    public void Key_DistinguishesTopLevelAndPrimaryConstructorPathsFromAccessorAndLocalPaths()
+    {
+        const string source = """
+            using System.IO;
+            _ = Path.Combine("root", "child");
+
+            internal class Parent(string path) { }
+
+            internal sealed class Sample(string root) : Parent(Path.Combine("root", "child"))
+            {
+                internal string Automatic { get; } = Path.Combine("root", "child");
+                internal string Getter { get => Path.Combine("root", "child"); }
+                internal string this[int index]
+                {
+                    get { return Path.Combine("root", "child"); }
+                }
+
+                internal string UseLocal()
+                {
+                    string Local()
+                    {
+                        return Path.Combine("root", "child");
+                    }
+                    return Local();
+                }
+            }
+            """;
+
+        static string[] Keys(string text) => CSharpSyntaxTree.ParseText(text).GetRoot().DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Where(call => call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Combine" })
+            .Select(call => PathPolicyExceptions.Key("Path.Combine", "src/Sample.cs", call))
+            .ToArray();
+
+        var keys = Keys(source);
+        Assert.Equal(6, keys.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(keys, Keys("// Header added above the script\n\n" + source));
+    }
+
     public static TheoryData<string[], string> InvalidEntryMetadata => new()
     {
         { ["unstructured metadata"], "Invalid path-policy exception line" },
@@ -114,6 +160,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "reason: legacy"], "must include path" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs"], "must include reason" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: "], "must include reason" },
+        { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: # explanation pending"], "must include reason" },
         { ["key: malformed", "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "must use a path-policy-v1:" },
         { ["key: path-policy-v1:short", "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "64 lowercase hexadecimal" },
         { ["key: " + ValidKey[..^1] + "G", "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy"], "must use a path-policy-v1:" },
@@ -128,6 +175,33 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "expires: 2026-13-40"], "yyyy-MM-dd" },
         { ["key: " + ValidKey, "category: DynamicUnderBasePath", "path: src/Paths.cs", "reason: legacy", "expires: 2000-01-01"], "expired on 2000-01-01" },
     };
+
+    [Fact]
+    public void Key_DistinguishesIdenticalSiblingGuardsAndIgnoresUnrelatedStatements()
+    {
+        const string source = """
+            using System.IO;
+
+            class Paths
+            {
+                void Read(bool ready, string root, string child)
+                {
+                    if (ready) { Path.Join(root, child); }
+                    if (ready) { Path.Join(root, child); }
+                }
+            }
+            """;
+        var keys = Keys(source);
+        var shifted = source.Replace("if (ready)", "if (!ready) { return; }\n        if ((ready))",
+            StringComparison.Ordinal);
+
+        Assert.NotEqual(keys[0], keys[1]);
+        Assert.Equal(keys, Keys(shifted));
+
+        static string[] Keys(string text) => CSharpSyntaxTree.ParseText(text).GetRoot().DescendantNodes()
+            .OfType<InvocationExpressionSyntax>().Select(call => PathPolicyExceptions.Key("Path.Join", "Paths.cs", call))
+            .ToArray();
+    }
 
     [Fact]
     public void Parse_PreservesValidExceptionOrderAndSupportsEmptyEntries()
@@ -340,6 +414,27 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Assert.Equal("entries: []\n", decodedBomSource);
         Assert.Equal(new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(decodedBomSource)).ToArray(),
             await GitBytesAsync("cat-file", "blob", files["bom.txt"].ObjectId));
+    }
+
+    [Fact]
+    public async Task ReadPathPolicyBlobAsync_DecodesBothByteOrdersOfBomMarkedUnicode()
+    {
+        await InitializeRepositoryAsync();
+        const string source = "// unicode: \u00e9\U0001f4c1\rclass Paths { }\r";
+        Encoding[] encodings =
+        [
+            new UnicodeEncoding(bigEndian: false, byteOrderMark: true),
+            new UnicodeEncoding(bigEndian: true, byteOrderMark: true),
+            new UTF32Encoding(bigEndian: false, byteOrderMark: true),
+            new UTF32Encoding(bigEndian: true, byteOrderMark: true),
+        ];
+        foreach (var encoding in encodings)
+            File.WriteAllText(TestPathUtils.PathUnder(_root, encoding.WebName + ".cs"), source, encoding);
+        var head = await CommitAllAsync("Unicode source blobs");
+
+        foreach (var encoding in encodings)
+            Assert.Equal(source, await RepositoryGitChanges.ReadPathPolicyBlobAsync(
+                _root, head, encoding.WebName + ".cs", CancellationToken.None));
     }
 
     [Fact]

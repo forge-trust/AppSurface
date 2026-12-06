@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -151,7 +152,7 @@ public sealed class RepositoryPathPolicyTests
         var key = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/ExistingPaths.cs", source);
         var candidate = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["src/ExistingPaths.cs"] = "// shifted legacy occurrence\n" + PathPolicyRepository.LegacyProductionSource.Replace(
+            ["src/ExistingPaths.cs"] = "// shifted legacy occurrence\n" + PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n").Replace(
                 "        return existing;\n    }\n}",
                 "        return existing;\n    }\n\n    public static string Copied(string root, string child) => Path.Combine(root, child);\n}",
                 StringComparison.Ordinal),
@@ -200,7 +201,7 @@ public sealed class RepositoryPathPolicyTests
     public async Task Operation_PairsAnIdenticalLegacyOccurrenceWhenItsSiblingIsInserted()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
-        var source = PathPolicyRepository.LegacyProductionSource.Replace(
+        var source = PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n").Replace(
             "return existing;",
             "_ = Path.Combine(root, child);\nreturn existing + string.Empty;",
             StringComparison.Ordinal);
@@ -225,7 +226,7 @@ public sealed class RepositoryPathPolicyTests
     public async Task Operation_PreservesALegacyOccurrenceWhenItsStatementIsMutated()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
-        var source = PathPolicyRepository.LegacyProductionSource.Replace(
+        var source = PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n").Replace(
             "existing",
             "normalized",
             StringComparison.Ordinal);
@@ -357,7 +358,7 @@ public sealed class RepositoryPathPolicyTests
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
 
-        var shifted = "// harmless line shift\n" + source.Replace(
+        var shifted = "// harmless line shift\n" + source.ReplaceLineEndings("\n").Replace(
             "var path = $\"{root}/{child}\";",
             "var path = $\"{root}/{child}\"; // tokens unchanged",
             StringComparison.Ordinal);
@@ -371,7 +372,7 @@ public sealed class RepositoryPathPolicyTests
         AssertExitCode(unchanged, 0);
         Assert.Contains("C# path policy passed.", unchanged.StandardOutput, StringComparison.Ordinal);
 
-        var moved = source.Replace(
+        var moved = source.ReplaceLineEndings("\n").Replace(
             "if (flag) { return Path.Combine(root, child); }\n        return child;",
             "if (flag) { return child; }\n        return Path.Combine(root, child);",
             StringComparison.Ordinal);
@@ -386,6 +387,111 @@ public sealed class RepositoryPathPolicyTests
         AssertExitCode(newOccurrence, 1);
         Assert.Contains(path + ":", newOccurrence.StandardError, StringComparison.Ordinal);
         Assert.Contains("Path.Combine", newOccurrence.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_AnExceptionDoesNotFollowACallToAnotherBranch()
+    {
+        const string path = "src/BranchApproval.cs";
+        var source = """
+            using System.IO;
+            internal static class BranchApproval
+            {
+                internal static string Read(bool flag, string root, string child)
+                {
+                    if (flag) { return Path.Join(root, child); }
+                    else { return child; }
+                }
+            }
+            """.ReplaceLineEndings("\n");
+        var call = Assert.Single(CSharpSyntaxTree.ParseText(source).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>());
+        var key = PathPolicyExceptions.Key("Path.Join", path, call);
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            [path] = source,
+            [PathPolicyExceptions.RepositoryPath] = $"""
+                entries:
+                  - key: {key}
+                    category: Path.Join
+                    path: {path}
+                    reason: Approved only in the original branch.
+                """
+        });
+
+        await repository.CreateBranchAsync("same-site", new Dictionary<string, string> { [path] = "// Shifted\n" + source });
+        AssertExitCode(await repository.RunPullRequestAsync(), 0);
+
+        var moved = source.Replace("if (flag) { return Path.Join(root, child); }\n        else { return child; }",
+            "if (flag) { return child; }\n        else { return Path.Join(root, child); }", StringComparison.Ordinal);
+        Assert.NotEqual(source, moved);
+        await repository.CreateBranchAsync("different-site", new Dictionary<string, string> { [path] = moved });
+        var result = await repository.RunPullRequestAsync();
+        AssertExitCode(result, 2);
+        Assert.Contains("is stale", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_PairsParenthesizedGuardsAndDistinguishesSwitchArmGuards()
+    {
+        const string path = "src/GuardedPaths.cs";
+        var source = """
+            using System.IO;
+            internal static class GuardedPaths
+            {
+                internal static string Read(bool flag, int index, string root, string child)
+                {
+                    if (flag) return Path.Join(root, child);
+                    return index switch
+                    {
+                        0 when flag => Path.Combine(root, child),
+                        0 => child,
+                        _ => child
+                    };
+                }
+            }
+            """.ReplaceLineEndings("\n");
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string> { [path] = source });
+        await repository.CreateBranchAsync("parenthesized-guard", new Dictionary<string, string>
+        {
+            [path] = source.Replace("if (flag)", "if ((flag))", StringComparison.Ordinal)
+        });
+        AssertExitCode(await repository.RunPullRequestAsync(), 0);
+
+        var moved = source.Replace("0 when flag => Path.Combine(root, child),\n            0 => child,",
+            "0 when flag => child,\n            0 => Path.Combine(root, child),", StringComparison.Ordinal);
+        Assert.NotEqual(source, moved);
+        await repository.CreateBranchAsync("different-switch-arm", new Dictionary<string, string> { [path] = moved });
+        var result = await repository.RunPullRequestAsync();
+        AssertExitCode(result, 1);
+        Assert.Contains("Path.Combine", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Operation_PairsShiftedCallsWithRoslynLineBreaksAndBomMarkedSources(bool utf16)
+    {
+        const string path = "src/EncodedPaths.cs";
+        var source = """
+            using System.IO;
+            internal static class EncodedPaths
+            {
+                internal static string Read(string root, string child) => Path.Join(root, child);
+            }
+            """.ReplaceLineEndings("\r");
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string> { [path] = source });
+        var encoding = utf16 ? Encoding.Unicode : null;
+        await repository.CreateBranchAsync("shifted", new Dictionary<string, string>
+        {
+            [path] = "// Shifted\r" + source
+        }, encoding);
+        AssertExitCode(await repository.RunPullRequestAsync(), 0);
+
+        await repository.CreateBranchAsync("changed", new Dictionary<string, string>
+        {
+            [path] = source.Replace("root, child", "root, \"updated.txt\"", StringComparison.Ordinal)
+        }, encoding);
+        AssertExitCode(await repository.RunPullRequestAsync(), 1);
     }
 
     [Fact]
@@ -409,7 +515,7 @@ public sealed class RepositoryPathPolicyTests
             """;
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
-        var updated = source.Replace(
+        var updated = source.ReplaceLineEndings("\n").Replace(
             "var first = Path.Combine(root, child);\n        var second = Path.Combine(root, child);",
             "var first = Path.Combine (root, child); var second = Path.Combine (root, child);",
             StringComparison.Ordinal);
@@ -816,21 +922,270 @@ public sealed class RepositoryPathPolicyTests
         Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task Operation_RescansCallersWhenAPartialMemberStopsShadowingPath(
+        bool changeCondition, bool useProperty, bool unconditional)
+    {
+        const string callerPath = "src/PartialCaller.cs";
+        const string declarationPath = "src/PartialDeclaration.cs";
+        const string caller = """
+            using System.IO;
+            internal static partial class PartialPaths
+            {
+                internal static string Read(string root, string child) => Path.Combine(root, child);
+            }
+            """;
+        const string fieldDeclaration = """
+            internal static partial class PartialPaths
+            {
+                #if ACTIVE_SHADOW
+                private static readonly LocalPath Path = new();
+                #endif
+                private sealed class LocalPath
+                {
+                    internal string Combine(string root, string child) => child;
+                }
+            }
+            """;
+        var declaration = useProperty
+            ? fieldDeclaration.Replace("readonly LocalPath Path =", "LocalPath Path { get; } =", StringComparison.Ordinal)
+            : fieldDeclaration;
+        if (unconditional)
+            declaration = declaration.Replace("#if ACTIVE_SHADOW", "", StringComparison.Ordinal)
+                .Replace("#endif", "", StringComparison.Ordinal);
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            [callerPath] = caller,
+            [declarationPath] = declaration,
+            ["src/Directory.Build.props"] = """
+                <Project>
+                  <PropertyGroup><DefineConstants>ACTIVE_SHADOW</DefineConstants></PropertyGroup>
+                </Project>
+                """,
+            ["unrelated/Unrelated.csproj"] = CompilerContextMustNotBuild,
+            ["unrelated/PartialPaths.cs"] = "namespace Unrelated; internal static partial class PartialPaths { }"
+        });
+        await repository.CreateBranchAsync("remove-partial-shadow", new Dictionary<string, string>
+        {
+            [declarationPath] = changeCondition
+                ? declaration.Replace("#if ACTIVE_SHADOW", "#if INACTIVE_SHADOW", StringComparison.Ordinal)
+                : declaration.Replace("LocalPath Path", "LocalPath OtherPath", StringComparison.Ordinal)
+        });
+
+        var result = await repository.RunPullRequestAsync();
+        AssertExitCode(result, 1);
+        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_PathNamedMembersInANonpartialTypeDoNotExpandTheRepository()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            ["unrelated/Unrelated.csproj"] = CompilerContextMustNotBuild,
+            ["unrelated/Anchor.cs"] = "internal static class Anchor { }"
+        });
+        await repository.CreateBranchAsync("add-record", new Dictionary<string, string>
+        {
+            ["src/SourceRecord.cs"] = """
+                using System;
+
+                internal delegate void SourceCallback();
+                internal sealed record SourceRecord(string Path)
+                {
+                    internal event Action File { add { } remove { } }
+                    internal string Directory() => Path;
+                }
+                """
+        });
+
+        AssertExitCode(await repository.RunPullRequestAsync(), 0);
+    }
+
+    private const string CompilerContextMustNotBuild = """
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+          <Target Name="RejectUnexpectedCompilerContext" BeforeTargets="CoreCompile">
+            <Error Text="Path policy selected an unrelated project." />
+          </Target>
+        </Project>
+        """;
+
+    [Fact]
+    public async Task Operation_RescansWhenAFrameworkShadowDeclarationBecomesInactive()
+    {
+        const string callerPath = "src/ConditionalCaller.cs";
+        const string declarationPath = "src/ConditionalDeclaration.cs";
+        const string caller = """
+            using System.IO;
+            namespace Fixture.Conditional;
+            internal static class Caller
+            {
+                internal static string Read(string root, string child) => Path.Combine(root, child);
+            }
+            """;
+        const string declaration = """
+            namespace Fixture.Conditional;
+            #if true
+            internal static class Path
+            {
+                internal static string Combine(string root, string child) => child;
+            }
+            #endif
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            [callerPath] = caller,
+            [declarationPath] = declaration
+        });
+        await repository.CreateBranchAsync("disable-conditional-shadow", new Dictionary<string, string>
+        {
+            [declarationPath] = declaration.Replace("#if true", "#if false", StringComparison.Ordinal)
+        });
+
+        var result = await repository.RunPullRequestAsync();
+        AssertExitCode(result, 1);
+        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RescansUnchangedReferencingProjectAfterProjectEdit()
+    {
+        const string callerPath = "client/ReferencedCaller.cs";
+        const string declarationProject = "dependency/Dependency.csproj";
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <DefineConstants>INCLUDE_SHADOW</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            [declarationProject] = project,
+            ["dependency/ConditionalDeclaration.cs"] = """
+                namespace ReferencedBinding;
+                public sealed class Anchor { }
+                #if INCLUDE_SHADOW
+                public static class Path
+                {
+                    public static string Combine(string root, string child) => child;
+                }
+                #endif
+                """,
+            ["client/Client.csproj"] = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../dependency/Dependency.csproj" /></ItemGroup>
+                </Project>
+                """,
+            [callerPath] = """
+                using System.IO;
+                namespace ReferencedBinding;
+                internal static class Caller
+                {
+                    internal static string Read(string root, string child) => Path.Combine(root, child);
+                }
+                """
+        });
+        await repository.CreateBranchAsync("remove-compiler-symbol", new Dictionary<string, string>
+        {
+            [declarationProject] = project.Replace("<DefineConstants>INCLUDE_SHADOW</DefineConstants>", "", StringComparison.Ordinal)
+        });
+
+        var result = await repository.RunPullRequestAsync();
+        AssertExitCode(result, 1);
+        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RescansProjectWithAnExplicitExternalDirectoryBuildImport()
+    {
+        const string callerPath = "client/ImportedCaller.cs";
+        const string imported = "config/Directory.Build.props";
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            [imported] = "<Project />",
+            ["client/Client.csproj"] = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <Import Project="../config/Directory.Build.props" />
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """,
+            [callerPath] = """
+                using System.IO;
+                internal static class ImportCaller
+                {
+                #if ADD_PATH
+                    internal static string Read(string root, string child) => Path.Join(root, child);
+                #endif
+                }
+                """
+        });
+        await repository.CreateBranchAsync("change-outside-import", new Dictionary<string, string>
+        {
+            [imported] = "<Project><PropertyGroup><DefineConstants>ADD_PATH</DefineConstants></PropertyGroup></Project>"
+        });
+
+        var result = await repository.RunPullRequestAsync();
+        AssertExitCode(result, 1);
+        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Operation_RescansExistingSourcesWhenAGeneratorInputChanges()
     {
-        const string path = "src/Fixture.Generators/GeneratorMetadata.cs";
+        const string path = "tools/Fixture.Generators/PathAliasGenerator.cs";
+        const string callerPath = "generated-client/GeneratedAliasCaller.cs";
         const string source = """
-            namespace Fixture.Generators;
+            using Microsoft.CodeAnalysis;
 
-            internal static class GeneratorMetadata
+            [Generator]
+            public sealed class PathAliasGenerator : ISourceGenerator
             {
-                internal const int Version = 1;
+                public void Initialize(GeneratorInitializationContext context) { }
+                public void Execute(GeneratorExecutionContext context) =>
+                    context.AddSource("PathAlias.g.cs", "global using GeneratedPath = LocalPath;");
             }
             """;
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
-            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = source });
-        var updated = source.Replace("Version = 1", "Version = 2", StringComparison.Ordinal);
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [path] = source,
+                ["tools/Fixture.Generators/Fixture.Generators.csproj"] = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                      <ItemGroup>
+                        <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+                      </ItemGroup>
+                    </Project>
+                    """,
+                ["generated-client/Client.csproj"] = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                      <ItemGroup>
+                        <ProjectReference Include="../tools/Fixture.Generators/Fixture.Generators.csproj"
+                                          OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+                      </ItemGroup>
+                    </Project>
+                    """,
+                [callerPath] = """
+                    internal static class LocalPath
+                    {
+                        internal static string Combine(string root, string child) => child;
+                    }
+                    internal static class GeneratedAliasCaller
+                    {
+                        internal static string Read(string root, string child) => GeneratedPath.Combine(root, child);
+                    }
+                    """
+            });
+        var updated = source.Replace("= LocalPath;", "= System.IO.Path;", StringComparison.Ordinal);
         await repository.CreateBranchAsync("generator-input-change", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [path] = updated,
@@ -838,8 +1193,8 @@ public sealed class RepositoryPathPolicyTests
 
         var result = await repository.RunPullRequestAsync();
 
-        AssertExitCode(result, 0);
-        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+        AssertExitCode(result, 1);
+        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1372,11 +1727,11 @@ public sealed class RepositoryPathPolicyTests
             return new PathPolicyRepository(scratch, root, baseCommit);
         }
 
-        internal async Task CreateBranchAsync(string branch, IReadOnlyDictionary<string, string> files)
+        internal async Task CreateBranchAsync(string branch, IReadOnlyDictionary<string, string> files, Encoding? encoding = null)
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             foreach (var (relativePath, content) in files)
-                await WriteAsync(relativePath, content);
+                await WriteAsync(relativePath, content, encoding);
             await GitAsync("add", "--all");
             await GitAsync("commit", "--quiet", "-m", branch);
         }
@@ -1429,11 +1784,14 @@ public sealed class RepositoryPathPolicyTests
             if (Directory.Exists(_scratch)) NativeEvidenceTestDirectory.Delete(_scratch);
         }
 
-        private async Task WriteAsync(string relativePath, string contents)
+        private async Task WriteAsync(string relativePath, string contents, Encoding? encoding = null)
         {
             var path = TestPathUtils.PathUnder(Root, relativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllTextAsync(path, contents);
+            if (encoding is null)
+                await File.WriteAllTextAsync(path, contents);
+            else
+                await File.WriteAllTextAsync(path, contents, encoding);
         }
 
         private async Task<string> GitAsync(params string[] arguments)

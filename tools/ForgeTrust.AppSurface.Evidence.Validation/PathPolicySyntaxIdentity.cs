@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// </summary>
 /// <param name="ContainingContext">Digest of enclosing namespace and type headers.</param>
 /// <param name="DeclarationContext">Digest of enclosing member or local declaration headers.</param>
-/// <param name="Statement">Digest of the nearest statement or initializer around the source.</param>
+/// <param name="Statement">Digest of the nearest statement or initializer and its enclosing control flow.</param>
 /// <param name="Tokens">Digest of the source syntax tokens, using their kinds and value text.</param>
 internal readonly record struct PathPolicySyntaxIdentity(
     string ContainingContext, string DeclarationContext, string Statement, string Tokens)
@@ -24,9 +24,97 @@ internal readonly record struct PathPolicySyntaxIdentity(
         return new(ContainingContextIdentity(source), DeclarationContextIdentity(source), statement, tokens);
     }
 
-    /// <summary>Normalizes only the node tokens and nearest statement, including for a filesystem sink.</summary>
+    /// <summary>Normalizes a node's tokens, nearest statement, and enclosing control flow.</summary>
     internal static (string Tokens, string Statement) Site(SyntaxNode node)
-        => (TokenDigest(node.DescendantTokens()), StatementIdentity(FindStructuralAnchor(node)));
+    {
+        var statement = StatementIdentity(FindStructuralAnchor(node));
+        var control = ControlSite(node, includeStatements: false);
+        return (TokenDigest(node.DescendantTokens()), control.Length == 0 ? statement : Digest(statement, control));
+    }
+
+    /// <summary>Identifies the control-flow site of an expression for matching against the merge base.</summary>
+    internal static string PairingSite(SyntaxNode expression) => ControlSite(expression, includeStatements: true);
+
+    private static string ControlSite(SyntaxNode expression, bool includeStatements)
+    {
+        var result = new StringBuilder();
+        for (var child = expression; child.Parent is { } node; child = node)
+        {
+            if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax
+                or AnonymousFunctionExpressionSyntax or GlobalStatementSyntax)
+                break;
+            var isControl = node is IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax
+                or ForStatementSyntax or CommonForEachStatementSyntax or SwitchStatementSyntax or ElseClauseSyntax
+                or SwitchSectionSyntax or SwitchExpressionArmSyntax or ConditionalExpressionSyntax
+                or CatchClauseSyntax or FinallyClauseSyntax or TryStatementSyntax;
+            if (!isControl && !(includeStatements && node is StatementSyntax or ArrowExpressionClauseSyntax))
+                continue;
+
+            result.Append(node.RawKind.ToString(CultureInfo.InvariantCulture)).Append(':');
+            if (node is ConditionalExpressionSyntax ternary)
+                result.Append(ternary.WhenTrue == child ? "true:" : ternary.WhenFalse == child ? "false:" : "condition:");
+
+            var header = ControlHeader(node);
+            result.Append(header);
+            if (isControl && node.Parent is { } parent)
+            {
+                // Count preceding sibling sites with this same header, so unrelated statements
+                // and trivia can shift without moving an exception to an identical guard.
+                var preceding = parent.ChildNodes().TakeWhile(sibling => sibling != node)
+                    .Count(sibling => sibling.RawKind == node.RawKind && ControlHeader(sibling) == header);
+                if (preceding > 0)
+                    result.Append('#').Append(preceding.ToString(CultureInfo.InvariantCulture)).Append(':');
+            }
+        }
+        return result.ToString();
+    }
+
+    private static string ControlHeader(SyntaxNode node)
+    {
+        if (node is SwitchSectionSyntax section)
+            return string.Concat(section.Labels.Select(label => ExactTokens(label)));
+
+        var guard = node switch
+        {
+            SwitchExpressionArmSyntax { WhenClause: { } whenClause } => whenClause.Condition,
+            CatchClauseSyntax { Filter: { } filter } => filter.FilterExpression,
+            _ => null,
+        };
+        SyntaxNode? context = node switch
+        {
+            IfStatementSyntax conditional => conditional.Condition,
+            WhileStatementSyntax loop => loop.Condition,
+            DoStatementSyntax loop => loop.Condition,
+            ForStatementSyntax loop => loop.Condition,
+            CommonForEachStatementSyntax loop => loop.Expression,
+            SwitchStatementSyntax selection => selection.Expression,
+            ConditionalExpressionSyntax conditionalExpression => conditionalExpression.Condition,
+            CatchClauseSyntax handler => handler.Declaration,
+            SwitchExpressionArmSyntax arm => arm.Pattern,
+            _ => null,
+        };
+        var tokens = context is null ? string.Empty
+            : ExactTokens(context is ExpressionSyntax expression ? WithoutOuterParentheses(expression) : context);
+        return guard is null ? tokens : "when:" + ExactTokens(WithoutOuterParentheses(guard)) + tokens;
+    }
+
+    private static ExpressionSyntax WithoutOuterParentheses(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parentheses)
+            expression = parentheses.Expression;
+
+        return expression;
+    }
+
+    /// <summary>Serializes exact token text for merge-base matching without including trivia.</summary>
+    internal static string ExactTokens(SyntaxNode node)
+    {
+        var builder = new StringBuilder();
+        foreach (var token in node.DescendantTokens())
+            builder.Append(token.RawKind.ToString(CultureInfo.InvariantCulture)).Append(':')
+                .Append(token.Text.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(token.Text);
+        return builder.ToString();
+    }
 
     private static SyntaxNode FindStructuralAnchor(SyntaxNode source)
     {

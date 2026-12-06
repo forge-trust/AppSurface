@@ -147,10 +147,9 @@ public sealed class PathPolicyCompilerContextTests
     [Theory]
     [InlineData("<ItemGroup><CscCommandLineArgs Include='/nullable:invalid' /></ItemGroup>", "Roslyn could not parse SDK compiler arguments")]
     [InlineData("<ItemGroup><CscCommandLineArgs Include='/reference:Vanished.dll' /></ItemGroup>", "could not be resolved")]
+    [InlineData("<Delete Files='Input.cs' />", "SDK compiler input is missing")]
     [InlineData("<PropertyGroup><CompilerGeneratedFilesOutputPath>obj/missing-generated</CompilerGeneratedFilesOutputPath></PropertyGroup>",
         "did not create the compiler-generated source directory")]
-    [InlineData("<ItemGroup><Compile Include='Removed.cs' /></ItemGroup>", "SDK compiler input is missing")]
-    [InlineData("<ItemGroup><Compile Remove='Input.cs' /></ItemGroup>", "omitted selected source")]
     public async Task LoadAsync_RejectsIncompleteOrInvalidCapturedCompilerInputs(string outputChange, string diagnostic)
     {
         using var scratch = new ScratchDirectory();
@@ -172,6 +171,103 @@ public sealed class PathPolicyCompilerContextTests
 
         Assert.NotNull(error);
         Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LoadAsync_UsesCapturedCompilerSourcesWhenPostBuildCompileItemsChange()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string source = "Project/Input.cs";
+        WriteFile(snapshot, "Project/Inputs.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Target Name="ChangeCompileItemsAfterBuild" AfterTargets="Build">
+                <ItemGroup>
+                  <Compile Remove="Input.cs" />
+                  <Compile Include="PostBuildOnly.cs" />
+                </ItemGroup>
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, source, "public sealed class CompilerInput { }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(source, context.Path);
+        Assert.Equal("CompilerInput", GetDeclaredTypeName(context));
+    }
+
+    [Theory]
+    [InlineData("Shared/LateSource.cs")]
+    [InlineData("Shared/LateSource.CS")]
+    public async Task LoadAsync_ExpandsCompileInputsAddedBeforeCoreCompile(string source)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string project = "Project/Inputs.csproj";
+        WriteFile(snapshot, project, $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <Target Name="AddLateCompileInput" BeforeTargets="CoreCompile">
+                <ItemGroup><Compile Include="../{source}" /></ItemGroup>
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, source, "public sealed class LateCompilerInput { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
+            compilerScratch, CancellationToken.None, expandOwners: [project]);
+
+        var context = Assert.Single(contexts);
+        Assert.Equal(source, context.Path);
+        Assert.True(context.ExpandedOwner);
+        Assert.Equal("LateCompilerInput", GetDeclaredTypeName(context));
+    }
+
+    [Fact]
+    public async Task LoadAsync_FindsDirectSourceAddedBeforeCoreCompile()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string project = "Project/ZOwners.csproj";
+        const string source = "Project/LateSource.cs";
+        WriteFile(snapshot, "Project/AOther.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup><Compile Include="Anchor.cs" /></ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, project, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <Target Name="AddLateCompileInput" BeforeTargets="CoreCompile">
+                <ItemGroup><Compile Include="LateSource.cs" /></ItemGroup>
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, source, "public sealed class LateCompilerInput { }");
+        WriteFile(snapshot, "Project/Anchor.cs", "public sealed class OtherCompilerInput { }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(source, context.Path);
+        Assert.Equal(project, context.Owner.EntryPath);
+        Assert.Equal("LateCompilerInput", GetDeclaredTypeName(context));
     }
 
     [Fact]

@@ -88,10 +88,10 @@ internal static partial class PathPolicyRules
             if (framework.IsPathMethod(method, "Combine") || framework.IsPathMethod(method, "Join"))
             {
                 var rule = method.Name == "Combine" ? CombineRule : JoinRule;
-                var segments = GetArgumentSegments(invocation);
-                var supportsRelativeReplacement = segments.Count > 0
-                    && invocation.Arguments.SelectMany(GetArgumentExpressions)
-                        .All(expression => IsStaticallyRelative(expression, model));
+                var argumentExpressions = invocation.Arguments.SelectMany(GetArgumentExpressions).ToArray();
+                var segments = GetArgumentSegments(invocation, model, method.Name == "Join");
+                var supportsRelativeReplacement = argumentExpressions.Length > 0
+                    && argumentExpressions.All(expression => IsStaticallyRelative(expression, model));
                 AddFinding(findings, new(syntax, null, rule, BindArguments(method, invocation.Arguments),
                     supportsRelativeReplacement, segments));
                 continue;
@@ -114,14 +114,7 @@ internal static partial class PathPolicyRules
     {
         var parts = new PathParts();
         AddInterpolationParts(expression, model, framework, parts);
-
-        var relativePrefix = expression.Contents.FirstOrDefault() switch
-        {
-            InterpolatedStringTextSyntax text => IsRelativePathText(text.TextToken.ValueText),
-            InterpolationSyntax interpolation => !IsSeparatorExpression(interpolation.Expression, model, framework),
-            _ => false,
-        };
-        return parts.TryBuild(relativePrefix, out shape);
+        return parts.TryBuild(out shape);
     }
 
     private static void AddInterpolationParts(
@@ -136,11 +129,13 @@ internal static partial class PathPolicyRules
             }
 
             var interpolation = (InterpolationSyntax)content;
-
-            if (IsSeparatorExpression(interpolation.Expression, model, framework))
-                parts.AddSeparator();
-            else
+            if (interpolation.AlignmentClause is not null || interpolation.FormatClause is not null)
+            {
+                parts.OmitSegments();
                 parts.AddExpression(interpolation.Expression);
+            }
+            else
+                AddUnformattedOperand(interpolation.Expression, model, framework, parts);
         }
     }
 
@@ -164,44 +159,65 @@ internal static partial class PathPolicyRules
         var parts = new PathParts();
         foreach (var operand in operands)
         {
-            if (expression is AssignmentExpressionSyntax && operand is InterpolatedStringExpressionSyntax interpolation)
+            if (operand is InterpolatedStringExpressionSyntax interpolation)
                 AddInterpolationParts(interpolation, model, framework, parts);
-            else if (TryGetStringConstant(operand, model, out var text))
-                parts.AddLiteral(text);
-            else if (TryGetCharacterConstant(operand, model, out var character)
-                     ? IsSeparatorCharacter(character) : IsSeparatorExpression(operand, model, framework))
-                parts.AddSeparator();
             else
-                parts.AddExpression(operand);
+                AddUnformattedOperand(operand, model, framework, parts);
         }
 
-        var first = operands[0];
-        var relativePrefix = TryGetStringConstant(first, model, out var prefix)
-            ? IsRelativePathText(prefix)
-            : !IsSeparatorExpression(first, model, framework)
-                && (!TryGetCharacterConstant(first, model, out var prefixCharacter) || !IsSeparatorCharacter(prefixCharacter));
-        return parts.TryBuild(relativePrefix, out shape);
+        return parts.TryBuild(out shape);
+    }
+
+    private static void AddUnformattedOperand(
+        ExpressionSyntax operand, SemanticModel model, FrameworkSymbols framework, PathParts parts)
+    {
+        var constant = model.GetConstantValue(StripParentheses(operand));
+        if (constant is { HasValue: true, Value: string text })
+            parts.AddLiteral(text);
+        else if (constant is { HasValue: true, Value: char character })
+        {
+            if (IsSeparatorCharacter(character))
+                parts.AddSeparator();
+            else
+                parts.AddExpression(operand, character.ToString());
+        }
+        else if (IsSeparatorExpression(operand, model, framework))
+            parts.AddSeparator();
+        else
+            parts.AddExpression(operand);
     }
 
     private sealed class PathParts
     {
         private readonly List<ExpressionSyntax> _components = [];
         private readonly List<string> _segments = [];
+        private PathPrefix _prefix;
         private bool _hasSeparator;
-        private bool _pendingContent;
+        private SegmentContent _pending;
+        private bool _segmentsAreExact = true;
+        private int _segmentCount;
 
-        internal void AddExpression(ExpressionSyntax expression)
+        internal void AddExpression(ExpressionSyntax expression, string? knownPrefix = null)
         {
+            if (knownPrefix is null)
+                _prefix.ReadExpression(expression);
+            else
+                _prefix.ReadLiteral(knownPrefix);
             _components.Add(expression);
+            if (_pending != SegmentContent.Empty)
+                _segmentsAreExact = false;
+            else
+                _segmentCount++;
             _segments.Add(expression.ToString());
-            _pendingContent = true;
+            _pending = SegmentContent.Expression;
         }
 
         internal void AddSeparator()
         {
             // Leading or repeated separators add no boundary until a segment has been seen.
-            _hasSeparator |= _pendingContent;
-            _pendingContent = false;
+            _prefix.ReadLiteral("/");
+            _hasSeparator |= _pending != SegmentContent.Empty;
+            _pending = SegmentContent.Empty;
         }
 
         internal void AddLiteral(string text)
@@ -220,10 +236,13 @@ internal static partial class PathPolicyRules
             AddLiteralPart(text[start..]);
         }
 
-        internal bool TryBuild(bool hasRelativePrefix, out HandBuiltShape shape)
+        internal void OmitSegments() => _segmentsAreExact = false;
+
+        internal bool TryBuild(out HandBuiltShape shape)
         {
-            shape = new(_components, _segments, hasRelativePrefix);
-            return _hasSeparator && _segments.Count >= 2;
+            IReadOnlyList<string> segments = _segmentsAreExact && !_prefix.IsKnownRooted ? _segments : [];
+            shape = new(_components, segments, _prefix.CanBeRelative, _prefix.RequiresNonEmpty);
+            return _hasSeparator && _segmentCount >= 2;
         }
 
         private void AddLiteralPart(string part)
@@ -231,9 +250,65 @@ internal static partial class PathPolicyRules
             if (part.Length == 0)
                 return;
 
-            _segments.Add(part);
-            _pendingContent = true;
+            _prefix.ReadLiteral(part);
+            if (_pending == SegmentContent.Empty)
+            {
+                _segments.Add(part);
+                _segmentCount++;
+                _pending = SegmentContent.Literal;
+            }
+            else
+            {
+                if (_pending == SegmentContent.Expression)
+                    _segmentsAreExact = false;
+                _segments[^1] += part;
+            }
         }
+
+        private enum SegmentContent { Empty, Literal, Expression }
+    }
+
+    // Only the first two characters can determine the root. A relative leading
+    // expression needs a nonempty proof if the following literal can start a root.
+    private struct PathPrefix
+    {
+        private PrefixState _state;
+        private ExpressionSyntax? _firstExpression;
+
+        internal readonly bool CanBeRelative => _state is not (PrefixState.Rooted or PrefixState.Unknown);
+        internal readonly bool IsKnownRooted => _state == PrefixState.Rooted;
+        internal readonly ExpressionSyntax? RequiresNonEmpty =>
+            _state == PrefixState.ExpressionBeforeRoot ? _firstExpression : null;
+
+        internal void ReadLiteral(string text)
+        {
+            var first = text[0];
+            _state = _state switch
+            {
+                PrefixState.Empty when char.IsLetter(first) && text.Length == 1 => PrefixState.Letter,
+                PrefixState.Empty => IsRelativePathText(text) ? PrefixState.Relative : PrefixState.Rooted,
+                PrefixState.Letter => first == ':' ? PrefixState.Rooted : PrefixState.Relative,
+                PrefixState.Expression when first == ':' => PrefixState.Unknown,
+                PrefixState.Expression when !IsRelativePathText(text) => PrefixState.ExpressionBeforeRoot,
+                PrefixState.Expression when char.IsLetter(first) && text.Length == 1 => PrefixState.ExpressionBeforeLetter,
+                PrefixState.Expression => PrefixState.Relative,
+                PrefixState.ExpressionBeforeLetter => first == ':' ? PrefixState.ExpressionBeforeRoot : PrefixState.Relative,
+                _ => _state
+            };
+        }
+
+        internal void ReadExpression(ExpressionSyntax expression)
+        {
+            if (_state == PrefixState.Empty)
+            {
+                _firstExpression = expression;
+                _state = PrefixState.Expression;
+            }
+            else if (_state is PrefixState.Letter or PrefixState.Expression or PrefixState.ExpressionBeforeLetter)
+                _state = PrefixState.Unknown;
+        }
+
+        private enum PrefixState { Empty, Letter, Expression, ExpressionBeforeLetter, ExpressionBeforeRoot, Relative, Rooted, Unknown }
     }
 
     private static void FlattenConcatenation(ExpressionSyntax expression, SemanticModel model, List<ExpressionSyntax> operands)
@@ -298,19 +373,6 @@ internal static partial class PathPolicyRules
         return false;
     }
 
-    private static bool TryGetCharacterConstant(ExpressionSyntax expression, SemanticModel model, out char value)
-    {
-        var constant = model.GetConstantValue(expression);
-        if (constant is { HasValue: true, Value: char character })
-        {
-            value = character;
-            return true;
-        }
-
-        value = default;
-        return false;
-    }
-
     private static bool IsStaticallyRelative(SyntaxNode expression, SemanticModel model) =>
         expression is ExpressionSyntax syntax
         && TryGetStringConstant(syntax, model, out var text)
@@ -326,11 +388,20 @@ internal static partial class PathPolicyRules
 
     private static bool IsSeparatorCharacter(char character) => character is '/' or '\\';
 
-    private static IReadOnlyList<string> GetArgumentSegments(IInvocationOperation invocation)
+    private static IReadOnlyList<string> GetArgumentSegments(
+        IInvocationOperation invocation, SemanticModel model, bool ignoreEmptyStrings)
     {
         var segments = new List<string>();
         foreach (var argument in invocation.Arguments.OrderBy(item => item.Parameter!.Ordinal))
-            segments.AddRange(GetArgumentExpressions(argument).Select(expression => expression.ToString()));
+        {
+            foreach (var expression in GetArgumentExpressions(argument))
+            {
+                if (ignoreEmptyStrings && TryGetStringConstant(expression, model, out var text) && text.Length == 0)
+                    continue;
+
+                segments.Add(expression.ToString());
+            }
+        }
         return segments;
     }
 
@@ -406,7 +477,11 @@ internal static partial class PathPolicyRules
     }
 
     private readonly record struct FindingKey(SyntaxTree Tree, int SourceStart, int SinkStart, string Rule, string Binding);
-    private sealed record HandBuiltShape(IReadOnlyList<ExpressionSyntax> Components, IReadOnlyList<string> Segments, bool HasRelativePrefix);
+    private sealed record HandBuiltShape(
+        IReadOnlyList<ExpressionSyntax> Components,
+        IReadOnlyList<string> Segments,
+        bool HasRelativePrefix,
+        ExpressionSyntax? PrefixRequiringNonEmpty);
 
     private sealed class FrameworkSymbols
     {

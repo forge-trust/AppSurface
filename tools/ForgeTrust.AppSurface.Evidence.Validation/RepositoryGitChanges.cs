@@ -173,12 +173,33 @@ internal sealed class RepositoryGitChanges
         return result;
     }
 
-    /// <summary>Reads one UTF-8 source blob from a committed tree.</summary>
+    /// <summary>Reads a committed text blob as UTF-8 or a BOM-marked Unicode encoding.</summary>
     internal static async Task<string> ReadPathPolicyBlobAsync(string repository, string commit, string path, CancellationToken ct)
     {
         var bytes = await GitBytes(repository, ct, "--no-replace-objects", "cat-file", "blob", Commit(commit) + ":" + ValidatePath(path));
-        var offset = bytes.Length >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf ? 3 : 0;
-        return StrictUtf8.GetString(bytes, offset, bytes.Length - offset);
+        var (encoding, offset) = bytes switch
+        {
+            [0xff, 0xfe, 0, 0, ..] => (new UTF32Encoding(false, true, true), 4),
+            [0, 0, 0xfe, 0xff, ..] => (new UTF32Encoding(true, true, true), 4),
+            [0xff, 0xfe, ..] => ((Encoding)new UnicodeEncoding(false, true, true), 2),
+            [0xfe, 0xff, ..] => (new UnicodeEncoding(true, true, true), 2),
+            [0xef, 0xbb, 0xbf, ..] => (StrictUtf8, 3),
+            _ => (StrictUtf8, 0)
+        };
+        return encoding.GetString(bytes, offset, bytes.Length - offset);
+    }
+
+    /// <summary>Reads a bounded unified diff between two caller-owned, normalized text files.</summary>
+    /// <remarks>Git's no-index comparison reports exit code 1 for a difference.</remarks>
+    internal static async Task<string> DiffPathPolicyLinesAsync(string scratch, string before, string after, CancellationToken ct)
+    {
+        var bytes = await RunGitAsync(scratch,
+            ["--no-replace-objects", "diff", "--no-index", "--text", "--no-ext-diff", "--no-textconv",
+                "--no-color", "--diff-algorithm=myers", "--unified=0", "--", before, after],
+            ct, async (stream, command, captureToken) =>
+                new GitOutput(await ReadBoundedAsync(stream, MaximumOutputBytes, command.Cancel, captureToken)),
+            differenceIsSuccess: true);
+        return StrictUtf8.GetString(bytes);
     }
 
     /// <summary>Materializes raw blobs from a committed tree into an empty path-policy workspace.</summary>
@@ -564,7 +585,7 @@ internal sealed class RepositoryGitChanges
 
     private static async Task<byte[]> RunGitAsync(string root, string[] args, CancellationToken ct,
         Func<Stream, CancellationTokenSource, CancellationToken, Task<GitOutput>> readOutput,
-        Func<Process, CancellationToken, Task>? writeBatchRequests = null)
+        Func<Process, CancellationToken, Task>? writeBatchRequests = null, bool differenceIsSuccess = false)
     {
         ct.ThrowIfCancellationRequested();
         using var process = CreateGitProcess(root, args);
@@ -589,7 +610,7 @@ internal sealed class RepositoryGitChanges
             var captured = await output;
             captured.ParseFailure?.Throw();
             var (bytes, stderr) = RequireCompleteOutput(captured.Bytes, await error);
-            if (process.ExitCode != 0)
+            if (process.ExitCode != 0 && !(differenceIsSuccess && process.ExitCode == 1))
             {
                 var command = writeBatchRequests is null ? "command" : "cat-file";
                 throw new InvalidOperationException($"Git {command} failed: " + StrictUtf8.GetString(stderr));

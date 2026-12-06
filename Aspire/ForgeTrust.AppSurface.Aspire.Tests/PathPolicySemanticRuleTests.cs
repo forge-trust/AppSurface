@@ -9,6 +9,280 @@ public sealed class PathPolicySemanticRuleTests
     private static readonly MetadataReference[] References = GetFrameworkReferences();
 
     [Fact]
+    public void Scan_TransfersTupleElementsBeforeOverwritingTheTargetLocals()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string child)
+                {
+                    var path = "fixed.txt";
+                    (path, _) = ($"{root}/{child}", 0);
+                    File.Exists(path);
+
+                    var (other, (_, backup)) = ("old.txt", (0, $"{root}/backup"));
+                    (path, other) = (other, path);
+                    File.Exists(path);
+                    Directory.Exists(other);
+                    Directory.CreateDirectory(backup);
+
+                    (other, backup) = OpaqueTuple();
+                    File.Exists(other);
+                    File.Exists(backup);
+                }
+
+                private static (string, string) OpaqueTuple() => ("a", "b");
+            }
+            """);
+
+        Assert.Equal(["path", "other", "backup"], findings.Select(finding => finding.Sink!.ToString()));
+    }
+
+    [Fact]
+    public void Scan_KeepsOriginsThroughFullPathAndClearsRelativeProof()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string child)
+                {
+                    File.Exists(Path.GetFullPath(root + "/" + child));
+                    var name = "report";
+                    var relative = $"assets/{name}";
+                    Directory.Exists(Path.GetFullPath(relative));
+                    var normalized = Path.GetFullPath(path: relative, basePath: root);
+                    File.Exists(normalized);
+                    _ = Path.GetFullPath(normalized, root);
+                    _ = Path.GetFullPath(child);
+                }
+            }
+            """);
+
+        Assert.Equal(["HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation",
+            "HandBuiltPath.Interpolation", "Path.GetFullPath"], findings.Select(finding => finding.Rule));
+        Assert.All(findings.Where(finding => finding.Sink is not null),
+            finding => Assert.False(finding.SupportsRelativeReplacement));
+    }
+
+    [Fact]
+    public void Scan_DropsOnlyRelativeProofForWritableRefAndIgnoresScalarProjections()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string child)
+                {
+                    var relative = "notes.txt";
+                    Read(in relative);
+                    _ = Path.GetFullPath(relative, root);
+                    MaybeReplace(ref relative);
+                    _ = Path.GetFullPath(relative, root);
+
+                    var label = $"{root}/{child}";
+                    MaybeReplace(ref label);
+                    File.Exists($"{label.Length}.txt");
+                    File.Exists($"{label[0]}.txt");
+                    File.Exists($"{new Label(label).Length}.txt");
+                    File.Exists($"{label}");
+
+                    var constructed = "other.txt";
+                    _ = new Label(ref constructed, out label)
+                    {
+                        Initial = Path.GetFullPath(constructed, root)
+                    };
+                    _ = Path.GetFullPath(constructed, root);
+                    File.Exists(label);
+                    _ = new Label(ref constructed, out var rewritten);
+                    File.Exists(rewritten);
+                }
+
+                private static void Read(in string value) { }
+                private static void MaybeReplace(ref string value) { }
+                private sealed class Label
+                {
+                    internal Label(string value) { }
+                    internal Label(ref string value, out string label) => label = "fixed.txt";
+                    internal int Length => 0;
+                    internal string? Initial { get; init; }
+                }
+            }
+            """);
+
+        Assert.Equal(["Path.GetFullPath", "HandBuiltPath.Interpolation"], findings.Select(finding => finding.Rule));
+        Assert.Equal("$\"{label}\"", findings[1].Sink!.ToString());
+    }
+
+    [Fact]
+    public void Scan_UsesFilterWritesInTheNextHandlerAndUnwindsOnlyAfterSelection()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void BeforeUnwind(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    try
+                    {
+                        try { throw new IOException(); }
+                        finally { path = "fixed.txt"; }
+                    }
+                    catch (IOException) when (File.Exists(path))
+                    {
+                        Directory.Exists(path);
+                    }
+                }
+
+                internal static void RejectedFilter(string root, string child)
+                {
+                    var fallback = "old.txt";
+                    try { throw new IOException(); }
+                    catch (IOException) when ((fallback = $"{root}/{child}") == "")
+                    {
+                        File.Exists(fallback);
+                    }
+                    catch (IOException)
+                    {
+                        Directory.Exists(fallback);
+                    }
+                }
+            }
+            """);
+
+        Assert.Equal(["path", "fallback", "fallback"], findings.Select(finding => finding.Sink!.ToString()));
+    }
+
+    [Fact]
+    public void Scan_RunsPendingFinalizersFromInnerToOuterAfterAFilterAccepts()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root)
+                {
+                    var path = $"{root}/initial";
+                    try
+                    {
+                        try
+                        {
+                            try { throw new IOException(); }
+                            finally { path = $"{root}/inner"; }
+                        }
+                        finally { path = "fixed.txt"; }
+                    }
+                    catch (IOException) when (File.Exists(path))
+                    {
+                        Directory.Exists(path);
+                    }
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("$\"{root}/initial\"", finding.Source.ToString());
+        Assert.Contains("System.IO.File.Exists", finding.Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Scan_RunsPendingFinalizersWhenAnExceptionEscapes()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root)
+                {
+                    var path = "fixed.txt";
+                    try
+                    {
+                        try { throw new IOException(); }
+                        finally { path = $"{root}/inner"; }
+                    }
+                    finally
+                    {
+                        File.Exists(path);
+                    }
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("$\"{root}/inner\"", finding.Source.ToString());
+        Assert.Contains("System.IO.File.Exists", finding.Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Scan_KeepsPathsFromRejectedFiltersWithinTheirExceptionType()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string child)
+                {
+                    var path = "fixed.txt";
+                    try { MayThrow(); }
+                    catch (IOException) when ((path = $"{root}/{child}").Length < 0) { }
+                    catch (IOException) { File.Exists(path); }
+                    catch { Directory.Exists(path); }
+                }
+
+                private static void MayThrow() { }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("path", finding.Sink!.ToString());
+        Assert.Contains("System.IO.File.Exists", finding.Binding, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("catch (FileNotFoundException) { }", false)]
+    [InlineData("catch (FileNotFoundException) when (Reject()) { }", true)]
+    [InlineData("", true)]
+    public void Scan_PreservesEarlierCatchExclusionsAcrossARejectedFilter(string earlierHandler, bool expectsFileFinding)
+    {
+        var findings = Scan($$"""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(Action run, string root, string child)
+                {
+                    var path = "fixed.txt";
+                    try
+                    {
+                        try { run(); }
+                        {{earlierHandler}}
+                        catch (IOException) when ((path = $"{root}/{child}").Length < 0) { }
+                    }
+                    catch (FileNotFoundException) { File.Exists(path); }
+                    catch (IOException) { Directory.Exists(path); }
+                }
+
+                private static bool Reject() => false;
+            }
+            """);
+
+        Assert.Single(findings, finding => finding.Binding.Contains("System.IO.Directory.Exists", StringComparison.Ordinal));
+        Assert.Equal(expectsFileFinding ? 1 : 0,
+            findings.Count(finding => finding.Binding.Contains("System.IO.File.Exists", StringComparison.Ordinal)));
+        Assert.Equal(expectsFileFinding ? 2 : 1, findings.Count);
+    }
+
+    [Fact]
     public void Scan_BindsDirectCallsAcrossAliasesOverloadsAndRelativeProofs()
     {
         var findings = Scan("""
@@ -306,6 +580,93 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal("path", finding.Sink!.ToString());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Scan_ResumesFinallyAfterANestedCatch(bool useFilter)
+    {
+        var filter = useFilter ? " when (Accept())" : "";
+        var findings = Scan($$"""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Complete(Action run, string root)
+                {
+                    var path = "safe.txt";
+                    try { run(); }
+                    finally
+                    {
+                        try { throw new InvalidOperationException(); }
+                        catch (InvalidOperationException){{filter}} { path = $"{root}/normal"; }
+                    }
+                    File.Exists(path);
+                }
+
+                internal static void Unwind(string root)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        try { throw new IOException(); }
+                        finally
+                        {
+                            try { throw new InvalidOperationException(); }
+                            catch (InvalidOperationException){{filter}} { path = $"{root}/exception"; }
+                        }
+                    }
+                    catch (IOException) { Directory.Exists(path); }
+                }
+
+                private static bool Accept() => true;
+            }
+            """);
+
+        Assert.Equal(["$\"{root}/normal\"", "$\"{root}/exception\""], findings.Select(finding => finding.Source.ToString()));
+        Assert.Contains("System.IO.File.Exists", findings[0].Binding, StringComparison.Ordinal);
+        Assert.Contains("System.IO.Directory.Exists", findings[1].Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Scan_ReturnsToTheEnclosingFinallyWhenANestedUnwindIsInterrupted()
+    {
+        var findings = Scan("""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Complete(string root)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        try { path = "before.txt"; }
+                        finally
+                        {
+                            try
+                            {
+                                try { throw new ArgumentException(); }
+                                finally { throw new InvalidOperationException(); }
+                            }
+                            catch (InvalidOperationException) { path = $"{root}/local"; }
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                        Directory.Exists(path);
+                        return;
+                    }
+                    File.Exists(path);
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Contains("System.IO.File.Exists", finding.Binding, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Scan_TracksAssignmentsInFinallyToAnOuterCatch()
     {
@@ -413,6 +774,36 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Empty(findings);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Scan_SkipsDerivedHandlersForAnExactThrow(bool includeFilter)
+    {
+        var firstHandler = includeFilter ? "catch (IOException) when (Reject()) { return false; }" : "";
+        var findings = Scan($$"""
+            using System.IO;
+
+            static class Source
+            {
+                internal static bool Read(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    try { throw new IOException(); }
+                    {{firstHandler}}
+                    catch (FileNotFoundException) { return Directory.Exists(path); }
+                    catch (IOException) { return File.Exists(path); }
+                }
+
+                private static bool Reject() => false;
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("HandBuiltPath.Interpolation", finding.Rule);
+        Assert.Equal("path", finding.Sink!.ToString());
+        Assert.Contains("System.IO.File.Exists", finding.Binding, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Scan_CarriesUpdatedPathsWhenACatchRethrowsOrAFinalizerThrows()
     {
@@ -469,6 +860,49 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal(["HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"], findings.Select(finding => finding.Rule));
         Assert.Contains("Directory.Exists", findings[0].Binding, StringComparison.Ordinal);
         Assert.Contains("File.Exists", findings[1].Binding, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Scan_PreservesCaughtExceptionTypesWhenRethrowing(bool excludeFileNotFound, bool useFilter)
+    {
+        var earlierCatch = excludeFileNotFound ? "catch (FileNotFoundException) { }" : "";
+        var filter = useFilter ? " when (Accept())" : "";
+        var findings = Scan($$"""
+            using System;
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(Action run, string root, string child)
+                {
+                    var path = "safe.txt";
+                    try
+                    {
+                        try { run(); }
+                        {{earlierCatch}}
+                        catch (IOException){{filter}}
+                        {
+                            try { throw new InvalidOperationException(); }
+                            catch (InvalidOperationException) { }
+                            path = $"{root}/{child}";
+                            throw;
+                        }
+                    }
+                    catch (FileNotFoundException) { File.Exists(path); }
+                    catch (IOException) { Directory.Exists(path); }
+                }
+
+                private static bool Accept() => true;
+            }
+            """);
+
+        Assert.Single(findings, finding => finding.Binding.Contains("System.IO.Directory.Exists", StringComparison.Ordinal));
+        Assert.Equal(excludeFileNotFound ? 0 : 1,
+            findings.Count(finding => finding.Binding.Contains("System.IO.File.Exists", StringComparison.Ordinal)));
+        Assert.Equal(excludeFileNotFound ? 1 : 2, findings.Count);
     }
 
     [Fact]
@@ -884,7 +1318,7 @@ public sealed class PathPolicySemanticRuleTests
             findings.Select(finding => finding.Rule));
         Assert.Equal([true, false, false], findings.Take(3).Select(finding => finding.SupportsRelativeReplacement));
         Assert.Equal(["shard", "child"], findings[3].Segments);
-        Assert.Equal(["assets", "LookalikePath.DirectorySeparatorChar", "child"], findings[4].Segments);
+        Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<string>>(findings[4].Segments));
         Assert.Equal(["reports", "(local)", "index.md"], findings[5].Segments);
         Assert.True(findings[5].SupportsRelativeReplacement);
     }
@@ -913,6 +1347,252 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Equal(["HandBuiltPath.Interpolation", "HandBuiltPath.Concatenation", "Path.GetFullPath"],
             findings.Select(finding => finding.Rule));
         Assert.All(findings, finding => Assert.False(finding.SupportsRelativeReplacement));
+    }
+
+    [Fact]
+    public void Scan_RecognizesConstantSeparatorsAndComposedRootPrefixes()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            internal static class Source
+            {
+                private const char Separator = '/';
+                private const string Empty = "";
+
+                internal static void Check(string root, string child)
+                {
+                    File.Exists($"{root}{Separator}{child}");
+                    File.Exists("C" + ":" + root + "/" + child);
+                    File.Exists(Empty + Path.DirectorySeparatorChar + "reports/" + child);
+                    File.Exists('C' + ":/notes/" + child);
+                    File.Exists("C:/notes/" + child);
+                }
+            }
+            """);
+
+        Assert.Equal("HandBuiltPath.Interpolation", findings[0].Rule);
+        Assert.Equal(5, findings.Count);
+        Assert.All(findings.Skip(1), finding =>
+        {
+            Assert.Equal("HandBuiltPath.Concatenation", finding.Rule);
+            Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<string>>(finding.Segments));
+        });
+        Assert.Equal(["root", "child"], findings[0].Segments);
+        Assert.All(findings, finding => Assert.False(finding.SupportsRelativeReplacement));
+    }
+
+    [Fact]
+    public void Scan_KeepsKnownSegmentsAndOmitsFormattingAndDynamicDrivePrefixes()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(string root, string child, int id)
+                {
+                    const char bucket = '7';
+                    const string subdirectory = "reports";
+                    File.Exists($"{bucket}/{child}");
+                    File.Exists($"{root}/{id:000}");
+                    File.Exists($"{root}/{id,4}");
+                    File.Exists($"C{child}/archive");
+                    File.Exists($"{root}:/archive");
+                    File.Exists($"{root}{child}/archive");
+                    File.Exists($"assets/{subdirectory,3}/index.md");
+                }
+            }
+            """);
+
+        Assert.Equal(7, findings.Count);
+        Assert.Equal(["bucket", "child"], findings[0].Segments);
+        Assert.All(findings.Skip(1), finding => Assert.Empty(finding.Segments!));
+        Assert.True(findings[^1].SupportsRelativeReplacement);
+    }
+
+    [Fact]
+    public void Scan_ComposesInterpolationsWithPlusAndCompoundAssignment()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            internal static class Source
+            {
+                internal static void Check(string root, string child)
+                {
+                    File.Exists($"{root}/" + child);
+
+                    var interpolated = root;
+                    interpolated += $"/{child}";
+                    File.Exists(interpolated);
+
+                    var concatenated = root;
+                    concatenated += "/" + child;
+                    File.Exists(concatenated);
+
+                    File.Exists($"{root}/{child}.json");
+                    File.Exists(root + "/draft" + child);
+
+                    var suffixed = root;
+                    suffixed += $"/{child}.json";
+                    File.Exists(suffixed);
+                }
+            }
+            """);
+
+        var plus = Assert.Single(findings, finding => finding.Source.ToString() == "$\"{root}/\" + child");
+        Assert.Equal(["root", "child"], plus.Segments);
+
+        var interpolationAssignment = Assert.Single(findings, finding =>
+            finding.Source.ToString() == "interpolated += $\"/{child}\"");
+        Assert.Equal(["interpolated", "child"], interpolationAssignment.Segments);
+
+        var plusAssignment = Assert.Single(findings, finding =>
+            finding.Source.ToString() == "concatenated += \"/\" + child");
+        Assert.Equal(["concatenated", "child"], plusAssignment.Segments);
+
+        var inexactGuidance = findings.Where(finding =>
+            finding.Source.ToString().Contains(".json", StringComparison.Ordinal)
+            || finding.Source.ToString() == "root + \"/draft\" + child").ToArray();
+        Assert.Equal(3, inexactGuidance.Length);
+        Assert.All(inexactGuidance, finding => Assert.Empty(finding.Segments!));
+    }
+
+    [Fact]
+    public void Scan_KeepsRelativeLocalGuidanceAndOmitsEmptyJoinArgumentsOnlyFromSegments()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            internal static class Source
+            {
+                private const string Empty = "";
+
+                internal static void Check()
+                {
+                    _ = Path.Join(Empty, "", "reports", "index.md");
+                    _ = Path.Combine(Empty, "", "reports", "index.md");
+
+                    var relative = "assets";
+                    if (!Path.IsPathRooted(relative))
+                        File.Exists($"{relative}/index.md");
+                }
+            }
+            """);
+
+        Assert.Equal(["Path.Join", "Path.Combine", "HandBuiltPath.Interpolation"],
+            findings.Select(finding => finding.Rule));
+        Assert.Equal(["\"reports\"", "\"index.md\""], findings[0].Segments);
+        Assert.Equal(["Empty", "\"\"", "\"reports\"", "\"index.md\""], findings[1].Segments);
+        Assert.True(findings[0].SupportsRelativeReplacement);
+        Assert.True(findings[2].SupportsRelativeReplacement);
+        Assert.Equal(["relative", "index.md"], findings[2].Segments);
+    }
+
+    [Fact]
+    public void Scan_ReportsAnExplicitlyEmptyJoinWithoutReplacementSegments()
+    {
+        var finding = Assert.Single(Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static string Check() => Path.Join(new string[] { });
+            }
+            """));
+
+        Assert.Equal("Path.Join", finding.Rule);
+        Assert.Empty(finding.Segments!);
+        Assert.False(finding.SupportsRelativeReplacement);
+    }
+
+    [Fact]
+    public void Scan_RequiresANonemptyLeadingLocalBeforeRecommendingARelativePath()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(bool choose)
+                {
+                    var empty = "";
+                    File.Exists($"{empty}/first.txt");
+                    File.Exists(empty + "/second.txt");
+
+                    var maybeEmpty = choose ? "assets" : "";
+                    File.Exists($"{maybeEmpty}/third.txt");
+                    File.Exists($"{maybeEmpty}assets/safe.txt");
+
+                    var nonempty = choose ? "assets" : "reports";
+                    File.Exists($"{nonempty}/fourth.txt");
+
+                    Replace(ref nonempty);
+                    if (!Path.IsPathRooted(nonempty))
+                        File.Exists($"{nonempty}/fifth.txt");
+
+                    var rooted = "/assets";
+                    Replace(ref rooted);
+                    if (!Path.IsPathRooted(rooted))
+                        File.Exists($"{rooted}/sixth.txt");
+                }
+
+                private static void Replace(ref string value) => value = "";
+            }
+            """);
+
+        Assert.Equal([false, false, false, true, true, false, false],
+            findings.Select(finding => finding.SupportsRelativeReplacement));
+        Assert.All(findings.Take(3), finding => Assert.Empty(finding.Segments!));
+        Assert.Equal(["nonempty", "fourth.txt"], findings[4].Segments);
+    }
+
+    [Fact]
+    public void Scan_RequiresANonemptyPrefixForAFormattedStringConstant()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check()
+                {
+                    const string Empty = "";
+                    const string Nonempty = "assets";
+                    File.Exists($"{Empty,0}/first.txt");
+                    File.Exists($"{Nonempty,0}/second.txt");
+                }
+            }
+            """);
+
+        Assert.Equal([false, true], findings.Select(finding => finding.SupportsRelativeReplacement));
+        Assert.All(findings, finding => Assert.Empty(finding.Segments!));
+    }
+
+    [Fact]
+    public void Scan_RequiresANonemptyPrefixBeforeAPossibleDriveRoot()
+    {
+        var findings = Scan("""
+            using System.IO;
+
+            static class Source
+            {
+                internal static void Check(bool choose, string name)
+                {
+                    var maybeEmpty = choose ? "backup" : "";
+                    var nonempty = choose ? "backup" : "assets";
+                    File.Exists($"{maybeEmpty}C:/first.txt");
+                    File.Exists(maybeEmpty + "C" + ":/second.txt");
+                    File.Exists($"{nonempty}C:/third.txt");
+                    File.Exists($"{maybeEmpty}C{name}/fourth.txt");
+                    File.Exists($"{maybeEmpty}C/fifth.txt");
+                }
+            }
+            """);
+
+        Assert.Equal([false, false, true, false, true], findings.Select(finding => finding.SupportsRelativeReplacement));
+        Assert.All(findings, finding => Assert.Empty(finding.Segments!));
     }
 
     private static IReadOnlyList<PathPolicyFinding> Scan(string source,

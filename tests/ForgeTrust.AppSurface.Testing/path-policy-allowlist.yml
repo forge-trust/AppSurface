@@ -7,7 +7,7 @@ entries:
     category: DynamicUnderBasePath
     path: tests/ForgeTrust.AppSurface.Testing/TestPathUtils.cs
     reason: TestPathUtils.PathUnder is the shared helper implementation and must join the validated relative path before checking containment.
-  - key: path-policy-v1:d675d53de8bac3d5eac4405ba05164f92ac6a325915b4447ddec8b5e3584863a
+  - key: path-policy-v1:e2b2be2cf6805b9e86fd2e7c2056d2e92a073111e41675f9b9df5f2616163e72
     category: DynamicUnderBasePath
     path: Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs
     reason: README link policy intentionally resolves authored relative links with platform path semantics before asserting the result remains under the repository root.

@@ -145,7 +145,8 @@ internal sealed class PathPolicyExceptions
             throw new InvalidOperationException($"Unknown path-policy exception field '{name}'.");
         }
 
-        if (!current.TryAdd(name, line[(separatorIndex + 1)..].Trim()))
+        var value = line[(separatorIndex + 1)..].Trim();
+        if (!current.TryAdd(name, value.StartsWith('#') ? string.Empty : value))
         {
             throw new InvalidOperationException($"Duplicate path-policy exception field '{name}'.");
         }

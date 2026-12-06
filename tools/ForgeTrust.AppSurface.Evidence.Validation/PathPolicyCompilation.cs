@@ -29,11 +29,12 @@ internal static class PathPolicyCompilation
     /// <param name="scratch">Run-owned scratch for compiler outputs and bounded process logs.</param>
     /// <param name="cancellationToken">Cancels evaluation, restore and compiler-context acquisition.</param>
     /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
+    /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? expandOwners = null)
+        IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -60,36 +61,43 @@ internal static class PathPolicyCompilation
                 throw new FileNotFoundException($"Requested compiler source is absent from this snapshot: '{path.RelativePath}'.", path.FullPath);
         }
 
-        var projectPaths = requested.Length == 0
-            ? ExistingExpandedProjects(expanded)
-            : EnumerateFiles(snapshotRoot, "*.csproj").ToArray();
-        var inventories = await EvaluateProjectsAsync(snapshotRoot, projectPaths, dotnet, logs, cancellationToken)
-            .ConfigureAwait(false);
-
-        var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
         var expandedProjectPaths = expanded
             .Where(path => path.RelativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && File.Exists(path.FullPath))
             .Select(path => path.FullPath)
             .ToHashSet(PathComparer);
+        var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
+            ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
+            : [];
+        var inventories = await EvaluateProjectsAsync(snapshotRoot, projectPaths, dotnet, logs, cancellationToken)
+            .ConfigureAwait(false);
+
+        var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
+        var lateSources = lateSourceCandidates is null ? requested
+            : NormalizePaths(snapshotRoot, lateSourceCandidates, "late source candidate");
+        ExpandReferencingProjects(inventories.Values, expandedProjectPaths, cancellationToken);
         var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, snapshotRoot);
 
         var expandedSourcePaths = expanded
             .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             .Select(path => path.FullPath)
             .ToHashSet(PathComparer);
-        var scriptCandidates = requested.Length == 0
+        var scriptCandidates = requested.Length == 0 && expandedProjectPaths.Count == 0
             ? expandedSourcePaths.Where(path => File.Exists(path) && HasLeadingFileBasedDirective(path))
                 .OrderBy(path => path, PathComparer).ToArray()
             : EnumerateFileBasedEntries(snapshotRoot, cancellationToken);
         var expandedScriptPaths = scriptCandidates.Where(expandedSourcePaths.Contains).ToHashSet(PathComparer);
+        var snapshotSources = expandedProjectPaths.Count > 0 || expandedScriptPaths.Count > 0
+            ? EnumerateCSharpSources(snapshotRoot).ToHashSet(PathComparer)
+            : new HashSet<string>(PathComparer);
         var scriptSelections = new List<string>();
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var evaluation = await EvaluateScriptAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, cancellationToken)
                 .ConfigureAwait(false);
-            if (evaluation.CompilePaths.Any(path => requestedByFullPath.ContainsKey(path)
-                    || expandedScriptPaths.Contains(path)))
+            if (evaluation.ProjectReferences.Any(expandedProjectPaths.Contains))
+                expandedScriptPaths.Add(scriptPath);
+            if (expandedScriptPaths.Contains(scriptPath) || evaluation.CompilePaths.Any(requestedByFullPath.ContainsKey))
                 scriptSelections.Add(scriptPath);
         }
 
@@ -98,12 +106,9 @@ internal static class PathPolicyCompilation
 
         foreach (var selection in projectSelections.OrderBy(item => item.Owner.ToString(), StringComparer.Ordinal))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var key = (selection.ProjectPath, selection.TargetFramework);
-            var loaded = await LoadProjectContextAsync(snapshotRoot, selection.ProjectPath, selection.TargetFramework,
-                dotnet, scratch, logs, cancellationToken).ConfigureAwait(false);
-            loadedProjects.Add(key, loaded);
-            AddOwnedContexts(snapshotRoot, selection.Paths, loaded, result);
+            var loaded = await GetProjectContextAsync(selection.ProjectPath, selection.TargetFramework).ConfigureAwait(false);
+            var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, selection.IsExpanded);
+            AddOwnedContexts(selected, loaded, result, selection.IsExpanded);
         }
 
         foreach (var scriptPath in scriptSelections.OrderBy(path => path, PathComparer))
@@ -112,19 +117,32 @@ internal static class PathPolicyCompilation
             var isExpanded = expandedScriptPaths.Contains(scriptPath);
             var loaded = await LoadScriptContextAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, cancellationToken)
                 .ConfigureAwait(false);
-            var selected = SelectScriptSources(loaded, requestedByFullPath, snapshotRoot, isExpanded);
-            foreach (var (fullPath, sourceRelative) in selected)
-                result[(sourceRelative, loaded.Owner)] = new(sourceRelative, loaded.Owner, loaded.IsTest,
-                    loaded.Compilation.GetSemanticModel(loaded.SyntaxTrees[fullPath]));
+            var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
+            AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
-        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, dotnet, scratch, logs,
-            loadedProjects, result, cancellationToken).ConfigureAwait(false);
+        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, scratch,
+            GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
+        await AddNearestProjectFallbackContextsAsync(snapshotRoot, lateSources, inventories,
+            GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
 
         return result.Values
             .OrderBy(context => context.Path, StringComparer.Ordinal)
             .ThenBy(context => context.Owner.ToString(), StringComparer.Ordinal)
             .ToArray();
+
+        async Task<LoadedProjectContext> GetProjectContextAsync(string projectPath, string targetFramework)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = (projectPath, targetFramework);
+            if (loadedProjects.TryGetValue(key, out var loaded))
+                return loaded;
+
+            loaded = await LoadProjectContextAsync(snapshotRoot, projectPath, targetFramework, dotnet, scratch,
+                logs, cancellationToken).ConfigureAwait(false);
+            loadedProjects.Add(key, loaded);
+            return loaded;
+        }
     }
 
     private static NormalizedPath[] NormalizePaths(string snapshotRoot, IReadOnlyCollection<string> paths, string role)
@@ -147,10 +165,6 @@ internal static class PathPolicyCompilation
         return normalized.Values.OrderBy(path => path.RelativePath, StringComparer.Ordinal).ToArray();
     }
 
-    private static string[] ExistingExpandedProjects(IReadOnlyCollection<NormalizedPath> expanded)
-        => expanded.Where(path => path.RelativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && File.Exists(path.FullPath))
-            .Select(path => path.FullPath).OrderBy(path => path, PathComparer).ToArray();
-
     private static IEnumerable<string> EnumerateFiles(string root, string pattern)
     {
         var directories = new Stack<string>();
@@ -168,6 +182,10 @@ internal static class PathPolicyCompilation
                 directories.Push(directory);
         }
     }
+
+    // Match the verifier's extension rule on case-sensitive filesystems as well.
+    private static IEnumerable<string> EnumerateCSharpSources(string root) =>
+        EnumerateFiles(root, "*").Where(path => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsGeneratedDirectory(string name)
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
@@ -209,12 +227,12 @@ internal static class PathPolicyCompilation
             {
                 var inner = await RunEvaluationAsync(snapshotRoot, projectPath, framework, dotnet, logs, cancellationToken)
                     .ConfigureAwait(false);
-                contexts.Add(new(framework, inner.CompilePaths));
+                contexts.Add(new(framework, inner.CompilePaths, inner.ProjectReferences));
             }
         }
         else if (initial.TargetFramework.Length > 0)
         {
-            contexts.Add(new(initial.TargetFramework, initial.CompilePaths));
+            contexts.Add(new(initial.TargetFramework, initial.CompilePaths, initial.ProjectReferences));
         }
 
         return new(projectPath, contexts);
@@ -228,7 +246,7 @@ internal static class PathPolicyCompilation
         var arguments = new List<string>
         {
             "msbuild", projectPath, "-nologo", "-p:Configuration=" + Configuration,
-            "-getItem:Compile", EvaluationProperties,
+            "-getItem:Compile,ProjectReference", EvaluationProperties,
         };
         if (targetFramework is not null)
             arguments.Add("-p:TargetFramework=" + targetFramework);
@@ -325,7 +343,7 @@ internal static class PathPolicyCompilation
         var arguments = new List<string>
         {
             "build", scriptPath, "--artifacts-path", artifacts, "--configuration", Configuration,
-            "-getItem:Compile", EvaluationProperties,
+            "-getItem:Compile,ProjectReference", EvaluationProperties,
         };
         UseFixtureBuildContext(scriptRelative, arguments);
 
@@ -355,16 +373,21 @@ internal static class PathPolicyCompilation
         if (!Directory.Exists(generatedFilesDirectory))
             throw new DirectoryNotFoundException($"SDK did not create the compiler-generated source directory for '{ownerLabel}': '{generatedFilesDirectory}'.");
 
+        var compilerSourcePaths = parsedArguments.SourceFiles
+            .Select(source => Path.GetFullPath(source.Path, projectDirectory))
+            .Distinct(PathComparer)
+            .ToArray();
         var generatedSources = Directory.EnumerateFiles(generatedFilesDirectory, "*.cs", SearchOption.AllDirectories)
             .Select(Path.GetFullPath)
             .OrderBy(path => path, PathComparer);
-        var compilePaths = output.CompilePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
-        var trees = await ParseSyntaxTreesAsync(snapshotRoot, scratch, output.NuGetPackageRoot, compilePaths, parsedArguments,
-            cancellationToken).ConfigureAwait(false);
+        var sourcePaths = compilerSourcePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
+        var trees = await ParseSyntaxTreesAsync(snapshotRoot, scratch, output.NuGetPackageRoot, sourcePaths,
+            parsedArguments, cancellationToken).ConfigureAwait(false);
         var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(ownerLabel), trees,
             references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
         var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
-        return new(owner, output.IsTest, compilation, sourceTreeMap, parsedArguments);
+        return new(owner, output.IsTest, compilation, sourceTreeMap,
+            compilerSourcePaths.ToHashSet(PathComparer), parsedArguments);
     }
 
     private static IReadOnlyList<MetadataReference> ResolveMetadataReferences(
@@ -464,38 +487,83 @@ internal static class PathPolicyCompilation
         return generatedFilesDirectory;
     }
 
-    private static void AddOwnedContexts(string snapshotRoot, IEnumerable<string> selectedPaths, LoadedProjectContext loaded,
-        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result)
+    private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, LoadedProjectContext loaded,
+        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, bool expandedOwner = false)
     {
-        foreach (var fullPath in selectedPaths.OrderBy(path => path, PathComparer))
+        foreach (var (fullPath, relativePath) in selectedSources.OrderBy(source => source.FullPath, PathComparer))
         {
             if (!loaded.SyntaxTrees.TryGetValue(fullPath, out var tree))
                 throw new InvalidOperationException($"The SDK compiler inputs for '{loaded.Owner}' omitted selected source '{fullPath}'.");
-            var relativePath = RelativePath(snapshotRoot, fullPath);
             result[(relativePath, loaded.Owner)] = new(relativePath, loaded.Owner, loaded.IsTest,
-                loaded.Compilation.GetSemanticModel(tree));
+                loaded.Compilation.GetSemanticModel(tree), expandedOwner);
         }
     }
 
-    private static IReadOnlyList<(string FullPath, string RelativePath)> SelectScriptSources(LoadedProjectContext loaded,
-        IReadOnlyDictionary<string, string> requestedByFullPath, string snapshotRoot, bool isExpanded)
+    private static async Task AddNearestProjectFallbackContextsAsync(string snapshotRoot,
+        IReadOnlyList<NormalizedPath> lateSources, IReadOnlyDictionary<string, ProjectInventory> inventories,
+        Func<string, string, Task<LoadedProjectContext>> getProjectContextAsync,
+        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result,
+        CancellationToken cancellationToken)
     {
-        var selected = new SortedDictionary<string, string>(PathComparer);
-        foreach (var path in loaded.SyntaxTrees.Keys)
+        var coveredPaths = result.Keys.Select(key => key.Path).ToHashSet(StringComparer.Ordinal);
+        var fallbackProjects = new Dictionary<string, (ProjectInventory Inventory, HashSet<string> Paths)>(PathComparer);
+        foreach (var (relativePath, fullPath) in lateSources)
         {
-            if (requestedByFullPath.TryGetValue(path, out var relativePath))
-                selected.TryAdd(path, relativePath);
-            else if (isExpanded && IsSnapshotSource(snapshotRoot, path))
-                selected.TryAdd(path, RelativePath(snapshotRoot, path));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (coveredPaths.Contains(relativePath))
+                continue;
+
+            var candidates = inventories.Values
+                .Where(inventory => inventory.Contexts.Count > 0)
+                .Select(inventory => (Inventory: inventory, Directory: Path.GetDirectoryName(inventory.ProjectPath)!))
+                .Where(candidate => IsContainedBy(candidate.Directory, fullPath))
+                .OrderByDescending(candidate => candidate.Directory.Length)
+                .ToArray();
+            if (candidates.Length == 0)
+                continue;
+
+            var nearestDirectory = candidates[0].Directory;
+            foreach (var (inventory, _) in candidates.Where(candidate => PathComparer.Equals(candidate.Directory, nearestDirectory)))
+            {
+                if (!fallbackProjects.TryGetValue(inventory.ProjectPath, out var fallback))
+                {
+                    fallback = (inventory, new HashSet<string>(PathComparer));
+                    fallbackProjects.Add(inventory.ProjectPath, fallback);
+                }
+                fallback.Paths.Add(fullPath);
+            }
         }
 
-        return selected.Select(item => (item.Key, item.Value)).ToArray();
+        foreach (var fallback in fallbackProjects.Values.OrderBy(item => item.Inventory.ProjectPath, PathComparer))
+        {
+            foreach (var context in fallback.Inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
+            {
+                var loaded = await getProjectContextAsync(fallback.Inventory.ProjectPath, context.TargetFramework)
+                    .ConfigureAwait(false);
+                var selected = fallback.Paths.Where(loaded.CompilerSourcePaths.Contains)
+                    .Select(path => (path, RelativePath(snapshotRoot, path)));
+                AddOwnedContexts(selected, loaded, result);
+            }
+        }
+    }
+
+    // Both SDK entry kinds use the captured compiler inputs. A requested path
+    // retains its repository spelling, and expansion adds authored sources only.
+    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(LoadedProjectContext loaded,
+        IReadOnlyDictionary<string, string> requestedByFullPath, string snapshotRoot, IReadOnlySet<string> snapshotSources, bool isExpanded)
+    {
+        foreach (var path in loaded.CompilerSourcePaths)
+        {
+            if (requestedByFullPath.TryGetValue(path, out var relativePath))
+                yield return (path, relativePath);
+            else if (isExpanded && snapshotSources.Contains(path))
+                yield return (path, RelativePath(snapshotRoot, path));
+        }
     }
 
     private static async Task AddExplicitFixtureContextsAsync(string snapshotRoot,
         IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlyDictionary<string, ProjectInventory> inventories,
-        string dotnet, string scratch, string logs,
-        IDictionary<(string Project, string Framework), LoadedProjectContext> loadedProjects,
+        string scratch, Func<string, string, Task<LoadedProjectContext>> getProjectContextAsync,
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, CancellationToken cancellationToken)
     {
         var validationProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation",
@@ -538,14 +606,7 @@ internal static class PathPolicyCompilation
                     $"Path policy could not find the compiler project for explicit fixtures: '{RelativePath(snapshotRoot, projectGroup.Key)}'.");
             foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
             {
-                var key = (projectGroup.Key, context.TargetFramework);
-                if (!loadedProjects.TryGetValue(key, out var loaded))
-                {
-                    loaded = await LoadProjectContextAsync(snapshotRoot, projectGroup.Key, context.TargetFramework,
-                        dotnet, scratch, logs, cancellationToken).ConfigureAwait(false);
-                    loadedProjects.Add(key, loaded);
-                }
-
+                var loaded = await getProjectContextAsync(projectGroup.Key, context.TargetFramework).ConfigureAwait(false);
                 var fixturePaths = fixtures.Select(item => item.Key).ToArray();
                 var compilePaths = fixturePaths.Where(loaded.SyntaxTrees.ContainsKey).ToArray();
                 if (compilePaths.Length > 0)
@@ -578,31 +639,42 @@ internal static class PathPolicyCompilation
             var isExpanded = expandedProjectPaths.Contains(inventory.ProjectPath);
             foreach (var context in inventory.Contexts)
             {
-                var paths = new HashSet<string>(PathComparer);
-                foreach (var compilePath in context.CompilePaths)
-                {
-                    if (requestedByFullPath.ContainsKey(compilePath))
-                        paths.Add(compilePath);
-                    else if (isExpanded && IsSnapshotSource(snapshotRoot, compilePath))
-                        paths.Add(compilePath);
-                }
-
-                if (paths.Count == 0)
+                if (!isExpanded && !context.CompilePaths.Any(requestedByFullPath.ContainsKey))
                     continue;
 
                 var projectRelative = RelativePath(snapshotRoot, inventory.ProjectPath);
                 selections.Add(new(inventory.ProjectPath, context.TargetFramework,
-                    CreateOwner(projectRelative, context.TargetFramework), paths));
+                    CreateOwner(projectRelative, context.TargetFramework), isExpanded));
             }
         }
 
         return selections;
     }
 
+    private static void ExpandReferencingProjects(IEnumerable<ProjectInventory> inventories,
+        HashSet<string> expanded, CancellationToken cancellationToken)
+    {
+        if (expanded.Count == 0)
+            return;
+
+        var referencingProjects = inventories
+            .SelectMany(project => project.Contexts.SelectMany(context => context.ProjectReferences)
+                .Distinct(PathComparer).Select(reference => (Reference: reference, Project: project.ProjectPath)))
+            .ToLookup(edge => edge.Reference, edge => edge.Project, PathComparer);
+        var pending = new Queue<string>(expanded);
+        while (pending.TryDequeue(out var project))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var referencingProject in referencingProjects[project])
+                if (expanded.Add(referencingProject))
+                    pending.Enqueue(referencingProject);
+        }
+    }
+
     private static string[] EnumerateFileBasedEntries(string root, CancellationToken cancellationToken)
     {
         var entries = new List<string>();
-        foreach (var path in EnumerateFiles(root, "*.cs"))
+        foreach (var path in EnumerateCSharpSources(root))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (HasLeadingFileBasedDirective(path))
@@ -665,19 +737,21 @@ internal static class PathPolicyCompilation
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray();
         var isTest = bool.TryParse(ReadProperty(properties, "IsTestProject"), out var testProject) && testProject;
-        var compilePaths = ReadCompilePaths(items);
+        var compilePaths = ReadItemPaths(items.GetProperty("Compile"));
+        var projectReferences = items.TryGetProperty("ProjectReference", out var references)
+            ? ReadItemPaths(references) : [];
         var compilerArguments = ReadItemIdentities(items, "CscCommandLineArgs");
         var generatedFilesPath = ReadProperty(properties, "CompilerGeneratedFilesOutputPath");
         var nugetPackageRoot = ReadProperty(properties, "NuGetPackageRoot");
-        return new(targetFramework, targetFrameworks, isTest, compilePaths, compilerArguments, generatedFilesPath, nugetPackageRoot);
+        return new(targetFramework, targetFrameworks, isTest, compilePaths, projectReferences,
+            compilerArguments, generatedFilesPath, nugetPackageRoot);
     }
 
     private static string ReadProperty(JsonElement properties, string name)
         => properties.GetProperty(name).GetString()!;
 
-    private static IReadOnlyList<string> ReadCompilePaths(JsonElement items)
-        => items.GetProperty("Compile").EnumerateArray()
-            .Select(item => Path.GetFullPath(item.GetProperty("FullPath").GetString()!))
+    private static IReadOnlyList<string> ReadItemPaths(JsonElement values)
+        => values.EnumerateArray().Select(item => Path.GetFullPath(item.GetProperty("FullPath").GetString()!))
             .Distinct(PathComparer).ToArray();
 
     private static IReadOnlyList<string> ReadItemIdentities(JsonElement items, string name)
@@ -700,10 +774,6 @@ internal static class PathPolicyCompilation
         if (project.StartsWith("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal))
             arguments.AddRange(["-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false"]);
     }
-
-    private static bool IsSnapshotSource(string snapshotRoot, string path)
-        => Path.GetExtension(path).Equals(".cs", StringComparison.OrdinalIgnoreCase)
-            && IsContainedBy(snapshotRoot, path) && File.Exists(path);
 
     private static bool IsContainedBy(string root, string path)
     {
@@ -755,19 +825,26 @@ internal static class PathPolicyCompilation
     }
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);
-    private sealed record ProjectEvaluationContext(string TargetFramework, IReadOnlyList<string> CompilePaths);
+    private sealed record ProjectEvaluationContext(string TargetFramework, IReadOnlyList<string> CompilePaths,
+        IReadOnlyList<string> ProjectReferences);
     private sealed record ProjectInventory(string ProjectPath, IReadOnlyList<ProjectEvaluationContext> Contexts);
-    private sealed record ProjectSelection(string ProjectPath, string TargetFramework, PathPolicyOwner Owner, IReadOnlyCollection<string> Paths);
+    private sealed record ProjectSelection(string ProjectPath, string TargetFramework, PathPolicyOwner Owner, bool IsExpanded);
     private sealed record EvaluationOutput(string TargetFramework, IReadOnlyList<string> TargetFrameworks, bool IsTest,
-        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
+        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> ProjectReferences, IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
         string NuGetPackageRoot);
     private sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
         CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
-        CSharpCommandLineArguments Arguments);
+        IReadOnlySet<string> CompilerSourcePaths, CSharpCommandLineArguments Arguments);
 }
 
 /// <summary>A semantic model associated with one source path and the SDK compiler owner that compiled it.</summary>
-internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model);
+/// <param name="Path">Repository-relative source path.</param>
+/// <param name="Owner">The compiler owner and configuration.</param>
+/// <param name="IsTest">Whether the owner is a test project.</param>
+/// <param name="Model">The source's semantic model in this compiler context.</param>
+/// <param name="ExpandedOwner">Whether the whole owner was selected for comparison.</param>
+internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model,
+    bool ExpandedOwner = false);
 
 /// <summary>Identifies one compiler context independently of its diagnostic display.</summary>
 /// <param name="EntryPath">Repository-relative project or file-based entry point.</param>
