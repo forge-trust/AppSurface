@@ -547,10 +547,11 @@ public sealed class EvidencePlannerTests
         AssertPlanningCode(() => planner.ResolvePatch(policy, ReadOnlyMemory<byte>.Empty), "ASEVD101");
         AssertPlanningCode(() => planner.ResolvePatch(policy, " \t\n"u8.ToArray(), paths), "ASEVD101");
 
-        var metadata = "# patch metadata\n"u8.ToArray();
+        var paddedPatch = "|# patch metadata\n|"u8.ToArray();
+        var metadata = paddedPatch.AsMemory(1, paddedPatch.Length - 2);
         var explicitPaths = planner.ResolvePatch(policy, metadata, paths);
         Assert.Equal(pathOnly.DiffDigest, explicitPaths.DiffDigest);
-        Assert.Equal(EvidenceDigest.Sha256(metadata), explicitPaths.PatchSha256);
+        Assert.Equal(EvidenceDigest.Sha256("# patch metadata\n"u8), explicitPaths.PatchSha256);
     }
 
     [Fact]

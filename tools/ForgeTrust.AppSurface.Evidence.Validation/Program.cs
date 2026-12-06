@@ -20,9 +20,15 @@ internal static class Program
         finally { Console.CancelKeyPress -= cancel; }
     }
 
-    /// <summary>Dispatches validated operations; tests may replace only the collection command boundary.</summary>
+    /// <summary>Dispatches validated operations with optional output writers for focused command tests.</summary>
+    /// <param name="args">Command-line arguments.</param>
+    /// <param name="cancellationToken">Cancellation for asynchronous operations.</param>
+    /// <param name="collectCoverage">Optional replacement for the collection command boundary in tests.</param>
+    /// <param name="standardOutput">Optional output writer used by schema commands.</param>
+    /// <param name="standardError">Optional error writer used by schema commands.</param>
     internal static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken = default,
-        Func<RepositoryCheckSettings, CancellationToken, Task>? collectCoverage = null)
+        Func<RepositoryCheckSettings, CancellationToken, Task>? collectCoverage = null,
+        TextWriter? standardOutput = null, TextWriter? standardError = null)
     {
         if (args.Length == 0 || args.Contains("--help", StringComparer.Ordinal))
         {
@@ -97,7 +103,8 @@ internal static class Program
             if (operation is not null)
             {
                 if (operation is "schema-generate" or "schema-verify")
-                    return RunEvidenceContractSchemaOperation(operation, options);
+                    return RunEvidenceContractSchemaOperation(operation, options,
+                        standardOutput ?? Console.Out, standardError ?? Console.Error);
                 if (operation == "pack-candidate-feed")
                     return await PackCandidateFeedAsync(options, cancellationToken);
                 if (operation == "reuse-package-proof")
@@ -204,28 +211,37 @@ internal static class Program
         return result;
     }
 
-    private static int RunEvidenceContractSchemaOperation(string operation, IReadOnlyDictionary<string, string> options)
+    private static int RunEvidenceContractSchemaOperation(string operation, IReadOnlyDictionary<string, string> options,
+        TextWriter standardOutput, TextWriter standardError)
     {
         string[] allowed = ["--operation", "--repository"];
         if (options.Keys.Except(allowed, StringComparer.Ordinal).Any())
             throw new ArgumentException("Unsupported Evidence Contracts schema option.");
 
         var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
-        if (operation == "schema-generate")
+        try
         {
-            EvidenceContractSchemaGenerator.Generate(repository);
-            Console.WriteLine("Generated the Evidence Contracts 1.2 schema.");
-            return 0;
-        }
+            if (operation == "schema-generate")
+            {
+                EvidenceContractSchemaGenerator.Generate(repository);
+                standardOutput.WriteLine("Generated the Evidence Contracts 1.2 schema.");
+                return 0;
+            }
 
-        if (EvidenceContractSchemaGenerator.IsCurrent(repository))
+            if (EvidenceContractSchemaGenerator.IsCurrent(repository))
+            {
+                standardOutput.WriteLine("The Evidence Contracts 1.2 schema matches its source and overlay.");
+                return 0;
+            }
+
+            standardError.WriteLine("The Evidence Contracts 1.2 schema has drifted. Run schema-generate to update it.");
+            return 1;
+        }
+        catch (EvidenceContractSchemaException exception)
         {
-            Console.WriteLine("The Evidence Contracts 1.2 schema matches its source and overlay.");
-            return 0;
+            standardError.WriteLine($"Evidence Contracts {operation} failed. {exception.Message}");
+            return 1;
         }
-
-        Console.Error.WriteLine("The Evidence Contracts 1.2 schema has drifted. Run schema-generate to update it.");
-        return 1;
     }
 
     private static string Required(IReadOnlyDictionary<string, string> options, string key) =>

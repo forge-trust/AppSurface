@@ -61,7 +61,7 @@ public sealed class EvidencePlanner
     /// <exception cref="EvidencePlanningException">The patch is empty, whitespace-only, or oversized (<c>ASEVD101</c>), contains malformed UTF-8 (<c>ASEVD136</c>), or cannot be used for policy selection.</exception>
     public EvidencePlan ResolvePatch(EvidencePolicy policy, ReadOnlyMemory<byte> patch,
         IReadOnlyList<NormalizedDiffPath>? additionalPaths = null) =>
-        ResolveParsedPatch(policy, new EvidenceParsedPatch(patch.Span), additionalPaths);
+        ResolveParsedPatch(policy, new EvidenceParsedPatch(new EvidencePatchSnapshot(patch.Span)), additionalPaths);
 
     /// <summary>Resolves the policy using a patch already parsed for the current request.</summary>
     /// <param name="policy">Versioned consumer policy.</param>

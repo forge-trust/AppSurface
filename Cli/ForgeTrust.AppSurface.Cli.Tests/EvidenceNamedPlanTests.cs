@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -467,6 +468,25 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
+    public void Version12ManifestSchemaMatchesVersion11ExceptContractVersionConstant()
+    {
+        using var schema11 = ReadSchema("1.1");
+        using var schema12 = ReadSchema("1.2");
+        var manifest11 = JsonNode.Parse(schema11.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!
+            .AsObject();
+        var manifest12 = JsonNode.Parse(schema12.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!
+            .AsObject();
+        var contractVersion11 = manifest11["properties"]!["ContractVersion"]!["const"]!.GetValue<string>();
+        var contractVersion12 = manifest12["properties"]!["ContractVersion"]!["const"]!.GetValue<string>();
+
+        Assert.Equal("1.1", contractVersion11);
+        Assert.Equal("1.2", contractVersion12);
+        manifest12["properties"]!["ContractVersion"]!["const"] = contractVersion11;
+        Assert.True(JsonNode.DeepEquals(manifest11, manifest12),
+            "The 1.2 Manifest definition should match 1.1 apart from ContractVersion.");
+    }
+
+    [Fact]
     public async Task SchemaCommandsRegenerateDriftedOutputAndPreserveItWhenTheOverlayIsInvalid()
     {
         using var fixture = TestDirectory.Create();
@@ -506,14 +526,22 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Theory]
-    [InlineData("""[{"op":"replace","path":"$defs","value":{}}]""")]
-    [InlineData("""[{"op":"replace","path":"/","value":{}}]""")]
-    [InlineData("""[{"op":"replace","path":"/missing/child","value":{}}]""")]
-    [InlineData("""[{"op":"remove","path":"/$defs/Plan/required/0"}]""")]
-    [InlineData("""[{"op":"add","path":"/$defs/Plan/required/0","value":"RequestedProfileId"}]""")]
-    [InlineData("""[{"path":"/$defs/Plan","value":{}}]""")]
-    [InlineData("""[{"op":"replace","path":"/$defs/Plan"}]""")]
-    public async Task InvalidSchemaOverlaysFailWithoutReplacingExistingOutput(string overlay)
+    [InlineData("[", "The 1.2 overlay is not valid JSON.")]
+    [InlineData("{}", "The 1.2 overlay must be a JSON array.")]
+    [InlineData("[null]", "Overlay operation 1: each operation must be a JSON object.")]
+    [InlineData("""[{"op":"replace","path":"overlay-content-probe","value":{}}]""", "Overlay operation 1: path must be an absolute JSON Pointer")]
+    [InlineData("""[{"op":"replace","path":"/","value":{}}]""", "Overlay operation 1: path must end with a nonempty property name.")]
+    [InlineData("""[{"op":"replace","path":"/missing/child","value":{}}]""", "Overlay operation 1: path references a missing parent property.")]
+    [InlineData("""[{"op":"remove","path":"/$defs/Plan/required/0"}]""", "Overlay operation 1: path must select an object property or append")]
+    [InlineData("""[{"op":"add","path":"/$defs/Plan/required/0","value":"RequestedProfileId"}]""", "Overlay operation 1: path must select an object property or append")]
+    [InlineData("""[{"path":"/$defs/Plan","value":{}}]""", "Overlay operation 1: op is required.")]
+    [InlineData("""[{"op":3,"path":"/$defs/Plan"}]""", "Overlay operation 1: op must be a string.")]
+    [InlineData("""[{"op":"overlay-content-probe","path":"/$defs/Plan"}]""", "Overlay operation 1: op must be add, replace, or remove.")]
+    [InlineData("""[{"op":"replace","path":"/$defs/Plan"}]""", "Overlay operation 1: value is required")]
+    [InlineData("""[{"op":"add","path":"/$defs/Plan","value":{}}]""", "Overlay operation 1: add cannot target an existing property.")]
+    [InlineData("""[{"op":"replace","path":"/overlay-content-probe","value":{}}]""", "Overlay operation 1: replace requires an existing target property.")]
+    [InlineData("""[{"op":"remove","path":"/$defs/Plan"},{"op":"remove","path":"/overlay-content-probe"}]""", "Overlay operation 2: remove requires an existing target property.")]
+    public async Task InvalidSchemaOverlaysReportTheReasonAndPreserveExistingOutput(string overlay, string expectedDiagnostic)
     {
         using var fixture = TestDirectory.Create();
         var generated = CreateSchemaMaintenanceRepository(fixture.Path,
@@ -521,11 +549,37 @@ public sealed class EvidenceNamedPlanTests
         var existingOutput = Encoding.UTF8.GetBytes("existing schema bytes\n");
         await File.WriteAllBytesAsync(generated, existingOutput);
 
+        foreach (var operation in new[] { "schema-generate", "schema-verify" })
+        {
+            using var standardOutput = new StringWriter();
+            using var standardError = new StringWriter();
+            var result = await ValidatorProgram.RunAsync(
+                ["--operation", operation, "--repository", fixture.Path],
+                standardOutput: standardOutput, standardError: standardError);
+
+            Assert.Equal(1, result);
+            Assert.Empty(standardOutput.ToString());
+            Assert.StartsWith($"Evidence Contracts {operation} failed. {expectedDiagnostic}", standardError.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("overlay-content-probe", standardError.ToString(), StringComparison.Ordinal);
+            Assert.Equal(existingOutput, await File.ReadAllBytesAsync(generated));
+        }
+    }
+
+    [Theory]
+    [InlineData("{", "The 1.1 schema is not valid JSON.")]
+    [InlineData("null", "The 1.1 schema must contain a JSON value.")]
+    public async Task SchemaGenerationReportsAnInvalidBaseDocument(string baseSchema, string expectedDiagnostic)
+    {
+        using var fixture = TestDirectory.Create();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path, baseSchema, "[]");
+        using var error = new StringWriter();
+
         var result = await ValidatorProgram.RunAsync(
-            ["--operation", "schema-generate", "--repository", fixture.Path]);
+            ["--operation", "schema-generate", "--repository", fixture.Path], standardError: error);
 
         Assert.Equal(1, result);
-        Assert.Equal(existingOutput, await File.ReadAllBytesAsync(generated));
+        Assert.Equal($"Evidence Contracts schema-generate failed. {expectedDiagnostic}", error.ToString().TrimEnd());
+        Assert.False(File.Exists(generated));
     }
 
     [Fact]

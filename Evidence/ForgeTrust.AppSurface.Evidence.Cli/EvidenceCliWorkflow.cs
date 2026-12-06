@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Security;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -160,7 +159,7 @@ internal sealed class EvidenceCliWorkflow
 
         var changedPaths = (EvidencePlanningRequest.Selection.ChangedPaths)request.Selector;
         var inputs = await ReadPathsAndSnapshotAsync(changedPaths, cancellationToken).ConfigureAwait(false);
-        var patch = inputs.Snapshot is { } snapshot ? new EvidenceParsedPatch(snapshot.Bytes.Span) : null;
+        var patch = inputs.Snapshot?.ParseForPlanning();
         if (inputs.Paths.Count == 0 && (patch?.ChangedPaths.Count ?? 0) == 0)
         {
             throw new EvidenceCliException("ASEVD207", "No changed paths were supplied.", "Pass --path at least once or provide --diff-file with a unified diff.");
@@ -983,13 +982,12 @@ internal sealed record EvidencePlanningResolution
 /// Holds the bounded unified diff input consumed by an Evidence planning operation.
 /// </summary>
 /// <remarks>
-/// The snapshot owns a defensive copy of the bytes supplied at construction. It is bounded by the planning reader to
-/// 20 MiB, and consumers must reuse <see cref="Bytes"/> for planning-adjacent work such as patch coverage instead of
-/// reopening the source path. This preserves the SHA-256-integrity boundary when the original file is replaced later.
+/// Associates a source label with the patch snapshot shared by planning and execution. Reuse <see cref="Bytes"/>
+/// for patch coverage so later changes to the original file cannot change the measured input.
 /// </remarks>
 internal sealed class EvidenceDiffSnapshot
 {
-    private readonly byte[] _bytes;
+    private readonly EvidencePatchSnapshot _patch;
 
     /// <summary>
     /// Copies the exact diff bytes captured during planning and computes the digest from the owned copy.
@@ -1001,24 +999,24 @@ internal sealed class EvidenceDiffSnapshot
     /// <param name="label">The nonempty safe source label used in coverage artifacts and diagnostics.</param>
     /// <exception cref="ArgumentNullException"><paramref name="bytes"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="label"/> is blank.</exception>
+    /// <exception cref="EvidencePlanningException">The patch exceeds the 20 MiB capture limit.</exception>
     public EvidenceDiffSnapshot(byte[] bytes, string label)
     {
         ArgumentNullException.ThrowIfNull(bytes);
         ArgumentException.ThrowIfNullOrWhiteSpace(label);
 
-        _bytes = bytes.ToArray();
+        _patch = new EvidencePatchSnapshot(bytes);
         Label = label;
-        Sha256 = Convert.ToHexString(SHA256.HashData(_bytes));
     }
 
     /// <summary>
     /// Gets a read-only view of the exact bytes defensively copied at construction.
     /// </summary>
     /// <remarks>
-    /// This view avoids another copy for internal consumers, but it exposes no writable access. Reuse it for patch
-    /// coverage and related planning work; reopening the original file can violate the plan-to-gate integrity rule.
+    /// Treat this view as read-only. Reuse it for patch coverage and related planning work so those operations
+    /// consume the bytes that the plan binds even when the original file changes.
     /// </remarks>
-    public ReadOnlyMemory<byte> Bytes => _bytes;
+    public ReadOnlyMemory<byte> Bytes => _patch.Bytes;
 
     /// <summary>
     /// Gets the nonempty safe source label used in coverage artifacts and diagnostics.
@@ -1028,7 +1026,7 @@ internal sealed class EvidenceDiffSnapshot
     /// <summary>
     /// Gets the uppercase hexadecimal SHA-256 digest of <see cref="Bytes"/> at capture time.
     /// </summary>
-    public string Sha256 { get; }
+    public string Sha256 => _patch.Sha256.ToUpperInvariant();
 
     /// <summary>
     /// Gets the strict UTF-8 decoding of <see cref="Bytes"/> used by coverage.
@@ -1038,7 +1036,11 @@ internal sealed class EvidenceDiffSnapshot
     /// diff path after planning.
     /// </remarks>
     /// <exception cref="EvidencePlanningException">The snapshot contains malformed UTF-8 (<c>ASEVD136</c>).</exception>
-    public string Text => EvidenceUnifiedDiffReader.DecodeUtf8(_bytes);
+    public string Text => _patch.DecodeText();
+
+    /// <summary>Derives the changed paths for CLI admission and policy resolution from the same captured patch.</summary>
+    /// <exception cref="EvidencePlanningException">The patch contains malformed UTF-8 or has invalid patch headers.</exception>
+    internal EvidenceParsedPatch ParseForPlanning() => new(_patch);
 }
 
 /// <summary>

@@ -31,23 +31,53 @@ internal static class EvidenceContractSchemaGenerator
 
     private static byte[] Compose(ReadOnlySpan<byte> baseSchemaBytes, ReadOnlySpan<byte> overlayBytes)
     {
-        var schema = JsonNode.Parse(baseSchemaBytes)
-            ?? throw new InvalidDataException("The 1.1 Evidence Contracts schema must contain a JSON value.");
-        var overlay = JsonNode.Parse(overlayBytes)?.AsArray()
-            ?? throw new InvalidDataException("The 1.2 Evidence Contracts overlay must be a JSON array.");
-
-        foreach (var operation in overlay)
+        var schema = ParseJson(baseSchemaBytes, "1.1 schema")
+            ?? throw new EvidenceContractSchemaException("The 1.1 schema must contain a JSON value.");
+        if (ParseJson(overlayBytes, "1.2 overlay") is not JsonArray overlay)
         {
-            Apply(schema, operation?.AsObject()
-                ?? throw new InvalidDataException("The 1.2 Evidence Contracts overlay contains a null operation."));
+            throw new EvidenceContractSchemaException("The 1.2 overlay must be a JSON array.");
+        }
+
+        for (var index = 0; index < overlay.Count; index++)
+        {
+            try
+            {
+                if (overlay[index] is not JsonObject operation)
+                {
+                    throw new EvidenceContractSchemaException("each operation must be a JSON object.");
+                }
+
+                Apply(schema, operation);
+            }
+            catch (EvidenceContractSchemaException exception)
+            {
+                throw new EvidenceContractSchemaException($"Overlay operation {index + 1}: {exception.Message}");
+            }
         }
 
         return Encoding.UTF8.GetBytes(schema.ToJsonString(IndentedJsonOptions) + "\n");
     }
 
+    private static JsonNode? ParseJson(ReadOnlySpan<byte> bytes, string input)
+    {
+        try
+        {
+            return JsonNode.Parse(bytes);
+        }
+        catch (JsonException)
+        {
+            throw new EvidenceContractSchemaException($"The {input} is not valid JSON.");
+        }
+    }
+
     private static void Apply(JsonNode root, JsonObject operation)
     {
         var operationName = RequiredString(operation, "op");
+        if (operationName is not ("add" or "replace" or "remove"))
+        {
+            throw new EvidenceContractSchemaException("op must be add, replace, or remove.");
+        }
+
         var pointer = RequiredString(operation, "path");
         var segments = ParsePointer(pointer);
         var parent = ResolveParent(root, segments);
@@ -55,57 +85,71 @@ internal static class EvidenceContractSchemaGenerator
 
         if (parent is JsonObject properties)
         {
-            ApplyObjectOperation(properties, key, operationName, operation, pointer);
+            ApplyObjectOperation(properties, key, operationName, operation);
             return;
         }
 
         if (parent is JsonArray values && operationName == "add" && key == "-")
         {
-            values.Add(RequiredValue(operation, pointer));
+            values.Add(RequiredValue(operation));
             return;
         }
 
-        throw new InvalidDataException($"The 1.2 Evidence Contracts overlay operation is invalid at {pointer}.");
+        throw new EvidenceContractSchemaException("path must select an object property or append to an array with '-'.");
     }
 
-    private static void ApplyObjectOperation(JsonObject parent, string key, string operationName,
-        JsonObject operation, string pointer)
+    private static void ApplyObjectOperation(JsonObject parent, string key, string operationName, JsonObject operation)
     {
         switch (operationName)
         {
-            case "add" when !parent.ContainsKey(key):
-                parent.Add(key, RequiredValue(operation, pointer));
+            case "add" when parent.ContainsKey(key):
+                throw new EvidenceContractSchemaException("add cannot target an existing property.");
+            case "add":
+                parent.Add(key, RequiredValue(operation));
                 break;
-            case "replace" when parent.ContainsKey(key):
-                parent[key] = RequiredValue(operation, pointer);
+            case "replace" when !parent.ContainsKey(key):
+                throw new EvidenceContractSchemaException("replace requires an existing target property.");
+            case "replace":
+                parent[key] = RequiredValue(operation);
                 break;
             case "remove" when parent.Remove(key):
                 break;
             default:
-                throw new InvalidDataException($"The 1.2 Evidence Contracts overlay operation is invalid at {pointer}.");
+                throw new EvidenceContractSchemaException("remove requires an existing target property.");
         }
     }
 
-    private static JsonNode RequiredValue(JsonObject operation, string pointer) =>
+    private static JsonNode RequiredValue(JsonObject operation) =>
         operation.TryGetPropertyValue("value", out var value) && value is not null
             ? value.DeepClone()
-            : throw new InvalidDataException($"The 1.2 Evidence Contracts overlay value is missing at {pointer}.");
+            : throw new EvidenceContractSchemaException("value is required and must contain a JSON value.");
 
-    private static string RequiredString(JsonObject operation, string propertyName) =>
-        operation[propertyName]?.GetValue<string>()
-        ?? throw new InvalidDataException($"The 1.2 Evidence Contracts overlay is missing {propertyName}.");
+    private static string RequiredString(JsonObject operation, string propertyName)
+    {
+        if (!operation.TryGetPropertyValue(propertyName, out var node))
+        {
+            throw new EvidenceContractSchemaException($"{propertyName} is required.");
+        }
+
+        if (node is not JsonValue value || !value.TryGetValue<string>(out var text) || text is null)
+        {
+            throw new EvidenceContractSchemaException($"{propertyName} must be a string.");
+        }
+
+        return text;
+    }
 
     private static string[] ParsePointer(string pointer)
     {
         if (!pointer.StartsWith('/'))
         {
-            throw new InvalidDataException("The 1.2 Evidence Contracts overlay contains a non-absolute JSON Pointer.");
+            throw new EvidenceContractSchemaException("path must be an absolute JSON Pointer beginning with '/'.");
         }
 
         var segments = pointer[1..].Split('/');
         if (segments[^1].Length == 0)
         {
-            throw new InvalidDataException("The 1.2 Evidence Contracts overlay contains an empty JSON Pointer segment.");
+            throw new EvidenceContractSchemaException("path must end with a nonempty property name.");
         }
 
         return segments.Select(segment => segment.Replace("~1", "/", StringComparison.Ordinal)
@@ -120,7 +164,7 @@ internal static class EvidenceContractSchemaGenerator
             if (current is not JsonObject properties || !properties.TryGetPropertyValue(segments[index], out var child)
                 || child is null)
             {
-                throw new InvalidDataException($"The 1.2 Evidence Contracts overlay path does not exist at {segments[index]}.");
+                throw new EvidenceContractSchemaException("path references a missing parent property.");
             }
 
             current = child;
@@ -164,4 +208,11 @@ internal static class EvidenceContractSchemaGenerator
             }
         }
     }
+}
+
+/// <summary>A schema input failure whose message uses fixed descriptions and operation numbers.</summary>
+internal sealed class EvidenceContractSchemaException : Exception
+{
+    /// <summary>Creates a diagnostic suitable for command output without including schema input values.</summary>
+    internal EvidenceContractSchemaException(string message) : base(message) { }
 }
