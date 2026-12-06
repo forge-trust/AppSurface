@@ -245,6 +245,25 @@ class ObservationCoverageTests(unittest.TestCase):
                 coverage.replay("supervisor")
         command.assert_not_called()
 
+    def test_supervisor_replay_transfers_the_one_supervision_tracker(self):
+        files = dict(self.build["tool"]["files"])
+        files[coverage.MODULE + ".dll"] = {"sha256": "instrumented-supervision"}
+        instrumented = {"directories": {}, "files": files}
+        hits = self.replay / "hits"
+        hits.mkdir(parents=True)
+        nonce = "00000000-1111-2222-3333-444444444444"
+        leaf = coverage.MODULE + "_" + nonce
+        (hits / leaf).touch()
+        (hits / (worker_hits.QUALIFICATION_MODULE + "_" + nonce)).touch()
+
+        with (patch.object(binding, "inventory", return_value=instrumented),
+              patch.object(subprocess, "run") as command):
+            coverage.replay("supervisor")
+
+        self.assertEqual(3, command.call_count)
+        self.assertEqual(["return-hits", str(hits), leaf, str(os.getuid()), str(os.getgid())],
+                         command.call_args.args[0][-5:])
+
     def test_worker_replay_requires_both_expected_instrumented_assemblies(self):
         original = self.build["tool"]
         instrumented = {"directories": {}, "files": {

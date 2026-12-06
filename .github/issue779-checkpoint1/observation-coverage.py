@@ -23,6 +23,7 @@ SCRIPT = ".github/issue779-checkpoint1/observation-coverage.py"
 DRIVER = ".github/issue779-checkpoint1/run-native.py"
 WORKER_OBSERVER = ".github/issue779-checkpoint1/observation_worker_hits.py"
 MODULE = worker_hits.MODULE
+SUPERVISOR_HIT_NAME = worker_hits.HIT_NAME_PATTERNS[MODULE]
 ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
 # N02 rejects at the root entry guard. N03 runs the worker image with a
 # rejected peer. Keep code reached by that probe and the shared descriptor
@@ -300,8 +301,7 @@ def replay(role):
     # The input tree stays runner-owned. Transfer only the single joined root
     # process's bounded hit file before the unprivileged Coverlet reads it.
     hits = work / "hits"
-    matches = [path.name for path in hits.iterdir()
-               if worker_hits.HIT_NAME.fullmatch(path.name)]
+    matches = [path.name for path in hits.iterdir() if SUPERVISOR_HIT_NAME.fullmatch(path.name)]
     if len(matches) != 1:
         raise ValueError("The native replay must produce one supervisor hit file.")
     with (work / "result.json").open("xb") as result:
@@ -341,7 +341,7 @@ def replay_worker(root_command, work, tool, plan, native, workflow, selector):
 
 def return_hits(directory, leaf, uid, gid):
     """Return one genuine process-exit hit file through opened, non-followed descriptors."""
-    if (os.geteuid() != 0 or not worker_hits.HIT_NAME.fullmatch(leaf)
+    if (os.geteuid() != 0 or not SUPERVISOR_HIT_NAME.fullmatch(leaf)
             or not (0 < uid < 2**31 and 0 < gid < 2**31)):
         raise ValueError("Unsupported native hit transfer.")
     root = binding.absolute(directory)

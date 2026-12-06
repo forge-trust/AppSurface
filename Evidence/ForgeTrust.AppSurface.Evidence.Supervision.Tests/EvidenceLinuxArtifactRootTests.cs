@@ -272,6 +272,32 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
+    public async Task VerificationRejectsAnArtifactWhenItsNestedParentNameDisappears()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [1, 2, 3];
+        var digest = Digest(contents);
+        const string result = "run/nested/result.bin";
+        const string neighbor = "run/neighbor.bin";
+        var nested = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "nested");
+        var moved = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "moved");
+        await root.WriteAsync(result, contents, CancellationToken.None);
+        await root.WriteAsync(neighbor, contents, CancellationToken.None);
+
+        Directory.Move(nested, moved);
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync(result, contents.Length, digest, CancellationToken.None));
+        Assert.Equal(2, Assert.IsType<Win32Exception>(error.InnerException).NativeErrorCode);
+        Assert.False(Directory.Exists(nested));
+        await root.VerifyAsync(neighbor, contents.Length, digest, CancellationToken.None);
+
+        Directory.Move(moved, nested);
+        await root.VerifyAsync(result, contents.Length, digest, CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
     public void DirectoryInventoryFollowsTheRetainedDirectoryInsteadOfItsOldName()
     {
         const int currentWorkingDirectory = -100;
@@ -368,6 +394,30 @@ public sealed class EvidenceLinuxArtifactRootTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(directory));
         await root.WriteAsync("result.bin", contents, CancellationToken.None);
         await root.VerifyAsync("result.bin", contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task ReadOnlyNestedDirectoryRejectsWritesWhileItsValidParentRemainsUsable()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        byte[] contents = [1, 2, 3];
+        const string kept = "run/kept.bin";
+        const string next = "run/next.bin";
+        await root.WriteAsync(kept, contents, CancellationToken.None);
+        var directory = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "read-only");
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.WriteAsync("run/read-only/rejected.bin", contents, CancellationToken.None));
+
+        Assert.Equal("Artifact subdirectory owner or mode is unsafe.", error.Message);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(directory));
+        var digest = Digest(contents);
+        await root.VerifyAsync(kept, contents.Length, digest, CancellationToken.None);
+        await root.WriteAsync(next, contents, CancellationToken.None);
+        await root.VerifyAsync(next, contents.Length, digest, CancellationToken.None);
     }
 
     [LinuxX64ArtifactFact]

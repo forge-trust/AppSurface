@@ -834,15 +834,18 @@ public sealed class ObservationCoverageSupplementTests
 
     [Theory]
     [InlineData("unrecognized module", "exact module package inventory")]
+    [InlineData("missing module name", "exact module package inventory")]
     [InlineData("class outside the package inventory", "no class observations")]
     [InlineData("method-only hits", "no observed source lines")]
     [InlineData("Supervision zero hits", "module with no observed source lines")]
     [InlineData("negative class hit count", "invalid line observation")]
     [InlineData("foreign Supervision class", "outside its native replay module scope")]
+    [InlineData("missing Supervision class name", "outside its native replay module scope")]
     [InlineData("Qualification zero hits", "module with no observed source lines")]
     [InlineData("missing branch count", "invalid branch observation")]
     [InlineData("more covered than valid branches", "invalid branch observation")]
     [InlineData("invalid method line", "invalid line observation")]
+    [InlineData("missing class line number", "invalid line observation")]
     [InlineData("missing filename", "missing its source filename")]
     public async Task ComposeAsync_RequiresUsableClassObservations(string invalidReport, string diagnostic)
     {
@@ -856,6 +859,9 @@ public sealed class ObservationCoverageSupplementTests
         {
             case "unrecognized module":
                 package.SetAttributeValue("name", "Other.Module");
+                break;
+            case "missing module name":
+                package.SetAttributeValue("name", null);
                 break;
             case "class outside the package inventory":
                 foreach (var sourceClass in root.Elements("packages").Elements("package")
@@ -878,6 +884,9 @@ public sealed class ObservationCoverageSupplementTests
             case "foreign Supervision class":
                 coverageClass.SetAttributeValue("name", Fixture.QualificationExecutionClass);
                 break;
+            case "missing Supervision class name":
+                coverageClass.SetAttributeValue("name", null);
+                break;
             case "Qualification zero hits":
                 foreach (var line in root.Elements("packages").Elements("package")
                     .Single(candidate => candidate.Attribute("name")?.Value == "ForgeTrust.AppSurface.Evidence.Observation.Qualification")
@@ -894,6 +903,9 @@ public sealed class ObservationCoverageSupplementTests
                 var methodLine = new XElement(classLines[0]);
                 methodLine.SetAttributeValue("number", 0);
                 coverageClass.Element("methods")!.Add(new XElement("method", new XElement("lines", methodLine)));
+                break;
+            case "missing class line number":
+                classLines[0].SetAttributeValue("number", null);
                 break;
             case "missing filename":
                 coverageClass.Attribute("filename")!.Remove();
