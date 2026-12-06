@@ -661,7 +661,6 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
 
         var scriptPath = Path.Join(_root, "cancel-descendant-holds-pipes.sh");
         var descendantPidPath = TestPathUtils.PathUnder(_root, "cancel-descendant.pid");
-        var pendingPidPath = TestPathUtils.PathUnder(_root, "cancel-descendant.pid.tmp");
         var releaseDescendantPath = Path.Join(_root, "cancel-descendant.release");
         var stopDescendantPath = Path.Join(_root, "cancel-descendant.stop");
         var descendantExitedPath = Path.Join(_root, "cancel-descendant.exited");
@@ -679,8 +678,7 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
             + "  done\n"
             + "  exec \"" + sleepPath + "\" 60\n"
             + ") &\n"
-            // Publish the readiness file only after the shell has written the complete PID.
-            + "printf '%s\\n' \"$!\" > \"" + pendingPidPath + "\" && mv \"" + pendingPidPath + "\" \"" + descendantPidPath + "\"\n"
+            + PublishPidAtomically(descendantPidPath, "$!")
             + "wait\n"
             + "exec \"" + sleepPath + "\" 60\n");
         var rootTerminationVerified = false;
@@ -2105,11 +2103,11 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
     {
         if (OperatingSystem.IsWindows()) return;
         var scriptPath = Path.Join(_root, "default-termination.sh");
-        var pidPath = Path.Join(_root, "default-termination.pid");
+        var pidPath = TestPathUtils.PathUnder(_root, "default-termination.pid");
         var sleepPath = File.Exists("/bin/sleep") ? "/bin/sleep" : "/usr/bin/sleep";
         WriteExecutableScript(scriptPath,
-            "#!/bin/sh\n" + "echo $$ > \"" + pidPath + ".tmp\"\n"
-            + "mv \"" + pidPath + ".tmp\" \"" + pidPath + "\"\n"
+            "#!/bin/sh\n"
+            + PublishPidAtomically(pidPath, "$$")
             + "exec \"" + sleepPath + "\" 60\n");
         using var cancellation = new CancellationTokenSource();
         var task = new NativePostgreSqlBootstrapRunner().RunAsync(
@@ -2373,6 +2371,17 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
 
         File.WriteAllText(path, content);
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    /// <summary>Builds a shell command that publishes a complete PID before the readiness file becomes visible.</summary>
+    /// <param name="pidPath">Absolute fixture path for the readiness file.</param>
+    /// <param name="pidExpression">The shell PID expression, either <c>$$</c> or <c>$!</c>.</param>
+    private static string PublishPidAtomically(string pidPath, string pidExpression)
+    {
+        var pendingPath = TestPathUtils.PathUnder(Path.GetDirectoryName(pidPath)!, Path.GetFileName(pidPath) + ".tmp");
+        return $"printf '%s\\n' \"{pidExpression}\" > {QuotePath(pendingPath)} && mv {QuotePath(pendingPath)} {QuotePath(pidPath)}\n";
+
+        static string QuotePath(string path) => "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
     }
 
     private static async Task<bool> WaitForFileAsync(string path, Task operation, TimeSpan timeout)

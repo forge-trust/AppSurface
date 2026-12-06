@@ -110,23 +110,27 @@ grep -Fq 'overall-coverage-complete' "$output/logs/first-named-explain.log"
 quickstart_seconds=$(( $(date +%s) - quickstart ))
 
 prove_named_journey() {
-  local trigger="$1" comparison="$2" captured="$3" producer="$4" verifier="$5" expected="$6" bundle="$7"
-  local label="$trigger-$comparison"
+  local proof_root="$1" trigger="$2" comparison="$3" captured="$4"
+  local scenario="$trigger-$comparison"
+  local producer="$proof_root/producer-$scenario" verifier="$proof_root/verifier-$scenario"
+  local expected="$proof_root/expected/$scenario" bundle="$proof_root/runs/$scenario"
 
+  git -C "$proof_root/fixture" worktree add --quiet --detach "$producer" "$captured"
+  git -C "$proof_root/fixture" worktree add --quiet --detach "$verifier" "$captured"
   (
     cd "$verifier"
     test "$(git rev-parse HEAD)" = "$captured"
-    run "$label-explain" "$cli" evidence explain --policy evidence.policy.json --profile full --output "$expected"
+    run "$scenario-explain" "$cli" evidence explain --policy evidence.policy.json --profile full --output "$expected"
   )
   (
     cd "$producer"
     test "$(git rev-parse HEAD)" = "$captured"
-    run "$label-run" "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$bundle"
+    run "$scenario-run" "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$bundle"
     test "$(git rev-parse HEAD)" = "$captured"
   )
   (
     cd "$verifier"
-    run "$label-gate" "$cli" evidence verify "$bundle/evidence-manifest.json" --plan "$expected/evidence-plan.json" --for-gate
+    run "$scenario-gate" "$cli" evidence verify "$bundle/evidence-manifest.json" --plan "$expected/evidence-plan.json" --for-gate
   )
   cmp "$expected/evidence-plan.json" "$bundle/evidence-plan.json"
   jq -e '.ContractVersion == "1.2" and .RequestedProfileId == "full" and .ChangedPaths == [] and
@@ -135,19 +139,21 @@ prove_named_journey() {
     .ClosedObligationIds == ["full-tests-complete", "overall-coverage-complete"]' "$bundle/evidence-manifest.json" > /dev/null
   jq -e '.passed and .thresholds.line == 50 and .thresholds.branch == 40 and
     .thresholds.patchLine == null and .thresholds.patchBranch == null' "$bundle/coverage/coverage-gate.json" > /dev/null
-  jq -cn --arg trigger "$trigger" --arg comparison "$comparison" --arg sha "$captured" --arg bundle "$bundle" \
+  jq -cn --arg trigger "$trigger" --arg comparison "$comparison" --arg scenario "$scenario" --arg sha "$captured" --arg bundle "$bundle" \
     --slurpfile plan "$bundle/evidence-plan.json" --slurpfile manifest "$bundle/evidence-manifest.json" \
     --slurpfile coverage "$bundle/coverage/coverage-gate.json" \
     '{trigger:$trigger, comparison:$comparison, checkoutSha:$sha, bundle:$bundle,
-      fixtureRun:($trigger + "-" + $comparison), attempt:1,
+      fixtureRun:$scenario, attempt:1,
       planDigest:$plan[0].PlanDigest, policyDigest:$plan[0].PolicyDigest, profile:$plan[0].RequestedProfileId,
       claim:$manifest[0].ClaimKind, coverage:{line:$coverage[0].line.percent, branch:$coverage[0].branch.percent}, gatePassed:true}' \
-    >> "$output/journeys.jsonl"
+    >> "$proof_root/journeys.jsonl"
 }
 
 prove_retry() {
-  local producer="$1" verifier="$2" expected="$3" full="$4" retry_output="$5" captured="$6"
-  local attempt_check="$retry_output/attempt-check.sh"
+  local proof_root="$1" scenario="$2" captured="$3"
+  local producer="$proof_root/producer-$scenario" verifier="$proof_root/verifier-$scenario"
+  local expected="$proof_root/expected/$scenario/evidence-plan.json" full="$proof_root/runs/$scenario"
+  local attempt_check="$proof_root/attempt-check.sh"
   local -a attempt_env=(GITHUB_SHA="$captured" GITHUB_RUN_ID=100 GITHUB_RUN_ATTEMPT=2 PRODUCER_SOURCE_SHA="$captured" PRODUCER_RUN_ID=100)
 
   printf 'set -euo pipefail\n' > "$attempt_check"
@@ -158,45 +164,40 @@ prove_retry() {
     END { if (closed != 1) exit 1 }
   ' >> "$attempt_check"
   bash -n "$attempt_check"
-  mkdir "$retry_output/interrupted-attempt"
+  mkdir "$proof_root/interrupted-attempt"
 
   (
     cd "$verifier"
-    refuse interrupted-gate ASEVD208 "$cli" evidence verify "$retry_output/interrupted-attempt/evidence-manifest.json" --plan "$expected" --for-gate
+    refuse interrupted-gate ASEVD208 "$cli" evidence verify "$proof_root/interrupted-attempt/evidence-manifest.json" --plan "$expected" --for-gate
     run previous-attempt-integrity "$cli" evidence verify "$full/evidence-manifest.json" --plan "$expected" --for-gate
     refuse stale-attempt-admission 'Rerun all jobs.' env "${attempt_env[@]}" \
       PRODUCER_ARTIFACT_ID=101 PRODUCER_ATTEMPT=1 bash "$attempt_check"
   )
   (
     cd "$producer"
-    run fresh-attempt "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$retry_output/fresh-attempt"
+    run fresh-attempt "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$proof_root/fresh-attempt"
   )
   (
     cd "$verifier"
     run fresh-attempt-admission env "${attempt_env[@]}" PRODUCER_ARTIFACT_ID=102 PRODUCER_ATTEMPT=2 bash "$attempt_check"
-    run fresh-attempt-gate "$cli" evidence verify "$retry_output/fresh-attempt/evidence-manifest.json" --plan "$expected" --for-gate
+    run fresh-attempt-gate "$cli" evidence verify "$proof_root/fresh-attempt/evidence-manifest.json" --plan "$expected" --for-gate
   )
 }
 
 for trigger in schedule workflow_dispatch; do
   for comparison in empty docs-only; do
-    label="$trigger-$comparison"
     captured="$empty"
     if [[ "$comparison" = docs-only ]]; then captured="$docs"; fi
-    producer="$output/producer-$label"
-    verifier="$output/verifier-$label"
-    git -C "$seed" worktree add --quiet --detach "$producer" "$captured"
-    git -C "$seed" worktree add --quiet --detach "$verifier" "$captured"
-    prove_named_journey "$trigger" "$comparison" "$captured" "$producer" "$verifier" "$output/expected/$label" "$output/runs/$label"
+    prove_named_journey "$output" "$trigger" "$comparison" "$captured"
   done
 done
 
-producer="$output/producer-schedule-docs-only"
-verifier="$output/verifier-schedule-docs-only"
-expected="$output/expected/schedule-docs-only/evidence-plan.json"
-full="$output/runs/schedule-docs-only"
+retry_scenario=schedule-docs-only
 # Reuse the verifier's independently generated plan for both attempts.
-prove_retry "$producer" "$verifier" "$expected" "$full" "$output" "$docs"
+prove_retry "$output" "$retry_scenario" "$docs"
+producer="$output/producer-$retry_scenario"
+expected="$output/expected/$retry_scenario/evidence-plan.json"
+full="$output/runs/$retry_scenario"
 
 (
   cd "$producer"
