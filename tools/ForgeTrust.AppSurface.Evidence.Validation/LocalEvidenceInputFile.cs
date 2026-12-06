@@ -4,7 +4,7 @@ using Microsoft.Win32.SafeHandles;
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Opens an inventory file for hashing and reads execute permissions from the same handle.</summary>
-internal static class LocalEvidenceInputFile
+internal static partial class LocalEvidenceInputFile
 {
     private const uint FileTypeMask = 0xF000;
     private const uint RegularFileType = 0x8000;
@@ -79,12 +79,12 @@ internal static class LocalEvidenceInputFile
         [FieldOffset(16)] internal uint LinuxArm64Mode;
     }
 
-    [DllImport("libc", EntryPoint = "open", SetLastError = true, ExactSpelling = true)]
-    private static extern int UnixOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int UnixOpen(string path, int flags);
 
-    [DllImport("libc", EntryPoint = "fstat", SetLastError = true, ExactSpelling = true)]
-    private static extern int UnixFStat(SafeFileHandle descriptor, out UnixStat status);
+    [LibraryImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static partial int UnixFStat(SafeFileHandle descriptor, out UnixStat status);
 
-    [DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true, ExactSpelling = true)]
-    private static extern int DarwinX64FStat(SafeFileHandle descriptor, out UnixStat status);
+    [LibraryImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static partial int DarwinX64FStat(SafeFileHandle descriptor, out UnixStat status);
 }
