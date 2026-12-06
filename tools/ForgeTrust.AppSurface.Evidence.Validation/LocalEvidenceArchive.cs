@@ -15,12 +15,32 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <param name="archivePrefix">The archive name prefix for planning or execution.</param>
 internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string output, string archiveDirectory, string archivePrefix)
 {
+    internal const string ExecutionArchivePrefix = "latest";
+    internal const string PlanArchivePrefix = "latest-plan";
+
     private const string ProofPrefix = RepositoryEvidenceOutputLayout.ProofDirectoryName + "/";
     private const string ProofManifestEntry = ProofPrefix + RepositoryEvidenceOutputLayout.ManifestFileName;
     private const string ProofSummaryEntry = ProofPrefix + RepositoryEvidenceOutputLayout.SummaryFileName;
     private const string PackageChecksDirectory = ProofPrefix + RepositoryEvidenceOutputLayout.PackageChecksDirectoryName;
 
     private static readonly HashSet<string> ExactArchivePaths = CreateExactArchivePaths();
+
+    /// <summary>The six retained managed archive filenames published by local execution and planning.</summary>
+    internal static IReadOnlyList<string> RetainedArchiveFileNames { get; } = Array.AsReadOnly(new[]
+    {
+        ArchiveFileName(ExecutionArchivePrefix),
+        ArchiveFileName(ExecutionArchivePrefix, "failure"),
+        ArchiveFileName(ExecutionArchivePrefix, "cancelled"),
+        ArchiveFileName(PlanArchivePrefix),
+        ArchiveFileName(PlanArchivePrefix, "failure"),
+        ArchiveFileName(PlanArchivePrefix, "cancelled"),
+    });
+
+    private static string ArchiveFileName(string prefix, string? outcome = null) =>
+        prefix + (outcome is null ? string.Empty : "-" + outcome) + ".zip";
+
+    /// <summary>Gets the destination shared by publication, receipt verification, and output reporting.</summary>
+    internal string SuccessfulArchivePath => PathUtils.PathUnder(archiveDirectory, ArchiveFileName(archivePrefix));
 
     private static readonly ArchiveDirectory[] ArchiveDirectories =
     [
@@ -115,20 +135,24 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
 
     /// <summary>Writes and verifies the staged ZIP before committing it as the latest successful archive.</summary>
     /// <param name="publication">The replay and proof bytes the archive must contain.</param>
+    /// <param name="captureDigest">Whether to hash the verified ZIP bytes for a worktree reuse receipt.</param>
     /// <param name="cancellationToken">Cancels publication before the staged ZIP replaces the previous archive.</param>
-    internal void PublishSuccess(Publication publication, CancellationToken cancellationToken)
+    /// <returns>The verified ZIP digest when requested.</returns>
+    internal async Task<string?> PublishSuccessAsync(Publication publication, bool captureDigest, CancellationToken cancellationToken)
     {
-        var name = archivePrefix + ".zip";
-        var staged = workspace.GetPath(name + ".staging");
+        var destination = SuccessfulArchivePath;
+        var staged = workspace.GetPath(Path.GetFileName(destination) + ".staging");
         var summaryNote = publication.Manifest is { } manifest
             ? RepositoryEvidenceOutputMessages.CompletedSummaryNote(manifest)
             : null;
         WriteArchive(staged, "Exit code: 0", expectedEntries: publication.ExpectedEntries, summaryNote: summaryNote);
         VerifyArchive(staged, publication.ExpectedEntries);
+        var archiveDigest = captureDigest ? await ValidationProof.HashAsync(staged, cancellationToken) : null;
 
-        var destination = GetArchiveDestination(name);
+        RepositoryEvidenceOutputLayout.RequirePlainPath(destination);
         cancellationToken.ThrowIfCancellationRequested();
         ReplaceArchive(staged, destination);
+        return archiveDigest;
     }
 
     /// <summary>Publishes failure or cancellation diagnostics while preserving the prior successful archive.</summary>
@@ -137,7 +161,7 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
     /// <param name="cancelled">Whether the run stopped through cancellation.</param>
     internal void PublishDiagnostic(string status, bool finalized, bool cancelled)
     {
-        var name = archivePrefix + (cancelled ? "-cancelled.zip" : "-failure.zip");
+        var name = ArchiveFileName(archivePrefix, cancelled ? "cancelled" : "failure");
         var staged = workspace.GetPath(name + ".staging");
         var outcome = cancelled ? "was cancelled" : "failed";
         WriteArchive(staged, status, omittedEntry: finalized ? ProofManifestEntry : null,

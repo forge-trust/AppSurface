@@ -1,8 +1,10 @@
 using System.IO.Compression;
+using System.IO.Enumeration;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text.Json;
+using ForgeTrust.AppSurface.RepositoryTooling;
 
 namespace ForgeTrust.AppSurface.PackageIndex;
 
@@ -585,11 +587,15 @@ internal sealed class CloudTasksPackageConsumerProof
     {
         var result = new List<string>();
         var allowedCloudTasksConsumer = Path.GetFullPath(Path.Combine(repositoryRoot, "Durable", "packed-consumers", "CloudTasks", "CloudTasksConsumer.csproj.template"));
-        var projects = Directory.EnumerateFiles(repositoryRoot, "*.csproj", SearchOption.AllDirectories)
-            .Concat(Directory.EnumerateFiles(repositoryRoot, "*.csproj.template", SearchOption.AllDirectories));
-        foreach (var project in projects
-                     .Where(static path => !path.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-                         && !path.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+        var projects = new FileSystemEnumerable<string>(repositoryRoot, static (ref FileSystemEntry entry) => entry.ToFullPath(),
+            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false })
+        {
+            ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                !entry.IsDirectory && RepositoryPackageProjectPaths.IsProjectFile(entry.FileName),
+            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                !RepositoryPackageProjectPaths.ShouldSkipDirectory(Path.GetRelativePath(repositoryRoot, entry.ToFullPath())),
+        };
+        foreach (var project in projects)
         {
             var normalized = Path.GetFullPath(project);
             var isNeutral = NeutralProjectPackageIds.Any(id => string.Equals(Path.GetFileNameWithoutExtension(project), id, StringComparison.OrdinalIgnoreCase))

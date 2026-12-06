@@ -208,13 +208,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: [coverage-evidence-plan, coverage-cli-candidate]
     if: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
-    # Leave time for the native suite, candidate installation, and evidence upload.
-    # The test command still uses a separate two-minute hang detector.
-    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 40 || 20 }}
+    # Allow time for collection, attestation, and upload. The two-minute test hang detector still applies.
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            timeout_minutes: 20
+          # Windows has reached 40 minutes while the CLI suite was still completing tests.
+          - os: windows-latest
+            timeout_minutes: 50
+          - os: macos-latest
+            timeout_minutes: 40
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release

@@ -556,21 +556,49 @@ public sealed class EvidenceReuseSessionCoverageTests
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "unstable-material-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "unstable-material-artifacts");
+        var options = ReuseOptions(repository.Root, store) with { WaitTimeout = TimeSpan.FromSeconds(20) };
 
         await using var session = await EvidenceProducerReuseSession.PrepareAsync(plan, Registrations(producer),
-            new Dictionary<string, string>(), ReuseOptions(repository.Root, store), _ => artifacts, CancellationToken.None);
+            new Dictionary<string, string>(), options, _ => artifacts, CancellationToken.None);
 
         var decision = Assert.Single(session.Decisions);
         Assert.Equal(EvidenceProducerReuseStatus.Unavailable, decision.Status);
-        Assert.Equal("reuse.inputs_unstable", decision.Reason);
+        Assert.True(decision.Reason == "reuse.inputs_unstable",
+            $"Expected reuse.inputs_unstable, got {decision.Reason}: {decision.Diagnostic}");
         Assert.True(session.IsUnavailable);
         Assert.False(await session.BeginExecutionAsync(CancellationToken.None));
         Assert.True(producer.MaterialReadCount >= 3);
         Assert.Equal(0, producer.ExecutionCount);
         Assert.False(Directory.Exists(artifacts));
-        var identity = await BuildIdentityAsync(repository.Root, plan, declaration);
-        Assert.Null(EvidenceReceiptQuota.ReadAuthority(store, identity.RepositoryNamespace,
-            Assert.IsType<string>(decision.ProducerKey))?.InFlightExecutionId);
+
+        var initialIdentity = await BuildIdentityAsync(repository.Root, plan, declaration,
+            keyMaterial: ChangingMaterialProducer.MaterialForRevision(1));
+        var retryIdentity = await BuildIdentityAsync(repository.Root, plan, declaration,
+            keyMaterial: ChangingMaterialProducer.MaterialForRevision(2));
+        var repositoryNamespace = initialIdentity.RepositoryNamespace;
+        var attemptedKeys = new[] { initialIdentity.Key, retryIdentity.Key };
+        foreach (var key in attemptedKeys)
+        {
+            Assert.True(Directory.Exists(TestPathUtils.PathUnder(store, repositoryNamespace, key)),
+                $"Expected the session to acquire receipt key {key}.");
+            Assert.Null(EvidenceReceiptQuota.ReadAuthority(store, repositoryNamespace, key)?.InFlightExecutionId);
+        }
+
+        var competingStore = EvidenceReceiptStore.Open(new EvidenceReceiptStoreOptions
+        {
+            RootDirectory = store,
+            RepositoryNamespace = repositoryNamespace,
+            WaitTimeout = options.WaitTimeout,
+        });
+        var reacquired = await competingStore.AcquireAsync(attemptedKeys, CancellationToken.None);
+        try
+        {
+            Assert.Equal(attemptedKeys.Order(StringComparer.Ordinal), reacquired.Select(lease => lease.Key));
+        }
+        finally
+        {
+            foreach (var lease in reacquired.Reverse()) lease.Dispose();
+        }
     }
 
     [Fact]
@@ -1655,11 +1683,12 @@ public sealed class EvidenceReuseSessionCoverageTests
             StringComparer.Ordinal);
 
     private static async ValueTask<EvidenceProducerIdentity> BuildIdentityAsync(string repositoryRoot, EvidencePlan plan,
-        EvidenceProducerDeclaration declaration, string? capturedPatchSha256 = null)
+        EvidenceProducerDeclaration declaration, string? capturedPatchSha256 = null,
+        IReadOnlyDictionary<string, string>? keyMaterial = null)
     {
         var identity = await EvidenceProducerIdentityBuilder.BuildAsync(new EvidenceProducerIdentityRequest(repositoryRoot,
             plan, declaration, "implementation-v1", new Dictionary<string, string>(),
-            new Dictionary<string, string> { ["tool"] = "tool-v1" }, new Dictionary<string, string>(), capturedPatchSha256), CancellationToken.None);
+            new Dictionary<string, string> { ["tool"] = "tool-v1" }, keyMaterial ?? new Dictionary<string, string>(), capturedPatchSha256), CancellationToken.None);
         Assert.True(identity.IsEligible, identity.Diagnostic);
         return identity.Identity!;
     }
@@ -1696,9 +1725,11 @@ public sealed class EvidenceReuseSessionCoverageTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             var revision = Interlocked.Increment(ref _materialReadCount);
-            IReadOnlyDictionary<string, string> material = new Dictionary<string, string> { ["revision"] = revision.ToString(System.Globalization.CultureInfo.InvariantCulture) };
-            return ValueTask.FromResult(material);
+            return ValueTask.FromResult(MaterialForRevision(revision));
         }
+
+        internal static IReadOnlyDictionary<string, string> MaterialForRevision(int revision)
+            => new Dictionary<string, string> { ["revision"] = revision.ToString(System.Globalization.CultureInfo.InvariantCulture) };
 
         public ValueTask<EvidenceProducerResult> ProduceAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
         {

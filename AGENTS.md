@@ -29,7 +29,7 @@ These guidelines apply to all changes made in this repository.
 - If code is difficult to verify without reflection, improve the design or add an appropriate test seam instead of breaking encapsulation.
 - Add regression tests for bug fixes.
 - During ordinary iteration, build the affected projects and run focused tests using the existing worktree build outputs and shared developer caches. Follow [local verification](./CONTRIBUTING.md#local-verification) for final proof and output retention.
-- Run the repository-selected final evidence after the last relevant edit. Use a fresh proof output only when running a command that requires one. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development).
+- Run the repository-selected final evidence after the last relevant edit. Use `task evidence` to execute the selected checks or confirm that the worktree’s prior verified pass still matches. Use a fresh proof output only when running a command that requires one. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development).
 
 ### Code Quality
 

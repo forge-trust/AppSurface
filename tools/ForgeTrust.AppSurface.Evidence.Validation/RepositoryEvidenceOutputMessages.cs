@@ -34,6 +34,40 @@ internal static class RepositoryEvidenceOutputMessages
     /// <param name="message">The message to write to standard output.</param>
     internal static void AnnounceBestEffort(string message) => WriteLineBestEffort(Console.Out, message);
 
+    /// <summary>Explains why managed local validation is executing fresh.</summary>
+    /// <param name="decision">The decision that declined a previous pass.</param>
+    /// <param name="inputs">The fingerprint result, with a bounded diagnostic path when available.</param>
+    internal static void AnnounceReuseMiss(LocalEvidenceReuse.Decision decision, LocalEvidenceInputFingerprint.Snapshot inputs)
+    {
+        var reason = decision switch
+        {
+            LocalEvidenceReuse.Decision.ForcedFresh => "--fresh true was requested.",
+            LocalEvidenceReuse.Decision.InputsChanged => "validation inputs changed.",
+            LocalEvidenceReuse.Decision.InputsUnavailable => DescribeUnavailableInputs(inputs),
+            LocalEvidenceReuse.Decision.SdkUnavailable => "the selected .NET SDK could not be fingerprinted.",
+            LocalEvidenceReuse.Decision.ProofMissing => "no retained pass was found.",
+            LocalEvidenceReuse.Decision.ProofUnusable => "the retained proof or its receipt is unusable.",
+            _ => throw new ArgumentOutOfRangeException(nameof(decision)),
+        };
+        AnnounceBestEffort("Local evidence reuse skipped: " + reason);
+    }
+
+    private static string DescribeUnavailableInputs(LocalEvidenceInputFingerprint.Snapshot inputs)
+    {
+        const string summary = "validation inputs could not be fingerprinted.";
+        if (inputs.DiagnosticPath is not { } path)
+            return summary;
+
+        return inputs.Reason switch
+        {
+            LocalEvidenceInputFingerprint.UnavailableReason.UnsupportedIgnoredDirectory =>
+                $"{summary} Ignored directory '{path}' is outside the supported input inventory.",
+            LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded =>
+                $"{summary} The input inventory limit was reached at '{path}'.",
+            _ => $"{summary} Could not read worktree input '{path}'.",
+        };
+    }
+
     private static void WriteLineBestEffort(TextWriter writer, string message)
     {
         try { writer.WriteLine(message); }
