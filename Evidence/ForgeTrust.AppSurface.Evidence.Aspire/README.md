@@ -45,6 +45,16 @@ var manifest = await host.RunAsync();
 
 The plan decides which registrations are required. `EvidenceHostBootstrap` rejects missing resources/producers, waits for declared readiness in dependency order, applies resource and producer deadlines, catches producer failures, closes the manifest, and cleans owned disposable registrations in reverse registration order. It executes exactly once.
 
+## Named plans in prepared hosts
+
+The host API has no separate profile selector. A consumer can call the public [`EvidencePlanner.ResolveProfile`](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection) with its trusted `EvidencePolicy` and exact profile ID, then pass that plan to `EvidenceHostBootstrap.PrepareAsync` or `Create`. This keeps policy selection in the shared planner while the consumer retains ownership of explicit producer and resource registrations.
+
+Prepared admission replays the recorded plan through the internal `ResolveRecordedPlan(EvidencePlan)` path before configuring or starting resources. The replay uses only the plan's recorded selection and policy snapshot, verifies the complete resolved plan identity, and requires a 1.2 plan's `RequestedProfileId` to match its selected declaration. A named plan carries no changed paths or patch digest. Preparation reports `reuse.plan_invalid` for a legacy plan carrying a named selector and `reuse.patch_named_profile` when a 1.2 named plan is supplied with `EvidenceHostOptions.CapturedPatch`. Register every selected producer and resource as usual, including identities needed for reuse decisions. Named selection changes plan identity and claim scope. It does not create a built-in registration for a consumer-owned browser or service.
+
+`EvidencePreparedRun.Plan` exposes the frozen plan used for execution and digest binding. Its selected profile and policy snapshot include read-only copies of the test projects and scoped coverage projects and sources. To change a declaration, resolve the updated policy and prepare a new run.
+
+Use named planning for an overall-only profile that must run when the checkout has no changed paths. A profile with patch-bound coverage still needs a path-selected plan and the exact captured patch. Keep the [protected workflow's independent expected plan and artifact binding](../../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main) outside the host API.
+
 After execution cancellation or deadline expiry, `EvidenceHostOptions.ProducerCleanupTimeout` gives producers a separate ten-second grace period to stop their children before registrations are disposed. Set a positive value up to one minute when a producer needs a different cleanup bound. This grace never extends successful execution or changes a timed-out result. If any producer remains active after the grace period, cleanup fails and the host preserves registrations rather than deleting a workspace still in use. The consumer then owns recovery of those resources after the producer has actually stopped.
 
 Use a separate, explicit app lease when resources must be started for this evidence run:

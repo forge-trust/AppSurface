@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,7 +26,7 @@ internal sealed class EvidenceCliWorkflow
     /// <summary>
     /// Initializes the workflow with the planner and the file opener used for Evidence inputs.
     /// </summary>
-    /// <param name="planner">The nonnull planner that resolves normalized paths against the selected policy.</param>
+    /// <param name="planner">The nonnull planner that resolves a named profile or normalized paths against the selected policy.</param>
     /// <param name="inputFileAccess">
     /// Optional opener for policy, plan, manifest, and explicit diff files. The workflow owns each returned
     /// stream and counts its bytes as they arrive. The default opens files on the physical file system.
@@ -124,11 +125,12 @@ internal sealed class EvidenceCliWorkflow
     }
 
     /// <summary>
-    /// Resolves the checked-in policy and explicit changed paths into a deterministic evidence plan.
+    /// Resolves a checked-in policy by named profile or changed paths into a deterministic evidence plan.
     /// </summary>
     /// <remarks>
     /// Missing, malformed, or empty CLI inputs produce the stable <c>ASEVD204</c> through <c>ASEVD207</c> diagnostics.
-    /// A hunked diff without Git file headers is rejected with <c>ASEVD128</c> rather than planning from incomplete paths.
+    /// A hunked diff without Git file headers reports <c>ASEVD128</c>. Construct the request at the input boundary
+    /// so a combination of named and changed-path selectors reports <c>ASEVD220</c> before any file reads.
     /// </remarks>
     public async Task<EvidencePlan> ExplainAsync(EvidencePlanningRequest request, CancellationToken cancellationToken)
     {
@@ -139,16 +141,25 @@ internal sealed class EvidenceCliWorkflow
     /// Resolves an Evidence plan and retains the bounded diff snapshot used for planning.
     /// </summary>
     /// <remarks>
-    /// Only <c>evidence run</c> retains the snapshot through producer execution. Explain and doctor resolve the same
-    /// inputs through this method but discard it after planning because they never evaluate a patch gate.
+    /// For a supplied diff, <c>evidence run</c> retains the snapshot through producer execution and
+    /// <c>evidence explain --reuse</c> uses it to compute receipt identities. Plain explain and doctor return only
+    /// the plan. Named and path-only selections have no diff snapshot.
     /// </remarks>
     internal async Task<EvidencePlanningResolution> ResolveAsync(EvidencePlanningRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
+
         var policy = await ReadJsonInputAsync<EvidencePolicy>(request.PolicyPath, JsonInputKind.Policy, cancellationToken)
             .ConfigureAwait(false);
-        var inputs = await ReadPathsAndSnapshotAsync(request, cancellationToken).ConfigureAwait(false);
+
+        if (request.Selector is EvidencePlanningRequest.Selection.Named named)
+        {
+            return new EvidencePlanningResolution(_planner.ResolveProfile(policy, named.ProfileId), diffSnapshot: null);
+        }
+
+        var changedPaths = (EvidencePlanningRequest.Selection.ChangedPaths)request.Selector;
+        var inputs = await ReadPathsAndSnapshotAsync(changedPaths, cancellationToken).ConfigureAwait(false);
         var plan = inputs.Snapshot is null
             ? _planner.Resolve(policy, inputs.Paths)
             : _planner.ResolvePatch(policy, inputs.Snapshot.Bytes, inputs.Paths);
@@ -278,17 +289,46 @@ internal sealed class EvidenceCliWorkflow
     /// <remarks>
     /// Adds <c>ASEVD213</c> to the codes of the three-argument overload: a listed artifact is missing, linked, outside
     /// the artifact root, or has a different length or SHA-256. A manifest that lists no artifacts never touches the
-    /// artifact root, so manifests written before artifacts existed verify as before. Success proves integrity, not
-    /// that a gate passed: an intact manifest whose claim is <c>None</c> verifies.
+    /// artifact root, so manifests written before artifacts existed verify as before. An intact manifest whose claim is
+    /// <c>None</c> verifies only when gate admission is not required.
     /// </remarks>
-    public async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyAsync(
+    public Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyAsync(
         string planPath,
         string manifestPath,
         string? artifactRoot,
         CancellationToken cancellationToken,
-        bool requireGateAdmission = false)
+        bool requireGateAdmission = false) =>
+        VerifyWithArtifactsAsync(planPath, manifestPath, artifactRoot,
+            requireGateAdmission ? VerificationMode.Gate : VerificationMode.Integrity, cancellationToken);
+
+    /// <summary>Verifies a bundle against the expected plan explicitly supplied through <c>--plan</c>.</summary>
+    /// <param name="expectedPlanPath">The caller-supplied expected plan path.</param>
+    /// <param name="manifestPath">The manifest path.</param>
+    /// <param name="artifactRoot">Optional override for the artifact directory beside the manifest.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="requireGateAdmission">Whether to require a gate-eligible manifest and report expected-plan mismatches.</param>
+    /// <returns>The verified plan and manifest.</returns>
+    /// <remarks>
+    /// Use the adjacent-plan verification overload when <c>--plan</c> was omitted. A gate reports a specific
+    /// plan mismatch only after the supplied plan passes integrity and policy replay checks.
+    /// </remarks>
+    internal Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyExpectedPlanAsync(
+        string expectedPlanPath,
+        string manifestPath,
+        string? artifactRoot,
+        CancellationToken cancellationToken,
+        bool requireGateAdmission) =>
+        VerifyWithArtifactsAsync(expectedPlanPath, manifestPath, artifactRoot,
+            requireGateAdmission ? VerificationMode.ExpectedPlanGate : VerificationMode.Integrity, cancellationToken);
+
+    private async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyWithArtifactsAsync(
+        string planPath,
+        string manifestPath,
+        string? artifactRoot,
+        VerificationMode mode,
+        CancellationToken cancellationToken)
     {
-        var verified = await VerifyBindingAsync(planPath, manifestPath, cancellationToken, requireGateAdmission).ConfigureAwait(false);
+        var verified = await VerifyBindingAsync(planPath, manifestPath, mode, cancellationToken).ConfigureAwait(false);
         var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(manifestPath))!;
         var useDefaultRoot = string.IsNullOrWhiteSpace(artifactRoot);
         var root = useDefaultRoot ? Path.Join(outputDirectory, "artifacts") : artifactRoot!;
@@ -329,8 +369,8 @@ internal sealed class EvidenceCliWorkflow
     private async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyBindingAsync(
         string planPath,
         string manifestPath,
-        CancellationToken cancellationToken,
-        bool requireGateAdmission)
+        VerificationMode mode,
+        CancellationToken cancellationToken)
     {
         var plan = await ReadJsonInputAsync<EvidencePlan>(planPath, JsonInputKind.Plan, cancellationToken)
             .ConfigureAwait(false);
@@ -347,14 +387,25 @@ internal sealed class EvidenceCliWorkflow
         EvidencePlan resolvedPlan;
         try
         {
-            resolvedPlan = _planner.ResolveRecordedPlan(plan.PolicySnapshot, plan.ChangedPaths, plan.PatchSha256);
+            resolvedPlan = _planner.ResolveRecordedPlan(plan);
         }
         catch (EvidencePlanningException exception)
         {
-            throw new EvidenceCliException("ASEVD203", $"Evidence plan policy snapshot cannot be resolved: {exception.Message}", "Regenerate evidence from a valid checked-in policy and explicit diff.");
+            throw new EvidenceCliException("ASEVD203", $"Evidence plan policy snapshot cannot be resolved: {exception.Message}",
+                "Regenerate evidence from a valid checked-in policy using its intended profile or changed-path selection.");
         }
 
-        if (!string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
+        var planDigestMatchesReplay = string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
+        if (mode == VerificationMode.ExpectedPlanGate
+            && planDigestMatchesReplay
+            && !string.Equals(manifest.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)
+            && EvidenceManifestBuilder.VerifyPlanIntegrity(plan))
+        {
+            throw CreateExpectedPlanMismatch(plan, manifest);
+        }
+
+        var requireGateAdmission = mode != VerificationMode.Integrity;
+        if (!planDigestMatchesReplay
             || !(requireGateAdmission
                 ? EvidenceManifestBuilder.VerifyForGate(plan, manifest)
                 : EvidenceManifestBuilder.Verify(plan, manifest)))
@@ -375,27 +426,69 @@ internal sealed class EvidenceCliWorkflow
     /// <summary>
     /// Formats a deterministic, human-readable summary of a resolved plan.
     /// </summary>
+    /// <remarks>
+    /// The summary labels a profile as no evidence only when it declares no resources, producers, or obligations.
+    /// Named summaries show the overall thresholds applied by the built-in coverage producer.
+    /// </remarks>
     public static string FormatSummary(EvidencePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
         var obligations = plan.Profile.Obligations.Count == 0
-            ? "none (explicit no-evidence profile)"
+            ? (plan.Profile.IsEmpty() ? "none (explicit no-evidence profile)" : "none")
             : string.Join(", ", plan.Profile.Obligations.Select(static obligation => obligation.Id));
-        string[] lines =
-        [
-            $"Evidence plan: {plan.Profile.Id} ({plan.Profile.Scope.ToString().ToLowerInvariant()})",
-            $"Why: {string.Join(", ", plan.MatchedRuleIds)}",
-            $"Changed paths: {string.Join(", ", plan.ChangedPaths.Select(static path => path.Path))}",
-            $"Obligations: {obligations}",
-            $"Required producers: {FormatIds(plan.Profile.Producers.Select(static producer => producer.Id))}",
-            $"Required resources: {FormatIds(plan.Profile.Resources.Select(static resource => resource.Id))}",
-            // Test producers list their projects, filters and minimums so a reviewer sees the selection before it runs.
-            .. TestEvidenceRunSupport.FormatPlan(plan),
-            // Scoped coverage producers list their projects and sources, since the claim covers nothing outside them.
-            .. ScopedCoverageReceipt.FormatPlan(plan),
-        ];
+        var displayedProfileId = plan.RequestedProfileId is null
+            ? plan.Profile.Id
+            : JsonSerializer.Serialize(plan.Profile.Id);
+        var lines = new List<string>
+        {
+            $"Evidence plan: {displayedProfileId} ({plan.Profile.Scope.ToString().ToLowerInvariant()})",
+        };
+        if (plan.RequestedProfileId is { } requestedProfileId)
+        {
+            lines.Add($"Selection: named profile {JsonSerializer.Serialize(requestedProfileId)} from policy {JsonSerializer.Serialize(plan.PolicyId)}");
+            foreach (var producer in plan.Profile.Producers)
+            {
+                if (!producer.IsCoverageProducer() || producer.CoverageGate is not { } coverageGate)
+                {
+                    continue;
+                }
+
+                lines.Add(
+                    $"Overall coverage thresholds for {JsonSerializer.Serialize(producer.Id)}: line {coverageGate.MinLinePercent.ToString(CultureInfo.InvariantCulture)}%, branch {coverageGate.MinBranchPercent.ToString(CultureInfo.InvariantCulture)}%");
+            }
+        }
+        else
+        {
+            lines.Add($"Why: {string.Join(", ", plan.MatchedRuleIds)}");
+            lines.Add($"Changed paths: {string.Join(", ", plan.ChangedPaths.Select(static path => path.Path))}");
+        }
+
+        lines.Add($"Obligations: {obligations}");
+        lines.Add($"Required producers: {FormatIds(plan.Profile.Producers.Select(static producer => producer.Id))}");
+        lines.Add($"Required resources: {FormatIds(plan.Profile.Resources.Select(static resource => resource.Id))}");
+        // Test producers list their projects, filters and minimums so a reviewer sees the selection before it runs.
+        lines.AddRange(TestEvidenceRunSupport.FormatPlan(plan));
+        // Scoped coverage producers list their projects and sources, since the claim covers nothing outside them.
+        lines.AddRange(ScopedCoverageReceipt.FormatPlan(plan));
         return string.Join(Environment.NewLine, lines);
     }
+
+    private static EvidenceCliException CreateExpectedPlanMismatch(EvidencePlan expectedPlan, EvidenceManifest manifest)
+    {
+        var selection = expectedPlan.RequestedProfileId is { } profileId
+            ? $" for named profile {JsonSerializer.Serialize(profileId)}"
+            : string.Empty;
+        var expectedDigest = FormatSafeDigest(expectedPlan.PlanDigest);
+        var receivedDigest = FormatSafeDigest(manifest.PlanDigest);
+
+        return new EvidenceCliException(
+            "ASEVD203",
+            $"Evidence manifest does not match the supplied expected plan{selection}. Expected plan digest '{expectedDigest}', received manifest plan digest '{receivedDigest}'.",
+            "Generate --plan independently from the trusted policy and configured profile, then verify it against the manifest from the intended run. Do not use a run-generated plan as the expected plan.");
+    }
+
+    private static string FormatSafeDigest(string? value) =>
+        value is { Length: 64 } && value.All(Uri.IsHexDigit) ? value : "unavailable";
 
     internal static string FormatSummary(EvidencePlan plan, IReadOnlyList<EvidenceReuseSummaryDecision> decisions)
     {
@@ -445,17 +538,17 @@ internal sealed class EvidenceCliWorkflow
     }
 
     private async Task<(IReadOnlyList<NormalizedDiffPath> Paths, EvidenceDiffSnapshot? Snapshot)> ReadPathsAndSnapshotAsync(
-        EvidencePlanningRequest request,
+        EvidencePlanningRequest.Selection.ChangedPaths selection,
         CancellationToken cancellationToken)
     {
-        var paths = request.Paths
+        var paths = selection.Paths
             .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Select(static path => new NormalizedDiffPath(path))
             .ToList();
         EvidenceDiffSnapshot? snapshot = null;
-        if (!string.IsNullOrWhiteSpace(request.DiffFile))
+        if (!string.IsNullOrWhiteSpace(selection.DiffFile))
         {
-            snapshot = await ReadDiffSnapshotAsync(request.DiffFile, cancellationToken).ConfigureAwait(false);
+            snapshot = await ReadDiffSnapshotAsync(selection.DiffFile, cancellationToken).ConfigureAwait(false);
         }
 
         if (paths.Count == 0 && (snapshot is null || EvidenceUnifiedDiffReader.Read(snapshot.Text).Count == 0))
@@ -627,6 +720,19 @@ internal sealed class EvidenceCliWorkflow
         }
     }
 
+    /// <summary>Specifies the admission and diagnostic requirements for an evidence bundle.</summary>
+    private enum VerificationMode
+    {
+        /// <summary>Check bundle integrity, replay, and artifact custody.</summary>
+        Integrity,
+
+        /// <summary>Also require a gate-eligible claim.</summary>
+        Gate,
+
+        /// <summary>Require a gate-eligible claim and report mismatch with the verified expected plan.</summary>
+        ExpectedPlanGate,
+    }
+
     private enum JsonInputKind
     {
         Policy,
@@ -690,7 +796,7 @@ internal sealed class EvidenceCliWorkflow
         {
             EvidenceClaimKind.ReleaseComplete => ("Release evidence is complete.", gateReady),
             EvidenceClaimKind.TargetedComplete => ("Targeted evidence is complete.", gateReady),
-            EvidenceClaimKind.NoEvidenceRequired => ("No evidence is required by the matched policy rule.", gateReady),
+            EvidenceClaimKind.NoEvidenceRequired => ("No evidence is required by the selected profile.", gateReady),
             EvidenceClaimKind.ObservationOnly => ("Observation recorded; it is not gate eligible.",
                 "Observation recorded as informational evidence. Run fresh evidence without --observation-only for gate admission."),
             EvidenceClaimKind.LocalReusedComplete => (LocalReusedNextAction, LocalReusedNextAction),
@@ -787,27 +893,70 @@ internal sealed class EvidenceCliWorkflow
         """;
 }
 
-/// <summary>
-/// Describes a policy and explicit changed-path input for an EvidenceHost planning operation.
-/// </summary>
-internal sealed record EvidencePlanningRequest(string PolicyPath, IReadOnlyList<string> Paths, string? DiffFile);
+/// <summary>Pairs the checked-in policy path with one admitted planning selection.</summary>
+/// <param name="PolicyPath">Checked-in policy file.</param>
+/// <param name="Selector">The named profile or changed-path inputs consumed by the planner.</param>
+internal sealed record EvidencePlanningRequest(string PolicyPath, EvidencePlanningRequest.Selection Selector)
+{
+    /// <summary>Constructs a request directly from changed paths and an optional diff file.</summary>
+    /// <remarks>Use this overload when the caller already knows it is selecting by changed paths.</remarks>
+    internal EvidencePlanningRequest(string policyPath, IReadOnlyList<string> paths, string? diffFile)
+        : this(policyPath, new Selection.ChangedPaths(paths, diffFile)) { }
+
+    /// <summary>Converts bound selector options to a planning request before any file is opened.</summary>
+    /// <param name="policyPath">Checked-in policy file.</param>
+    /// <param name="paths">Explicit changed repository-relative paths, or null when the option was absent.</param>
+    /// <param name="diffFile">Unified diff file path, or null when the option was absent.</param>
+    /// <param name="profileId">Exact profile ID, or null when the option was absent.</param>
+    /// <remarks>Empty values still represent supplied options. When a caller assigns null to a supplied option, the binding boundary converts it to an empty value.</remarks>
+    /// <exception cref="EvidenceCliException">The named selector is combined with changed-path inputs.</exception>
+    internal static EvidencePlanningRequest FromOptions(string policyPath, IReadOnlyList<string>? paths, string? diffFile,
+        string? profileId)
+    {
+        if (CheckMixedSelectors(profileId is not null, paths is not null, diffFile is not null) is { } conflict)
+        {
+            throw conflict;
+        }
+
+        return profileId is null ? new(policyPath, paths ?? [], diffFile) : new(policyPath, new Selection.Named(profileId));
+    }
+
+    /// <summary>Returns the mixed-selection diagnostic for both raw and bound options, or null if they can coexist.</summary>
+    internal static EvidenceCliException? CheckMixedSelectors(bool profileSupplied, bool pathSupplied, bool diffFileSupplied) =>
+        profileSupplied && (pathSupplied || diffFileSupplied) ? EvidenceCliException.MixedNamedSelection() : null;
+
+    /// <summary>Represents the inputs for one mode of plan selection.</summary>
+    internal abstract record Selection
+    {
+        private Selection() { }
+
+        /// <summary>A named profile with an exact ID.</summary>
+        /// <param name="ProfileId">The caller-supplied, case-sensitive profile ID.</param>
+        internal sealed record Named(string ProfileId) : Selection;
+
+        /// <summary>Explicit paths, a unified diff, or both.</summary>
+        /// <param name="Paths">Explicit changed repository-relative paths.</param>
+        /// <param name="DiffFile">Optional path to a unified diff.</param>
+        internal sealed record ChangedPaths(IReadOnlyList<string> Paths, string? DiffFile) : Selection;
+    }
+}
 
 /// <summary>
-/// Binds a resolved plan to the immutable diff bytes used to derive its changed paths.
+/// Holds a resolved plan and any immutable diff bytes used to derive its changed paths.
 /// </summary>
 /// <remarks>
-/// Keep this pair together from planning through coverage execution. Reopening the source path can observe a replaced
-/// diff and break the plan-to-gate integrity boundary; consumers must reuse <see cref="DiffSnapshot"/> when present.
+/// Use the captured <see cref="DiffSnapshot"/> for coverage execution and receipt inspection. Reopening the source
+/// path can observe a replacement and break the plan's binding to the original diff.
 /// </remarks>
 internal sealed record EvidencePlanningResolution
 {
     /// <summary>
     /// Initializes the resolved planning inputs.
     /// </summary>
-    /// <param name="plan">The nonnull plan derived from explicit paths and, when supplied, the captured diff bytes.</param>
+    /// <param name="plan">The nonnull plan resolved from a named profile or changed-path inputs.</param>
     /// <param name="diffSnapshot">
-    /// The optional bounded snapshot that supplied diff-derived paths. It is null only when planning used explicit
-    /// paths without <c>--diff-file</c>.
+    /// The bounded snapshot that supplied diff-derived paths. It is null for named selection and for explicit
+    /// paths supplied without <c>--diff-file</c>.
     /// </param>
     public EvidencePlanningResolution(EvidencePlan plan, EvidenceDiffSnapshot? diffSnapshot)
     {
@@ -824,8 +973,7 @@ internal sealed record EvidencePlanningResolution
     /// Gets the optional immutable diff snapshot from which the plan's diff-derived paths were read.
     /// </summary>
     /// <remarks>
-    /// Pass this same value to the coverage producer for patch gates. Do not reopen a source path to obtain a newer
-    /// diff, because that would no longer be the diff on which <see cref="Plan"/> was evaluated.
+    /// Pass this snapshot to patch gates and receipt identity preparation so they use the same diff as <see cref="Plan"/>.
     /// </remarks>
     public EvidenceDiffSnapshot? DiffSnapshot { get; }
 }
@@ -966,4 +1114,11 @@ internal sealed class EvidenceCliException : InvalidOperationException
 
     /// <summary>Gets the recommended recovery action.</summary>
     public string Fix { get; }
+
+    /// <summary>Creates the diagnostic shared by argv admission and the planning workflow.</summary>
+    internal static EvidenceCliException MixedNamedSelection() => new(
+        "ASEVD220",
+        "Named profile selection cannot be combined with --path or --diff-file.",
+        "Use an exact ID from the supplied policy with --profile alone, or remove --profile for changed-path selection. "
+            + "See https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md.");
 }

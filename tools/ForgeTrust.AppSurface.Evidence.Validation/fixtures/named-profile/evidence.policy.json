@@ -1,0 +1,143 @@
+{
+  "id": "named-profile-fixture",
+  "version": "1",
+  "conservativeProfileId": "full",
+  "profiles": [
+    {
+      "id": "docs",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [],
+      "obligations": []
+    },
+    {
+      "id": "pull-request",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [
+        {
+          "id": "tests-pr",
+          "kind": "test",
+          "version": "1",
+          "requiredResources": [],
+          "assertionIds": ["appsurface/test/discovery-complete@1"],
+          "artifactSlots": [
+            {
+              "logicalName": "test-receipt",
+              "relativeRoot": "test",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 65536
+            }
+          ],
+          "timeoutSeconds": 600,
+          "test": {
+            "projects": [
+              { "path": "tests/NamedProfile.Tests/NamedProfile.Tests.csproj" }
+            ]
+          }
+        }
+      ],
+      "obligations": [
+        {
+          "id": "pr-tests-complete",
+          "riskClass": "test-selection",
+          "rationale": "The scoped pull-request route runs the declared test project.",
+          "requiredProducerIds": ["tests-pr"],
+          "requiredAssertionId": "appsurface/test/discovery-complete@1"
+        }
+      ]
+    },
+    {
+      "id": "full",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [
+        {
+          "id": "tests-full",
+          "kind": "test",
+          "version": "1",
+          "requiredResources": [],
+          "assertionIds": ["appsurface/test/discovery-complete@1"],
+          "artifactSlots": [
+            {
+              "logicalName": "test-receipt",
+              "relativeRoot": "test",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 65536
+            }
+          ],
+          "timeoutSeconds": 600,
+          "test": {
+            "projects": [
+              { "path": "tests/NamedProfile.Tests/NamedProfile.Tests.csproj" }
+            ]
+          }
+        },
+        {
+          "id": "coverage",
+          "kind": "coverage",
+          "version": "1",
+          "requiredResources": [],
+          "assertionIds": ["coverage/complete@1"],
+          "artifactSlots": [
+            {
+              "logicalName": "coverage-reports",
+              "relativeRoot": "coverage",
+              "mediaType": "application/octet-stream",
+              "required": false,
+              "maximumBytes": 268435456,
+              "maximumFiles": 128
+            }
+          ],
+          "timeoutSeconds": 900,
+          "coverageGate": {
+            "minLinePercent": 50,
+            "minBranchPercent": 40,
+            "tolerancePercent": 0
+          },
+          "coverageExecution": {
+            "configuration": "Release",
+            "testResults": "Junit",
+            "parallelism": 1,
+            "cooperativeChildLifetime": true
+          }
+        }
+      ],
+      "obligations": [
+        {
+          "id": "full-tests-complete",
+          "riskClass": "test-selection",
+          "rationale": "The full profile runs the entire declared test project.",
+          "requiredProducerIds": ["tests-full"],
+          "requiredAssertionId": "appsurface/test/discovery-complete@1"
+        },
+        {
+          "id": "overall-coverage-complete",
+          "riskClass": "overall-coverage",
+          "rationale": "The full profile enforces overall line and branch coverage thresholds.",
+          "requiredProducerIds": ["coverage"],
+          "requiredAssertionId": "coverage/complete@1"
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "documentation-only",
+      "pattern": "docs/**",
+      "profileId": "docs"
+    },
+    {
+      "id": "pull-request-source",
+      "pattern": "src/**",
+      "profileId": "pull-request"
+    },
+    {
+      "id": "force-full",
+      "pattern": "force-full/**",
+      "profileId": "full"
+    }
+  ]
+}
