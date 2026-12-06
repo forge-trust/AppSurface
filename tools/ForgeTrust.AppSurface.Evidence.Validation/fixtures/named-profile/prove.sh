@@ -202,7 +202,7 @@ full="$output/runs/$retry_scenario"
 (
   cd "$producer"
   refuse missing-selection ASEVD207 "$cli" evidence explain --policy evidence.policy.json --output "$output/invalid-plan"
-  refuse mixed-selection ASEVD220 "$cli" evidence run --policy evidence.policy.json --profile full --path docs/readme.md --output "$output/invalid-plan"
+  refuse mixed-selection ASEVD222 "$cli" evidence run --policy evidence.policy.json --profile full --path docs/readme.md --output "$output/invalid-plan"
   refuse unknown-profile ASEVD162 "$cli" evidence run --policy evidence.policy.json --profile FULL --output "$output/invalid-plan"
   refuse blank-profile ASEVD121 "$cli" evidence explain --policy evidence.policy.json --profile '' --output "$output/invalid-plan"
   jq '.rules[0].profileId = "missing"' evidence.policy.json > "$output/invalid-policy.json"

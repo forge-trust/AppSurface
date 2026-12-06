@@ -323,18 +323,7 @@ public sealed class EvidencePlanner
         {
             RequireIdentifier(producer.Id, "producer id");
             RequireIdentifier(producer.Kind, "producer kind");
-            // Named planning follows runtime dispatch. Changed-path planning and replay preserve the legacy exact comparison.
-            var isCoverageProducer = namedSelection
-                ? producer.IsCoverageProducer()
-                : string.Equals(producer.Kind, "coverage", StringComparison.Ordinal);
-            if (isCoverageProducer)
-            {
-                ValidateCoverageExecution(producer.Id, producer.CoverageExecution);
-                if (producer.CoverageArtifactRetention is not ("managed" or "full"))
-                {
-                    throw new EvidencePlanningException("ASEVD132", $"Coverage producer '{producer.Id}' has invalid coverageArtifactRetention.", "Use managed (the default) or full without changing coverage gate requirements.");
-                }
-            }
+            ValidateBuiltInCoverageOptions(producer, namedSelection);
             if (producer.TimeoutSeconds <= 0)
             {
                 throw new EvidencePlanningException("ASEVD110", $"Producer '{producer.Id}' has a non-positive timeout.", "Set timeoutSeconds to a positive value.");
@@ -409,7 +398,6 @@ public sealed class EvidencePlanner
             throw new EvidencePlanningException("ASEVD112", $"Profile '{profile.Id}' declares obligation '{duplicateObligation.Key}' more than once.", "Use one declaration for each obligation id.");
         }
 
-        var obligations = profile.Obligations.ToDictionary(static obligation => obligation.Id, StringComparer.Ordinal);
         foreach (var obligation in profile.Obligations)
         {
             RequireIdentifier(obligation.Id, "obligation id");
@@ -440,15 +428,41 @@ public sealed class EvidencePlanner
 
         if (namedSelection)
         {
-            var coverageWithoutGateOrScope = profile.Producers.FirstOrDefault(static producer =>
-                producer.IsCoverageProducer() && producer.CoverageGate is null && producer.CoverageScope is null);
-            if (coverageWithoutGateOrScope is not null)
-            {
-                throw new EvidencePlanningException(
-                    "ASEVD164",
-                    $"Coverage producer '{coverageWithoutGateOrScope.Id}' must declare coverageGate or coverageScope for named planning.",
-                    "Declare an overall coverageGate or a scoped coverageScope for every built-in coverage producer.");
-            }
+            ValidateNamedCoverageDeclarations(profile);
+        }
+    }
+
+    /// <summary>Validates execution and retention options for built-in coverage producers.</summary>
+    /// <remarks>Named planning follows runtime dispatch. Changed-path planning and replay preserve exact kind matching.</remarks>
+    private static void ValidateBuiltInCoverageOptions(EvidenceProducerDeclaration producer, bool namedSelection)
+    {
+        var isCoverageProducer = namedSelection
+            ? producer.IsCoverageProducer()
+            : string.Equals(producer.Kind, "coverage", StringComparison.Ordinal);
+        if (!isCoverageProducer)
+        {
+            return;
+        }
+
+        ValidateCoverageExecution(producer.Id, producer.CoverageExecution);
+        if (producer.CoverageArtifactRetention is not ("managed" or "full"))
+        {
+            throw new EvidencePlanningException("ASEVD132", $"Coverage producer '{producer.Id}' has invalid coverageArtifactRetention.", "Use managed (the default) or full without changing coverage gate requirements.");
+        }
+    }
+
+    /// <summary>Requires every built-in coverage producer in a named policy profile to declare a gate or scope.</summary>
+    /// <remarks>Run after shared profile validation so invalid declarations retain their original diagnostics.</remarks>
+    private static void ValidateNamedCoverageDeclarations(EvidenceProfile profile)
+    {
+        var coverageWithoutGateOrScope = profile.Producers.FirstOrDefault(static producer =>
+            producer.IsCoverageProducer() && producer.CoverageGate is null && producer.CoverageScope is null);
+        if (coverageWithoutGateOrScope is not null)
+        {
+            throw new EvidencePlanningException(
+                "ASEVD164",
+                $"Coverage producer '{coverageWithoutGateOrScope.Id}' must declare coverageGate or coverageScope for named planning.",
+                "Declare an overall coverageGate or a scoped coverageScope for every built-in coverage producer.");
         }
     }
 

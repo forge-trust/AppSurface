@@ -75,7 +75,7 @@ export PATH="$DOTNET_ROOT:$PATH"
 
 Look for `Selection: named profile "full" from policy "named-profile-fixture"` and the overall thresholds in the explanation. A passing manifest reports `TargetedComplete`. An intact incomplete run can pass ordinary integrity verification and fails gate admission. If a different profile or policy produced the artifact, verification reports `ASEVD203`. Regenerate the expected plan from the trusted checkout and rerun the intended attempt. See [verification and artifact layout](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence).
 
-Use `--profile` on `explain` and `run` by itself as the selection input. Combining it with `--path` or `--diff-file` produces `ASEVD220`. Blank or oversized IDs produce `ASEVD121`, unknown IDs produce `ASEVD162`, and profiles that require patch coverage produce `ASEVD163`.
+Use `--profile` on `explain` and `run` by itself as the selection input. Combining it with `--path` or `--diff-file` produces `ASEVD222`. Blank or oversized IDs produce `ASEVD121`, unknown IDs produce `ASEVD162`, and profiles that require patch coverage produce `ASEVD163`.
 
 ### Schedule and manual workflow
 

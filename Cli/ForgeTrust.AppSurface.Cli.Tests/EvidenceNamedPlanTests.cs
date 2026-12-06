@@ -360,10 +360,10 @@ public sealed class EvidenceNamedPlanTests
         var coverageCondition = Assert.Single(producerShape.GetProperty("allOf").EnumerateArray());
         var kindPattern = coverageCondition.GetProperty("if").GetProperty("properties").GetProperty("Kind")
             .GetProperty("pattern").GetString()!;
-        Assert.Equal("^[cC][oO][vV][eE][rR][aA][gG][eE]$", kindPattern);
         Assert.Matches(kindPattern, "coverage");
         Assert.Matches(kindPattern, "CoVeRaGe");
         Assert.DoesNotMatch(kindPattern, "custom");
+        Assert.DoesNotMatch(kindPattern, "scoped-coverage");
 
         var coverageProperties = coverageCondition.GetProperty("then").GetProperty("properties");
         var parallelism = coverageProperties.GetProperty("CoverageExecution").GetProperty("properties").GetProperty("Parallelism");
@@ -425,7 +425,6 @@ public sealed class EvidenceNamedPlanTests
         var definitions = schema.RootElement.GetProperty("$defs");
         var artifactDigestPattern = definitions.GetProperty("ArtifactResult").GetProperty("properties").GetProperty("Sha256")
             .GetProperty("pattern").GetString()!;
-        Assert.Equal("^[0-9A-Fa-f]{64}$", artifactDigestPattern);
 
         var slot = new EvidenceArtifactSlot("report", "reports", "application/json", Required: true, MaximumBytes: 64);
         var producer = FullProfile().Producers[0] with { ArtifactSlots = [slot] };
@@ -438,6 +437,8 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal(EvidenceExecutionVerdict.Passed, manifest.ExecutionVerdict);
         Assert.Equal(uppercaseDigest, Assert.Single(Assert.Single(manifest.ProducerResults).Artifacts!).Sha256);
         Assert.Matches(artifactDigestPattern, uppercaseDigest);
+        Assert.Matches(artifactDigestPattern, uppercaseDigest.ToLowerInvariant());
+        Assert.Matches(artifactDigestPattern, "aB" + uppercaseDigest[2..]);
         Assert.DoesNotMatch(artifactDigestPattern, new string('g', 64));
         Assert.DoesNotMatch(artifactDigestPattern, new string('a', 63));
 

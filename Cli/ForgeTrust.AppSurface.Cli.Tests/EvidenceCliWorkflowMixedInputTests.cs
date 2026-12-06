@@ -35,7 +35,7 @@ public sealed class EvidenceCliWorkflowMixedInputTests
             await workflow.ExplainAsync(request, CancellationToken.None);
         });
 
-        Assert.Equal("ASEVD220", exception.Code);
+        Assert.Equal("ASEVD222", exception.Code);
         Assert.Equal(0, inputAccess.OpenCount);
     }
 

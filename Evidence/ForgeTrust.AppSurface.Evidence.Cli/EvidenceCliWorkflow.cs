@@ -130,7 +130,7 @@ internal sealed class EvidenceCliWorkflow
     /// <remarks>
     /// Missing, malformed, or empty CLI inputs produce the stable <c>ASEVD204</c> through <c>ASEVD207</c> diagnostics.
     /// A hunked diff without Git file headers reports <c>ASEVD128</c>. Construct the request at the input boundary
-    /// so a combination of named and changed-path selectors reports <c>ASEVD220</c> before any file reads.
+    /// so a combination of named and changed-path selectors reports <c>ASEVD222</c> before any file reads.
     /// </remarks>
     public async Task<EvidencePlan> ExplainAsync(EvidencePlanningRequest request, CancellationToken cancellationToken)
     {
@@ -1117,7 +1117,7 @@ internal sealed class EvidenceCliException : InvalidOperationException
 
     /// <summary>Creates the diagnostic shared by argv admission and the planning workflow.</summary>
     internal static EvidenceCliException MixedNamedSelection() => new(
-        "ASEVD220",
+        "ASEVD222",
         "Named profile selection cannot be combined with --path or --diff-file.",
         "Use an exact ID from the supplied policy with --profile alone, or remove --profile for changed-path selection. "
             + "See https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md.");

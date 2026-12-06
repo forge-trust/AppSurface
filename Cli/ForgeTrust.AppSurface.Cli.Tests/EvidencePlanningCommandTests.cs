@@ -43,7 +43,7 @@ public sealed class EvidencePlanningCommandTests
 
         var error = await Assert.ThrowsAsync<CommandException>(() => command.ExecuteAsync(console).AsTask());
 
-        Assert.Contains("ASEVD220", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ASEVD222", error.Message, StringComparison.Ordinal);
         Assert.False(Directory.Exists(output));
     }
 
