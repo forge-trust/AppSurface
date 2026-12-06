@@ -270,9 +270,9 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
-        using var staged = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        using var resourcesDisposed = new ManualResetEventSlim();
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resourcesDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var supervisor = new CoverageRunWatchdogSupervisor(
             CoverageRunWatchdogMode.Warn,
             TimeSpan.Zero,
@@ -282,21 +282,31 @@ public sealed class CoverageRunWatchdogTests
             CancellationToken.None,
             artifactStaged: () =>
             {
-                staged.Set();
+                staged.TrySetResult();
                 release.Wait();
             },
             artifactWriteTimeout: TimeSpan.FromMilliseconds(20),
-            artifactResourcesDisposed: resourcesDisposed.Set);
+            artifactResourcesDisposed: () => resourcesDisposed.TrySetResult());
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Dispose.Tests/Dispose.Tests.csproj");
-        Assert.True(staged.Wait(TimeSpan.FromSeconds(5)));
-        operation.Dispose();
+        Task? disposal = null;
+        try
+        {
+            await staged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            operation.Dispose();
+            disposal = supervisor.DisposeAsync().AsTask();
 
-        await supervisor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1));
-        Assert.False(resourcesDisposed.IsSet);
-        release.Set();
+            await disposal.WaitAsync(TimeSpan.FromSeconds(1));
+            Assert.False(resourcesDisposed.Task.IsCompleted);
+        }
+        finally
+        {
+            operation.Dispose();
+            release.Set();
+            await (disposal ?? supervisor.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
+            await resourcesDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
 
-        Assert.True(resourcesDisposed.Wait(TimeSpan.FromSeconds(2)));
         Assert.Empty(Directory.EnumerateFiles(output.Path, ".coverage-watchdog.json.*.tmp"));
         Assert.False(File.Exists(Path.Join(output.Path, "coverage-watchdog.json")));
     }

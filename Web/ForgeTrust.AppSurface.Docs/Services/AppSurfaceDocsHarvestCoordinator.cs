@@ -10,6 +10,8 @@ public sealed class AppSurfaceDocsHarvestCoordinator
 {
     private readonly DocAggregator _aggregator;
     private readonly AppSurfaceDocsHarvestProgressReporter _progress;
+    private readonly AppSurfaceDocsHarvestLifetime _lifetime;
+    private readonly Task? _queuedRebuildHandoff;
     private readonly object _gate = new();
     private Task<DocHarvestHealthSnapshot>? _activeHarvest;
     private bool _pendingRebuild;
@@ -19,12 +21,28 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// </summary>
     /// <param name="aggregator">The docs aggregator that owns the shared memoized harvest.</param>
     /// <param name="progress">The progress reporter that exposes the current redacted snapshot to the observatory page.</param>
+    /// <exception cref="InvalidOperationException">The progress reporter already belongs to a different Docs runtime.</exception>
     public AppSurfaceDocsHarvestCoordinator(
         DocAggregator aggregator,
         AppSurfaceDocsHarvestProgressReporter progress)
+        : this(aggregator, progress, queuedRebuildHandoff: null)
+    {
+    }
+
+    /// <summary>Creates a coordinator with an optional gate for exercising queued rebuild dispatch ordering.</summary>
+    /// <param name="aggregator">The aggregator that owns the shared harvest.</param>
+    /// <param name="progress">The reporter for this runtime's harvest progress.</param>
+    /// <param name="queuedRebuildHandoff">A test gate awaited after the preceding harvest completes.</param>
+    internal AppSurfaceDocsHarvestCoordinator(
+        DocAggregator aggregator,
+        AppSurfaceDocsHarvestProgressReporter progress,
+        Task? queuedRebuildHandoff)
     {
         _aggregator = aggregator ?? throw new ArgumentNullException(nameof(aggregator));
         _progress = progress ?? throw new ArgumentNullException(nameof(progress));
+        _lifetime = aggregator.HarvestLifetime;
+        _queuedRebuildHandoff = queuedRebuildHandoff;
+        _progress.BindLifetime(_lifetime);
     }
 
     /// <summary>
@@ -46,7 +64,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         {
             lock (_gate)
             {
-                return _pendingRebuild || _activeHarvest is { IsCompleted: false };
+                return (!_lifetime.IsStopping && _pendingRebuild) || _activeHarvest is { IsCompleted: false };
             }
         }
     }
@@ -59,16 +77,28 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// prior task was canceled or faulted.
     /// </returns>
     /// <remarks>
-    /// Callers share one background harvest through this coordinator. The task itself runs with
-    /// <see cref="CancellationToken.None"/> so one impatient request cannot cancel warmup for later requests.
+    /// Callers share one host-owned harvest through this coordinator. Canceling a request does not cancel warmup.
+    /// A queued operator rebuild takes precedence when a readiness request restarts a failed harvest.
     /// </remarks>
     internal Task<DocHarvestHealthSnapshot> EnsureStarted()
     {
         lock (_gate)
         {
+            _lifetime.ThrowIfStopping();
             if (_activeHarvest is null || _activeHarvest.IsFaulted || _activeHarvest.IsCanceled)
             {
-                _activeHarvest = StartHarvestLocked();
+                if (_activeHarvest is not null && _pendingRebuild)
+                {
+                    // The readiness request won the race with the queued continuation.
+                    if (!TryStartRebuildLocked())
+                    {
+                        _lifetime.ThrowIfStopping();
+                    }
+                }
+                else
+                {
+                    _activeHarvest = StartHarvestLocked();
+                }
             }
 
             return _activeHarvest;
@@ -85,7 +115,7 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// or <see cref="AppSurfaceDocsHarvestRebuildRequestResult.AlreadyQueued"/> when a rebuild was already pending.
     /// </returns>
     /// <remarks>
-    /// The shared harvest itself runs with <see cref="CancellationToken.None"/>. Canceling the operator request cannot
+    /// The shared harvest follows the Docs runtime lifetime. Canceling the operator request cannot
     /// cancel a harvest already visible to other docs requests. When a rebuild is queued behind an active run, the
     /// active run's completion visit is suppressed so only the superseding rebuild returns the browser to the verified
     /// docs context.
@@ -101,12 +131,15 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         {
             if (_activeHarvest is null || _activeHarvest.IsCompleted)
             {
-                _pendingRebuild = false;
-                _aggregator.InvalidateCache();
-                _activeHarvest = StartHarvestLocked();
+                if (!TryStartRebuildLocked())
+                {
+                    _lifetime.ThrowIfStopping();
+                }
+
                 return AppSurfaceDocsHarvestRebuildRequestResult.Started;
             }
 
+            _lifetime.ThrowIfStopping();
             if (_pendingRebuild)
             {
                 result = AppSurfaceDocsHarvestRebuildRequestResult.AlreadyQueued;
@@ -115,7 +148,13 @@ public sealed class AppSurfaceDocsHarvestCoordinator
             {
                 _pendingRebuild = true;
                 supersededRunId = _progress.SuppressCompletionVisitForCurrentOrNextRun();
-                _ = RunQueuedRebuildAfterAsync(_activeHarvest);
+                var active = _activeHarvest;
+                if (!_lifetime.TryStart(() => RunQueuedRebuildAfterAsync(active)))
+                {
+                    _pendingRebuild = false;
+                    _lifetime.ThrowIfStopping();
+                }
+
                 result = AppSurfaceDocsHarvestRebuildRequestResult.Queued;
             }
         }
@@ -131,12 +170,12 @@ public sealed class AppSurfaceDocsHarvestCoordinator
     /// <summary>
     /// Waits for the shared initial harvest to complete within the provided wait budget.
     /// </summary>
-    /// <param name="waitBudget">The maximum time to wait. Non-positive values return <see langword="false"/> immediately.</param>
+    /// <param name="waitBudget">The maximum time to wait. Non-positive values skip waiting for pending harvests.</param>
     /// <param name="cancellationToken">A token used to cancel the caller's wait operation.</param>
-    /// <returns><see langword="true"/> when the harvest task completes within budget; otherwise <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> when the harvest completes successfully within budget; otherwise <see langword="false"/> if it is still pending when the budget expires.</returns>
     /// <remarks>
-    /// The caller's token cancels only the wait, not the shared harvest task. Exceptions from the harvest task are
-    /// observed when the task completes before the timeout.
+    /// The caller's token cancels only the wait, not the shared harvest task. If the harvest completes first, its
+    /// original exception propagates to the caller, including a <see cref="TimeoutException"/>.
     /// </remarks>
     internal async Task<bool> WaitForCompletionAsync(TimeSpan waitBudget, CancellationToken cancellationToken)
     {
@@ -152,22 +191,42 @@ public sealed class AppSurfaceDocsHarvestCoordinator
             return false;
         }
 
-        try
+        using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var budgetElapsed = Task.Delay(waitBudget, waitCancellation.Token);
+        if (await Task.WhenAny(task, budgetElapsed).ConfigureAwait(false) == budgetElapsed)
         {
-            await task.WaitAsync(waitBudget, cancellationToken);
-            return true;
-        }
-        catch (TimeoutException)
-        {
+            if (budgetElapsed.IsCanceled)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             return false;
         }
+
+        waitCancellation.Cancel();
+        await task.ConfigureAwait(false);
+        return true;
     }
 
     private Task<DocHarvestHealthSnapshot> StartHarvestLocked()
     {
-        return Task.Run(
-            () => _aggregator.GetHarvestHealthAsync(CancellationToken.None),
-            CancellationToken.None);
+        return _lifetime.RunAsync(() => Task.Run(() => _aggregator.GetHarvestHealthAsync()));
+    }
+
+    private bool TryStartRebuildLocked()
+    {
+        _pendingRebuild = false;
+        if (!_lifetime.TryRun(() =>
+            {
+                _aggregator.InvalidateCache();
+                return Task.Run(() => _aggregator.GetHarvestHealthAsync());
+            }, out var task))
+        {
+            return false;
+        }
+
+        _activeHarvest = task;
+        return true;
     }
 
     private async Task RunQueuedRebuildAfterAsync(Task<DocHarvestHealthSnapshot> activeHarvest)
@@ -176,34 +235,32 @@ public sealed class AppSurfaceDocsHarvestCoordinator
         {
             await activeHarvest.ConfigureAwait(false);
         }
-        catch (Exception exception) when (!IsFatalHarvestException(exception))
+        catch (Exception exception) when (!AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception))
         {
             // A failed active run still yields to the queued rebuild. The final failure is already represented by
             // the harvest reporter and health snapshot path.
         }
 
+        if (_queuedRebuildHandoff is not null)
+        {
+            await _queuedRebuildHandoff.ConfigureAwait(false);
+        }
+
         lock (_gate)
         {
+            if (_lifetime.IsStopping)
+            {
+                _pendingRebuild = false;
+                return;
+            }
+
             if (!_pendingRebuild || !ReferenceEquals(_activeHarvest, activeHarvest))
             {
                 return;
             }
 
-            _pendingRebuild = false;
-            _aggregator.InvalidateCache();
-            _activeHarvest = StartHarvestLocked();
+            TryStartRebuildLocked();
         }
-    }
-
-    /// <summary>
-    /// Determines whether a queued rebuild continuation should avoid catching an exception that represents process-level
-    /// failure rather than recoverable harvest failure.
-    /// </summary>
-    /// <param name="exception">The exception observed from the active harvest task.</param>
-    /// <returns><see langword="true"/> for process-fatal exception types; otherwise <see langword="false"/>.</returns>
-    internal static bool IsFatalHarvestException(Exception exception)
-    {
-        return exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
     }
 }
 

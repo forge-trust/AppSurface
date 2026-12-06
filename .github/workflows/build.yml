@@ -215,12 +215,12 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            timeout_minutes: 20
+            timeout_minutes: 25
           # Windows has reached 40 minutes while the CLI suite was still completing tests.
           - os: windows-latest
             timeout_minutes: 50
           - os: macos-latest
-            timeout_minutes: 40
+            timeout_minutes: 45
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release
@@ -253,6 +253,8 @@ jobs:
           cache-dependency-path: |
             Aspire/ForgeTrust.AppSurface.Aspire.Tests/packages.lock.json
             Cli/ForgeTrust.AppSurface.Cli.Tests/packages.lock.json
+            Caching/ForgeTrust.AppSurface.Caching.Tests/packages.lock.json
+            Web/ForgeTrust.AppSurface.Docs.Tests/packages.lock.json
 
       - name: Select exact coverage SDK
         shell: pwsh

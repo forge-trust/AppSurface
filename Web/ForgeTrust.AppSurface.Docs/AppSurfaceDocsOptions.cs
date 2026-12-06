@@ -16,6 +16,13 @@ public sealed class AppSurfaceDocsOptions
     /// </summary>
     public const string SectionName = "AppSurfaceDocs";
 
+    /// <summary>Gets or sets the legacy host's shutdown budget copied during DI post-configuration.</summary>
+    /// <remarks>
+    /// A custom aggregator that owns its lifetime uses this value. Independently constructed options leave it unset
+    /// and the lifetime uses its finite default.
+    /// </remarks>
+    internal TimeSpan? HostShutdownTimeout { get; set; }
+
     /// <summary>
     /// Gets the default value, in minutes, for <see cref="CacheExpirationMinutes"/>.
     /// </summary>
