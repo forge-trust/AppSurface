@@ -232,7 +232,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: [coverage-evidence-plan, coverage-cli-candidate]
     if: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
-    # Leave time for the native suite, candidate installation, and evidence upload.
+    # Leave time for the native suites, candidate installation, and evidence upload.
     # The test command still uses a separate two-minute hang detector.
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -240,7 +240,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            timeout: 20
+            timeout: 25
           - os: windows-latest
             timeout: 60
           - os: macos-latest
@@ -299,6 +299,8 @@ jobs:
           cache-dependency-path: |
             Aspire/ForgeTrust.AppSurface.Aspire.Tests/packages.lock.json
             Cli/ForgeTrust.AppSurface.Cli.Tests/packages.lock.json
+            Caching/ForgeTrust.AppSurface.Caching.Tests/packages.lock.json
+            Web/ForgeTrust.AppSurface.Docs.Tests/packages.lock.json
 
       - name: Select exact coverage SDK
         shell: pwsh
