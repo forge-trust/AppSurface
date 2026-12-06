@@ -10,6 +10,38 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class EvidencePlanningCommandTests
 {
     [Theory]
+    [InlineData(new byte[] { 0xFF, 0x0A }, false, "ASEVD136")]
+    [InlineData(new byte[] { 0xFF, 0x0A }, true, "ASEVD136")]
+    [InlineData(new byte[] { }, false, "ASEVD207")]
+    [InlineData(new byte[] { 0x0A }, false, "ASEVD207")]
+    public async Task ExplainRejectsInvalidUtf8BeforeCheckingForChangedPaths(byte[] bytes, bool includePath, string diagnostic)
+    {
+        using var directory = TestDirectory.Create();
+        using var console = new FakeInMemoryConsole();
+        var policyPath = TestPathUtils.PathUnder(directory.Path, "policy.json");
+        var diffPath = TestPathUtils.PathUnder(directory.Path, "change.diff");
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+        var profile = new EvidenceProfile("default", EvidenceProfileScope.Targeted, [],
+            [new EvidenceProducerDeclaration("inspect", "custom", "1", [], ["ok"], [], 30)], []);
+        var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
+        await File.WriteAllBytesAsync(policyPath, EvidenceCanonicalJson.Serialize(policy));
+        await File.WriteAllBytesAsync(diffPath, bytes);
+
+        var command = new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
+        {
+            PolicyPath = policyPath,
+            DiffFile = diffPath,
+            Paths = includePath ? ["src/Feature.cs"] : [],
+            OutputDirectory = output,
+        };
+
+        var error = await Assert.ThrowsAsync<CommandException>(() => command.ExecuteAsync(console).AsTask());
+
+        Assert.StartsWith($"{diagnostic}:", error.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
     [InlineData("null-paths")]
     [InlineData("empty-paths")]
     [InlineData("null-diff")]

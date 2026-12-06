@@ -631,15 +631,15 @@ public sealed class EvidencePlannerTests
     }
 
     [Fact]
-    public void EvidenceDiffSnapshot_ShouldDefensivelyCopyBytesAndRejectInvalidDigests()
+    public void EvidenceDiffSnapshot_ShouldHashTheDefensiveCopyOfItsBytes()
     {
         var bytes = new byte[] { 1, 2, 3 };
-        var snapshot = new EvidenceDiffSnapshot(bytes, "change.diff", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)));
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        var snapshot = new EvidenceDiffSnapshot(bytes, "change.diff");
         bytes[0] = 99;
 
-        Assert.Equal((byte)1, snapshot.Bytes.Span[0]);
-        Assert.Throws<ArgumentException>(() => new EvidenceDiffSnapshot([1], "change.diff", "digest"));
-        Assert.Throws<ArgumentException>(() => new EvidenceDiffSnapshot([1], "change.diff", new string('g', 64)));
+        Assert.Equal(new byte[] { 1, 2, 3 }, snapshot.Bytes.ToArray());
+        Assert.Equal(digest, snapshot.Sha256);
     }
 
     [Fact]

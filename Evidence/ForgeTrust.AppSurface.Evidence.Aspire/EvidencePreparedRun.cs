@@ -422,30 +422,6 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         var resolved = new EvidencePlanner().ResolveRecordedPlan(frozen);
         if (!string.Equals(resolved.PlanDigest, frozen.PlanDigest, StringComparison.Ordinal))
             throw new EvidenceHostException("reuse.plan_invalid", "The plan is inconsistent with its current policy resolution.", "Resolve the complete policy before preparation; do not manufacture selected profile or claim fields.");
-        static IReadOnlyList<T> Copy<T>(IEnumerable<T> values) => new ReadOnlyCollection<T>(values.ToArray());
-        static EvidenceProducerDeclaration Producer(EvidenceProducerDeclaration producer) => producer with
-        {
-            RequiredResources = Copy(producer.RequiredResources),
-            AssertionIds = Copy(producer.AssertionIds),
-            ArtifactSlots = Copy(producer.ArtifactSlots),
-            Inputs = producer.Inputs is { } inputs ? new(Copy(inputs.Include), Copy(inputs.Exclude)) : null,
-            Test = producer.Test is { } test ? test with { Projects = Copy(test.Projects) } : null,
-            CoverageScope = producer.CoverageScope is { } scope
-                ? scope with { Projects = Copy(scope.Projects), Sources = Copy(scope.Sources) }
-                : null,
-        };
-        static EvidenceProfile Profile(EvidenceProfile profile) => profile with
-        {
-            Producers = Copy(profile.Producers.Select(Producer)),
-            Resources = Copy(profile.Resources.Select(resource => resource with { Requires = Copy(resource.Requires) })),
-            Obligations = Copy(profile.Obligations.Select(obligation => obligation with { RequiredProducerIds = Copy(obligation.RequiredProducerIds) })),
-        };
-        return frozen with
-        {
-            Profile = Profile(frozen.Profile),
-            ChangedPaths = Copy(frozen.ChangedPaths),
-            MatchedRuleIds = Copy(frozen.MatchedRuleIds),
-            PolicySnapshot = frozen.PolicySnapshot! with { Profiles = Copy(frozen.PolicySnapshot!.Profiles.Select(Profile)), Rules = Copy(frozen.PolicySnapshot.Rules) },
-        };
+        return frozen.SnapshotCollections();
     }
 }

@@ -551,9 +551,13 @@ internal sealed class EvidenceCliWorkflow
             snapshot = await ReadDiffSnapshotAsync(selection.DiffFile, cancellationToken).ConfigureAwait(false);
         }
 
-        if (paths.Count == 0 && (snapshot is null || EvidenceUnifiedDiffReader.Read(snapshot.Text).Count == 0))
+        if (paths.Count == 0)
         {
-            throw new EvidenceCliException("ASEVD207", "No changed paths were supplied.", "Pass --path at least once or provide --diff-file with a unified diff.");
+            var diff = snapshot?.Text;
+            if (string.IsNullOrWhiteSpace(diff) || EvidenceUnifiedDiffReader.Read(diff).Count == 0)
+            {
+                throw new EvidenceCliException("ASEVD207", "No changed paths were supplied.", "Pass --path at least once or provide --diff-file with a unified diff.");
+            }
         }
 
         return (paths, snapshot);
@@ -566,7 +570,7 @@ internal sealed class EvidenceCliWorkflow
             await using var stream = _inputFileAccess.OpenRead(path);
             var bytes = await ReadBoundedBytesAsync(stream, EvidencePlan.MaximumCapturedPatchBytes, path, cancellationToken).ConfigureAwait(false);
 
-            return new EvidenceDiffSnapshot(bytes, Path.GetFileName(path), Convert.ToHexString(SHA256.HashData(bytes)));
+            return new EvidenceDiffSnapshot(bytes, Path.GetFileName(path));
         }
         catch (EvidenceCliException)
         {
@@ -988,37 +992,26 @@ internal sealed record EvidencePlanningResolution
 /// </remarks>
 internal sealed class EvidenceDiffSnapshot
 {
-    private const int Sha256HexLength = 64;
     private readonly byte[] _bytes;
 
     /// <summary>
-    /// Initializes a snapshot from the exact diff bytes captured during planning.
+    /// Copies the exact diff bytes captured during planning and computes the digest from the owned copy.
     /// </summary>
     /// <param name="bytes">
     /// The nonnull, bounded diff bytes to copy. Ownership remains with the caller; subsequent caller mutations do not
     /// affect this snapshot.
     /// </param>
     /// <param name="label">The nonempty safe source label used in coverage artifacts and diagnostics.</param>
-    /// <param name="sha256">
-    /// The nonempty 64-character hexadecimal SHA-256 digest computed from <paramref name="bytes"/> at capture time.
-    /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="bytes"/> is null.</exception>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="label"/> is blank, or <paramref name="sha256"/> is blank or not a SHA-256 hexadecimal digest.
-    /// </exception>
-    public EvidenceDiffSnapshot(byte[] bytes, string label, string sha256)
+    /// <exception cref="ArgumentException"><paramref name="label"/> is blank.</exception>
+    public EvidenceDiffSnapshot(byte[] bytes, string label)
     {
         ArgumentNullException.ThrowIfNull(bytes);
         ArgumentException.ThrowIfNullOrWhiteSpace(label);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sha256);
-        if (sha256.Length != Sha256HexLength || !sha256.All(static character => char.IsAsciiHexDigit(character)))
-        {
-            throw new ArgumentException("The diff snapshot SHA-256 digest must be a 64-character hexadecimal string.", nameof(sha256));
-        }
 
         _bytes = bytes.ToArray();
         Label = label;
-        Sha256 = sha256;
+        Sha256 = Convert.ToHexString(SHA256.HashData(_bytes));
     }
 
     /// <summary>
@@ -1036,18 +1029,19 @@ internal sealed class EvidenceDiffSnapshot
     public string Label { get; }
 
     /// <summary>
-    /// Gets the nonempty 64-character hexadecimal SHA-256 digest of <see cref="Bytes"/> at capture time.
+    /// Gets the uppercase hexadecimal SHA-256 digest of <see cref="Bytes"/> at capture time.
     /// </summary>
     public string Sha256 { get; }
 
     /// <summary>
-    /// Gets the UTF-8 decoding of <see cref="Bytes"/> used by the planner and coverage core.
+    /// Gets the strict UTF-8 decoding of <see cref="Bytes"/> used by CLI admission and coverage.
     /// </summary>
     /// <remarks>
     /// This value is derived only from the captured bytes. It must not be replaced with a fresh read of the original
     /// diff path after planning.
     /// </remarks>
-    public string Text => Encoding.UTF8.GetString(_bytes);
+    /// <exception cref="EvidencePlanningException">The snapshot contains malformed UTF-8 (<c>ASEVD136</c>).</exception>
+    public string Text => EvidenceUnifiedDiffReader.DecodeUtf8(_bytes);
 }
 
 /// <summary>

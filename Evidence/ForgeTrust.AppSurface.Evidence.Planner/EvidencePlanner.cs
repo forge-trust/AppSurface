@@ -66,19 +66,7 @@ public sealed class EvidencePlanner
             throw new EvidencePlanningException("ASEVD101", "Evidence planning requires a bounded, nonempty patch.",
                 "Provide a unified patch no larger than 20 MiB, or plan from explicit paths only.");
         var snapshot = patch.ToArray();
-        string diff;
-        try
-        {
-            diff = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(snapshot);
-        }
-        catch (DecoderFallbackException)
-        {
-            throw new EvidencePlanningException(
-                "ASEVD136",
-                "The unified patch contains invalid UTF-8 bytes.",
-                "Supply a valid UTF-8 unified patch.");
-        }
-
+        var diff = EvidenceUnifiedDiffReader.DecodeUtf8(snapshot);
         var patchPaths = EvidenceUnifiedDiffReader.Read(diff);
         return ResolveCore(policy, (additionalPaths ?? []).Concat(patchPaths).ToArray(),
             Convert.ToHexStringLower(SHA256.HashData(snapshot)));
@@ -992,6 +980,25 @@ public sealed class EvidencePlanner
 /// </summary>
 public static class EvidenceUnifiedDiffReader
 {
+    /// <summary>Decodes captured patch bytes with the same UTF-8 rules at CLI admission and plan resolution.</summary>
+    /// <param name="patch">Exact bytes from a bounded patch snapshot.</param>
+    /// <returns>The decoded text, including any literal replacement characters.</returns>
+    /// <exception cref="EvidencePlanningException">The snapshot contains malformed UTF-8 (<c>ASEVD136</c>).</exception>
+    internal static string DecodeUtf8(ReadOnlySpan<byte> patch)
+    {
+        try
+        {
+            return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(patch);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new EvidencePlanningException(
+                "ASEVD136",
+                "The unified patch contains invalid UTF-8 bytes.",
+                "Supply a valid UTF-8 unified patch.");
+        }
+    }
+
     /// <summary>
     /// Parses changed paths from unified diff text.
     /// </summary>

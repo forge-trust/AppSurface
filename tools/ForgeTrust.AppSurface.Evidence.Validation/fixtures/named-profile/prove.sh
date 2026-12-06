@@ -109,25 +109,40 @@ run first-named-explain "$cli" evidence explain --policy evidence.policy.json --
 grep -Fq 'overall-coverage-complete' "$output/logs/first-named-explain.log"
 quickstart_seconds=$(( $(date +%s) - quickstart ))
 
-prove_named_journey() {
-  local proof_root="$1" trigger="$2" comparison="$3" captured="$4"
-  local scenario="$trigger-$comparison"
-  local producer="$proof_root/producer-$scenario" verifier="$proof_root/verifier-$scenario"
-  local expected="$proof_root/expected/$scenario" bundle="$proof_root/runs/$scenario"
+prove_named_bundle() {
+  local proof_root="$1" comparison="$2" captured="$3"
+  local scenario="schedule-$comparison"
+  local producer="$proof_root/producer-$scenario" bundle="$proof_root/runs/$scenario"
 
   git -C "$proof_root/fixture" worktree add --quiet --detach "$producer" "$captured"
-  git -C "$proof_root/fixture" worktree add --quiet --detach "$verifier" "$captured"
-  (
-    cd "$verifier"
-    test "$(git rev-parse HEAD)" = "$captured"
-    run "$scenario-explain" "$cli" evidence explain --policy evidence.policy.json --profile full --output "$expected"
-  )
   (
     cd "$producer"
     test "$(git rev-parse HEAD)" = "$captured"
     run "$scenario-run" "$cli" evidence run --policy evidence.policy.json --profile full --solution NamedProfile.slnx --output "$bundle"
     test "$(git rev-parse HEAD)" = "$captured"
   )
+}
+
+prepare_named_journey() {
+  local proof_root="$1" trigger="$2" comparison="$3" captured="$4"
+  local scenario="$trigger-$comparison"
+  local verifier="$proof_root/verifier-$scenario"
+  local expected="$proof_root/expected/$scenario"
+
+  git -C "$proof_root/fixture" worktree add --quiet --detach "$verifier" "$captured"
+  (
+    cd "$verifier"
+    test "$(git rev-parse HEAD)" = "$captured"
+    run "$scenario-explain" "$cli" evidence explain --policy evidence.policy.json --profile full --output "$expected"
+  )
+}
+
+verify_named_journey() {
+  local proof_root="$1" trigger="$2" comparison="$3" captured="$4" paired_scenario="$5"
+  local scenario="$trigger-$comparison"
+  local verifier="$proof_root/verifier-$scenario"
+  local expected="$proof_root/expected/$scenario" bundle="$proof_root/runs/schedule-$comparison"
+
   (
     cd "$verifier"
     run "$scenario-gate" "$cli" evidence verify "$bundle/evidence-manifest.json" --plan "$expected/evidence-plan.json" --for-gate
@@ -140,10 +155,12 @@ prove_named_journey() {
   jq -e '.passed and .thresholds.line == 50 and .thresholds.branch == 40 and
     .thresholds.patchLine == null and .thresholds.patchBranch == null' "$bundle/coverage/coverage-gate.json" > /dev/null
   jq -cn --arg trigger "$trigger" --arg comparison "$comparison" --arg scenario "$scenario" --arg sha "$captured" --arg bundle "$bundle" \
+    --arg pairedScenario "$paired_scenario" \
     --slurpfile plan "$bundle/evidence-plan.json" --slurpfile manifest "$bundle/evidence-manifest.json" \
     --slurpfile coverage "$bundle/coverage/coverage-gate.json" \
     '{trigger:$trigger, comparison:$comparison, checkoutSha:$sha, bundle:$bundle,
       fixtureRun:$scenario, attempt:1,
+      sharedBundle:{executionCount:1, fixtureRuns:[$scenario, $pairedScenario]},
       planDigest:$plan[0].PlanDigest, policyDigest:$plan[0].PolicyDigest, profile:$plan[0].RequestedProfileId,
       claim:$manifest[0].ClaimKind, coverage:{line:$coverage[0].line.percent, branch:$coverage[0].branch.percent}, gatePassed:true}' \
     >> "$proof_root/journeys.jsonl"
@@ -184,12 +201,14 @@ prove_retry() {
   )
 }
 
-for trigger in schedule workflow_dispatch; do
-  for comparison in empty docs-only; do
-    captured="$empty"
-    if [[ "$comparison" = docs-only ]]; then captured="$docs"; fi
-    prove_named_journey "$output" "$trigger" "$comparison" "$captured"
-  done
+for comparison in empty docs-only; do
+  captured="$empty"
+  if [[ "$comparison" = docs-only ]]; then captured="$docs"; fi
+  prepare_named_journey "$output" schedule "$comparison" "$captured"
+  prepare_named_journey "$output" workflow_dispatch "$comparison" "$captured"
+  prove_named_bundle "$output" "$comparison" "$captured"
+  verify_named_journey "$output" schedule "$comparison" "$captured" "workflow_dispatch-$comparison"
+  verify_named_journey "$output" workflow_dispatch "$comparison" "$captured" "schedule-$comparison"
 done
 
 retry_scenario=schedule-docs-only

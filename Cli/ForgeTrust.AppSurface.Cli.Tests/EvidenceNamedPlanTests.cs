@@ -291,6 +291,7 @@ public sealed class EvidenceNamedPlanTests
         var read = EvidenceCanonicalJson.Deserialize<PlanWrapper>(planBytes);
         var readManifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(manifestBytes);
         Assert.Equal(planBytes, EvidenceCanonicalJson.Serialize(read));
+        Assert.Equal(planBytes, EvidenceCanonicalJson.Serialize(new PlanWrapper(read.Plan.SnapshotCollections())));
         Assert.Equal(manifestBytes, EvidenceCanonicalJson.Serialize(readManifest));
         using var planJson = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(read.Plan));
         using var manifestJson = JsonDocument.Parse(manifestBytes);
@@ -634,6 +635,8 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal(version, plan.ContractVersion);
         Assert.Equal(version, manifest.ContractVersion);
         Assert.Equal(planSha256, EvidenceDigest.Sha256(planBytes));
+        Assert.Equal(planBytes, EvidenceCanonicalJson.Serialize(plan.SnapshotCollections()));
+        Assert.Null((plan with { PolicySnapshot = null }).SnapshotCollections().PolicySnapshot);
         Assert.Equal(manifestSha256, EvidenceDigest.Sha256(manifestBytes));
         Assert.True(EvidenceManifestBuilder.VerifyForGate(EvidenceCanonicalJson.Deserialize<EvidencePlan>(planBytes),
             EvidenceCanonicalJson.Deserialize<EvidenceManifest>(manifestBytes)));

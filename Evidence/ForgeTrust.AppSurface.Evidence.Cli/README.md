@@ -34,6 +34,8 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json
 
 The `explain` summary labels a profile as an `explicit no-evidence profile` only when it declares no resources, producers, or obligations. A profile with resources or producers and no obligations still lists those requirements and shows `Obligations: none`.
 
+For [changed-path planning](../ForgeTrust.AppSurface.Evidence.Planner/README.md#minimal-use), `--diff-file` captures the patch bytes and computes their digest from that snapshot. Malformed UTF-8 reports `ASEVD136`, including when a diff is the only selector. A valid diff with no changed paths reports `ASEVD207` when no explicit paths are supplied.
+
 ### Named profile selector
 
 `explain` and `run` accept `--profile <id>` to select one declaration directly from the supplied trusted policy. The ID match is exact and case-sensitive, and the selected declaration is used as written. The selector does not read or infer a diff, evaluate path rules, apply fallback, or combine profiles. If `--profile` is absent, existing changed-path selection remains in effect.

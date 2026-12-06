@@ -329,6 +329,31 @@ public sealed record EvidenceProducerDeclaration(
     internal bool RequiresContractVersion11() =>
         Inputs is not null || CoverageExecution is { CooperativeChildLifetime: true }
         || ArtifactSlots.Any(static slot => slot.MaximumFiles is not null);
+
+    /// <summary>Creates a read-only copy of this declaration's collections, including nested producer inputs.</summary>
+    internal EvidenceProducerDeclaration SnapshotCollections() => this with
+    {
+        RequiredResources = Array.AsReadOnly(RequiredResources.ToArray()),
+        AssertionIds = Array.AsReadOnly(AssertionIds.ToArray()),
+        ArtifactSlots = Array.AsReadOnly(ArtifactSlots.ToArray()),
+        Inputs = Inputs is { } inputs
+            ? inputs with
+            {
+                Include = Array.AsReadOnly(inputs.Include.ToArray()),
+                Exclude = Array.AsReadOnly(inputs.Exclude.ToArray()),
+            }
+            : null,
+        Test = Test is { } test
+            ? test with { Projects = Array.AsReadOnly(test.Projects.ToArray()) }
+            : null,
+        CoverageScope = CoverageScope is { } scope
+            ? scope with
+            {
+                Projects = Array.AsReadOnly(scope.Projects.ToArray()),
+                Sources = Array.AsReadOnly(scope.Sources.ToArray()),
+            }
+            : null,
+    };
 }
 
 /// <summary>
@@ -620,6 +645,20 @@ public sealed record EvidenceProfile(
     /// <returns><see langword="true"/> when all three declaration collections are empty.</returns>
     /// <remarks>Use this shape check when interpreting a profile as no evidence. Execution and gate eligibility are checked separately.</remarks>
     internal bool IsEmpty() => Resources.Count == 0 && Producers.Count == 0 && Obligations.Count == 0;
+
+    /// <summary>Creates a read-only copy of this profile's declarations and their nested collections.</summary>
+    internal EvidenceProfile SnapshotCollections() => this with
+    {
+        Producers = Array.AsReadOnly(Producers.Select(static producer => producer.SnapshotCollections()).ToArray()),
+        Resources = Array.AsReadOnly(Resources.Select(static resource => resource with
+        {
+            Requires = Array.AsReadOnly(resource.Requires.ToArray()),
+        }).ToArray()),
+        Obligations = Array.AsReadOnly(Obligations.Select(static obligation => obligation with
+        {
+            RequiredProducerIds = Array.AsReadOnly(obligation.RequiredProducerIds.ToArray()),
+        }).ToArray()),
+    };
 }
 
 /// <summary>
@@ -677,6 +716,13 @@ public sealed record EvidencePolicy(
     /// <summary>Checks the shared length and whitespace constraints for policy identifiers.</summary>
     internal static bool IsValidIdentifier(string? value) =>
         !string.IsNullOrWhiteSpace(value) && value.Length <= 128;
+
+    /// <summary>Creates a read-only copy of the policy's profile and rule collections.</summary>
+    internal EvidencePolicy SnapshotCollections() => this with
+    {
+        Profiles = Array.AsReadOnly(Profiles.Select(static profile => profile.SnapshotCollections()).ToArray()),
+        Rules = Array.AsReadOnly(Rules.ToArray()),
+    };
 }
 
 /// <summary>
@@ -704,6 +750,15 @@ public sealed record EvidencePlan(
 {
     /// <summary>Gets the baseline version for changed-path plans without newer contract features.</summary>
     public static string CurrentContractVersion => EvidenceContractVersions.V10;
+
+    /// <summary>Creates a read-only snapshot of the plan and, when present, its policy snapshot.</summary>
+    internal EvidencePlan SnapshotCollections() => this with
+    {
+        Profile = Profile.SnapshotCollections(),
+        ChangedPaths = Array.AsReadOnly(ChangedPaths.ToArray()),
+        MatchedRuleIds = Array.AsReadOnly(MatchedRuleIds.ToArray()),
+        PolicySnapshot = PolicySnapshot?.SnapshotCollections(),
+    };
 
     /// <summary>Maximum size of a captured patch shared by planning, coverage, and receipt preparation.</summary>
     internal const int MaximumCapturedPatchBytes = 20 * 1024 * 1024;
