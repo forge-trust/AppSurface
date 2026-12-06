@@ -254,66 +254,24 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task ClosedWaitDiagnosticWriterDoesNotChangeContendedReceiptExecution()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        var (plan, solution) = await CreatePlanAsync(repository);
-        await repository.CommitAsync();
-        using var fixture = new SdkProcessFixture(repository.Root, "stable");
-        var producerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseProducer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var testCalls = 0;
-        var resolver = Resolver(out var runner, fixture.ExecutablePath, () =>
-        {
-            if (Interlocked.Increment(ref testCalls) == 1)
-            {
-                producerEntered.TrySetResult();
-                releaseProducer.Task.GetAwaiter().GetResult();
-            }
-        });
-        Task<EvidenceReuseRunResult>? first = null;
-        Task<EvidenceReuseRunResult>? waiting = null;
-        var diagnosticWriter = new ThrowOnProgressWriter();
-        var store = TestPathUtils.PathUnder(repository.Root, "receipts");
+        using var diagnosticWriter = new ThrowOnProgressWriter();
 
-        try
-        {
-            first = RunAsync("first", TextWriter.Null);
-            await producerEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            waiting = RunAsync("waiting", diagnosticWriter);
+        await AssertContendedReceiptReuseAsync(diagnosticWriter, diagnosticWriter.Attempted.Task);
 
-            var progress = await diagnosticWriter.Attempted.Task.WaitAsync(TimeSpan.FromSeconds(9));
-            Assert.StartsWith("reuse.waiting key=", progress, StringComparison.Ordinal);
-            releaseProducer.TrySetResult();
-
-            var firstResult = await first.WaitAsync(ContendedRunWatchdog);
-            var waitingResult = await waiting.WaitAsync(ContendedRunWatchdog);
-            Assert.Equal(EvidenceExecutionVerdict.Passed, firstResult.Manifest.ExecutionVerdict);
-            AssertContendedRunPassed(waitingResult);
-            Assert.Equal(EvidenceProducerOutcome.Reused, Assert.Single(waitingResult.Manifest.ProducerResults).Outcome);
-            Assert.Equal(EvidenceClaimKind.LocalReusedComplete, waitingResult.Manifest.ClaimKind);
-            Assert.Equal(1, diagnosticWriter.WriteAttempts);
-            Assert.Equal(1, runner.TestInvocationCount);
-        }
-        finally
-        {
-            releaseProducer.TrySetResult();
-            await JoinIfStarted(first);
-            await JoinIfStarted(waiting);
-        }
-
-        Task<EvidenceReuseRunResult> RunAsync(string name, TextWriter error) => resolver.RunAsync(plan, null, solution,
-            TestPathUtils.PathUnder(repository.Root, name), false, false, store, ContendedReceiptWait,
-            TextWriter.Null, error, CancellationToken.None);
-
-        static async Task JoinIfStarted(Task<EvidenceReuseRunResult>? task)
-        {
-            if (task is null) return;
-            try { await task.WaitAsync(ContendedRunWatchdog); }
-            catch (Exception) when (task.IsCompleted) { }
-        }
+        Assert.Equal(1, diagnosticWriter.WriteAttempts);
     }
 
     [Fact]
     public async Task SuccessfulStringWriterReportsContentionBeforeReceiptIsReused()
+    {
+        using var diagnosticWriter = new SuccessfulProgressWriter();
+
+        await AssertContendedReceiptReuseAsync(diagnosticWriter, diagnosticWriter.Written.Task);
+
+        Assert.Contains("reuse.waiting key=", diagnosticWriter.ToString(), StringComparison.Ordinal);
+    }
+
+    private static async Task AssertContendedReceiptReuseAsync(TextWriter diagnosticWriter, Task<string> waitingProgress)
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
@@ -332,7 +290,6 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         });
         Task<EvidenceReuseRunResult>? first = null;
         Task<EvidenceReuseRunResult>? waiting = null;
-        using var diagnosticWriter = new SuccessfulProgressWriter();
         var store = TestPathUtils.PathUnder(repository.Root, "receipts");
 
         try
@@ -341,7 +298,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             await producerEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
             waiting = RunAsync("waiting", diagnosticWriter);
 
-            var progress = await diagnosticWriter.Written.Task.WaitAsync(TimeSpan.FromSeconds(9));
+            var progress = await waitingProgress.WaitAsync(TimeSpan.FromSeconds(9));
             Assert.StartsWith("reuse.waiting key=", progress, StringComparison.Ordinal);
             Assert.False(releaseProducer.Task.IsCompleted);
             releaseProducer.TrySetResult();
@@ -353,13 +310,12 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             Assert.Equal(EvidenceProducerOutcome.Reused, Assert.Single(waitingResult.Manifest.ProducerResults).Outcome);
             Assert.Equal(EvidenceClaimKind.LocalReusedComplete, waitingResult.Manifest.ClaimKind);
             Assert.Equal(1, runner.TestInvocationCount);
-            Assert.Contains("reuse.waiting key=", diagnosticWriter.ToString(), StringComparison.Ordinal);
         }
         finally
         {
             releaseProducer.TrySetResult();
-            await JoinIfStarted(first);
-            await JoinIfStarted(waiting);
+            try { await JoinIfStarted(first); }
+            finally { await JoinIfStarted(waiting); }
         }
 
         Task<EvidenceReuseRunResult> RunAsync(string name, TextWriter error) => resolver.RunAsync(plan, null, solution,

@@ -17,6 +17,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
     private const string Source = "---\ndownload_markdown: true\n---\n# Guide\n";
+    private const string CompletionVisitMarker = "action=\"rw-visit\"";
 
     [Theory]
     [InlineData(false, false)]
@@ -28,17 +29,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         await source.WriteAsync();
         using var cache = new ObservedCache();
         using var memo = new Memo(cache);
-        var hub = A.Fake<IRazorWireStreamHub>();
-        var visit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        A.CallTo(() => hub.PublishAsync(A<string>._, A<string>._, A<RazorWireStreamPublishOptions>._))
-            .Invokes((string _, string message, RazorWireStreamPublishOptions? _) =>
-            {
-                if (message.Contains("action=\"rw-visit\"", StringComparison.Ordinal))
-                {
-                    visit.TrySetResult();
-                }
-            })
-            .Returns(ValueTask.CompletedTask);
+        var (hub, visit) = ObservePublicationContaining(CompletionVisitMarker);
         using var services = new ServiceCollection().AddSingleton(hub).BuildServiceProvider();
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             services, NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
@@ -74,14 +65,14 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
             await owner.StopAsync(CancellationToken.None);
             Assert.Null(download);
             Assert.Equal(AppSurfaceDocsHarvestRunState.Running, reporter.CurrentSnapshot.State);
-            Assert.False(visit.Task.IsCompleted);
+            Assert.False(visit.IsCompleted);
         }
         else
         {
             var confirmedDownload = Assert.IsType<MarkdownDownloadSource>(download);
             Assert.Equal(Source, System.Text.Encoding.UTF8.GetString(confirmedDownload.Bytes));
             Assert.Equal(AppSurfaceDocsHarvestRunState.Completed, reporter.CurrentSnapshot.State);
-            await visit.Task.WaitAsync(TestTimeout);
+            await visit.WaitAsync(TestTimeout);
         }
     }
 
@@ -202,17 +193,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
             ThrowOnCreateEntry = throwDuringWrite
         };
         using var memo = new Memo(cache);
-        var hub = A.Fake<IRazorWireStreamHub>();
-        var visit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        A.CallTo(() => hub.PublishAsync(A<string>._, A<string>._, A<RazorWireStreamPublishOptions>._))
-            .Invokes((string _, string message, RazorWireStreamPublishOptions? _) =>
-            {
-                if (message.Contains("action=\"rw-visit\"", StringComparison.Ordinal))
-                {
-                    visit.TrySetResult();
-                }
-            })
-            .Returns(ValueTask.CompletedTask);
+        var (hub, visit) = ObservePublicationContaining(CompletionVisitMarker);
         using var services = new ServiceCollection().AddSingleton(hub).BuildServiceProvider();
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             services, NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
@@ -235,7 +216,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         Assert.Contains(
             failedRun.Diagnostics,
             diagnostic => diagnostic.Problem == "AppSurface Docs could not commit the harvest snapshot.");
-        Assert.False(visit.Task.IsCompleted);
+        Assert.False(visit.IsCompleted);
     }
 
     [Theory]
@@ -378,17 +359,8 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         var clock = new DocsTestCacheClock(new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero));
         using var cache = new ObservedCache(clock);
         using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
-        var hub = A.Fake<IRazorWireStreamHub>();
-        var rejectedRunPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        A.CallTo(() => hub.PublishAsync(A<string>._, A<string>._, A<RazorWireStreamPublishOptions>._))
-            .Invokes((string _, string message, RazorWireStreamPublishOptions? _) =>
-            {
-                if (message.Contains("AppSurface Docs could not commit the harvest snapshot.", StringComparison.Ordinal))
-                {
-                    rejectedRunPublished.TrySetResult();
-                }
-            })
-            .Returns(ValueTask.CompletedTask);
+        var (hub, rejectedRunPublished) =
+            ObservePublicationContaining("AppSurface Docs could not commit the harvest snapshot.");
         using var services = new ServiceCollection().AddSingleton(hub).BuildServiceProvider();
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             services, NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
@@ -428,7 +400,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
             Assert.Equal(AppSurfaceDocsHarvestRunState.Running, reporter.CurrentSnapshot.State);
 
             releaseReplacement.TrySetResult();
-            await rejectedRunPublished.Task.WaitAsync(TestTimeout);
+            await rejectedRunPublished.WaitAsync(TestTimeout);
 
             var failedReplacement = reporter.CurrentSnapshot;
             Assert.Equal(replacementRunId, failedReplacement.RunId);
@@ -484,6 +456,22 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
                 source.DeferCleanupUntil(disposal ?? host.DisposeAsync().AsTask());
             }
         }
+    }
+
+    private static (IRazorWireStreamHub Hub, Task Publication) ObservePublicationContaining(string marker)
+    {
+        var hub = A.Fake<IRazorWireStreamHub>();
+        var publication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        A.CallTo(() => hub.PublishAsync(A<string>._, A<string>._, A<RazorWireStreamPublishOptions>._))
+            .Invokes((string _, string message, RazorWireStreamPublishOptions? _) =>
+            {
+                if (message.Contains(marker, StringComparison.Ordinal))
+                {
+                    publication.TrySetResult();
+                }
+            })
+            .Returns(ValueTask.CompletedTask);
+        return (hub, publication.Task);
     }
 
     private sealed class SourceDirectory : IDisposable

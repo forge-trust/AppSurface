@@ -374,26 +374,33 @@ public class MemoTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task GetScopedAsync_ConcurrentDemandSharesTheProducerAndReleasesLockUsers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetScopedAsync_ConcurrentColdReadsShareTheProducerAndReleaseLockUsers(bool staleWhileRevalidate)
     {
-        using var memo = CreateMemo();
+        var clock = new MemoClock();
+        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
+        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
         var scope = new MemoRefreshScope();
         var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
+        var policy = staleWhileRevalidate
+            ? CachePolicy.AbsoluteWithStaleWhileRevalidate(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1))
+            : CachePolicy.Absolute(TimeSpan.FromMinutes(1));
 
         Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
             scope,
-            "shared-demand",
+            "shared-cold-demand",
             async (_, _) =>
             {
                 Interlocked.Increment(ref calls);
                 factoryStarted.TrySetResult();
                 return await releaseFactory.Task;
             },
-            CachePolicy.Absolute(TimeSpan.FromMinutes(1)),
-            callerFilePath: "scoped-shared-demand",
+            policy,
+            callerFilePath: "scoped-shared-cold-demand",
             callerLineNumber: 1);
 
         try
@@ -414,57 +421,6 @@ public class MemoTests : IDisposable
             Assert.Null(shared.CommitReceipt);
             Assert.Equal(1, calls);
             Assert.Equal(0, memo.ActiveLockCount);
-        }
-        finally
-        {
-            releaseFactory.TrySetResult(42);
-        }
-    }
-
-    [Fact]
-    public async Task GetScopedAsync_ConcurrentStaleDemandReusesFreshEntryAfterWaitingForProducer()
-    {
-        var clock = new MemoClock();
-        using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
-        using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
-        var scope = new MemoRefreshScope();
-        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var calls = 0;
-        var policy = CachePolicy.AbsoluteWithStaleWhileRevalidate(
-            TimeSpan.FromSeconds(1),
-            TimeSpan.FromSeconds(1));
-
-        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
-            scope,
-            "shared-stale-demand",
-            async (_, _) =>
-            {
-                Interlocked.Increment(ref calls);
-                factoryStarted.TrySetResult();
-                return await releaseFactory.Task;
-            },
-            policy,
-            callerFilePath: "scoped-shared-stale-demand",
-            callerLineNumber: 1);
-
-        try
-        {
-            var producer = Read();
-            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            var waiter = Read();
-            Assert.False(waiter.IsCompleted);
-
-            releaseFactory.SetResult(42);
-            var produced = await producer;
-            var shared = await waiter;
-
-            Assert.Equal(42, produced.Value);
-            Assert.NotNull(produced.CommitReceipt);
-            Assert.Equal((true, 42), await produced.CommitReceipt!);
-            Assert.Equal(42, shared.Value);
-            Assert.Null(shared.CommitReceipt);
-            Assert.Equal(1, calls);
         }
         finally
         {
@@ -618,8 +574,10 @@ public class MemoTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task Dispose_DoesNotStrandQueuedScopedReaders()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Dispose_DoesNotStrandQueuedReaders(bool useScope)
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
         var memo = new Memo(cache);
@@ -627,26 +585,26 @@ public class MemoTests : IDisposable
         var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
+        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
 
-        Task<MemoScopedRead<int>> Read() => memo.GetScopedAsync(
-            scope,
-            "dispose-with-waiter",
-            async (_, _) =>
+        Task<int> ProduceAsync()
+        {
+            if (Interlocked.Increment(ref calls) == 1)
             {
-                if (Interlocked.Increment(ref calls) == 1)
-                {
-                    factoryStarted.TrySetResult();
-                    return await releaseFactory.Task;
-                }
+                factoryStarted.TrySetResult();
+                return releaseFactory.Task;
+            }
 
-                return 8;
-            },
-            CachePolicy.Absolute(TimeSpan.FromMinutes(1)),
-            callerFilePath: "scoped-dispose-with-waiter",
-            callerLineNumber: 1);
+            return Task.FromResult(8);
+        }
 
-        Task<MemoScopedRead<int>>? holder = null;
-        Task<MemoScopedRead<int>>? waiter = null;
+        Task Read() => useScope
+            ? memo.GetScopedAsync(scope, "dispose-with-waiter", (_, _) => ProduceAsync(), policy,
+                callerFilePath: "scoped-dispose-with-waiter", callerLineNumber: 1)
+            : memo.GetAsync(ProduceAsync, policy);
+
+        Task? holder = null;
+        Task? waiter = null;
         try
         {
             using var ownedMemo = memo;
@@ -3280,55 +3238,6 @@ public class MemoTests : IDisposable
         Assert.Null(result1);
         Assert.Null(result2);
         Assert.Equal(1, callCount);
-    }
-
-    [Fact]
-    public async Task Dispose_DoesNotStrandQueuedUngroupedReaders()
-    {
-        using var cache = new MemoryCache(new MemoryCacheOptions());
-        var memo = new Memo(cache);
-        var factoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseFactory = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var calls = 0;
-        var policy = CachePolicy.Absolute(TimeSpan.FromMinutes(1));
-
-        Task<int> Read() => memo.GetAsync(
-            async () =>
-            {
-                if (Interlocked.Increment(ref calls) == 1)
-                {
-                    factoryStarted.TrySetResult();
-                    return await releaseFactory.Task;
-                }
-
-                return 8;
-            },
-            policy);
-
-        Task<int>? holder = null;
-        Task<int>? waiter = null;
-        try
-        {
-            using var ownedMemo = memo;
-            holder = Read();
-            await factoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            waiter = Read();
-            Assert.False(waiter.IsCompleted);
-
-            memo.Dispose();
-            Assert.Equal(1, memo.ActiveLockCount);
-            releaseFactory.SetResult(7);
-
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => holder.WaitAsync(TimeSpan.FromSeconds(5)));
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, calls);
-            Assert.Equal(0, memo.ActiveLockCount);
-        }
-        finally
-        {
-            releaseFactory.TrySetResult(7);
-            await ObserveTeardownTasksAsync(holder, waiter);
-        }
     }
 
     // Keep the test body's failure even if teardown times out or one of the tasks faults.

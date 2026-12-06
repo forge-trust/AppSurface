@@ -314,20 +314,10 @@ public sealed class EvidenceChildProtocolCoverageTests
         var pipeName = "process-input-" + Guid.NewGuid().ToString("N")[..12];
         var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        var childId = Guid.NewGuid().ToString("N");
-        var serverTask = Task.Run(async () =>
-        {
-            // Keep the fixture's byte-at-a-time decoder from issuing one pipe read per byte.
-            await using (var input = new BufferedStream(server, EvidenceOwnedChild.MaximumFrameBytes))
-            {
-                await server.WaitForConnectionAsync(deadline.Token);
-                Assert.StartsWith("BEGIN|", await EvidenceOwnedChildWire.ReadFrameAsync(input, deadline.Token));
-                await EvidenceOwnedChildWire.WriteFrameAsync(server, "ACK|" + childId, deadline.Token);
-                Assert.Equal("COMPLETE|" + childId,
-                    await EvidenceOwnedChildWire.ReadFrameAsync(input, deadline.Token));
-                await EvidenceOwnedChildWire.WriteFrameAsync(server, "DONE|" + childId, deadline.Token);
-            }
-        }, deadline.Token);
+        var serverTask = Task.Run(() => ServeProcessEnrollmentAsync(
+            server,
+            static (pipe, childId, token) => EvidenceOwnedChildWire.WriteFrameAsync(pipe, "DONE|" + childId, token),
+            deadline.Token), deadline.Token);
         Task<int>? processTask = null;
         try
         {
@@ -373,19 +363,7 @@ public sealed class EvidenceChildProtocolCoverageTests
         }
         finally
         {
-            deadline.Cancel();
-            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(5)); }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
-            finally
-            {
-                if (processTask is not null)
-                {
-                    try { await processTask.WaitAsync(TimeSpan.FromSeconds(5)); }
-                    catch (InvalidOperationException) { }
-                    catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
-                }
-                await server.DisposeAsync();
-            }
+            await JoinProcessAndDisposePipeAsync(server, serverTask, processTask, deadline);
         }
     }
 
@@ -399,20 +377,13 @@ public sealed class EvidenceChildProtocolCoverageTests
         var pipeName = "process-done-drop-" + Guid.NewGuid().ToString("N")[..10];
         var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        var childId = Guid.NewGuid().ToString("N");
-        var serverTask = Task.Run(async () =>
-        {
-            await using (server)
-            {
-                await server.WaitForConnectionAsync(deadline.Token);
-                Assert.StartsWith("BEGIN|", await EvidenceOwnedChildWire.ReadFrameAsync(server, deadline.Token));
-                await EvidenceOwnedChildWire.WriteFrameAsync(server, "ACK|" + childId, deadline.Token);
-                Assert.Equal("COMPLETE|" + childId,
-                    await EvidenceOwnedChildWire.ReadFrameAsync(server, deadline.Token));
-                if (truncatedReply) await server.WriteAsync("DONE|unfinished"u8.ToArray(), deadline.Token);
-                // Empty EOF refuses acknowledgement; a partial frame also proves transport-loss reporting.
-            }
-        }, deadline.Token);
+        // Send a partial frame or close without replying to exercise the two disconnect diagnostics.
+        var serverTask = Task.Run(() => ServeProcessEnrollmentAsync(
+            server,
+            (pipe, _, token) => truncatedReply
+                ? pipe.WriteAsync("DONE|unfinished"u8.ToArray(), token).AsTask()
+                : Task.CompletedTask,
+            deadline.Token), deadline.Token);
         Task<int>? processTask = null;
         try
         {
@@ -434,19 +405,7 @@ public sealed class EvidenceChildProtocolCoverageTests
         }
         finally
         {
-            deadline.Cancel();
-            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(5)); }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
-            finally
-            {
-                if (processTask is not null)
-                {
-                    try { await processTask.WaitAsync(TimeSpan.FromSeconds(5)); }
-                    catch (InvalidOperationException) { }
-                    catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
-                }
-                await server.DisposeAsync();
-            }
+            await JoinProcessAndDisposePipeAsync(server, serverTask, processTask, deadline);
         }
     }
 
@@ -622,25 +581,39 @@ public sealed class EvidenceChildProtocolCoverageTests
     [InlineData("cancelled")]
     public async Task ListenerFailureDuringShutdownDoesNotUnsettleAdmittedChild(string failureKind)
     {
+        Exception listenerFailure = failureKind switch
+        {
+            "io" => new IOException("synthetic listener wait failure after enrollment closed"),
+            "disposed" => new ObjectDisposedException("synthetic listener wait"),
+            "cancelled" => new OperationCanceledException("synthetic listener wait cancellation"),
+            _ => throw new ArgumentOutOfRangeException(nameof(failureKind))
+        };
         var secondWaitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseSecondWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var childAdmitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChild = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var waitCalls = 0;
         var session = EvidenceChildLifetimeSession.Start("listener-shutdown-" + Guid.NewGuid().ToString("N"),
             waitForConnectionForTests: (pipe, token) => Interlocked.Increment(ref waitCalls) == 1
                 ? pipe.WaitForConnectionAsync(token)
-                : WaitForReleaseThenFailAsync(failureKind));
+                : HoldSecondWait());
         session.BeforeChildAcknowledgementForTests = () => childAdmitted.TrySetResult();
         using var childTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         Task? childTask = null;
         try
         {
-            childTask = EvidenceOwnedChild.RunAsync(_ => Task.CompletedTask, session.Environment, childTimeout.Token);
-            await childAdmitted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            await secondWaitStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            childTask = EvidenceOwnedChild.RunAsync(
+                token => releaseChild.Task.WaitAsync(token), session.Environment, childTimeout.Token);
+            var ready = Task.WhenAll(childAdmitted.Task, secondWaitStarted.Task);
+            // Give setup the same budget as enrollment and surface a child failure as soon as it occurs.
+            var first = await Task.WhenAny(ready, childTask).WaitAsync(childTimeout.Token);
+            await first;
+            Assert.True(ready.IsCompletedSuccessfully, "The child exited before the shutdown fixture was ready.");
 
             session.CloseEnrollment();
-            releaseSecondWait.TrySetResult();
+            secondWait.SetException(listenerFailure);
+            Assert.False(session.IsSettled);
+            releaseChild.SetResult();
 
             await childTask.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(3), CancellationToken.None));
@@ -650,21 +623,15 @@ public sealed class EvidenceChildProtocolCoverageTests
         }
         finally
         {
-            releaseSecondWait.TrySetResult();
+            secondWait.TrySetResult();
+            releaseChild.TrySetResult();
             await JoinActualChildAndDisposeSessionAsync(childTask, childTimeout, session);
         }
 
-        async Task WaitForReleaseThenFailAsync(string kind)
+        Task HoldSecondWait()
         {
             secondWaitStarted.TrySetResult();
-            await releaseSecondWait.Task.ConfigureAwait(false);
-            switch (kind)
-            {
-                case "io": throw new IOException("synthetic listener wait failure after enrollment closed");
-                case "disposed": throw new ObjectDisposedException("synthetic listener wait");
-                case "cancelled": throw new OperationCanceledException("synthetic listener wait cancellation");
-                default: throw new ArgumentOutOfRangeException(nameof(kind));
-            }
+            return secondWait.Task;
         }
     }
 
@@ -770,6 +737,42 @@ public sealed class EvidenceChildProtocolCoverageTests
         else
         {
             await EvidenceChildLifetimeSession.TryWriteRejectionAsync(stream, "invalid");
+        }
+    }
+
+    private static async Task ServeProcessEnrollmentAsync(
+        NamedPipeServerStream server,
+        Func<NamedPipeServerStream, string, CancellationToken, Task> replyToCompletion,
+        CancellationToken cancellationToken)
+    {
+        var childId = Guid.NewGuid().ToString("N");
+        // Keep the fixture's byte-at-a-time decoder from issuing one pipe read per byte.
+        await using var input = new BufferedStream(server, EvidenceOwnedChild.MaximumFrameBytes);
+        await server.WaitForConnectionAsync(cancellationToken);
+        Assert.StartsWith("BEGIN|", await EvidenceOwnedChildWire.ReadFrameAsync(input, cancellationToken));
+        await EvidenceOwnedChildWire.WriteFrameAsync(server, "ACK|" + childId, cancellationToken);
+        Assert.Equal("COMPLETE|" + childId, await EvidenceOwnedChildWire.ReadFrameAsync(input, cancellationToken));
+        await replyToCompletion(server, childId, cancellationToken);
+    }
+
+    private static async Task JoinProcessAndDisposePipeAsync(
+        NamedPipeServerStream server, Task serverTask, Task? processTask, CancellationTokenSource deadline)
+    {
+        // The buffered reader closes the pipe to signal EOF. This scope also covers server startup and join failures.
+        await using (server)
+        {
+            deadline.Cancel();
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+            finally
+            {
+                if (processTask is not null)
+                {
+                    try { await processTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch (InvalidOperationException) { }
+                    catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+                }
+            }
         }
     }
 
