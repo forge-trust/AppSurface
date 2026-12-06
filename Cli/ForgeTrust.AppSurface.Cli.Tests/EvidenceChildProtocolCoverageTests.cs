@@ -317,13 +317,14 @@ public sealed class EvidenceChildProtocolCoverageTests
         var childId = Guid.NewGuid().ToString("N");
         var serverTask = Task.Run(async () =>
         {
-            await using (server)
+            // Keep the fixture's byte-at-a-time decoder from issuing one pipe read per byte.
+            await using (var input = new BufferedStream(server, EvidenceOwnedChild.MaximumFrameBytes))
             {
                 await server.WaitForConnectionAsync(deadline.Token);
-                Assert.StartsWith("BEGIN|", await EvidenceOwnedChildWire.ReadFrameAsync(server, deadline.Token));
+                Assert.StartsWith("BEGIN|", await EvidenceOwnedChildWire.ReadFrameAsync(input, deadline.Token));
                 await EvidenceOwnedChildWire.WriteFrameAsync(server, "ACK|" + childId, deadline.Token);
                 Assert.Equal("COMPLETE|" + childId,
-                    await EvidenceOwnedChildWire.ReadFrameAsync(server, deadline.Token));
+                    await EvidenceOwnedChildWire.ReadFrameAsync(input, deadline.Token));
                 await EvidenceOwnedChildWire.WriteFrameAsync(server, "DONE|" + childId, deadline.Token);
             }
         }, deadline.Token);
