@@ -376,49 +376,55 @@ internal static partial class PathPolicyVerifier
         IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
         CancellationToken cancellationToken, IReadOnlyCollection<string>? lateSourceCandidates = null)
     {
-        // A new compiler owner can make an existing source relevant for the first time. Broad edits also
-        // discover files that remain unowned. The explicitly changed sources and exceptions still need owners.
-        var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, scratch, cancellationToken,
-            expandOwners, lateSourceCandidates);
-        var missing = requiredPaths.Except(contexts.Select(context => context.Path), StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
-        if (missing is not null)
-            throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var context in contexts)
+        var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var configuration in new[] { "Release", "Debug" })
         {
-            if (context.ExpandedOwner || expandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
-                expandedPaths.Add(context.Path);
-            // MSBuild decides whether this owner can use test helpers. The source role
-            // further limits when its diagnostics can recommend a relative fixture path.
-            var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
-            var relativeHelper = context.IsTest && IsFixtureSource(context.Model)
-                ? PathHelper.TestRelativePath : rootedHelper;
-            foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
+            // Evaluate and capture each configuration in turn. The snapshot's projects may share restore inputs.
+            var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, PathUtils.PathUnder(scratch, configuration),
+                cancellationToken, expandOwners, lateSourceCandidates, configuration);
+            coveredPaths.UnionWith(contexts.Select(context => context.Path));
+            foreach (var context in contexts)
             {
-                var location = finding.Source.GetLocation().GetLineSpan().StartLinePosition;
-                var source = PathPolicySyntaxIdentity.Create(finding.Source);
-                (string Tokens, string Statement)? sink = finding.Sink is { } sinkNode
-                    ? PathPolicySyntaxIdentity.Site(sinkNode) : null;
-                var sinkBinding = sink.HasValue ? finding.Binding : null;
-                var key = PathPolicyExceptions.Key(finding.Rule, context.Path, source, sink, sinkBinding);
-                var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
-                    ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
-                var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
-                var pairingKey = new PairingKey(finding.Rule, finding.Binding,
-                    FindContainingMember(context.Model, finding.Source, cancellationToken),
-                    SourceTokens: PathPolicySyntaxIdentity.ExactTokens(finding.Source),
-                    SinkTokens: finding.Sink is null ? null : PathPolicySyntaxIdentity.ExactTokens(finding.Sink));
-                var site = (PathPolicySyntaxIdentity.PairingSite(finding.Source),
-                    finding.Sink is null ? "" : PathPolicySyntaxIdentity.PairingSite(finding.Sink));
-                var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
-                result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor,
-                    PairingKey: pairingKey, ApiBinding: finding.Binding, site,
-                    finding.Source.SpanStart, location.Line + 1, location.Character + 1,
-                    finding.Sink?.SpanStart, finding.Sink?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
-                    finding.Segments));
+                if (context.ExpandedOwner || expandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
+                    expandedPaths.Add(context.Path);
+                // MSBuild decides whether this owner can use test helpers. The source role
+                // further limits when its diagnostics can recommend a relative fixture path.
+                var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
+                var relativeHelper = context.IsTest && IsFixtureSource(context.Model)
+                    ? PathHelper.TestRelativePath : rootedHelper;
+                foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
+                {
+                    var location = finding.Source.GetLocation().GetLineSpan().StartLinePosition;
+                    var source = PathPolicySyntaxIdentity.Create(finding.Source);
+                    (string Tokens, string Statement)? sink = finding.Sink is { } sinkNode
+                        ? PathPolicySyntaxIdentity.Site(sinkNode) : null;
+                    var sinkBinding = sink.HasValue ? finding.Binding : null;
+                    var key = PathPolicyExceptions.Key(finding.Rule, context.Path, source, sink, sinkBinding);
+                    var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
+                        ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
+                    var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
+                    var pairingKey = new PairingKey(finding.Rule, finding.Binding,
+                        FindContainingMember(context.Model, finding.Source, cancellationToken),
+                        SourceTokens: PathPolicySyntaxIdentity.ExactTokens(finding.Source),
+                        SinkTokens: finding.Sink is null ? null : PathPolicySyntaxIdentity.ExactTokens(finding.Sink));
+                    var site = (PathPolicySyntaxIdentity.PairingSite(finding.Source),
+                        finding.Sink is null ? "" : PathPolicySyntaxIdentity.PairingSite(finding.Sink));
+                    var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
+                    result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor,
+                        PairingKey: pairingKey, ApiBinding: finding.Binding, site,
+                        finding.Source.SpanStart, location.Line + 1, location.Character + 1,
+                        finding.Sink?.SpanStart, finding.Sink?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+                        finding.Segments));
+                }
             }
         }
+
+        // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
+        var missing = requiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
+        if (missing is not null)
+            throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
         return (result, expandedPaths);
     }
 

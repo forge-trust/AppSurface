@@ -12,7 +12,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
 internal static class PathPolicyCompilation
 {
-    private const string Configuration = "Release";
+    private const string DefaultConfiguration = "Release";
     private const string EvaluationProperties =
         "-getProperty:TargetFramework,TargetFrameworks,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot";
     private const int MaximumEvaluationConcurrency = 4;
@@ -30,11 +30,13 @@ internal static class PathPolicyCompilation
     /// <param name="cancellationToken">Cancels evaluation, restore and compiler-context acquisition.</param>
     /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
     /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
+    /// <param name="configuration">Build configuration used for evaluation and compiler capture.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null)
+        IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null,
+        string configuration = DefaultConfiguration)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -68,14 +70,15 @@ internal static class PathPolicyCompilation
         var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
             ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
             : [];
-        var inventories = await EvaluateProjectsAsync(snapshotRoot, projectPaths, dotnet, logs, cancellationToken)
+        var inventories = await EvaluateProjectsAsync(snapshotRoot, projectPaths, dotnet, logs, configuration, cancellationToken)
             .ConfigureAwait(false);
 
         var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
         var lateSources = lateSourceCandidates is null ? requested
             : NormalizePaths(snapshotRoot, lateSourceCandidates, "late source candidate");
         ExpandReferencingProjects(inventories.Values, expandedProjectPaths, cancellationToken);
-        var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, snapshotRoot);
+        var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, snapshotRoot,
+            configuration);
 
         var expandedSourcePaths = expanded
             .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -93,7 +96,7 @@ internal static class PathPolicyCompilation
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var evaluation = await EvaluateScriptAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, cancellationToken)
+            var evaluation = await EvaluateScriptAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, configuration, cancellationToken)
                 .ConfigureAwait(false);
             if (evaluation.ProjectReferences.Any(expandedProjectPaths.Contains))
                 expandedScriptPaths.Add(scriptPath);
@@ -115,7 +118,7 @@ internal static class PathPolicyCompilation
         {
             cancellationToken.ThrowIfCancellationRequested();
             var isExpanded = expandedScriptPaths.Contains(scriptPath);
-            var loaded = await LoadScriptContextAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, cancellationToken)
+            var loaded = await LoadScriptContextAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, configuration, cancellationToken)
                 .ConfigureAwait(false);
             var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
             AddOwnedContexts(selected, loaded, result, isExpanded);
@@ -139,7 +142,7 @@ internal static class PathPolicyCompilation
                 return loaded;
 
             loaded = await LoadProjectContextAsync(snapshotRoot, projectPath, targetFramework, dotnet, scratch,
-                logs, cancellationToken).ConfigureAwait(false);
+                logs, configuration, cancellationToken).ConfigureAwait(false);
             loadedProjects.Add(key, loaded);
             return loaded;
         }
@@ -191,7 +194,7 @@ internal static class PathPolicyCompilation
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
 
     private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(string snapshotRoot,
-        IReadOnlyCollection<string> projectPaths, string dotnet, string logs, CancellationToken cancellationToken)
+        IReadOnlyCollection<string> projectPaths, string dotnet, string logs, string configuration, CancellationToken cancellationToken)
     {
         using var concurrency = new SemaphoreSlim(MaximumEvaluationConcurrency);
         var results = new ConcurrentBag<ProjectInventory>();
@@ -200,7 +203,7 @@ internal static class PathPolicyCompilation
             await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                results.Add(await EvaluateProjectAsync(snapshotRoot, projectPath, dotnet, logs, cancellationToken)
+                results.Add(await EvaluateProjectAsync(snapshotRoot, projectPath, dotnet, logs, configuration, cancellationToken)
                     .ConfigureAwait(false));
             }
             finally
@@ -214,9 +217,9 @@ internal static class PathPolicyCompilation
     }
 
     private static async Task<ProjectInventory> EvaluateProjectAsync(string snapshotRoot, string projectPath,
-        string dotnet, string logs, CancellationToken cancellationToken)
+        string dotnet, string logs, string configuration, CancellationToken cancellationToken)
     {
-        var initial = await RunEvaluationAsync(snapshotRoot, projectPath, null, dotnet, logs, cancellationToken)
+        var initial = await RunEvaluationAsync(snapshotRoot, projectPath, null, dotnet, logs, configuration, cancellationToken)
             .ConfigureAwait(false);
         var targetFrameworks = initial.TargetFrameworks;
         var contexts = new List<ProjectEvaluationContext>();
@@ -225,7 +228,7 @@ internal static class PathPolicyCompilation
         {
             foreach (var framework in targetFrameworks)
             {
-                var inner = await RunEvaluationAsync(snapshotRoot, projectPath, framework, dotnet, logs, cancellationToken)
+                var inner = await RunEvaluationAsync(snapshotRoot, projectPath, framework, dotnet, logs, configuration, cancellationToken)
                     .ConfigureAwait(false);
                 contexts.Add(new(framework, inner.CompilePaths, inner.ProjectReferences));
             }
@@ -239,13 +242,13 @@ internal static class PathPolicyCompilation
     }
 
     private static Task<EvaluationOutput> RunEvaluationAsync(string snapshotRoot, string projectPath,
-        string? targetFramework, string dotnet, string logs, CancellationToken cancellationToken)
+        string? targetFramework, string dotnet, string logs, string configuration, CancellationToken cancellationToken)
     {
         var relativeProject = RelativePath(snapshotRoot, projectPath);
         var stage = StageName("items", targetFramework is null ? relativeProject : relativeProject + "|" + targetFramework);
         var arguments = new List<string>
         {
-            "msbuild", projectPath, "-nologo", "-p:Configuration=" + Configuration,
+            "msbuild", projectPath, "-nologo", "-p:Configuration=" + configuration,
             "-getItem:Compile,ProjectReference", EvaluationProperties,
         };
         if (targetFramework is not null)
@@ -258,15 +261,15 @@ internal static class PathPolicyCompilation
     }
 
     private static async Task<LoadedProjectContext> LoadProjectContextAsync(string snapshotRoot, string projectPath,
-        string targetFramework, string dotnet, string scratch, string logs, CancellationToken cancellationToken)
+        string targetFramework, string dotnet, string scratch, string logs, string configuration, CancellationToken cancellationToken)
     {
         var relativeProject = RelativePath(snapshotRoot, projectPath);
-        var owner = CreateOwner(relativeProject, targetFramework);
+        var owner = CreateOwner(relativeProject, targetFramework, configuration);
         var ownerLabel = owner.ToString();
         var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
-        var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject,
+        var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, configuration,
             targetFramework: targetFramework);
 
         var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, ownerLabel,
@@ -276,21 +279,21 @@ internal static class PathPolicyCompilation
     }
 
     private static async Task<LoadedProjectContext> LoadScriptContextAsync(string snapshotRoot, string scriptPath,
-        string dotnet, string scratch, string logs, CancellationToken cancellationToken)
+        string dotnet, string scratch, string logs, string configuration, CancellationToken cancellationToken)
     {
         var scriptRelative = RelativePath(snapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(scratch, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script", scriptRelative);
-        var arguments = CreateCompilerCaptureArguments(scriptPath, scriptRelative, artifactsPath: artifacts);
+        var arguments = CreateCompilerCaptureArguments(scriptPath, scriptRelative, configuration, artifactsPath: artifacts);
 
         var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, scriptRelative,
             "File-based compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
-        var owner = CreateOwner(scriptRelative, output.TargetFramework);
+        var owner = CreateOwner(scriptRelative, output.TargetFramework, configuration);
         return await CreateLoadedContextAsync(owner, output, scriptPath, snapshotRoot, scratch,
             cancellationToken).ConfigureAwait(false);
     }
 
-    private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput,
+    private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
         string? artifactsPath = null, string? targetFramework = null)
     {
         var arguments = new List<string> { "build", inputPath };
@@ -298,7 +301,7 @@ internal static class PathPolicyCompilation
             arguments.AddRange(["--artifacts-path", artifactsPath]);
 
         arguments.AddRange([
-            "--configuration", Configuration,
+            "--configuration", configuration,
             "-t:Build",
             "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
             "-getItem:CscCommandLineArgs,Compile",
@@ -335,14 +338,14 @@ internal static class PathPolicyCompilation
     }
 
     private static Task<EvaluationOutput> EvaluateScriptAsync(string snapshotRoot, string scriptPath,
-        string dotnet, string scratch, string logs, CancellationToken cancellationToken)
+        string dotnet, string scratch, string logs, string configuration, CancellationToken cancellationToken)
     {
         var scriptRelative = RelativePath(snapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(scratch, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script-items", scriptRelative);
         var arguments = new List<string>
         {
-            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", Configuration,
+            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", configuration,
             "-getItem:Compile,ProjectReference", EvaluationProperties,
         };
         UseFixtureBuildContext(scriptRelative, arguments);
@@ -631,7 +634,7 @@ internal static class PathPolicyCompilation
 
     private static IReadOnlyList<ProjectSelection> SelectProjectContexts(IEnumerable<ProjectInventory> inventories,
         IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlySet<string> expandedProjectPaths,
-        string snapshotRoot)
+        string snapshotRoot, string configuration)
     {
         var selections = new List<ProjectSelection>();
         foreach (var inventory in inventories)
@@ -644,7 +647,7 @@ internal static class PathPolicyCompilation
 
                 var projectRelative = RelativePath(snapshotRoot, inventory.ProjectPath);
                 selections.Add(new(inventory.ProjectPath, context.TargetFramework,
-                    CreateOwner(projectRelative, context.TargetFramework), isExpanded));
+                    CreateOwner(projectRelative, context.TargetFramework, configuration), isExpanded));
             }
         }
 
@@ -785,8 +788,8 @@ internal static class PathPolicyCompilation
     private static string RelativePath(string root, string path)
         => Path.GetRelativePath(root, Path.GetFullPath(path)).Replace(Path.DirectorySeparatorChar, '/');
 
-    private static PathPolicyOwner CreateOwner(string ownerPath, string targetFramework)
-        => new(ownerPath, targetFramework.Length == 0 ? "unspecified" : targetFramework, Configuration);
+    private static PathPolicyOwner CreateOwner(string ownerPath, string targetFramework, string configuration)
+        => new(ownerPath, targetFramework.Length == 0 ? "unspecified" : targetFramework, configuration);
 
     private static string StageName(string prefix, string stableName) => "path-policy-" + prefix + "-" + Hash(stableName);
 

@@ -244,7 +244,7 @@ jobs:
           - os: windows-latest
             timeout: 60
           - os: macos-latest
-            # Both test projects run serially. Leave time for coverage attestation after collection.
+            # The native test projects run serially. Leave time for coverage attestation after collection.
             timeout: 60
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages

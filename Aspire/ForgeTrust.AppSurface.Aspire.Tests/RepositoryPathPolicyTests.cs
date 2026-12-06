@@ -69,6 +69,72 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_ReportsNewDebugOnlyPathAndPairsAnUnchangedOccurrenceInABenignRevision()
+    {
+        const string existingPath = "src/DebugOnlyExistingPaths.cs";
+        const string existingSource = """
+            using System.IO;
+
+            internal static class DebugOnlyExistingPaths
+            {
+            #if DEBUG
+                internal static string Read(string root, string child)
+                {
+                    var path = $"{root}/{child}";
+                    return File.ReadAllText(path);
+                }
+            #endif
+
+                internal static string Label() => "original";
+            }
+            """;
+        var revisedExistingSource = existingSource.Replace(
+            "Label() => \"original\"",
+            "Label() => \"revised\"",
+            StringComparison.Ordinal);
+        Assert.NotEqual(existingSource, revisedExistingSource);
+
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [existingPath] = existingSource,
+            });
+        await repository.CreateBranchAsync("debug-only-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [existingPath] = revisedExistingSource,
+            ["src/DebugOnlyNewPaths.cs"] = """
+                using System.IO;
+
+                internal static class DebugOnlyNewPaths
+                {
+                #if DEBUG
+                    internal static string Read(string root, string child)
+                    {
+                        var path = $"{root}/{child}";
+                        return File.ReadAllText(path);
+                    }
+                #endif
+                }
+                """,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        var diagnostics = result.StandardError.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.StartsWith("Path policy:", StringComparison.Ordinal))
+            .ToArray();
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.StartsWith("Path policy: src/DebugOnlyNewPaths.cs:", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("HandBuiltPath.Interpolation", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("Filesystem path argument at line", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("Owner: src/ForgeTrust.Production.csproj|", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("|Debug", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain("|Release", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain(existingPath, result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_HelpDocumentsThePathPolicyEntryPointAndExitCodes()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
