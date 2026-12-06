@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -374,7 +375,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
     {
         using var source = new SourceDirectory();
         await source.WriteAsync();
-        var clock = new ControlledMemoClock();
+        var clock = new DocsTestCacheClock(new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero));
         using var cache = new ObservedCache(clock);
         using var memo = new Memo(cache, TimeSpan.FromSeconds(1), clock);
         var hub = A.Fake<IRazorWireStreamHub>();
@@ -451,7 +452,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
     {
         using var source = new SourceDirectory();
         await source.WriteAsync();
-        var harvester = new HeldHarvester();
+        var harvester = new HeldDocsHarvester();
         var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
         builder.Configuration["AppSurfaceDocs:Source:RepositoryRoot"] = source.Root;
         builder.Services.AddSingleton(A.Fake<IWebHostEnvironment>());
@@ -465,19 +466,19 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
 
         try
         {
-            await harvester.Entered.Task.WaitAsync(TestTimeout);
+            await harvester.Entered.WaitAsync(TestTimeout);
             disposal = host.DisposeAsync().AsTask();
-            await harvester.Canceled.Task.WaitAsync(TestTimeout);
+            await harvester.CancellationObserved.WaitAsync(TestTimeout);
             Assert.False(disposal.IsCompleted);
-            harvester.Release.TrySetResult();
+            harvester.Release();
             await disposal.WaitAsync(TestTimeout);
-            Assert.True(harvester.Exited.Task.IsCompletedSuccessfully);
+            Assert.True(harvester.Exited.IsCompletedSuccessfully);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
             verified = true;
         }
         finally
         {
-            harvester.Release.TrySetResult();
+            harvester.Release();
             if (!verified)
             {
                 source.DeferCleanupUntil(disposal ?? host.DisposeAsync().AsTask());
@@ -550,30 +551,6 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         }
     }
 
-    private sealed class HeldHarvester : IDocHarvester
-    {
-        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal TaskCompletionSource Canceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal TaskCompletionSource Exited { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public async Task<IReadOnlyList<DocNode>> HarvestAsync(string repositoryRoot, CancellationToken cancellationToken = default)
-        {
-            using var registration = cancellationToken.Register(() => Canceled.TrySetResult());
-            Entered.TrySetResult();
-            try
-            {
-                await Release.Task;
-                cancellationToken.ThrowIfCancellationRequested();
-                return [];
-            }
-            finally
-            {
-                Exited.TrySetResult();
-            }
-        }
-    }
-
     private sealed class ObservedCache : IMemoryCache
     {
         private readonly MemoryCache _cache;
@@ -581,7 +558,7 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         private int _throwOnCreateEntry;
         private int _rejectedWrites;
 
-        internal ObservedCache(ControlledMemoClock? clock = null)
+        internal ObservedCache(ISystemClock? clock = null)
         {
             var options = new MemoryCacheOptions();
             if (clock is not null)
@@ -678,16 +655,5 @@ public sealed class AppSurfaceDocsSnapshotCommitTests
         // Leave the ordinary progress flush dormant so only terminal reporting sees the clock failure.
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
             => A.Fake<ITimer>();
-    }
-
-    private sealed class ControlledMemoClock : TimeProvider, Microsoft.Extensions.Internal.ISystemClock
-    {
-        private long _ticks = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero).Ticks;
-
-        public DateTimeOffset UtcNow => GetUtcNow();
-
-        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
-
-        internal void Advance(TimeSpan elapsed) => Interlocked.Add(ref _ticks, elapsed.Ticks);
     }
 }

@@ -16,7 +16,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -276,9 +275,9 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     [Fact]
     public async Task LegacyPreflight_StopWaitsForTheCanceledChildBeforeDisposingOwnedResources()
     {
-        var child = new ControlledChildHarvester();
+        var child = new HeldDocsHarvester();
         using var reporterServices = new ServiceCollection().BuildServiceProvider();
-        await using var fixture = new DocsFixture(child.Harvester);
+        await using var fixture = new DocsFixture(child);
         var resource = new CountingDisposable();
         fixture.Aggregator.HarvestLifetime.Own([resource]);
         var progress = new AppSurfaceDocsHarvestProgressReporter(
@@ -315,7 +314,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 await coordinator.RequestRebuildAsync(CancellationToken.None));
 
-            Assert.Equal(1, child.Harvester.CallCount);
+            Assert.Equal(1, child.CallCount);
             Assert.Equal(1, resource.DisposeCount);
         }
         finally
@@ -331,8 +330,8 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     [Fact]
     public async Task NamedRuntime_StopDiscardsAQueuedRebuildAndRejectsLaterRebuildRequests()
     {
-        var child = new ControlledChildHarvester();
-        await using var fixture = await NamedRuntimeFixture.StartAsync(child.Harvester);
+        var child = new HeldDocsHarvester();
+        await using var fixture = await NamedRuntimeFixture.StartAsync(child);
         var coordinator = fixture.Runtime.HarvestCoordinator!;
         var activeHarvest = coordinator.EnsureStarted();
         Task? stop = null;
@@ -349,7 +348,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             Assert.False(child.Exited.IsCompleted);
             Assert.False(stop.IsCompleted);
             Assert.Equal(0, fixture.Resource.DisposeCount);
-            Assert.Equal(1, child.Harvester.CallCount);
+            Assert.Equal(1, child.CallCount);
 
             child.Release();
             await stop.WaitAsync(SignalTimeout);
@@ -360,7 +359,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                 await coordinator.RequestRebuildAsync(CancellationToken.None));
 
             await fixture.DisposeAsync();
-            Assert.Equal(1, child.Harvester.CallCount);
+            Assert.Equal(1, child.CallCount);
             Assert.Equal(1, fixture.Resource.DisposeCount);
         }
         finally
@@ -378,7 +377,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     [InlineData(ServiceLifetime.Transient)]
     public async Task LegacyDiOwner_StopDrainsAStaleRefreshHeldAcrossCancellation(ServiceLifetime memoLifetime)
     {
-        var clock = new CacheClock();
+        var clock = new DocsTestCacheClock(DateTimeOffset.UnixEpoch);
         var staleRefresh = new ControlledStaleRefreshHarvester();
         var harvester = staleRefresh.Harvester;
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
@@ -424,20 +423,20 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
             await preflight.StoppingAsync(CancellationToken.None);
             stop = preflight.StopAsync(CancellationToken.None);
-            await staleRefresh.CancellationObserved.WaitAsync(SignalTimeout);
+            await staleRefresh.Refresh.CancellationObserved.WaitAsync(SignalTimeout);
             disposal = app.DisposeAsync().AsTask();
-            Assert.False(staleRefresh.RefreshExited.IsCompleted);
+            Assert.False(staleRefresh.Refresh.Exited.IsCompleted);
             Assert.False(stop.IsCompleted);
             Assert.False(disposal.IsCompleted);
             Assert.Equal(0, resource.DisposeCount);
 
-            staleRefresh.ReleaseRefresh();
-            await staleRefresh.RefreshExited.WaitAsync(SignalTimeout);
+            staleRefresh.Refresh.Release();
+            await staleRefresh.Refresh.Exited.WaitAsync(SignalTimeout);
             await stop.WaitAsync(SignalTimeout);
         }
         finally
         {
-            staleRefresh.ReleaseRefresh();
+            staleRefresh.Refresh.Release();
             if (stop is not null)
             {
                 await stop.WaitAsync(SignalTimeout);
@@ -460,7 +459,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     public async Task NamedRuntime_StopDrainsAStaleRefreshAcrossCompletionAndCancellation(
         bool completeRefreshBeforeStop)
     {
-        var clock = new CacheClock();
+        var clock = new DocsTestCacheClock(DateTimeOffset.UnixEpoch);
         var staleRefresh = new ControlledStaleRefreshHarvester();
         var harvester = staleRefresh.Harvester;
         await using var fixture = await NamedRuntimeFixture.StartAsync(harvester, clock);
@@ -473,7 +472,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
             if (completeRefreshBeforeStop)
             {
-                staleRefresh.ReleaseRefresh();
+                staleRefresh.Refresh.Release();
                 await aggregator.HarvestLifetime.DrainMemoRefreshesAsync().WaitAsync(SignalTimeout);
 
                 var refreshedRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
@@ -483,16 +482,16 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             else
             {
                 stop = fixture.StopAsync();
-                await staleRefresh.CancellationObserved.WaitAsync(SignalTimeout);
-                Assert.False(staleRefresh.RefreshExited.IsCompleted);
+                await staleRefresh.Refresh.CancellationObserved.WaitAsync(SignalTimeout);
+                Assert.False(staleRefresh.Refresh.Exited.IsCompleted);
                 Assert.False(stop.IsCompleted);
                 Assert.Equal(0, fixture.Resource.DisposeCount);
 
-                staleRefresh.ReleaseRefresh();
+                staleRefresh.Refresh.Release();
             }
 
             await stop.WaitAsync(SignalTimeout);
-            Assert.True(staleRefresh.RefreshExited.IsCompleted);
+            Assert.True(staleRefresh.Refresh.Exited.IsCompleted);
             Assert.Equal(0, fixture.Resource.DisposeCount);
             await fixture.DisposeAsync();
 
@@ -502,7 +501,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
         finally
         {
-            staleRefresh.ReleaseRefresh();
+            staleRefresh.Refresh.Release();
             if (stop is not null)
             {
                 await stop.WaitAsync(SignalTimeout);
@@ -513,7 +512,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     [Fact]
     public async Task StopAndDispose_DrainAnActiveScopedRefreshAfterMemoDisposal()
     {
-        var clock = new CacheClock();
+        var clock = new DocsTestCacheClock(DateTimeOffset.UnixEpoch);
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
         using var memo = new Memo(cache, TimeSpan.FromSeconds(2), clock);
         var logger = new RecordingLogger();
@@ -1069,7 +1068,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     {
         private Task? _disposal;
 
-        public static async Task<NamedRuntimeFixture> StartAsync(IDocHarvester? harvester = null, CacheClock? clock = null)
+        public static async Task<NamedRuntimeFixture> StartAsync(IDocHarvester? harvester = null, TimeProvider? clock = null)
         {
             var repositoryRoot = TestPathUtils.PathUnder(
                 Path.GetTempPath(),
@@ -1186,68 +1185,15 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         }
     }
 
-    private sealed class ControlledChildHarvester
-    {
-        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _cancellationObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public Task Entered => _entered.Task;
-
-        public Task CancellationObserved => _cancellationObserved.Task;
-
-        public Task Exited => _exited.Task;
-
-        public DelegateHarvester Harvester { get; }
-
-        public void Release() => _release.TrySetResult();
-
-        public ControlledChildHarvester()
-        {
-            Harvester = new DelegateHarvester(async (_, cancellationToken) =>
-            {
-                using var registration = cancellationToken.Register(() => _cancellationObserved.TrySetResult());
-                _entered.TrySetResult();
-                try
-                {
-                    await _release.Task;
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return Array.Empty<DocNode>();
-                }
-                finally
-                {
-                    _exited.TrySetResult();
-                }
-            });
-        }
-    }
-
     private sealed class ControlledStaleRefreshHarvester
     {
         private readonly DocNode _oldDocument = new("Old", "old.md", "<p>Old</p>");
 
-        private readonly TaskCompletionSource _refreshEntered =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        private readonly TaskCompletionSource _cancellationObserved =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        private readonly TaskCompletionSource _releaseRefresh =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        private readonly TaskCompletionSource _refreshExited =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public Task CancellationObserved => _cancellationObserved.Task;
-
-        public Task RefreshExited => _refreshExited.Task;
+        public HeldDocsHarvester Refresh { get; } = new(static () => [new DocNode("New", "new.md", "<p>New</p>")]);
 
         public DelegateHarvester Harvester { get; }
 
-        public void ReleaseRefresh() => _releaseRefresh.TrySetResult();
-
-        public async Task StartAsync(DocAggregator aggregator, CacheClock clock)
+        public async Task StartAsync(DocAggregator aggregator, DocsTestCacheClock clock)
         {
             var firstRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
             Assert.Equal("Old", Assert.Single(firstRead).Title);
@@ -1255,35 +1201,17 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
             clock.Advance(StaleRefreshFreshWindow + TimeSpan.FromMilliseconds(100));
             var staleRead = await aggregator.GetDocsAsync().WaitAsync(SignalTimeout);
             Assert.Equal("Old", Assert.Single(staleRead).Title);
-            await _refreshEntered.Task.WaitAsync(SignalTimeout);
+            await Refresh.Entered.WaitAsync(SignalTimeout);
         }
 
         public ControlledStaleRefreshHarvester()
         {
-            Harvester = new DelegateHarvester(async (call, cancellationToken) =>
+            Harvester = new DelegateHarvester((call, cancellationToken) => call switch
             {
-                if (call == 1)
-                {
-                    return [_oldDocument];
-                }
-
-                if (call != 2)
-                {
-                    throw new InvalidOperationException("The stale refresh unexpectedly started another harvest.");
-                }
-
-                using var registration = cancellationToken.Register(() => _cancellationObserved.TrySetResult());
-                _refreshEntered.TrySetResult();
-                try
-                {
-                    await _releaseRefresh.Task;
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return [new DocNode("New", "new.md", "<p>New</p>")];
-                }
-                finally
-                {
-                    _refreshExited.TrySetResult();
-                }
+                1 => Task.FromResult<IReadOnlyList<DocNode>>([_oldDocument]),
+                2 => Refresh.HarvestAsync(cancellationToken),
+                _ => Task.FromException<IReadOnlyList<DocNode>>(
+                    new InvalidOperationException("The stale refresh unexpectedly started another harvest."))
             });
         }
     }
@@ -1422,25 +1350,6 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
 
         public void Unsubscribe(string channel, ChannelReader<string> reader)
         {
-        }
-    }
-
-    private sealed class CacheClock : TimeProvider, ISystemClock
-    {
-        private long _ticks = DateTimeOffset.UnixEpoch.Ticks;
-
-        public DateTimeOffset UtcNow => GetUtcNow();
-
-        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
-
-        public void Advance(TimeSpan duration)
-        {
-            if (duration < TimeSpan.Zero)
-            {
-                throw new ArgumentOutOfRangeException(nameof(duration));
-            }
-
-            Interlocked.Add(ref _ticks, duration.Ticks);
         }
     }
 

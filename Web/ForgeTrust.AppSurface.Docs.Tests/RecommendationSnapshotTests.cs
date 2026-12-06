@@ -6,25 +6,12 @@ using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class RecommendationSnapshotTests
 {
-    private sealed class CacheClock : TimeProvider, ISystemClock
-    {
-        private long _ticks = DateTimeOffset.UnixEpoch.Ticks;
-        public DateTimeOffset UtcNow => GetUtcNow();
-        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
-        public void Advance(TimeSpan duration)
-        {
-            if (duration < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(duration));
-            Interlocked.Add(ref _ticks, duration.Ticks);
-        }
-    }
-
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -285,7 +272,7 @@ public sealed class RecommendationSnapshotTests
         bool expireBeforeRefresh,
         bool useTimeProvider)
     {
-        var clock = new CacheClock();
+        var clock = new DocsTestCacheClock(DateTimeOffset.UnixEpoch);
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
         using var memo = useTimeProvider
             ? new Memo(cache, TimeSpan.FromMilliseconds(100), (TimeProvider)clock)
