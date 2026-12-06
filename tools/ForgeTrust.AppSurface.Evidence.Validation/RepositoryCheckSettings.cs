@@ -23,6 +23,9 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
     /// <summary>Optional prior timings used only to order non-exclusive projects in the longest-first schedule.</summary>
     internal string? CoverageScheduleTimingsPath { get; init; }
 
+    /// <summary>Optional same-attempt Observation Cobertura supplement accepted only by CI collection.</summary>
+    internal string? ObservationCoverageDirectory { get; init; }
+
     /// <summary>
     /// Verifies the local source and policy digest captured by <see cref="LocalEvidenceWorkflow"/>.
     /// Required for a dirty local patch; direct command-line runs cannot supply this in-process callback.

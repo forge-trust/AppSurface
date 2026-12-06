@@ -1,0 +1,519 @@
+#!/usr/bin/env bash
+# Source-only candidate; all runtime records are produced only by actual explicit execution.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+readonly FIXTURE_SECONDS=600 CLEANUP_RESERVE=30
+readonly NEGATIVE_CASE=@SELECTOR@ NEGATIVE_SOURCE_COUNT=2872
+readonly NEGATIVE_CORE_BASE=a358d47ef36939718536b13c27b038faf307299b
+readonly NEGATIVE_SOURCE_CAPTURE_CLEAR=1
+readonly NEGATIVE_FIXTURE_REVIEW_CLEAR=1 NEGATIVE_RAW_STREAM_PRODUCER_CLEAR=1
+readonly NEGATIVE_PYTHON_TRUST_CLEAR=1 NEGATIVE_ROOT_TERMINAL_CLEAR=1
+readonly NEGATIVE_KERNEL_PARSER_SHA256=90da0002db90ddb8b769bd3530551f10363ce772bc99327bdd27976be71cf3ab
+readonly MAX_MANIFEST_BYTES=8388608 MAX_ROWS=32768 MAX_NODES=65536
+readonly MAX_INPUT_FILE_BYTES=2147483648 MAX_INPUT_TREE_BYTES=4294967296
+readonly MAX_NODE_JSON_BYTES=4194304 CORE_FILE_BYTES=268435456 CORE_TREE_BYTES=1073741824 CORE_NODES=8192
+mode=prepare-only; mode_selected=0; phase=work; diagnostic_stage=arguments; diagnostic_failure_reported=0
+source_root= source_manifest= source_manifest_sha256= payload_root= payload_manifest= payload_manifest_sha256=
+runtime_root= runtime_manifest= runtime_manifest_sha256= source_review= source_review_sha256=
+binding_validator= binding_validator_sha256= binding_deadline_monotonic= source_capture= source_capture_sha256=
+build_receipt= build_receipt_sha256= os_audit= os_audit_sha256= reviewed_script_sha256=
+source_revision= base_revision= workflow_identity= entry= runtime_host= entry_sha256= n02_uid= n02_gid=
+source_nodes= source_nodes_sha256= payload_nodes= payload_nodes_sha256= runtime_nodes= runtime_nodes_sha256=
+n03_helper_root= n03_helper_map= n03_helper_map_sha256= n03_helper_nodes= n03_helper_nodes_sha256= n03_helper_entry_sha256= n03_helper_generation=
+n03_exit= n03_result_sha256=
+readonly N03_INDEPENDENT_REVIEW_CLEAR=1
+readonly N03_BROKER_NAME=_apt N03_WORKER_NAME=nobody N03_SHARED_GROUP=nogroup N03_STARTUP_KIB=262144
+fail() { printf 'CHECKPOINT_REJECTED:%s\n' "$1" >&2; exit 1; }
+while (($#)); do
+ case "$1" in
+ --prepare-only|--execute) ((mode_selected==0)) || fail duplicate-mode; mode=${1#--}; mode_selected=1; shift ;;
+ --binding-validator|--binding-validator-sha256|--binding-deadline-monotonic|--source-capture|--source-capture-sha256|--source-root|--source-manifest|--source-manifest-sha256|--source-nodes|--source-nodes-sha256|--payload-root|--payload-manifest|--payload-manifest-sha256|--payload-nodes|--payload-nodes-sha256|--runtime-root|--runtime-manifest|--runtime-manifest-sha256|--runtime-nodes|--runtime-nodes-sha256|--source-review|--source-review-sha256|--build-receipt|--build-receipt-sha256|--os-audit|--os-audit-sha256|--reviewed-script-sha256|--source-revision|--base-revision|--workflow-identity|--entry|--runtime-host|--entry-sha256|--n02-uid|--n02-gid|--n03-helper-root|--n03-helper-map|--n03-helper-map-sha256|--n03-helper-nodes|--n03-helper-nodes-sha256|--n03-helper-entry-sha256|--n03-helper-generation)
+ (($#>=2)) || fail option-value; key=${1#--}; key=${key//-/_}; [[ -z ${!key} ]] || fail duplicate-option
+ printf -v "$key" '%s' "$2"; shift 2 ;;
+ *) fail unknown-option ;;
+ esac
+done
+if [[ $mode == prepare-only && -z $source_root ]]; then
+ printf '%s\n' 'PREPARATION_ONLY:NO_INPUTS_VERIFIED:N01_NOT_RUN:N02_NOT_RUN'; exit 0
+fi
+((NEGATIVE_SOURCE_CAPTURE_CLEAR==1 && NEGATIVE_FIXTURE_REVIEW_CLEAR==1)) || fail negative-source-and-review-pending
+[[ $source_revision =~ ^[0-9a-f]{40}$ ]] || fail negative-source-pin
+((N03_INDEPENDENT_REVIEW_CLEAR==1)) || fail N03-integration-review-pending
+[[ $OSTYPE == linux* ]] || fail Linux-x64
+for t in dd sha256sum stat find timeout head jq readelf awk sort cmp cp chmod chown install systemd-run systemctl getent setpriv strace date sleep od tr cut cat grep wc readlink uname setsid ps bash mv; do command -v "$t" >/dev/null || fail missing-trusted-tool; done
+monotonic() { local up rest; IFS=' ' read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; printf '%s' "${up%%.*}"; }
+fixture_start=$(monotonic) || fail monotonic-clock
+readonly fixture_start hard_end=$((fixture_start+FIXTURE_SECONDS)) work_end=$((fixture_start+FIXTURE_SECONDS-CLEANUP_RESERVE))
+left() {
+ local up rest now end=$work_end
+ [[ $phase != cleanup ]] || end=$hard_end
+ # Bash dynamic scope carries the private N03 startup bound through all nested helpers/substitutions.
+ if [[ $phase != cleanup && ${n03_startup_active:-0} == 1 ]]; then
+  [[ ${n03_startup_end:-} =~ ^[0-9]+$ ]] || return 1
+  ((n03_startup_end>=end)) || end=$n03_startup_end
+ fi
+ # Same fresh kernel sample as monotonic(), kept in this shell to avoid a
+ # command-substitution process for every deadline check in the audit loops.
+ IFS=' ' read -r up rest </proc/uptime || return 1
+ [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+ now=${up%%.*}
+ ((now<end)) || return 1
+ printf '%s' "$((end-now))"
+}
+remaining() { left || fail fixture-deadline; }
+@BOUNDED_FAILURE_REPORTING@
+bounded() {
+ local code=0
+ try_bounded "$@" || code=$?
+ if ((code!=0)); then report_bounded_failure "$code" "${1:-}"; fail bounded-operation; fi
+ remaining >/dev/null
+}
+fixture_stage_observation() {
+ local event=$1 stage_name=$2 now left_seconds
+ case "$event" in begin|end) ;; *) fail timing-event ;; esac
+ case "$stage_name" in declaration-cache|ordinary-os-initial|elf-closure|sealed-trees|ordinary-os-final|negative-python-qualification) ;; *) fail timing-stage ;; esac
+ now=$(monotonic) || fail monotonic-clock
+ left_seconds=$(remaining)
+ printf '{"schema":"issue779-fixture-stage-observation-v1","status":"observations-only","stage":"%s","event":"%s","elapsed_seconds":%d,"remaining_seconds":%d}\n' "$stage_name" "$event" "$((now-fixture_start))" "$left_seconds" >&2 || fail timing-write
+ remaining >/dev/null
+}
+diagnostic_stage=platform
+[[ $(bounded uname -m) == x86_64 ]] || fail Linux-x64
+lexical() {
+ local path=$1 s; [[ $path == /* && $path != / && $path != *'//'* && $path != */ && ${#path} -le 4096 && ! $path =~ [[:cntrl:]] ]] || fail absolute-path
+ IFS=/ read -r -a components <<<"${path#/}"
+ for s in "${components[@]}"; do [[ -n $s && $s != . && $s != .. ]] || fail path-component; done
+}
+absolute() { local path=$1 s current=; lexical "$path"; for s in "${components[@]}"; do current+=/$s; [[ ! -L $current ]] || fail deployment-symlink; done; }
+sha() { [[ $1 =~ ^[0-9a-f]{64}$ ]] || fail sha256-syntax; }
+pin_file() {
+ local p=$1 h=$2 limit=$3 before after size links measured
+ absolute "$p"; sha "$h"; [[ -f $p && ! -L $p ]] || fail regular-file
+ before=$(bounded stat -c '%d:%i:%s:%f:%h:%u:%g' -- "$p")
+ [[ $before =~ ^([0-9]+):([0-9]+):([0-9]+):([0-9a-f]+):([0-9]+):([0-9]+):([0-9]+)$ ]] || fail file-metadata
+ size=${BASH_REMATCH[3]}; links=${BASH_REMATCH[5]}
+ [[ $size =~ ^[0-9]+$ ]] && ((size<=limit)) || fail file-byte-bound
+ [[ $links == 1 ]] || fail hardlink
+ measured=$(bounded sha256sum -- "$p"); after=$(bounded stat -c '%d:%i:%s:%f:%h:%u:%g' -- "$p")
+ [[ $before == "$after" && ${measured:0:64} == "$h" ]] || fail file-pin-changed
+}
+ancestor() {
+ local p=$1 uid perms metadata; absolute "$p"
+ while :; do
+  [[ -d $p && ! -L $p ]] || fail ancestor-type
+  metadata=$(bounded stat -c '%u:%a' -- "$p")
+  [[ $metadata =~ ^([0-9]+):([0-7]+)$ ]] || fail unsafe-root-ancestor
+  uid=${BASH_REMATCH[1]}; perms=${BASH_REMATCH[2]}
+  [[ $uid == 0 ]] && (((8#$perms & 0022)==0)) || fail unsafe-root-ancestor
+  [[ $p == / ]] && break; p=${p%/*}; [[ -n $p ]] || p=/
+ done
+}
+# Node JSON is the authenticated build producer's compact sorted ASCII JSON plus LF.
+# Re-encoding is only for this Python-produced node format, never for C# evidence files.
+@VALIDATE_NODE_INVENTORY@
+# Exact JSON directory membership includes authenticated empty directories.
+@VERIFY_TREE_UNBATCHED@
+# Replacement block for the existing fixture, not a standalone/root entry point.
+# Uses only its existing bounded/remaining/ancestor/pin_file/node-schema helpers.
+batch_check_time() {
+ local stamp rest now end=$work_end
+ [[ $phase != cleanup ]] || end=$hard_end
+ IFS=' ' read -r stamp rest </proc/uptime || fail monotonic-clock
+ [[ $stamp =~ ^[0-9]+\.[0-9]+$ ]] || fail monotonic-clock
+ now=${stamp%%.*}; ((now<end)) || fail fixture-deadline
+}
+@BATCH_SCRATCH_SNAPSHOT@
+# Data parser only: caller retains FD and supplies authenticated wanted/mode/length maps.
+# Bash dynamic scope shares pre/seen/total from verify_tree; this is not an authority factory.
+# Separately sourceable for future finite data controls without the fixture entry point.
+@BATCH_PARSE_SNAPSHOT@
+# Exact full JSON/TSV/physical membership, including authenticated empty directories.
+@VERIFY_TREE@
+# OS aliases ONLY: do lexical resolution ourselves and match every actually encountered link.
+# No realpath membership substitution, no links accepted in deployment manifests.
+normalize_os_target() {
+ local path=$1 s; local -a out=(); [[ $path == /* && ${#path}<=4096 && ! $path =~ [[:cntrl:]] ]] || fail alias-target
+ IFS=/ read -r -a pieces <<<"$path"
+ for s in "${pieces[@]}"; do case "$s" in ''|.) ;; ..) ((${#out[@]}>0)) || fail alias-root-escape; unset "out[$((${#out[@]}-1))]" ;; *) out+=("$s");; esac; done
+ ((${#out[@]}>0)) || fail alias-root-target
+ local joined; joined=$(IFS=/; printf '%s' "${out[*]}"); printf '/%s' "$joined"
+}
+# BEGIN N06 alias declaration cache candidate
+# Immutable DECLARATIONS only, never a cached filesystem check/result.
+os_alias_declarations_ready=0
+declare -a os_alias_resolved=() os_alias_hashes=() os_alias_starts=() os_alias_counts=()
+declare -a os_alias_link_paths=() os_alias_link_targets=() os_alias_link_metadata=()
+negative_os_alias_index() {
+ local LC_ALL=C p=$1 low=0 high=$((${#os_cache_alias_paths[@]}-1)) mid
+ [[ $os_cache_ready == 1 && $os_alias_declarations_ready == 1 ]] || return 1
+ while ((low<=high)); do
+  mid=$(((low+high)/2))
+  if [[ $p == "${os_cache_alias_paths[$mid]}" ]]; then printf '%s' "$mid"; return 0
+  elif [[ $p < "${os_cache_alias_paths[$mid]}" ]]; then high=$((mid-1))
+  else low=$((mid+1)); fi
+ done
+ return 1
+}
+@NEGATIVE_OS_ALIAS_DECLARATIONS@
+# Initialization runs BEFORE os_cache_ready is published. Lookup is declaration-only.
+negative_os_file_hash_during_initialize() {
+ local LC_ALL=C p=$1 low=0 high=$((${#os_cache_file_paths[@]}-1)) mid
+ while ((low<=high)); do
+  mid=$(((low+high)/2))
+  if [[ $p == "${os_cache_file_paths[$mid]}" ]]; then printf '%s' "${os_cache_file_hashes[$mid]}"; return 0
+  elif [[ $p < "${os_cache_file_paths[$mid]}" ]]; then high=$((mid-1))
+  else low=$((mid+1)); fi
+ done
+ return 1
+}
+# END N06 alias declaration cache candidate
+alias_walk() {
+ local alias_id=$1 literal current= seg target metadata expected lp index=0 steps=0 rest resolved slot
+ [[ $os_alias_declarations_ready == 1 && $alias_id =~ ^[0-9]{1,2}$ ]] || fail alias-declaration-index
+ alias_id=$((10#$alias_id)); ((alias_id<${#os_cache_alias_paths[@]})) || fail alias-declaration-index
+ literal=${os_cache_alias_paths[$alias_id]}; lexical "$literal"
+ local -a queue=("${components[@]}")
+ while ((${#queue[@]})); do
+  remaining >/dev/null; steps=$((steps+1)); ((steps<=256)) || fail alias-step-bound
+  seg=${queue[0]}; queue=("${queue[@]:1}"); current+=/$seg
+  if [[ -L $current ]]; then
+   ((index<os_alias_counts[alias_id])) || fail alias-unreviewed-link
+   slot=$((os_alias_starts[alias_id]+index)); lp=${os_alias_link_paths[$slot]}; [[ $lp == "$current" ]] || fail alias-unreviewed-link
+   metadata=$(bounded stat -c '%u:%g:%a:%d:%i' -- "$current")
+   expected=${os_alias_link_metadata[$slot]}
+   [[ $metadata == "$expected" ]] || fail alias-lstat-pin
+   target=$(bounded readlink -- "$current"); [[ $target == "${os_alias_link_targets[$slot]}" ]] || fail alias-target-pin
+   [[ $(bounded stat -c '%u:%g:%a:%d:%i' -- "$current") == "$metadata" ]] || fail alias-link-changed
+   [[ $target == /* ]] || target=${current%/*}/$target
+   resolved=$(normalize_os_target "$target"); lexical "$resolved"
+   queue=("${components[@]}" "${queue[@]}"); current=; index=$((index+1))
+  else
+   [[ -e $current && ! -L $current ]] || fail alias-node
+   local node_metadata node_uid permissions
+   node_metadata=$(bounded stat -c '%u:%a' -- "$current")
+   [[ $node_metadata =~ ^([0-9]+):([0-7]+)$ ]] || fail alias-node
+   node_uid=${BASH_REMATCH[1]}; permissions=${BASH_REMATCH[2]}
+   [[ $node_uid == 0 ]] || fail alias-node
+   (((8#$permissions & 0022)==0)) || fail alias-writable-node
+   if ((${#queue[@]})); then [[ -d $current ]] || fail alias-parent; fi
+  fi
+ done
+ [[ $index == "${os_alias_counts[$alias_id]}" && $current == "${os_alias_resolved[$alias_id]}" ]] || fail alias-resolution
+ [[ -f $current && ! -L $current ]] || fail alias-final-file
+ printf '%s' "$current"
+}
+# Data tables are built once from the already completely validated, SHA-pinned
+# audit. They cache no filesystem results. Lookups use sorted indexed arrays and
+# integer subscripts, never eval or caller-supplied associative-array subscripts.
+os_cache_ready=0
+declare -a os_cache_file_paths=() os_cache_file_hashes=() os_cache_alias_paths=() os_cache_alias_rows=()
+negative_os_file_hash() {
+ local LC_ALL=C p=$1 low=0 high=$((${#os_cache_file_paths[@]}-1)) mid
+ [[ $os_cache_ready == 1 ]] || return 1
+ while ((low<=high)); do
+  mid=$(((low+high)/2))
+  if [[ $p == "${os_cache_file_paths[$mid]}" ]]; then printf '%s' "${os_cache_file_hashes[$mid]}"; return 0
+  elif [[ $p < "${os_cache_file_paths[$mid]}" ]]; then high=$((mid-1))
+  else low=$((mid+1)); fi
+ done
+ return 1
+}
+negative_os_alias_record() {
+ local LC_ALL=C p=$1 low=0 high=$((${#os_cache_alias_paths[@]}-1)) mid
+ [[ $os_cache_ready == 1 ]] || return 1
+ while ((low<=high)); do
+  mid=$(((low+high)/2))
+  if [[ $p == "${os_cache_alias_paths[$mid]}" ]]; then printf '%s' "${os_cache_alias_rows[$mid]}"; return 0
+  elif [[ $p < "${os_cache_alias_paths[$mid]}" ]]; then high=$((mid-1))
+  else low=$((mid+1)); fi
+ done
+ return 1
+}
+@NEGATIVE_OS_CACHE_INITIALIZE@
+
+verify_os_path() {
+ local p=$1 h=$2 count row resolved first before after
+ [[ $os_cache_ready == 1 ]] || fail OS-cache-uninitialized
+ resolved=$(negative_os_file_hash "$p") || fail OS-cache-file-unpinned
+ [[ $resolved == "$h" ]] || fail OS-cache-file-hash
+ if row=$(negative_os_alias_index "$p"); then count=1; else count=0; fi
+ if [[ $count == 1 ]]; then
+  [[ ${os_alias_hashes[$row]} == "$h" ]] || fail alias-hash-binding
+  first=$(alias_walk "$row"); before=$(bounded stat -c '%d:%i:%s:%f:%h:%u:%g' -- "$first")
+  pin_file "$first" "$h" "$MAX_INPUT_FILE_BYTES"
+  resolved=$(alias_walk "$row"); after=$(bounded stat -c '%d:%i:%s:%f:%h:%u:%g' -- "$resolved")
+  [[ $first == "$resolved" && $before == "$after" ]] || fail alias-before-after
+ else [[ $count == 0 ]] || fail duplicate-alias; ancestor "${p%/*}"; pin_file "$p" "$h" "$MAX_INPUT_FILE_BYTES"; fi
+}
+
+# BEGIN ordinary-os-batch candidate definitions
+# Source definitions only. Requires the unchanged fixture clock, cache, custody,
+# bounded-command, lexical, and alias helpers. No standalone/root entry point.
+# All arrays are indexed by integer; path text is never an evaluated subscript.
+@ORDINARY_OS_BATCH_LOOKUPS@
+# Detached physical-stat data parser. The full-pass owner supplies exact ordered
+# node/leaf sets, retained input FD, and pre records through Bash dynamic scope.
+# Tests can exercise this parser without constructing a root/native owner.
+@ORDINARY_OS_BATCH_PARSE_SNAPSHOT@
+# All stat invocations use physical/default (no -L) semantics. Exact ancestor
+# membership and types are checked in BOTH snapshots, including / itself.
+ordinary_os_batch_snapshot() {
+ local path=$1 fd=$2 i=0 arg_bytes row_bytes projected=0 n
+ local -a chunk=()
+ # GNU stat's fixed numeric/timestamp fields are bounded. Reserve 1024 bytes
+ # per row beyond its exact path bytes before dispatch; the parser additionally
+ # enforces each numeric/time field length and the retained-file 16 MiB cap.
+ for ((n=0;n<${#osb_node_paths[@]};n++)); do
+  remaining >/dev/null
+  ((projected+=${#osb_node_paths[$n]}+1024))
+  ((projected<=16777216)) || fail OS-batch-inventory-bytes
+ done
+ while ((i<${#osb_node_paths[@]})); do
+  remaining >/dev/null; chunk=(); arg_bytes=0
+  while ((i<${#osb_node_paths[@]})); do
+   row_bytes=$((${#osb_node_paths[$i]}+1))
+   ((arg_bytes+row_bytes<=16384)) || break
+   chunk+=("${osb_node_paths[$i]}"); ((arg_bytes+=row_bytes)); ((i+=1))
+  done
+  ((${#chunk[@]}>0)) || fail OS-batch-argument-bound
+  # No pipeline/function child inherits the fixture cleanup trap. The original
+  # bounded dispatcher joins this one trusted stat command before FD pinning.
+  bounded stat --printf '%n\0%d\0%i\0%s\0%f\0%h\0%u\0%g\0%y\0%z\0' -- "${chunk[@]}" >&"$fd"
+  batch_scratch_pin "$path" "$fd" 16777216
+  osb_snapshot_bytes=$(bounded stat -c %s -- "$path")
+  remaining >/dev/null
+ done
+}
+# The manifest path is selected by the full-pass owner; this separately testable
+# procedure performs no qualification and can return only command success/fault.
+ordinary_os_batch_check_hashes() {
+ remaining >/dev/null
+ bounded sha256sum --check --strict --status -- "$1"
+ remaining >/dev/null
+}
+ordinary_os_batch_verify_aliases() {
+ local i p h
+ for ((i=0;i<${#os_cache_alias_paths[@]};i++)); do
+  remaining >/dev/null; p=${os_cache_alias_paths[$i]}; h=$(negative_os_file_hash "$p") || fail OS-cache-file-unpinned
+  verify_os_path "$p" "$h"
+ done
+}
+# Fixed full-pass API; accepts neither paths nor a replacement owner/token.
+@ORDINARY_OS_BATCH_FULL_PASS@
+# END ordinary-os-batch candidate definitions
+
+for key in source_root source_manifest source_manifest_sha256 source_nodes source_nodes_sha256 payload_root payload_manifest payload_manifest_sha256 payload_nodes payload_nodes_sha256 runtime_root runtime_manifest runtime_manifest_sha256 runtime_nodes runtime_nodes_sha256 source_review source_review_sha256 build_receipt build_receipt_sha256 os_audit os_audit_sha256 source_revision base_revision workflow_identity entry runtime_host entry_sha256 n02_uid n02_gid; do [[ -n ${!key} ]] || fail missing-input; done
+[[ $source_revision =~ ^[0-9a-f]{40}$ && $base_revision =~ ^[0-9a-f]{40}$ ]] || fail revisions
+[[ $workflow_identity =~ ^[A-Za-z0-9/._:@-]{1,256}$ ]] || fail workflow
+[[ $entry != /* && $runtime_host != /* && $entry != *..* && $runtime_host != *..* && $runtime_host != *=* ]] || fail relative-entry-runtime
+[[ $n02_uid =~ ^[0-9]+$ && $n02_gid =~ ^[0-9]+$ ]] && ((n02_uid>0 && n02_gid>0 && n02_uid<4294967295 && n02_gid<4294967295)) || fail unprivileged-selection
+pin_file "$build_receipt" "$build_receipt_sha256" "$MAX_NODE_JSON_BYTES"
+# Current actual publication is checked at this retained-root boundary. Native
+# tree, OS/ELF, request, kernel, process and custody checks below remain mandatory.
+for key in source_capture source_capture_sha256 binding_validator binding_validator_sha256 binding_deadline_monotonic; do [[ -n ${!key} ]] || fail current-binding-input; done
+pin_file "$source_capture" "$source_capture_sha256" "$MAX_MANIFEST_BYTES"
+pin_file "$binding_validator" "$binding_validator_sha256" 131072
+bounded /usr/bin/python3 -I -S -B "$binding_validator" root-verify \
+ --source-capture "$source_capture" --build-receipt "$build_receipt" \
+ --source "$source_revision" --selector @SELECTOR@ \
+ --deadline-monotonic "$binding_deadline_monotonic" >/dev/null
+readonly NEGATIVE_SOURCE_REVISION=$source_revision
+diagnostic_stage=source-input
+verify_tree "$source_root" "$source_manifest" "$source_manifest_sha256" "$source_nodes" "$source_nodes_sha256" source
+diagnostic_stage=tool-input
+verify_tree "$payload_root" "$payload_manifest" "$payload_manifest_sha256" "$payload_nodes" "$payload_nodes_sha256" tool
+diagnostic_stage=runtime-input
+verify_tree "$runtime_root" "$runtime_manifest" "$runtime_manifest_sha256" "$runtime_nodes" "$runtime_nodes_sha256" runtime
+diagnostic_stage=os-input
+pin_file "$source_review" "$source_review_sha256" "$MAX_MANIFEST_BYTES"
+@OS_AUDIT_SCHEMA@
+fixture_stage_observation begin declaration-cache
+negative_os_cache_initialize
+fixture_stage_observation end declaration-cache
+os_files=$(bounded jq -r '.files[]|[.path,.sha256]|@tsv' "$os_audit")
+fixture_stage_observation begin ordinary-os-initial
+ordinary_os_batch_full_pass initial
+fixture_stage_observation end ordinary-os-initial
+fixture_stage_observation begin elf-closure
+runtime_files=$(bounded find -P "$runtime_root" -type f -print)
+while IFS= read -r p; do
+ magic=$(bounded head -c 4 "$p" | od -An -tx1 | tr -d ' \n'); [[ $magic == 7f454c46 ]] || continue
+ bounded jq -e --arg p "$p" '[.elf[]|select(.path==$p)]|length==1' "$os_audit" >/dev/null || fail unaudited-runtime-ELF
+done <<<"$runtime_files"
+elf_records=$(bounded jq -c '.elf[]' "$os_audit")
+while IFS= read -r record; do
+ p=$(bounded jq -r .path <<<"$record"); h=$(bounded jq -r .sha256 <<<"$record"); verify_os_path "$p" "$h"
+ header=$(bounded readelf -h "$p"); [[ $header == *ELF64* && $header == *'Advanced Micro Devices X86-64'* ]] || fail native-ELF
+ needed=$(bounded readelf -d "$p" | awk '/\(NEEDED\)/{gsub(/.*\[/,"");gsub(/\].*/,"");print}' | sort)
+ expected=$(bounded jq -r '.resolved[].soname' <<<"$record" | sort); [[ $needed == "$expected" ]] || fail ELF-dependencies
+ interpreter=$(bounded readelf -l "$p" | awk '/Requesting program interpreter:/{gsub(/.*interpreter: /,"");gsub(/\].*/,"");print}')
+ [[ $interpreter == "$(bounded jq -r '.interpreter//""' <<<"$record")" ]] || fail ELF-interpreter
+ if [[ -n $interpreter ]]; then
+  bounded jq -e --arg p "$interpreter" '[.files[]|select(.path==$p)]|length==1' "$os_audit" >/dev/null || fail literal-loader-unpinned
+ fi
+ deps=$(bounded jq -r '.resolved[]|[.path,.sha256]|@tsv' <<<"$record")
+ while IFS=$'\t' read -r dep digest; do
+  [[ -n $dep ]] || continue; verify_os_path "$dep" "$digest"
+  # Dominated: successful verify_os_path above already required this exact file declaration/hash.
+ done <<<"$deps"
+done <<<"$elf_records"
+fixture_stage_observation end elf-closure
+[[ $(bounded head -c 4 "$runtime_root/$runtime_host" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] || fail runtime-not-ELF
+pin_file "$os_audit" "$os_audit_sha256" 1048576
+if [[ $mode == prepare-only ]]; then printf '%s\n' 'PREPARATION_INPUT_PINS_MATCHED:N01_NOT_RUN:N02_NOT_RUN'; exit 0; fi
+@FIXTURE_ROOT_PREFLIGHT@
+@FIXTURE_WORKSPACE_LAYOUT@
+launched=0; launch_pid=; observer_pid=; success=0
+declare -A owned_start=()
+# Child PGs are registered immediately. Wait is called ONLY after its original PID has ceased to exist.
+@OWNED_PROCESS_GROUPS@
+@JOIN_OWNED_PROCESS_GROUP_RECHECK@
+cleanup() {
+ local original=$? bad=0 name status=0 cg unit
+ trap - EXIT INT TERM; phase=cleanup
+ # Signals attempted even at the deadline; no new allowance is ever manufactured.
+ for name in observer_pid launch_pid; do signal_owned "$name" || bad=1; done
+ # Reap registered fixture processes before potentially slow systemd cleanup requests.
+ for name in observer_pid launch_pid; do join_owned "$name" || bad=1; done
+ if ((launched)); then
+  try_bounded systemctl kill --kill-whom=all --signal=KILL "$worker" "$owner" >"$log/kill.log" 2>&1 || :
+  try_bounded systemctl stop "$worker" "$owner" >"$log/stop.log" 2>&1 || :
+ fi
+ for unit in "$worker" "$owner"; do
+  cg=/sys/fs/cgroup/system.slice/$unit
+  if [[ -e $cg ]]; then
+   [[ ! -L $cg ]] && [[ $(try_bounded stat -f -c %t "$cg") == 63677270 ]] && try_bounded grep -qx 'populated 0' "$cg/cgroup.events" || bad=1
+  fi
+ done
+ left >/dev/null || bad=1
+ if ((original!=0 || bad!=0 || success!=1)); then printf '%s\n' 'NATIVE_FIXTURE_FAILED:PATHS_AND_ACCOUNTS_PRESERVED'; exit 1; fi
+ # Publication happens ONLY after joins/group checks and final original deadline check.
+ try_bounded jq -jcS -n --arg g "$G" --arg source "$source_revision" --arg base "$base_revision" --arg case "$NEGATIVE_CASE" --argjson root_exit "$negative_launch" --arg policy "$policy_sha" '{schema:"issue779-negative-slot-fixture-v1",generation:$g,source_revision:$source,base_revision:$base,control:$case,root_launch_join_status:$root_exit,root_stdout_bytes:0,worker_terminal_from_original_monitor:true,original_csharp_joins_required:true,account_disposition:"preserved-quarantined",native_acceptance:false,observation_only:true,policy_sha256:$policy,other_controls:"not-qualified-by-this-fixture"}' >"$private/fixture-result.pending" || status=1
+ left >/dev/null || status=1
+ ((status==0)) || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:PUBLICATION'; exit 1; }
+ try_bounded mv -T -- "$private/fixture-result.pending" "$private/fixture-result.json" || exit 1
+ left >/dev/null || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:LATE_PUBLICATION'; exit 1; }
+ printf '%s\n' 'NEGATIVE_SLOT_OBSERVATION_TERMINAL:NOT_ACCEPTANCE'
+ left >/dev/null || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:LATE_TERMINAL_OUTPUT'; exit 1; }
+ exit 0
+}
+trap cleanup EXIT; trap 'exit 1' INT TERM
+@STAGE_COPY_TREE@
+diagnostic_stage=tool-copy; copy_tree "$payload_root" "$stage/tool"
+diagnostic_stage=runtime-copy; copy_tree "$runtime_root" "$stage/runtime"
+diagnostic_stage=subject-copy; copy_tree "$source_root" "$stage/subject"
+@OBSERVATION_REQUEST_PREPARATION@
+absent_accounts; unit_absent "$owner"; unit_absent "$worker"
+@N02_OBSERVATION@
+@N03_PREREQUISITE@
+n03_run "$n03_helper_root" "$n03_helper_map" "$n03_helper_map_sha256" "$n03_helper_nodes" "$n03_helper_nodes_sha256" "$n03_helper_entry_sha256" "$N03_BROKER_NAME" "$N03_WORKER_NAME" "$N03_SHARED_GROUP" "$N03_STARTUP_KIB" "$n03_helper_generation"
+n03_exit=0
+n03_result_sha256=$(bounded sha256sum "$log/n03/result.json"); n03_result_sha256=${n03_result_sha256:0:64}
+remaining >/dev/null
+# Existing N01 owner recipe follows unchanged.
+
+printf '%s\n' "$G" >"$guard/armed"; bounded chmod 600 "$guard/armed"
+[[ $(bounded stat -c '%u:%g:%a:%h' "$guard/armed") == 0:0:600:1 ]] || fail armed-guard
+fixed_env=(PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_HOME=/tmp XDG_RUNTIME_DIR=/tmp)
+unsafe='DOTNET_STARTUP_HOOKS DOTNET_ADDITIONAL_DEPS DOTNET_SHARED_STORE DOTNET_ROOT DOTNET_ROOT_X64 DOTNET_HOST_PATH DOTNET_ROLL_FORWARD DOTNET_ROLL_FORWARD_TO_PRERELEASE DOTNET_MULTILEVEL_LOOKUP CORECLR_ENABLE_PROFILING CORECLR_PROFILER CORECLR_PROFILER_PATH CORECLR_PROFILER_PATH_64 COR_ENABLE_PROFILING COR_PROFILER COR_PROFILER_PATH COMPlus_ReadyToRun COMPlus_ZapDisable'
+props=(--property=Type=exec --property=User=0 --property=Group=0 --property=KillMode=control-group --property=Restart=no --property=RemainAfterExit=no --property=SendSIGKILL=yes --property=FinalKillSignal=9 --property=RuntimeMaxSec=240s --property=TimeoutStopSec=5s "--property=ConditionPathExists=$guard/armed" --property=PassEnvironment= "--property=UnsetEnvironment=$unsafe" "--property=Environment=${fixed_env[*]}")
+diagnostic_stage=sealed-inputs
+fixture_stage_observation begin sealed-trees
+# Full destination and alias checks immediately before native dispatch. No extra nodes are skipped.
+verify_tree "$stage/tool" "$payload_manifest" "$payload_manifest_sha256" "$payload_nodes" "$payload_nodes_sha256" tool 1 1
+verify_tree "$stage/runtime" "$runtime_manifest" "$runtime_manifest_sha256" "$runtime_nodes" "$runtime_nodes_sha256" runtime 1 0
+verify_tree "$stage/subject" "$source_manifest" "$source_manifest_sha256" "$source_nodes" "$source_nodes_sha256" source 1 0
+pin_file "$build_receipt" "$build_receipt_sha256" "$MAX_NODE_JSON_BYTES"
+fixture_stage_observation end sealed-trees
+fixture_stage_observation begin ordinary-os-final
+ordinary_os_batch_full_pass final
+fixture_stage_observation end ordinary-os-final
+pin_file "$os_audit" "$os_audit_sha256" 1048576
+native_life_remaining=$(remaining)
+if ! ((native_life_remaining>246 && job_deadline_epoch-$(bounded date -u +%s)>245)); then
+ # Closed failure-only timing data. This does not renew an interval or dispatch native work.
+ printf '{"schema":"issue779-negative-audit-cost-v1","stage":"sealed-inputs","elapsed_seconds":%d,"remaining_seconds":%d,"file_count":%d,"alias_count":%d}\n' "$(( $(monotonic)-fixture_start ))" "$native_life_remaining" "${#os_cache_file_paths[@]}" "${#os_cache_alias_paths[@]}" >&2
+ fail native-life-outside-fixture
+fi
+diagnostic_stage=n01
+launched=1
+(ulimit -f 8192; exec setsid timeout --signal=KILL "$(remaining)" systemd-run --quiet --wait --pipe --unit="$owner" "${props[@]}" /usr/bin/env -i "${fixed_env[@]}" "$host" "$managed" evidence supervise --request "$request" >"$log/n01.stdout" 2>"$log/n01.stderr") & launch_pid=$!
+pin_owned_pg "$launch_pid"
+
+# Fixed negative case: no caller case, PID, UID/GID, path or environment selector.
+set +e; join_owned launch_pid; negative_launch=$?; set -e
+if [[ $negative_launch != 1 || -n $launch_pid || -s $log/n01.stdout ]]; then
+ launch_retired=0; [[ -n $launch_pid ]] || launch_retired=1
+ root_stdout_empty=0; [[ -s $log/n01.stdout ]] || root_stdout_empty=1
+ printf 'NEGATIVE_LAUNCH_JOIN:%d:%d:%d\n' "$negative_launch" "$launch_retired" "$root_stdout_empty" >&2
+ fail negative-root-outcome
+fi
+[[ $(bounded stat -c '%u:%g:%a:%h' "$log/n01.stderr") == 0:0:600:1 ]] || fail negative-root-stream-owner
+[[ $(bounded stat -c %s "$log/n01.stderr") -le 14336 ]] || fail negative-root-stream-bound
+workspace=/run/appsurface-evidence-$G
+[[ -d $workspace && ! -L $workspace && $(bounded stat -c '%u:%a' "$workspace") == 0:750 ]] || fail negative-generation
+# The immutable holder currently emits hash/count JSON only. Independent raw stream retention is missing.
+# This fixed gate remains false until separately reviewed original-holder producer integration exists.
+((NEGATIVE_RAW_STREAM_PRODUCER_CLEAR==1 && NEGATIVE_PYTHON_TRUST_CLEAR==1 && NEGATIVE_ROOT_TERMINAL_CLEAR==1)) || fail negative-prerequisite-pending
+fixture_stage_observation begin negative-python-qualification
+for alternate_python_path in /usr/lib/python312.zip /usr/bin/pyvenv.cfg /usr/pyvenv.cfg; do
+ [[ ! -e $alternate_python_path && ! -L $alternate_python_path ]] || fail negative-python-alternate-prefix
+done
+# Existing OS audit schema must contain this fixed interpreter and COMPLETE fixed stdlib graph.
+# Current donor producer does not populate it; promotion remains false until that source-owned gap is reviewed.
+@PYTHON_STDLIB_INITIAL_INVENTORY@
+# Literal file aliases use the exact recorded root-owned chain; directory aliases reject.
+while IFS= read -r python_file; do
+ [[ $python_file == /usr/lib/python3.12/* && $python_file != *$'\t'* && $python_file != *$'\n'* ]] || fail negative-stdlib-name
+ python_hash=$(negative_os_file_hash "$python_file") || fail negative-stdlib-file-unpinned
+ verify_os_path "$python_file" "$python_hash"
+ if [[ $(bounded head -c 4 "$python_file" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]]; then
+  python_resolved=$python_file
+  if python_alias=$(negative_os_alias_index "$python_file"); then
+   python_resolved=$(alias_walk "$python_alias")
+  fi
+  bounded jq -e --arg p "$python_resolved" '[.elf[]|select(.path==$p)]|length==1' "$os_audit" >/dev/null || fail negative-stdlib-elf-unreviewed
+ fi
+done <<<"$stdlib_files"
+stdlib_after=$(negative_stdlib_inventory)
+negative_stdlib_exact "$stdlib_expected" "$stdlib_after" || fail negative-stdlib-membership-after
+pin_file "$os_audit" "$os_audit_sha256" 1048576
+remaining >/dev/null
+fixture_stage_observation end negative-python-qualification
+bounded /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3.12 -I -S -B - "$private" "$workspace" "$G" "$policy_sha" <<'NEGATIVE_PY'
+import base64 as _issue779_b64, hashlib as _issue779_hash, zlib as _issue779_zlib
+_issue779_fixed_len=35520
+_issue779_fixed_sha='@PAYLOAD_SHA256@'
+_issue779_fixed_data='@PAYLOAD@'
+if not 0 < _issue779_fixed_len <= 262144 or len(_issue779_fixed_data)>524288:
+    raise ValueError('fixed-python-bound')
+_issue779_decoder=_issue779_zlib.decompressobj()
+_issue779_code=_issue779_decoder.decompress(_issue779_b64.b64decode(_issue779_fixed_data,validate=True),_issue779_fixed_len+1)
+if (len(_issue779_code)!=_issue779_fixed_len or not _issue779_decoder.eof or
+        _issue779_decoder.unused_data or _issue779_decoder.unconsumed_tail or
+        _issue779_hash.sha256(_issue779_code).hexdigest()!=_issue779_fixed_sha):
+    raise ValueError('fixed-python-pin')
+exec(compile(_issue779_code,'<stdin>','exec'),globals())
+NEGATIVE_PY
+# Forward AND reverse immutable NSS facts must still exist. Quarantine is expected, never absence.
+[[ $(bounded stat -c '%u:%g:%a:%h' "$private/negative-account-ids.tsv") == 0:0:600:1 ]] || fail negative-account-data
+IFS=$'\t' read -r wu wg su sg rg extra <"$private/negative-account-ids.tsv"
+[[ -z ${extra:-} ]] || fail negative-account-data
+for value in "$wu" "$wg" "$su" "$sg" "$rg"; do [[ $value =~ ^[1-9][0-9]*$ ]] && ((value<4294967295)) || fail negative-account-id; done
+for index in 0 1; do
+ n=${names[$index]}; uid=$wu; gid=$wg; ((index==0)) || { uid=$su; gid=$sg; }
+ forward=$(bounded getent passwd "$n"); reverse=$(bounded getent passwd "$uid")
+ [[ $forward == "$reverse" && $forward != *$'\n'* ]] || fail negative-user-NSS
+ IFS=: read -r pn px pu pg rest <<<"$forward"
+ [[ $pn == "$n" && $pu == "$uid" && $pg == "$gid" ]] || fail negative-user-identity
+done
+for index in 0 1 2; do
+ n=${names[$index]}; gid=$wg; ((index!=1)) || gid=$sg; ((index!=2)) || gid=$rg
+ forward=$(bounded getent group "$n"); reverse=$(bounded getent group "$gid")
+ [[ $forward == "$reverse" && $forward != *$'\n'* ]] || fail negative-group-NSS
+ IFS=: read -r gn gx gg members extra <<<"$forward"
+ [[ $gn == "$n" && $gg == "$gid" && -z $members && -z ${extra:-} ]] || fail negative-group-identity
+done
+# Original process-group cleanup and deadlines still run through the original EXIT trap.
+remaining >/dev/null; n01=$negative_launch; success=1

@@ -1,0 +1,100 @@
+[[ $OSTYPE == linux* ]] || fail Linux-x64
+for t in dd sha256sum stat find timeout head jq readelf awk sort cmp cp chmod chown install systemd-run systemctl getent setpriv strace date sleep od tr cut cat grep wc readlink uname setsid ps bash mv; do command -v "$t" >/dev/null || fail missing-trusted-tool; done
+monotonic() { local up rest; IFS=' ' read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; printf '%s' "${up%%.*}"; }
+fixture_start=$(monotonic) || fail monotonic-clock
+readonly fixture_start hard_end=$((fixture_start+FIXTURE_SECONDS)) work_end=$((fixture_start+FIXTURE_SECONDS-CLEANUP_RESERVE))
+left() {
+ local now up rest end=$work_end
+ [[ $phase != cleanup ]] || end=$hard_end
+ # Bash dynamic scope carries the private N03 startup bound through all nested helpers/substitutions.
+ if [[ $phase != cleanup && ${n03_startup_active:-0} == 1 ]]; then
+  [[ ${n03_startup_end:-} =~ ^[0-9]+$ ]] || return 1
+  ((n03_startup_end>=end)) || end=$n03_startup_end
+ fi
+ # Same fresh kernel sample as monotonic(), kept in this shell to avoid a
+ # command-substitution process for every deadline check in the audit loops.
+ IFS=' ' read -r up rest </proc/uptime || return 1
+ [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+ now=${up%%.*}
+ ((now<end)) || return 1
+ printf '%s' "$((end-now))"
+}
+remaining() { left || fail fixture-deadline; }
+@BOUNDED_FAILURE_REPORTING@
+bounded() {
+ local code=0
+ try_bounded "$@" || code=$?
+ if ((code!=0)); then report_bounded_failure "$code" "${1:-}"; fail bounded-operation; fi
+ remaining >/dev/null
+}
+fixture_stage_observation() {
+ local event=$1 stage_name=$2 now left_seconds
+ case "$event" in begin|end) ;; *) fail timing-event ;; esac
+ case "$stage_name" in declaration-cache|ordinary-os-initial|elf-closure|sealed-trees|ordinary-os-final) ;; *) fail timing-stage ;; esac
+ now=$(monotonic) || fail monotonic-clock
+ left_seconds=$(remaining)
+ printf '{"schema":"issue779-fixture-stage-observation-v1","status":"observations-only","stage":"%s","event":"%s","elapsed_seconds":%d,"remaining_seconds":%d}\n' "$stage_name" "$event" "$((now-fixture_start))" "$left_seconds" >&2 || fail timing-write
+ remaining >/dev/null
+}
+
+diagnostic_stage=platform
+[[ $(bounded uname -m) == x86_64 ]] || fail Linux-x64
+lexical() {
+ local path=$1 s; [[ $path == /* && $path != / && $path != *'//'* && $path != */ && ${#path} -le 4096 && ! $path =~ [[:cntrl:]] ]] || fail absolute-path
+ IFS=/ read -r -a components <<<"${path#/}"
+ for s in "${components[@]}"; do [[ -n $s && $s != . && $s != .. ]] || fail path-component; done
+}
+absolute() { local path=$1 s current=; lexical "$path"; for s in "${components[@]}"; do current+=/$s; [[ ! -L $current ]] || fail deployment-symlink; done; }
+sha() { [[ $1 =~ ^[0-9a-f]{64}$ ]] || fail sha256-syntax; }
+pin_file() {
+ local p=$1 h=$2 limit=$3 before after size links measured
+ absolute "$p"; sha "$h"; [[ -f $p && ! -L $p ]] || fail regular-file
+ before=$(bounded stat -c '%d:%i:%s:%f:%h:%u:%g' -- "$p")
+ [[ $before =~ ^([0-9]+):([0-9]+):([0-9]+):([0-9a-f]+):([0-9]+):([0-9]+):([0-9]+)$ ]] || fail file-metadata
+ size=${BASH_REMATCH[3]}; links=${BASH_REMATCH[5]}
+ [[ $size =~ ^[0-9]+$ ]] && ((size<=limit)) || fail file-byte-bound
+ [[ $links == 1 ]] || fail hardlink
+ measured=$(bounded sha256sum -- "$p"); after=$(bounded stat -c '%d:%i:%s:%f:%h:%u:%g' -- "$p")
+ [[ $before == "$after" && ${measured:0:64} == "$h" ]] || fail file-pin-changed
+}
+ancestor() {
+ local p=$1 uid perms metadata; absolute "$p"
+ while :; do
+  [[ -d $p && ! -L $p ]] || fail ancestor-type
+  metadata=$(bounded stat -c '%u:%a' -- "$p")
+  [[ $metadata =~ ^([0-9]+):([0-7]+)$ ]] || fail unsafe-root-ancestor
+  uid=${BASH_REMATCH[1]}; perms=${BASH_REMATCH[2]}
+  [[ $uid == 0 ]] && (((8#$perms & 0022)==0)) || fail unsafe-root-ancestor
+  [[ $p == / ]] && break; p=${p%/*}; [[ -n $p ]] || p=/
+ done
+}
+# Node JSON is the authenticated build producer's compact sorted ASCII JSON plus LF.
+# Re-encoding is only for this Python-produced node format, never for C# evidence files.
+@VALIDATE_NODE_INVENTORY@
+# Exact JSON directory membership includes authenticated empty directories.
+@VERIFY_TREE_UNBATCHED@
+# Replacement block for the existing fixture, not a standalone/root entry point.
+# Uses only its existing bounded/remaining/ancestor/pin_file/node-schema helpers.
+batch_check_time() {
+ local stamp rest now end=$work_end
+ [[ $phase != cleanup ]] || end=$hard_end
+ IFS=' ' read -r stamp rest </proc/uptime || fail monotonic-clock
+ [[ $stamp =~ ^[0-9]+\.[0-9]+$ ]] || fail monotonic-clock
+ now=${stamp%%.*}; ((now<end)) || fail fixture-deadline
+}
+@BATCH_SCRATCH_SNAPSHOT@
+# Data parser only: caller retains FD and supplies authenticated wanted/mode/length maps.
+# Bash dynamic scope shares pre/seen/total from verify_tree; this is not an authority factory.
+# Separately sourceable for future finite data controls without the fixture entry point.
+@BATCH_PARSE_SNAPSHOT@
+# Exact full JSON/TSV/physical membership, including authenticated empty directories.
+@VERIFY_TREE@
+# OS aliases ONLY: do lexical resolution ourselves and match every actually encountered link.
+# No realpath membership substitution, no links accepted in deployment manifests.
+normalize_os_target() {
+ local path=$1 s; local -a out=(); [[ $path == /* && ${#path}<=4096 && ! $path =~ [[:cntrl:]] ]] || fail alias-target
+ IFS=/ read -r -a pieces <<<"$path"
+ for s in "${pieces[@]}"; do case "$s" in ''|.) ;; ..) ((${#out[@]}>0)) || fail alias-root-escape; unset "out[$((${#out[@]}-1))]" ;; *) out+=("$s");; esac; done
+ ((${#out[@]}>0)) || fail alias-root-target
+ local joined; joined=$(IFS=/; printf '%s' "${out[*]}"); printf '/%s' "$joined"
+}

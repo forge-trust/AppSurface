@@ -122,7 +122,6 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
         CoverageArtifactOperationLease? nativeHolder = null;
         Task<IReadOnlyList<EvidenceReceiptStore.EvidenceReceiptKeyLease>>? acquisition = null;
         byte[]? reservationIndexBytes = null;
-        byte[]? corruptIndexBytes = null;
         var indexPath = TestPathUtils.PathUnder(root, "quota-index.json");
         var outsideSentinel = TestPathUtils.PathUnder(temporary.Path, "outside-sentinel.txt");
         await File.WriteAllTextAsync(outsideSentinel, "preserve outside fixture");
@@ -135,19 +134,27 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
             setupLeases = null;
 
             nativeHolder = CoverageArtifactOperationLease.Acquire(keyPath, exclusive: true);
-            var corruptedDuringWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            acquisition = store.AcquireAsync([key], CancellationToken.None, (_, _, _) =>
+            acquisition = store.AcquireAsync([key], CancellationToken.None);
+            if (acquisition.IsCompleted)
             {
-                reservationIndexBytes = File.ReadAllBytes(indexPath);
-                corruptIndexBytes = [(byte)'{'];
-                WritePrivateIndex(root, corruptIndexBytes);
-                nativeHolder!.Dispose();
-                nativeHolder = null;
-                corruptedDuringWait.TrySetResult();
-            });
+                await acquisition;
+                Assert.Fail("Receipt acquisition completed while the exclusive key lease was held.");
+            }
 
-            await corruptedDuringWait.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await Assert.ThrowsAsync<JsonException>(() => acquisition!.WaitAsync(TimeSpan.FromSeconds(5)));
+            // The store publishes its reservation before entering the native key retry loop.
+            reservationIndexBytes = File.ReadAllBytes(indexPath);
+            using var reservationIndex = JsonDocument.Parse(reservationIndexBytes);
+            var entry = Assert.Single(reservationIndex.RootElement.GetProperty("Entries").EnumerateArray());
+            Assert.Equal(key, entry.GetProperty("Key").GetString());
+            Assert.Equal(EvidenceReceiptQuota.EssentialReservationBytes, entry.GetProperty("EssentialReservationBytes").GetInt64());
+            Assert.Equal(1, entry.GetProperty("EssentialReservationIds").GetArrayLength());
+
+            byte[] corruptIndexBytes = [(byte)'{'];
+            WritePrivateIndex(root, corruptIndexBytes);
+            nativeHolder.Dispose();
+            nativeHolder = null;
+
+            await Assert.ThrowsAsync<JsonException>(() => acquisition.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(corruptIndexBytes, await File.ReadAllBytesAsync(indexPath));
             Assert.Equal(sentinelBytes, await File.ReadAllBytesAsync(outsideSentinel));
 
@@ -185,11 +192,6 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
             if (reservationIndexBytes is not null)
             {
                 WritePrivateIndex(root, reservationIndexBytes);
-                using var document = JsonDocument.Parse(reservationIndexBytes);
-                var entry = Assert.Single(document.RootElement.GetProperty("Entries").EnumerateArray());
-                Assert.Equal(EvidenceReceiptQuota.EssentialReservationBytes,
-                    entry.GetProperty("EssentialReservationBytes").GetInt64());
-                Assert.Equal(1, entry.GetProperty("EssentialReservationIds").GetArrayLength());
                 Assert.Equal(sentinelBytes, await File.ReadAllBytesAsync(outsideSentinel));
             }
             if (setupLeases is not null)

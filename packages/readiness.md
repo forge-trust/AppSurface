@@ -6,9 +6,9 @@ This dashboard is a maintainer review surface for package-index evidence. It is 
 
 ## Summary
 
-- Packages: 68
-- Evidence status: manifest evidence complete: 44; transitive package evidence complete: 7; proof-host evidence complete: 2; public preview held from publishing: 3; excluded by publish decision: 12
-- Product families: AppSurface: 45; Forge Trust: 2; Internal support: 18; RazorWire: 3
+- Packages: 69
+- Evidence status: manifest evidence complete: 44; transitive package evidence complete: 7; proof-host evidence complete: 2; public preview held from publishing: 3; excluded by publish decision: 13
+- Product families: AppSurface: 45; Forge Trust: 2; Internal support: 19; RazorWire: 3
 
 ## Package evidence matrix
 
@@ -55,6 +55,7 @@ This dashboard is a maintainer review surface for package-index evidence. It is 
 | AppSurface | `ForgeTrust.AppSurface.Evidence.Contracts` | public | publish | manifest evidence complete | None | None | None | [README](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md) | [notes](../releases/current.md) |
 | AppSurface | `ForgeTrust.AppSurface.Evidence.Planner` | public | publish | manifest evidence complete | None | `ForgeTrust.AppSurface.Evidence.Contracts` | `ForgeTrust.AppSurface.Evidence.Contracts` | [README](../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) | [notes](../releases/current.md) |
 | Internal support | `ForgeTrust.AppSurface.Evidence.Coverage` | support | support publish | transitive package evidence complete | None | `ForgeTrust.AppSurface.Evidence.Contracts` | `ForgeTrust.AppSurface.Evidence.Contracts` | Not applicable | [notes](../releases/unreleased.md) |
+| Internal support | `ForgeTrust.AppSurface.Evidence.Supervision` | excluded | do not publish | excluded by publish decision | None | None | None | Not applicable | [notes](../releases/unreleased.md) |
 | AppSurface | `ForgeTrust.AppSurface.Coverage` | public | publish | manifest evidence complete | None | `ForgeTrust.AppSurface.Evidence.Coverage` | `ForgeTrust.AppSurface.Evidence.Coverage` | [README](../Coverage/ForgeTrust.AppSurface.Coverage/README.md) | [notes](../releases/current.md) |
 | AppSurface | `ForgeTrust.AppSurface.Evidence.Cli` | public | publish | manifest evidence complete | None | `ForgeTrust.AppSurface.Evidence.Contracts`<br />`ForgeTrust.AppSurface.Evidence.Planner` | `ForgeTrust.AppSurface.Evidence.Contracts`<br />`ForgeTrust.AppSurface.Evidence.Coverage`<br />`ForgeTrust.AppSurface.Evidence.Planner` | [README](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md) | [notes](../releases/current.md) |
 | AppSurface | `ForgeTrust.AppSurface.Evidence.Aspire` | public | publish | manifest evidence complete | None | `ForgeTrust.AppSurface.Coverage`<br />`ForgeTrust.AppSurface.Evidence.Contracts`<br />`ForgeTrust.AppSurface.Evidence.Planner`<br />`ForgeTrust.AppSurface.Evidence.Readiness` | `ForgeTrust.AppSurface.Coverage`<br />`ForgeTrust.AppSurface.Evidence.Contracts`<br />`ForgeTrust.AppSurface.Evidence.Coverage`<br />`ForgeTrust.AppSurface.Evidence.Planner`<br />`ForgeTrust.AppSurface.Evidence.Readiness` | [README](../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md) | [notes](../releases/current.md) |

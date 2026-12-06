@@ -230,6 +230,38 @@ after every test project and coverage artifact passes validation. It does **not*
 acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and
 `GITHUB_RUN_ATTEMPT`; local patches continue through the normal local workflow.
 
+The CI collector can also accept `--observation-coverage-directory <absolute-directory>`. This option is
+limited to `collect-coverage` and requires `--coverage-cli` so the already installed same-source candidate
+CLI performs the merge. The directory must contain the exact [Observation selector set](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md#native-coverage-replays)
+as separate `observation-coverage-{selector}-{runId}-{runAttempt}` directories. Each contains unlinked
+`receipt.json` and `result.json` files, plus `coverage.cobertura.xml` when the replay flushed hits. The closed
+schema-v2 receipt binds the selector, commit, tree, SDK, repository, run, attempt, source capture hash,
+completed result hash, and Cobertura report hash. All selectors share the same source capture hash.
+The SDK is `10.0.402`. For N13–N15, a null report hash records a completed owner-death replay without
+a hit-file flush and supplies no coverage. Intake is accepted
+only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout. The bounded XML reader
+rejects DTDs, processing instructions, external references, source paths outside the checkout, any module other than Supervision, and class filenames outside
+`Evidence/ForgeTrust.AppSurface.Evidence.Supervision/`. At least one class-level source line must have a hit.
+
+The ordinary collector first validates every test project in the current solution inventory against the
+successful timings and canonical raw report paths. Only then does it copy those raw project shards plus the
+measured Observation reports into a fresh temporary source tree and merges that set through `coverage merge`. The
+already-aggregated ReportGenerator report is never an input. Before promotion, the validator checks the
+union of the original and replay source lines, including zero-hit lines. The branch denominator at each
+source line must match the largest count reported by one input. Report totals may grow by those verified
+line and branch points, and baseline covered counts must be preserved. The composed covered branch count
+at each line is bounded by the hits reported by the inputs. The original aggregate remains
+at `coverage/coverage-original.cobertura.xml`, and the exact selector results, reports and receipts remain under
+`coverage/observation-coverage-supplement/`. A source point or summary mismatch leaves the original report
+in place. The `coverage-collection-diagnostics` artifact includes
+`coverage/observation-composition-diagnostic.json` with the first failed check, expected and actual counts,
+and, where applicable, the source line number and the upper bound on branch hits. For a branch hit range,
+`expected` is the lower bound. Temporary merge staging is removed when the merge finishes or fails.
+The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
+gates consume the same primary report. The unchanged timings file remains intact, and the ordinary
+collection receipt is written afterward with the composed report hash. This intake adds observations only
+to the existing full-solution collection and does not independently close a coverage obligation.
+
 `run --scope coverage --coverage-collection <downloaded-directory>` imports that collection into fresh
 producer output. The schema-v1 receipt binds source commit/tree, SDK, Release configuration, repository,
 run and attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
