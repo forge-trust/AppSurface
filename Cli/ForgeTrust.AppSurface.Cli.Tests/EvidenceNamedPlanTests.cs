@@ -7,6 +7,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
+using ValidatorProgram = ForgeTrust.AppSurface.Evidence.Validation.Program;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -463,6 +464,42 @@ public sealed class EvidenceNamedPlanTests
         var repositoryRoot = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
         Assert.True(EvidenceContractSchemaGenerator.IsCurrent(repositoryRoot),
             "Run schema-generate with ForgeTrust.AppSurface.Evidence.Validation to update the checked-in 1.2 schema.");
+    }
+
+    [Fact]
+    public async Task SchemaCommandsRegenerateDriftedOutputAndPreserveItWhenTheOverlayIsInvalid()
+    {
+        using var fixture = TestDirectory.Create();
+        var repository = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
+        const string contracts = "ForgeTrust.AppSurface.Evidence.Contracts";
+        const string baseFile = "evidence-contracts-1.1.schema.json";
+        const string overlayFile = "evidence-contracts-1.2.overlay.json";
+        const string generatedFile = "evidence-contracts-1.2.schema.json";
+        var schemas = TestPathUtils.PathUnder(fixture.Path, "Evidence", contracts, "schemas");
+        var overlayDirectory = TestPathUtils.PathUnder(fixture.Path, "Evidence", contracts, "schema-generation");
+        Directory.CreateDirectory(schemas);
+        Directory.CreateDirectory(overlayDirectory);
+        var overlay = TestPathUtils.PathUnder(overlayDirectory, overlayFile);
+        var generated = TestPathUtils.PathUnder(schemas, generatedFile);
+        var expected = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(repository, "Evidence", contracts, "schemas", generatedFile));
+        await CopyWithWindowsLineEndingsAsync(TestPathUtils.PathUnder(repository, "Evidence", contracts, "schemas", baseFile),
+            TestPathUtils.PathUnder(schemas, baseFile));
+        await CopyWithWindowsLineEndingsAsync(TestPathUtils.PathUnder(repository, "Evidence", contracts, "schema-generation", overlayFile), overlay);
+        await File.WriteAllTextAsync(generated, "{}\n");
+
+        Task<int> RunAsync(string operation) => ValidatorProgram.RunAsync(["--operation", operation, "--repository", fixture.Path]);
+
+        Assert.Equal(1, await RunAsync("schema-verify"));
+        Assert.Equal(0, await RunAsync("schema-generate"));
+        Assert.Equal(expected, await File.ReadAllBytesAsync(generated));
+        Assert.Equal(0, await RunAsync("schema-verify"));
+
+        await File.WriteAllTextAsync(overlay, """[{"op":"remove","path":"/missing"}]""");
+        Assert.Equal(1, await RunAsync("schema-generate"));
+        Assert.Equal(expected, await File.ReadAllBytesAsync(generated));
+
+        static async Task CopyWithWindowsLineEndingsAsync(string source, string destination) =>
+            await File.WriteAllTextAsync(destination, (await File.ReadAllTextAsync(source)).ReplaceLineEndings("\r\n"));
     }
 
     [Fact]
