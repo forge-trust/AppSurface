@@ -485,9 +485,12 @@ public sealed class EvidenceNamedPlanTests
         await CopyWithWindowsLineEndingsAsync(TestPathUtils.PathUnder(repository, "Evidence", contracts, "schemas", baseFile),
             TestPathUtils.PathUnder(schemas, baseFile));
         await CopyWithWindowsLineEndingsAsync(TestPathUtils.PathUnder(repository, "Evidence", contracts, "schema-generation", overlayFile), overlay);
-        await File.WriteAllTextAsync(generated, "{}\n");
 
         Task<int> RunAsync(string operation) => ValidatorProgram.RunAsync(["--operation", operation, "--repository", fixture.Path]);
+
+        Assert.False(File.Exists(generated));
+        Assert.Equal(1, await RunAsync("schema-verify"));
+        await File.WriteAllTextAsync(generated, "{}\n");
 
         Assert.Equal(1, await RunAsync("schema-verify"));
         Assert.Equal(0, await RunAsync("schema-generate"));
@@ -500,6 +503,61 @@ public sealed class EvidenceNamedPlanTests
 
         static async Task CopyWithWindowsLineEndingsAsync(string source, string destination) =>
             await File.WriteAllTextAsync(destination, (await File.ReadAllTextAsync(source)).ReplaceLineEndings("\r\n"));
+    }
+
+    [Theory]
+    [InlineData("""[{"op":"replace","path":"$defs","value":{}}]""")]
+    [InlineData("""[{"op":"replace","path":"/","value":{}}]""")]
+    [InlineData("""[{"op":"replace","path":"/missing/child","value":{}}]""")]
+    [InlineData("""[{"op":"remove","path":"/$defs/Plan/required/0"}]""")]
+    [InlineData("""[{"op":"add","path":"/$defs/Plan/required/0","value":"RequestedProfileId"}]""")]
+    [InlineData("""[{"path":"/$defs/Plan","value":{}}]""")]
+    [InlineData("""[{"op":"replace","path":"/$defs/Plan"}]""")]
+    public async Task InvalidSchemaOverlaysFailWithoutReplacingExistingOutput(string overlay)
+    {
+        using var fixture = TestDirectory.Create();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path,
+            """{"$defs":{"Plan":{"required":["ContractVersion"]}}}""", overlay);
+        var existingOutput = Encoding.UTF8.GetBytes("existing schema bytes\n");
+        await File.WriteAllBytesAsync(generated, existingOutput);
+
+        var result = await ValidatorProgram.RunAsync(
+            ["--operation", "schema-generate", "--repository", fixture.Path]);
+
+        Assert.Equal(1, result);
+        Assert.Equal(existingOutput, await File.ReadAllBytesAsync(generated));
+    }
+
+    [Fact]
+    public async Task SchemaGenerateRejectsTheGlobalOutputOption()
+    {
+        using var fixture = TestDirectory.Create();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path,
+            """{"$defs":{"Plan":{"required":["ContractVersion"]}}}""", "[]");
+        var alternateOutput = TestPathUtils.PathUnder(fixture.Path, "alternate-schema.json");
+
+        var result = await ValidatorProgram.RunAsync(
+            ["--operation", "schema-generate", "--repository", fixture.Path, "--output", alternateOutput]);
+
+        Assert.Equal(1, result);
+        Assert.False(File.Exists(generated));
+        Assert.False(File.Exists(alternateOutput));
+    }
+
+    private static string CreateSchemaMaintenanceRepository(string repositoryRoot, string baseSchema, string overlay)
+    {
+        const string contracts = "ForgeTrust.AppSurface.Evidence.Contracts";
+        var schemas = TestPathUtils.PathUnder(repositoryRoot, "Evidence", contracts, "schemas");
+        var overlayDirectory = TestPathUtils.PathUnder(repositoryRoot, "Evidence", contracts, "schema-generation");
+        Directory.CreateDirectory(schemas);
+        Directory.CreateDirectory(overlayDirectory);
+
+        var basePath = TestPathUtils.PathUnder(schemas, "evidence-contracts-1.1.schema.json");
+        var overlayPath = TestPathUtils.PathUnder(overlayDirectory, "evidence-contracts-1.2.overlay.json");
+        var generatedPath = TestPathUtils.PathUnder(schemas, "evidence-contracts-1.2.schema.json");
+        File.WriteAllText(basePath, baseSchema);
+        File.WriteAllText(overlayPath, overlay);
+        return generatedPath;
     }
 
     [Fact]

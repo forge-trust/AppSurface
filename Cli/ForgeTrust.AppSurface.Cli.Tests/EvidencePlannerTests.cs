@@ -553,6 +553,15 @@ public sealed class EvidencePlannerTests
         Assert.Equal(EvidenceDigest.Sha256(metadata), explicitPaths.PatchSha256);
     }
 
+    [Fact]
+    public void ResolvePatchRejectsOversizedInputBeforeDecoding()
+    {
+        var patch = new byte[EvidencePlan.MaximumCapturedPatchBytes + 1];
+        patch[0] = 0xFF;
+
+        AssertPlanningCode(() => new EvidencePlanner().ResolvePatch(CreatePolicy(), patch), "ASEVD101");
+    }
+
     [Theory]
     [InlineData("\"b/src/Caf\\303\\251.cs\"", "src/Café.cs")]
     [InlineData("b/src/My File.cs\t", "src/My File.cs")]
