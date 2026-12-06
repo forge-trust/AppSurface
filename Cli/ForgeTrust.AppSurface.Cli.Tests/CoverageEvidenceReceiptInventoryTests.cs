@@ -134,6 +134,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
     {
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
+        using var history = new EnvironmentVariableScope("APPSURFACE_ARTIFACT_HOME", TestPathUtils.PathUnder(directory.Path, "history"));
         var repositoryRoot = FindRepositoryRoot();
         var solution = Path.Join(repositoryRoot, "ForgeTrust.AppSurface.slnx");
         Assert.True(File.Exists(solution));
@@ -238,7 +239,9 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         Assert.Equal(attachmentCount, attachments.Length);
         if (historyFileLimit.HasValue)
         {
-            Assert.Contains("ASCOV201 inventory:", errors.ToString(), StringComparison.Ordinal);
+            var diagnostics = errors.ToString();
+            Assert.DoesNotContain("ASCOV201 storage:", diagnostics, StringComparison.Ordinal);
+            Assert.Contains("ASCOV201 inventory:", diagnostics, StringComparison.Ordinal);
             Assert.False(File.Exists(TestPathUtils.PathUnder(stagedCoverageRoot, CoverageArtifactSession.SidecarName)));
             Assert.False(File.Exists(TestPathUtils.PathUnder(finalCoverageRoot, CoverageArtifactSession.SidecarName)));
         }

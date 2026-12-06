@@ -2291,6 +2291,85 @@ public class DocsControllerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task Search_WhenWaitingForInitialHarvest_RendersRecoveryOrPropagatesRequestCancellation(
+        bool abortRequest,
+        bool loggingFails)
+    {
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        using var requestCancellation = new CancellationTokenSource();
+        var timeout = TimeSpan.FromSeconds(5);
+        var options = new AppSurfaceDocsOptions
+        {
+            Harvest = new AppSurfaceDocsHarvestOptions { InitialRequestWaitBudgetMilliseconds = 15000 }
+        };
+        var urls = new DocsUrlBuilder(options);
+        var releaseHarvester = new TaskCompletionSource<IReadOnlyList<DocNode>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new TimeoutException("A private sanitizer failure.");
+        A.CallTo(() => _harvesterFake.HarvestAsync(A<string>._, A<CancellationToken>._)).Returns(releaseHarvester.Task);
+        A.CallTo(() => _sanitizerFake.Sanitize(A<string>._)).Throws(failure);
+        if (loggingFails)
+        {
+            A.CallTo(_controllerLoggerFake).Where(call =>
+                    call.Method.Name == nameof(ILogger.Log) && ReferenceEquals(call.Arguments[3], failure))
+                .Throws(new InvalidOperationException("The warning provider failed."));
+        }
+
+        var progress = new AppSurfaceDocsHarvestProgressReporter(
+            services,
+            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        var coordinator = new AppSurfaceDocsHarvestCoordinator(_aggregator, progress);
+        var context = new DefaultHttpContext { RequestAborted = requestCancellation.Token };
+        context.Request.PathBase = "/app";
+        context.Request.Path = "/docs/search";
+        context.Request.QueryString = new QueryString("?q=setup");
+        var controller = new DocsController(
+            _aggregator,
+            urls,
+            CreateDefaultVersionCatalogService(options),
+            new DocFeaturedPageResolver(_featuredPageResolverLoggerFake, urls),
+            options,
+            A.Fake<IWebHostEnvironment>(),
+            _controllerLoggerFake,
+            coordinator)
+        {
+            ControllerContext = CreateControllerContext(context)
+        };
+        var harvest = coordinator.EnsureStarted();
+        var request = controller.Search();
+
+        try
+        {
+            if (abortRequest)
+            {
+                await requestCancellation.CancelAsync();
+                var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request.WaitAsync(timeout));
+                Assert.Equal(requestCancellation.Token, cancelled.CancellationToken);
+                Assert.False(harvest.IsCompleted);
+            }
+            else
+            {
+                ReleaseHarvester();
+                var result = Assert.IsType<ViewResult>(await request.WaitAsync(timeout));
+                Assert.Equal("HarvestUnavailable", result.ViewName);
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+                Assert.Equal("/app/docs/search?q=setup", result.Model);
+                Assert.Equal("no-store, no-cache", context.Response.Headers.CacheControl.ToString());
+            }
+        }
+        finally
+        {
+            ReleaseHarvester();
+            Assert.Same(failure, await Assert.ThrowsAsync<TimeoutException>(() => harvest.WaitAsync(timeout)));
+        }
+
+        void ReleaseHarvester() => releaseHarvester.TrySetResult([new DocNode("Home", "README.md", "<p>Home</p>")]);
+    }
+
+    [Theory]
     [InlineData(null, false)]
     [InlineData("docs.other", false)]
     [InlineData("docs.read", true)]

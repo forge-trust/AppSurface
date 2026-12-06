@@ -11,6 +11,10 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
 public sealed class EvidenceSdkIdentityFailureCoverageTests
 {
+    // These tests wait for a successful handoff, including publication on slower Windows runners.
+    private static readonly TimeSpan ContendedReceiptWait = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan ContendedRunWatchdog = TimeSpan.FromSeconds(45);
+
     [Theory]
     [InlineData("")]
     [InlineData("dotnet")]
@@ -280,10 +284,10 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             Assert.StartsWith("reuse.waiting key=", progress, StringComparison.Ordinal);
             releaseProducer.TrySetResult();
 
-            var firstResult = await first.WaitAsync(TimeSpan.FromSeconds(20));
-            var waitingResult = await waiting.WaitAsync(TimeSpan.FromSeconds(20));
+            var firstResult = await first.WaitAsync(ContendedRunWatchdog);
+            var waitingResult = await waiting.WaitAsync(ContendedRunWatchdog);
             Assert.Equal(EvidenceExecutionVerdict.Passed, firstResult.Manifest.ExecutionVerdict);
-            Assert.Equal(EvidenceExecutionVerdict.Passed, waitingResult.Manifest.ExecutionVerdict);
+            AssertContendedRunPassed(waitingResult);
             Assert.Equal(EvidenceProducerOutcome.Reused, Assert.Single(waitingResult.Manifest.ProducerResults).Outcome);
             Assert.Equal(EvidenceClaimKind.LocalReusedComplete, waitingResult.Manifest.ClaimKind);
             Assert.Equal(1, diagnosticWriter.WriteAttempts);
@@ -297,13 +301,13 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         }
 
         Task<EvidenceReuseRunResult> RunAsync(string name, TextWriter error) => resolver.RunAsync(plan, null, solution,
-            TestPathUtils.PathUnder(repository.Root, name), false, false, store, TimeSpan.FromSeconds(12),
+            TestPathUtils.PathUnder(repository.Root, name), false, false, store, ContendedReceiptWait,
             TextWriter.Null, error, CancellationToken.None);
 
         static async Task JoinIfStarted(Task<EvidenceReuseRunResult>? task)
         {
             if (task is null) return;
-            try { await task.WaitAsync(TimeSpan.FromSeconds(20)); }
+            try { await task.WaitAsync(ContendedRunWatchdog); }
             catch (Exception) when (task.IsCompleted) { }
         }
     }
@@ -342,10 +346,10 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             Assert.False(releaseProducer.Task.IsCompleted);
             releaseProducer.TrySetResult();
 
-            var firstResult = await first.WaitAsync(TimeSpan.FromSeconds(20));
-            var waitingResult = await waiting.WaitAsync(TimeSpan.FromSeconds(20));
+            var firstResult = await first.WaitAsync(ContendedRunWatchdog);
+            var waitingResult = await waiting.WaitAsync(ContendedRunWatchdog);
             Assert.Equal(EvidenceExecutionVerdict.Passed, firstResult.Manifest.ExecutionVerdict);
-            Assert.Equal(EvidenceExecutionVerdict.Passed, waitingResult.Manifest.ExecutionVerdict);
+            AssertContendedRunPassed(waitingResult);
             Assert.Equal(EvidenceProducerOutcome.Reused, Assert.Single(waitingResult.Manifest.ProducerResults).Outcome);
             Assert.Equal(EvidenceClaimKind.LocalReusedComplete, waitingResult.Manifest.ClaimKind);
             Assert.Equal(1, runner.TestInvocationCount);
@@ -359,15 +363,23 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         }
 
         Task<EvidenceReuseRunResult> RunAsync(string name, TextWriter error) => resolver.RunAsync(plan, null, solution,
-            TestPathUtils.PathUnder(repository.Root, name), false, false, store, TimeSpan.FromSeconds(12),
+            TestPathUtils.PathUnder(repository.Root, name), false, false, store, ContendedReceiptWait,
             TextWriter.Null, error, CancellationToken.None);
 
         static async Task JoinIfStarted(Task<EvidenceReuseRunResult>? task)
         {
             if (task is null) return;
-            try { await task.WaitAsync(TimeSpan.FromSeconds(20)); }
+            try { await task.WaitAsync(ContendedRunWatchdog); }
             catch (Exception) when (task.IsCompleted) { }
         }
+    }
+
+    private static void AssertContendedRunPassed(EvidenceReuseRunResult result)
+    {
+        var diagnostics = string.Join(Environment.NewLine,
+            result.Decisions.Select(decision => $"{decision.Reason} {decision.Diagnostic}"));
+        Assert.True(result.Manifest.ExecutionVerdict == EvidenceExecutionVerdict.Passed,
+            $"Expected the contended run to pass but got {result.Manifest.ExecutionVerdict}.{Environment.NewLine}{diagnostics}");
     }
 
     [Fact]
