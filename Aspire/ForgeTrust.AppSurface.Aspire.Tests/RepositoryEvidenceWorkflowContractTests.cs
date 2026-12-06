@@ -463,8 +463,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var coverageSecurity = jobs["coverage-security-platform"].AsMapping();
         Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate"], coverageSecurity["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageSecurity["if"].AsScalar());
-        Assert.Equal(["ubuntu-latest", "windows-latest", "macos-latest"],
-            coverageSecurity["strategy"].AsMapping()["matrix"].AsMapping()["os"].AsSequence().Select(os => os.AsScalar()));
+        Assert.Equal("${{ matrix.timeout_minutes }}", coverageSecurity["timeout-minutes"].AsScalar());
+        var coverageRunners = coverageSecurity["strategy"].AsMapping()["matrix"].AsMapping()["include"].AsSequence();
+        Assert.Equal([("ubuntu-latest", "20"), ("windows-latest", "50"), ("macos-latest", "40")],
+            coverageRunners.Select(node => node.AsMapping())
+                .Select(runner => (runner["os"].AsScalar(), runner["timeout_minutes"].AsScalar())));
         var securitySteps = coverageSecurity["steps"].AsSequence();
         var canonicalCheckout = FindStep(securitySteps, "Preserve committed bytes on Windows");
         Assert.Equal("${{ runner.os == 'Windows' }}", canonicalCheckout["if"].AsScalar());
