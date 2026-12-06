@@ -77,7 +77,6 @@ def sha(data):
 def root_deadline(end):
     # /proc/uptime is CLOCK_BOOTTIME, which must not be assumed equal to Python's
     # CLOCK_MONOTONIC across a host suspend. Both are bounded by the original outer end.
-    before = time.monotonic()
     with open('/proc/uptime', encoding='ascii') as source:
         stamp = source.read(128).split()[0]
     require(re.fullmatch(r'[0-9]+\.[0-9]+', stamp), 'root-clock-shape')

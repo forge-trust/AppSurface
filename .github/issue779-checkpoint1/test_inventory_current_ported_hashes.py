@@ -26,6 +26,8 @@ class CurrentPortedInventoryTests(unittest.TestCase):
         # fixed baseline can dispatch native work.
         paths = [row["ported_path"] for row in ported]
         self.assertEqual(len(paths), len(set(paths)))
+        staging_path = "procedures/staging.py"
+        self.assertIn(staging_path, paths)
 
     def test_stale_port_pin_is_rejected_before_any_dispatch(self):
         original_read = driver.binding.read

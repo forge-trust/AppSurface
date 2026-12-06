@@ -416,16 +416,29 @@ class WorkerHitCustodyTests(unittest.TestCase):
             paths = [Path(directory) / name for name in names]
             for path in set(paths):
                 path.write_bytes(self.raw)
-            originals = [os.open(path, os.O_RDONLY) for path in paths]
-            fd_names = {fd: str(path) for fd, path in zip(originals, paths)}
-            pids = pids or (42,) * len(originals)
-            events = b"".join(worker_hits.EVENT.pack(
-                worker_hits.EVENT.size, 3, 0, worker_hits.EVENT.size,
-                worker_hits.FAN_CLOSE_WRITE, fd, pid) for fd, pid in zip(originals, pids))
+            originals = []
+            pending_originals = set()
             retained = {}
             try:
+                for path in paths:
+                    fd = os.open(path, os.O_RDONLY)
+                    originals.append(fd)
+                    pending_originals.add(fd)
+                fd_names = {fd: str(path) for fd, path in zip(originals, paths)}
+                pids = pids or (42,) * len(originals)
+                events = b"".join(worker_hits.EVENT.pack(
+                    worker_hits.EVENT.size, 3, 0, worker_hits.EVENT.size,
+                    worker_hits.FAN_CLOSE_WRITE, fd, pid) for fd, pid in zip(originals, pids))
+
+                real_close = os.close
+
+                def close_original(fd):
+                    real_close(fd)
+                    pending_originals.discard(fd)
+
                 with (patch.object(os, "read", return_value=events),
-                      patch.object(os, "readlink", side_effect=lambda ref: fd_names[int(ref.rsplit("/", 1)[1])])):
+                      patch.object(os, "readlink", side_effect=lambda ref: fd_names[int(ref.rsplit("/", 1)[1])]),
+                      patch.object(os, "close", side_effect=close_original)):
                     if expected_error:
                         with self.assertRaisesRegex(ValueError, expected_error):
                             worker_hits.retain_events(100, leaves, retained)
@@ -435,15 +448,19 @@ class WorkerHitCustodyTests(unittest.TestCase):
                     with self.assertRaises(OSError):
                         os.fstat(fd)
                 return retained
-            except Exception:
+            except BaseException:
                 for _, fd in retained.values():
-                    os.close(fd)
-                for fd in originals:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
                 raise
+            finally:
+                for fd in pending_originals:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
 
 class WorkerHitTransferTests(unittest.TestCase):

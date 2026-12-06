@@ -95,10 +95,11 @@ internal static class ObservationCoverageSupplement
 
         var primaryBytes = await ReadBoundedRegularFileAsync(primaryReport, MaximumReportBytes, cancellationToken).ConfigureAwait(false);
         var originalHash = Hash(primaryBytes);
+        var originalReportFile = new ValidatedFile(ReportFileName, originalReport, originalHash, MaximumReportBytes);
         var baseline = ValidateReport(primaryBytes, root, ReportOrigin.ReportGenerator);
         IncludePoints(expectedPoints, baseline.Points);
         File.Copy(primaryReport, originalReport, overwrite: false);
-        await VerifyHashAsync(originalReport, originalHash, cancellationToken).ConfigureAwait(false);
+        await VerifyBoundedHashAsync(originalReportFile, cancellationToken).ConfigureAwait(false);
 
         Directory.CreateDirectory(retainedSupplement);
         var retainedSelector = PathUtils.PathUnder(retainedSupplement, BaselineSelector);
@@ -148,7 +149,7 @@ internal static class ObservationCoverageSupplement
                 var rawReport = rawReportFiles[index];
                 var stagedReport = rawReport with { Path = PathUtils.PathUnder(shardDirectory, rawReport.Name) };
                 File.Copy(rawReport.Path, stagedReport.Path, overwrite: false);
-                await VerifyHashAsync(stagedReport.Path, rawReport.Sha256, cancellationToken).ConfigureAwait(false);
+                await VerifyBoundedHashAsync(stagedReport, cancellationToken).ConfigureAwait(false);
                 stagedReports.Add(stagedReport);
             }
             cancellationToken.ThrowIfCancellationRequested();
@@ -177,7 +178,7 @@ internal static class ObservationCoverageSupplement
             };
             await merge(coverageCliPath, arguments, cancellationToken).ConfigureAwait(false);
 
-            await VerifyHashAsync(originalReport, originalHash, cancellationToken).ConfigureAwait(false);
+            await VerifyBoundedHashAsync(originalReportFile, cancellationToken).ConfigureAwait(false);
             ValidateSelectorInventory(input, run);
             if (!File.Exists(observationInput.Report.Path))
                 throw new InvalidDataException("Observation selector report presence changed during merge.");
@@ -188,7 +189,7 @@ internal static class ObservationCoverageSupplement
                 await VerifyBoundedHashAsync(retained, cancellationToken).ConfigureAwait(false);
             }
             foreach (var rawReport in rawReportFiles)
-                await VerifyHashAsync(rawReport.Path, rawReport.Sha256, cancellationToken).ConfigureAwait(false);
+                await VerifyBoundedHashAsync(rawReport, cancellationToken).ConfigureAwait(false);
             foreach (var stagedReport in stagedReports)
                 await VerifyBoundedHashAsync(stagedReport, cancellationToken).ConfigureAwait(false);
 
@@ -220,7 +221,8 @@ internal static class ObservationCoverageSupplement
 
             await File.WriteAllBytesAsync(composedTemporary, composed.Bytes, cancellationToken).ConfigureAwait(false);
             File.Move(composedTemporary, primaryReport, overwrite: true);
-            await VerifyHashAsync(primaryReport, Hash(composed.Bytes), cancellationToken).ConfigureAwait(false);
+            var promotedReport = new ValidatedFile(ReportFileName, primaryReport, Hash(composed.Bytes), MaximumReportBytes);
+            await VerifyBoundedHashAsync(promotedReport, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -810,17 +812,28 @@ internal static class ObservationCoverageSupplement
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         if (input.Length != length) throw new InvalidDataException("Canonical raw coverage report changed while it was opened.");
-        var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(input, cancellationToken).ConfigureAwait(false));
-        if (input.Length != length) throw new InvalidDataException("Canonical raw coverage report changed while it was read.");
-        return hash;
-    }
-
-    private static async Task VerifyHashAsync(string path, string expected, CancellationToken cancellationToken)
-    {
-        RejectRegularFile(path);
-        await using var input = File.OpenRead(path);
-        var actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(input, cancellationToken).ConfigureAwait(false));
-        if (actual != expected) throw new InvalidDataException("Observation coverage staging bytes changed during merge.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[64 * 1024];
+        var bytesRemaining = length;
+        while (bytesRemaining > 0)
+        {
+            var bytesToRead = (int)Math.Min(buffer.Length, bytesRemaining);
+            try
+            {
+                await input.ReadExactlyAsync(buffer.AsMemory(0, bytesToRead), cancellationToken).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException error)
+            {
+                throw new InvalidDataException("Canonical raw coverage report changed while it was read.", error);
+            }
+            hash.AppendData(buffer, 0, bytesToRead);
+            bytesRemaining -= bytesToRead;
+        }
+        var extraBytesRead = await input.ReadAsync(buffer.AsMemory(0, 1), cancellationToken).ConfigureAwait(false);
+        var finalLength = input.Length;
+        if (extraBytesRead != 0 || finalLength != length)
+            throw new InvalidDataException("Canonical raw coverage report changed while it was read.");
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));

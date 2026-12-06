@@ -52,7 +52,7 @@ def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
     build, capture = prepared["build"], prepared["capture"]
     binding.verify_build(build, prepared["capture_raw"], context["source"], context["selector"], deadline=deadline)
     source_root = Path(build["source_root"])
-    owner = load_current(HERE.parent / "owner-death/adapter.py", capture, source_root, binding, deadline=deadline)
+    staging = load_current(HERE.parent / "staging.py", capture, source_root, binding, deadline=deadline)
     workspace = load_current(HERE.parent / "owner-death/workspace.py", capture, source_root, binding, deadline=deadline)
     image = build["helpers"][helper_id]["image"]
     namespace, entry = HELPERS[helper_id]
@@ -71,16 +71,16 @@ def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
     generation.mkdir(mode=0o755)
     generation.chmod(0o755)
     root = generation / "bundle"
-    nodes = owner._copy_tree(Path(image["root"]), root, image["files"], set(image["directories"]),
-                             workspace, deadline=deadline, seal=True)
+    nodes = staging.copy_tree(Path(image["root"]), root, image["files"], set(image["directories"]),
+                              workspace, deadline=deadline, seal=True)
     node = {"schema": "issue779-build-node-inventory-v1", "root_name": "tool", **nodes}
-    raw = owner.canonical(node)
+    raw = staging.canonical(node)
     tsv = "".join(f"{row['mode']}\t{row['sha256']}\t{name}\n"
                   for name, row in sorted(nodes["files"].items())).encode()
     control = prepared["control"]
     map_path, nodes_path = control / (helper_id + ".tsv"), control / (helper_id + "-nodes.json")
-    owner.save(map_path, tsv)
-    owner.save(nodes_path, raw)
+    staging.save(map_path, tsv)
+    staging.save(nodes_path, raw)
     os.chmod(map_path, 0o444)
     os.chmod(nodes_path, 0o444)
     require(time.monotonic() < deadline, "late-helper-copy")

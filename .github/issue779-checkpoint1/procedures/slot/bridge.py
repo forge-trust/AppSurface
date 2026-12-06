@@ -191,9 +191,9 @@ def prerequisites(context, *, deadline):
     output = binding.verify_dispatcher_inputs(
         context, cap_raw, build_raw, deadline=deadline, read_input=read, decode_input=decode, need=need,
     )
-    owner = load(C1 / "procedures/owner-death/adapter.py", capture, source_root, deadline=deadline)
-    prepared = owner.prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw,
-                                              deadline=deadline, source_sealed=False)
+    staging = load(C1 / "procedures/staging.py", capture, source_root, deadline=deadline)
+    prepared = staging.prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw,
+                                                 deadline=deadline, source_sealed=False)
     helpers = load(C1 / "procedures/slot/helpers.py", capture, source_root, deadline=deadline)
     peer = helpers.build_peer_inputs(context, prepared, binding, deadline=deadline)
     base = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
@@ -201,7 +201,7 @@ def prerequisites(context, *, deadline):
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=min(15, remaining(deadline)), check=False)
     need(base.returncode == 0 and re.fullmatch(b"[0-9a-f]{40}\\n", base.stdout), "current-parent")
-    return binding, owner, capture, build, prepared, peer, base.stdout.decode().strip(), output
+    return binding, staging, capture, build, prepared, peer, base.stdout.decode().strip(), output
 
 
 def slot_modules(case, capture, source_root, *, deadline):
@@ -287,17 +287,17 @@ def verify_command_logs(output, commands, capture, *, deadline):
 
 
 def execute_case(context, *, deadline):
-    binding, owner, capture, build, prepared, peer, base, output = prerequisites(context, deadline=deadline)
+    binding, staging, capture, build, prepared, peer, base, output = prerequisites(context, deadline=deadline)
     source_root, control = Path(build["source_root"]), prepared["control"]
     case = context["selector"]
     reviewed = prepared["retained"] / "reviewed"
     reviewed.mkdir(mode=0o700)
     checkpoint = checkpoint_source(case, source_root, capture, deadline=deadline)
-    owner.save(reviewed / "checkpoint-n01-n02-v5.sh", checkpoint)
+    staging.save(reviewed / "checkpoint-n01-n02-v5.sh", checkpoint)
     os.chmod(reviewed / "checkpoint-n01-n02-v5.sh", 0o444)
-    install_retainer(case, source_root, capture, owner.save, reviewed, deadline=deadline)
+    install_retainer(case, source_root, capture, staging.save, reviewed, deadline=deadline)
     dispatch_raw = dispatch_source(case, source_root, capture, deadline=deadline)
-    owner.save(reviewed / "dispatch.sh", dispatch_raw)
+    staging.save(reviewed / "dispatch.sh", dispatch_raw)
     os.chmod(reviewed / "dispatch.sh", 0o444)
     audit_module = load(C1 / "procedures/os_audit.py", capture, source_root, deadline=deadline)
     extra_flags = additional_arguments(case, context, prepared, binding, capture, source_root, reviewed, deadline=deadline)
@@ -307,7 +307,7 @@ def execute_case(context, *, deadline):
     audit = audit_owner.build(
         str(prepared["roots"]["runtime"]), str(prepared["roots"]["tool"]), False, str(peer["root"]),
         additional_helpers=tuple(extra_roots))
-    owner.save(control / "os-audit.json", audit)
+    staging.save(control / "os-audit.json", audit)
     native = load(C1 / "procedures/native_process.py", capture, source_root, deadline=deadline)
     commands_output = output / "commands"
     commands_output.mkdir(mode=0o700)
@@ -372,7 +372,7 @@ def execute_case(context, *, deadline):
     for name, raw in values.items():
         path = retained / name
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        owner.save(path, raw)
+        staging.save(path, raw)
     packet = {"schema": "issue779-checkpoint1-native-family-v1", "source": context["source"], "selector": case,
         "input_generation": context["generation"], "source_capture_sha256": context["capture_sha256"],
         "build_receipt_sha256": context["build_receipt_sha256"], "base_revision": base,
@@ -381,7 +381,7 @@ def execute_case(context, *, deadline):
     result = validate_packet(context, packet, prepared["capture_raw"], prepared["build_raw"], values,
                              archive_raw=archive, deadline=deadline)
     for name in (("N01", "N02", "N03") if case == "None" else (case,)):
-        owner.save(output / (name + "-evidence.json"), canonical(packet))
+        staging.save(output / (name + "-evidence.json"), canonical(packet))
     return result
 
 

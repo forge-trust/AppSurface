@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import subprocess
 import time
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -27,6 +28,7 @@ def load(name, path):
 
 driver = load("c1_driver_diagnostic", ROOT / "run-native.py")
 audit = load("c1_audit_diagnostic", ROOT / "procedures/os_audit.py")
+staging = load("c1_staging_diagnostic", ROOT / "procedures/staging.py")
 
 
 class DriverDiagnosticTests(unittest.TestCase):
@@ -70,6 +72,24 @@ class DriverDiagnosticTests(unittest.TestCase):
         with patch.object(owner, "no_link_chain", return_value=info):
             value = self.observe(lambda: owner.inventory("/private-canary/owned-tree"))
         self.assertEqual((value["category"], value["stage"]), ("audit-sealed-root", "audit-inventory"))
+        self.assert_closed(value)
+
+    def test_staging_copy_failure_keeps_the_input_staging_stage(self):
+        with tempfile.TemporaryDirectory(prefix="c1-staging-diagnostic-") as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            target = root / "target"
+            target.mkdir()
+            try:
+                staging.copy_tree(source, target, {}, set(), None,
+                                  deadline=time.monotonic() + 5)
+            except OSError as error:
+                value = driver.failure_diagnostic(error)
+            else:
+                self.fail("The occupied staging target did not reject")
+        self.assertEqual((value["category"], value["stage"]),
+                         ("native-os-error", "input-staging"))
         self.assert_closed(value)
 
     def test_unknown_messages_and_malformed_rejected_payloads_are_not_echoed(self):

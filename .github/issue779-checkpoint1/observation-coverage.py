@@ -107,7 +107,7 @@ def capture():
     hits.mkdir(mode=0o700)
     report = work / "supervisor.json"
     measure(inputs, "supervisor", "json", report, hits, MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
-    replay_raw = verify_replay(work, pristine, selector)
+    verify_replay(work, pristine, selector)
     binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
     report = measure_worker_replay(inputs, report, selector)
     replay_raw = verify_replay(report.parent, pristine, selector)

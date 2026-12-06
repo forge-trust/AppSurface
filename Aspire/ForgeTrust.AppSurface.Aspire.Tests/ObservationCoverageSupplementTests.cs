@@ -143,10 +143,9 @@ public sealed class ObservationCoverageSupplementTests
         switch (shape)
         {
             case "absolute class filenames":
-                foreach (var coverageClass in root.Elements("packages").Elements("package")
-                    .Elements("classes").Elements("class"))
+                foreach (var filename in root.Elements("packages").Elements("package")
+                    .Elements("classes").Elements("class").Select(coverageClass => coverageClass.Attribute("filename")!))
                 {
-                    var filename = coverageClass.Attribute("filename")!;
                     filename.Value = Path.GetFullPath(filename.Value, fixture.RepositoryRoot);
                 }
                 break;
@@ -1350,6 +1349,30 @@ public sealed class ObservationCoverageSupplementTests
             fixture.ComposeAsync(MutateInputDuringMerge));
 
         Assert.Equal("Observation coverage staging bytes changed during merge.", exception.Message);
+        Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.PrimaryReport));
+        Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.OriginalReport));
+        Assert.NotNull(fixture.ScratchRoot);
+        Assert.False(Directory.Exists(fixture.ScratchRoot));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsRawProjectShardGrowingBeyondReportBoundDuringMerge()
+    {
+        using var fixture = new Fixture();
+        var originalReport = await File.ReadAllBytesAsync(fixture.PrimaryReport);
+        var merge = fixture.MergeCallback(fixture.ReportGeneratorOutput());
+
+        async Task GrowRawReportBeyondBound(string executable, IReadOnlyList<string> arguments,
+            CancellationToken cancellationToken)
+        {
+            await merge(executable, arguments, cancellationToken);
+            await using var stream = new FileStream(fixture.RawReports[0], FileMode.Open, FileAccess.Write, FileShare.None);
+            stream.SetLength(64L * 1024 * 1024 + 1);
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(GrowRawReportBeyondBound));
+
+        Assert.Equal("Canonical raw coverage report is empty or exceeds its size bound.", error.Message);
         Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.PrimaryReport));
         Assert.Equal(originalReport, await File.ReadAllBytesAsync(fixture.OriginalReport));
         Assert.NotNull(fixture.ScratchRoot);

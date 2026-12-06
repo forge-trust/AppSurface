@@ -423,6 +423,32 @@ public sealed class LinuxOutputPipesTests
     }
 
     [Fact]
+    public async Task WorkerFinalizerReportsFatalCloseAsFailedSettlementAndPreservesDisposalFault()
+    {
+        var failure = new OutOfMemoryException("writer close");
+        var first = new CountedWriteCloser(error: failure);
+        var second = new CountedWriteCloser();
+        var stdout = new GatedReadStream();
+        var stderr = new GatedReadStream();
+        stdout.ReleaseEof();
+        stderr.ReleaseEof();
+        var owner = new SupervisionOutputPipeOwnership(stdout, stderr, first, second);
+        var collection = owner.BeginCollectAsync(default);
+        var observations = new List<SupervisionOutputReceipt>();
+
+        var finalization = LinuxWorkerProcess.JoinMonitorAndCloseOutputAsync(Task.CompletedTask,
+            () => owner.FinalizeWorkerOutputAsync(observations.Add));
+
+        Assert.Equal((false, true), await finalization.WaitAsync(Guard));
+        Assert.Same(await collection.WaitAsync(Guard), Assert.Single(observations));
+        Assert.Equal(1, first.CloseCount);
+        Assert.Equal(1, second.CloseCount);
+        Assert.Equal(1, stdout.DisposeCount);
+        Assert.Equal(1, stderr.DisposeCount);
+        Assert.Same(failure, await Assert.ThrowsAsync<OutOfMemoryException>(() => owner.DisposeAsync().AsTask()));
+    }
+
+    [Fact]
     public async Task LoweredSharedBudgetCountsOverflowWithoutDetachedSiblingOrRaisedLimits()
     {
         var writes = Writes();

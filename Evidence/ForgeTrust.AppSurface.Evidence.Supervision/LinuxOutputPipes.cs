@@ -332,7 +332,8 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
     /// <param name="observeJoined">Retains the original receipt before disposal, including a failed receipt.</param>
     /// <returns>Whether disposal succeeded and whether any output operation failed.</returns>
     /// <remarks>Every later operation is attempted even when a local writer close or collector join fails.
-    /// The worker owner combines these results with its native unit and monitor checks before publishing settlement.</remarks>
+    /// The worker path reports nonrecoverable faults as failed settlement so the owner can finish its native checks and cleanup.
+    /// Direct disposal still retains the original fault.</remarks>
     internal async Task<(bool Closed, bool Failed)> FinalizeWorkerOutputAsync(Action<SupervisionOutputReceipt> observeJoined)
     {
         var failed = false;

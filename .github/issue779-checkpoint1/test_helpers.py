@@ -26,7 +26,7 @@ class CurrentModuleLoading(unittest.TestCase):
     def test_executes_the_verified_buffer_with_its_source_origin(self):
         with tempfile.TemporaryDirectory(prefix="c1-current-module-") as temporary:
             source_root = Path(temporary).resolve()
-            path = source_root / "owner-death" / "adapter.py"
+            path = source_root / "procedures" / "staging.py"
             raw = b'VALUE = "verified fixture"\n'
             relative = path.relative_to(source_root).as_posix()
             capture = {"files": {relative: {"sha256": hashlib.sha256(raw).hexdigest()}}}

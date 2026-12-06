@@ -85,10 +85,9 @@ def failure_diagnostic(error):
     for path, function in frames:
         if path == str(HERE / "run-native.py"):
             stage = {"prepare": "plan-preparation", "run": "native-dispatch"}.get(function, stage)
-        elif path == str(HERE / "procedures/owner-death/adapter.py"):
-            stage = {"_context": "adapter-inputs", "prepare_verified_inputs": "input-staging",
-                     "_copy_tree": "input-staging", "_copy_file": "input-staging",
-                     "materialize": "fixture-materialization", "run_bounded": "native-dispatch"}.get(function, stage)
+        elif path == str(HERE / "procedures/staging.py"):
+            stage = {"prepare_verified_inputs": "input-staging",
+                     "copy_tree": "input-staging", "_copy_file": "input-staging"}.get(function, stage)
         elif path == str(HERE / "procedures/slot/helpers.py"):
             stage = "helper-preparation"
         elif path == audit_path:
