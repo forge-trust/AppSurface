@@ -12,6 +12,9 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Compares filesystem construction occurrences in two pinned repository snapshots.</summary>
 internal static partial class PathPolicyVerifier
 {
+    private const string ReleaseConfiguration = "Release";
+    private static readonly string[] Configurations = [ReleaseConfiguration, "Debug"];
+
     /// <summary>Runs the same committed comparison for an event or a local target ref.</summary>
     internal static async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
     {
@@ -81,10 +84,11 @@ internal static partial class PathPolicyVerifier
             var scratch = PhysicalDirectory(temporary);
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
-            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, range.HeadCommit, headFiles,
+            await MaterializeSnapshotsAsync(repository, range.HeadCommit, headFiles,
                 headRoot, scratch, cancellationToken);
             if (partialTypes.Count > 0)
-                await AddPartialTypeSourcesAsync(headRoot, headFiles.Keys, partialTypes, pathsToCompare, cancellationToken);
+                await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
+                    partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
             var (head, expandedHeadPaths) = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
                 lateSourceCandidates: requiredPaths);
@@ -102,7 +106,7 @@ internal static partial class PathPolicyVerifier
             {
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
-                await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, range.BaseCommit, baseFiles,
+                await MaterializeSnapshotsAsync(repository, range.BaseCommit, baseFiles,
                     baseRoot, scratch, cancellationToken);
                 (before, _) = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
             }
@@ -254,6 +258,17 @@ internal static partial class PathPolicyVerifier
         || extension is ".props" or ".targets" && !directoryBuildInput
         || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
 
+    private static async Task MaterializeSnapshotsAsync(string repository, string commit,
+        IReadOnlyDictionary<string, RepositoryTreeBlob> files, string root, string scratch, CancellationToken cancellationToken)
+    {
+        // Projects can place generated files outside the SDK's usual configuration-specific output directories.
+        foreach (var configuration in Configurations)
+        {
+            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, commit, files,
+                PathUtils.PathUnder(root, configuration), scratch, cancellationToken);
+        }
+    }
+
     private static async Task AddPartialTypeSourcesAsync(string headRoot, IEnumerable<string> paths,
         IReadOnlySet<string> partialTypes, HashSet<string> sources, CancellationToken cancellationToken)
     {
@@ -379,11 +394,10 @@ internal static partial class PathPolicyVerifier
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
         var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var configuration in new[] { "Release", "Debug" })
+        foreach (var configuration in Configurations)
         {
-            // Evaluate and capture each configuration in turn. The snapshot's projects may share restore inputs.
-            var contexts = await PathPolicyCompilation.LoadAsync(root, paths, dotnet, PathUtils.PathUnder(scratch, configuration),
-                cancellationToken, expandOwners, lateSourceCandidates, configuration);
+            var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
+                PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration);
             coveredPaths.UnionWith(contexts.Select(context => context.Path));
             foreach (var context in contexts)
             {

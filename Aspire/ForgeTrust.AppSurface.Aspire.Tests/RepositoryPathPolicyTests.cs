@@ -74,8 +74,9 @@ public sealed class RepositoryPathPolicyTests
         const string existingPath = "src/DebugOnlyExistingPaths.cs";
         const string existingSource = """
             using System.IO;
+            using System.Text.RegularExpressions;
 
-            internal static class DebugOnlyExistingPaths
+            internal static partial class DebugOnlyExistingPaths
             {
             #if DEBUG
                 internal static string Read(string root, string child)
@@ -83,6 +84,9 @@ public sealed class RepositoryPathPolicyTests
                     var path = $"{root}/{child}";
                     return File.ReadAllText(path);
                 }
+            #else
+                [GeneratedRegex("example")]
+                internal static partial Regex ReportPattern();
             #endif
 
                 internal static string Label() => "original";
@@ -98,6 +102,21 @@ public sealed class RepositoryPathPolicyTests
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [existingPath] = existingSource,
+                ["src/Directory.Build.targets"] = """
+                    <Project>
+                      <PropertyGroup>
+                        <CompilerGeneratedFilesOutputPath>obj/policy-generated</CompilerGeneratedFilesOutputPath>
+                      </PropertyGroup>
+                      <Target Name="CheckGeneratedSourceIsolation" BeforeTargets="CoreCompile"
+                              Condition="'$(Configuration)' == 'Debug' And '$(EmitCompilerGeneratedFiles)' == 'true'">
+                        <ItemGroup>
+                          <StaleGeneratedSource Include="$(CompilerGeneratedFilesOutputPath)/**/*.cs" />
+                        </ItemGroup>
+                        <Error Condition="'@(StaleGeneratedSource)' != ''"
+                               Text="Debug compiler capture reused generated sources from another configuration." />
+                      </Target>
+                    </Project>
+                    """,
             });
         await repository.CreateBranchAsync("debug-only-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
         {
