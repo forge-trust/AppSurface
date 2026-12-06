@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Threading.Channels;
+using FakeItEasy;
+using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.RazorWire.Streams;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -448,20 +451,120 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     }
 
     [Fact]
-    public async Task ProgressReporter_ShouldRetryTerminalPublicationAfterARecoverableFailure()
+    public async Task ProgressReporter_ShouldSerializeBackgroundPublishingWhenASuccessorClaimsBeforeTheOldWorkerExits()
     {
-        var hub = new FailingOnceTerminalRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
+        var timeout = TimeSpan.FromSeconds(5);
+        var hub = A.Fake<IRazorWireStreamHub>();
+        var published = new ConcurrentQueue<string>();
+        var firstSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstClaimReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeFirstWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstWorkerExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var successorSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSuccessorSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var latestSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationCount = 0;
+        var overlappingPublicationObserved = 0;
+        A.CallTo(() => hub.PublishAsync(A<string>._, A<string>._, A<RazorWireStreamPublishOptions?>._))
+            .ReturnsLazily((string _, string message, RazorWireStreamPublishOptions? _) =>
+            {
+                published.Enqueue(message);
+                var ordinal = Interlocked.Increment(ref publicationCount);
+                if ((ordinal > 2 && !releaseFirstSend.Task.IsCompleted)
+                    || (ordinal > 4 && !releaseSuccessorSend.Task.IsCompleted))
+                {
+                    Interlocked.Exchange(ref overlappingPublicationObserved, 1);
+                }
+
+                if (ordinal == 2)
+                {
+                    firstSendStarted.TrySetResult();
+                    return new ValueTask(releaseFirstSend.Task);
+                }
+
+                if (ordinal == 4)
+                {
+                    successorSendStarted.TrySetResult();
+                    return new ValueTask(releaseSuccessorSend.Task);
+                }
+
+                if (message.Contains("Latest queued activity.", StringComparison.Ordinal))
+                {
+                    latestSendStarted.TrySetResult();
+                }
+
+                return ValueTask.CompletedTask;
+            });
+        using var provider = new ServiceCollection().AddSingleton(hub).BuildServiceProvider();
         var reporter = new AppSurfaceDocsHarvestProgressReporter(
             provider,
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
+        try
+        {
+            await reporter.ActivityAsync(runId, "First held publication.");
+            await firstSendStarted.Task.WaitAsync(timeout);
+            reporter.ObserveNextPublicationHandoff(new(firstClaimReleased, resumeFirstWorker.Task, firstWorkerExited));
+            await reporter.ActivityAsync(runId, "Superseded queued activity.");
+            await reporter.ActivityAsync(runId, "Coalesced activity.");
+            releaseFirstSend.TrySetResult();
+            await firstClaimReleased.Task.WaitAsync(timeout);
+            Assert.Equal(3, Volatile.Read(ref publicationCount));
+
+            await reporter.ActivityAsync(runId, "Successor held publication.");
+            await successorSendStarted.Task.WaitAsync(timeout);
+            resumeFirstWorker.TrySetResult();
+            await firstWorkerExited.Task.WaitAsync(timeout);
+            await reporter.ActivityAsync(runId, "Latest queued activity.");
+        }
+        finally
+        {
+            releaseFirstSend.TrySetResult();
+            resumeFirstWorker.TrySetResult();
+            releaseSuccessorSend.TrySetResult();
+        }
+
+        await latestSendStarted.Task.WaitAsync(timeout);
+        Assert.Equal(0, Volatile.Read(ref overlappingPublicationObserved));
+        Assert.Equal(5, published.Count);
+        Assert.Contains("Latest queued activity.", published.Last(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProgressReporter_ShouldRetryTerminalPublicationAfterARecoverableFailure(bool throwOnWarning)
+    {
+        var hub = new FailingOnceTerminalRazorWireStreamHub();
+        var logger = A.Fake<ILogger<AppSurfaceDocsHarvestProgressReporter>>();
+        A.CallTo(() => logger.IsEnabled(LogLevel.Warning)).Returns(true);
+        var warning = A.CallTo(logger).Where(call =>
+            call.Method.Name == nameof(ILogger.Log) && call.GetArgument<LogLevel>(0) == LogLevel.Warning);
+        var warningLogged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        warning.Invokes(() =>
+        {
+            warningLogged.TrySetResult();
+            if (throwOnWarning)
+            {
+                throw new InvalidOperationException("The warning logger failed.");
+            }
+        });
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IRazorWireStreamHub>(hub);
+        using var provider = services.BuildServiceProvider();
+        var reporter = new AppSurfaceDocsHarvestProgressReporter(
+            provider,
+            logger);
+
+        var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
         await hub.VisitPublicationSucceeded.Task.WaitAsync(TimeSpan.FromSeconds(4));
 
+        await warningLogged.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        warning.MustHaveHappenedOnceExactly();
         Assert.Contains(
             hub.Published,
             item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
@@ -722,12 +825,57 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
-        var complete = reporter.CompleteRunAsync(runId, CreateHealth()).AsTask();
-        await hub.CompletionPublishStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        // The unbound reporter starts publication inline. Hold the send on this worker so joining it covers the visit decision.
+        var complete = Task.Run(() => reporter.CompleteRunAsync(runId, CreateHealth()).AsTask());
+        try
+        {
+            await hub.CompletionPublishStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(runId, reporter.SuppressCompletionVisitForCurrentOrNextRun());
+        }
+        finally
+        {
+            hub.ReleaseCompletionPublish.TrySetResult();
+            await complete.WaitAsync(TimeSpan.FromSeconds(3));
+        }
 
-        reporter.SuppressCompletionVisitForCurrentOrNextRun();
-        hub.ReleaseCompletionPublish.TrySetResult();
-        await complete.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Contains(
+            hub.Published,
+            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            hub.Published,
+            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ProgressReporter_ShouldSuppressCompletionVisit_WhenStoppingDuringTerminalPublish()
+    {
+        var hub = new BlockingCompletionRazorWireStreamHub();
+        var services = new ServiceCollection();
+        services.AddSingleton<IRazorWireStreamHub>(hub);
+        using var provider = services.BuildServiceProvider();
+        await using var lifetime = new AppSurfaceDocsHarvestLifetime(A.Fake<IMemo>(), NullLogger.Instance);
+        var reporter = new AppSurfaceDocsHarvestProgressReporter(
+            provider,
+            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        reporter.BindLifetime(lifetime);
+
+        var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
+        Task? stop = null;
+        try
+        {
+            await reporter.CompleteRunAsync(runId, CreateHealth());
+            await hub.CompletionPublishStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            stop = lifetime.StopAsync(CancellationToken.None);
+            Assert.False(stop.IsCompleted);
+        }
+        finally
+        {
+            hub.ReleaseCompletionPublish.TrySetResult();
+            if (stop is not null)
+            {
+                await stop.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+        }
 
         Assert.Contains(
             hub.Published,
@@ -1038,7 +1186,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             if (message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal))
             {
                 CompletionPublishStarted.TrySetResult();
-                return new ValueTask(ReleaseCompletionPublish.Task);
+                ReleaseCompletionPublish.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
             }
 
             return ValueTask.CompletedTask;

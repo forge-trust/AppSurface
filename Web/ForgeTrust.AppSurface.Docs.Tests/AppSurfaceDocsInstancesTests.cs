@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Auth;
+using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs;
 using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.AppSurface.Docs.ViewComponents;
@@ -9,11 +10,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -60,6 +63,33 @@ public sealed class AppSurfaceDocsInstancesTests
 
         Assert.Contains("conflicts", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("case-insensitive", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void NamedInstances_ShouldScopeControlledHarvestInputsToOneDeclaration()
+    {
+        var services = new ServiceCollection();
+        var controlled = BuildConfiguration(("Routing:DocsRootPath", "/controlled")).GetSection("Docs");
+        var regular = BuildConfiguration(("Routing:DocsRootPath", "/regular")).GetSection("Docs");
+        var harvestInputs = new AppSurfaceDocsInstanceDeclaration.HarvestTestInputs([]);
+
+        services.AddAppSurfaceDocs("Controlled", controlled, harvestInputs);
+        services.AddAppSurfaceDocs("Regular", regular);
+        using var provider = services.BuildServiceProvider();
+        var declarations = provider.GetServices<AppSurfaceDocsInstanceDeclaration>();
+
+        Assert.Collection(
+            declarations,
+            declaration =>
+            {
+                Assert.Equal("Controlled", declaration.Name);
+                Assert.Same(harvestInputs, declaration.TestInputs);
+            },
+            declaration =>
+            {
+                Assert.Equal("Regular", declaration.Name);
+                Assert.Null(declaration.TestInputs);
+            });
     }
 
     [Fact]
@@ -392,12 +422,20 @@ public sealed class AppSurfaceDocsInstancesTests
         await using var app = BuildLegacyApp();
         var registry = app.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
 
-        Assert.Equal("default", registry.GetRequiredRuntime(null).Name);
+        var runtime = registry.GetRequiredRuntime(null);
+        Assert.Equal("default", runtime.Name);
+        Assert.Null(runtime.OwnedHarvestLifetime);
         Assert.Empty(registry.GetFinalizedRuntimes());
 
         var exception = Assert.Throws<InvalidOperationException>(
             () => registry.FinalizeMappings((IEndpointRouteBuilder)app));
         Assert.Contains("legacy AddAppSurfaceDocs", exception.Message, StringComparison.OrdinalIgnoreCase);
+
+        await registry.StopAsync(CancellationToken.None);
+        Assert.False(runtime.Aggregator.HarvestLifetime.IsStopping);
+
+        await registry.DisposeAsync();
+        Assert.False(runtime.Aggregator.HarvestLifetime.IsStopping);
     }
 
     [Fact]
@@ -426,6 +464,33 @@ public sealed class AppSurfaceDocsInstancesTests
             () => registry.FinalizeMappings((IEndpointRouteBuilder)fixture.App));
 
         Assert.Contains("No named AppSurface Docs instances", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NamedInstanceRegistry_ShouldRejectFinalizationOnceStoppingStarts(bool stopDuringFinalization)
+    {
+        using var fixture = BuildApp(("Public", "/docs"));
+        var endpoints = (IEndpointRouteBuilder)fixture.App;
+        fixture.Instances[0].MapEndpoints(endpoints);
+        var registry = fixture.App.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+        var resource = new CountingDisposable();
+
+        if (!stopDuringFinalization)
+        {
+            await registry.StopAsync(CancellationToken.None);
+        }
+
+        var exception = Assert.Throws<InvalidOperationException>(() => registry.FinalizeMappings(endpoints, runtime =>
+        {
+            Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]);
+            registry.BeginStop();
+        }));
+
+        Assert.Contains("host begins stopping", exception.Message, StringComparison.Ordinal);
+        Assert.Throws<InvalidOperationException>(() => registry.GetRequiredRuntime("Public"));
+        Assert.Equal(stopDuringFinalization ? 1 : 0, resource.DisposeCount);
     }
 
     [Fact]
@@ -483,9 +548,16 @@ public sealed class AppSurfaceDocsInstancesTests
         fixture.Instances[0].MapEndpoints(endpoints);
         fixture.Instances[1].MapEndpoints(endpoints);
 
-        var exception = Assert.Throws<OptionsValidationException>(endpoints.FinalizeAppSurfaceDocsInstances);
+        var resource = new CountingDisposable();
+        var registry = fixture.App.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+        var exception = Assert.Throws<OptionsValidationException>(() => registry.FinalizeMappings(endpoints, runtime =>
+        {
+            Assert.Equal("Public", runtime.Name);
+            Assert.IsType<AppSurfaceDocsHarvestLifetime>(runtime.OwnedHarvestLifetime).Own([resource]);
+        }));
 
         Assert.Contains("AuthorizationPolicy", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(1, resource.DisposeCount);
     }
 
     [Fact]
@@ -1356,14 +1428,19 @@ public sealed class AppSurfaceDocsInstancesTests
     }
 
     [Fact]
-    public void AppSurfaceDocsRuntimeOwnedResources_ShouldDisposeEachResourceOnlyOnce()
+    public async Task HarvestLifetime_ShouldDisposeEveryOwnedResourceOnlyOnceAfterDisposalFailure()
     {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var memo = new Memo(cache);
+        await using var lifetime = new AppSurfaceDocsHarvestLifetime(memo, NullLogger.Instance);
+        var failingResource = new CountingDisposable(throws: true);
         var resource = new CountingDisposable();
-        var ownedResources = new AppSurfaceDocsRuntimeOwnedResources(resource, Array.Empty<IDisposable>());
+        lifetime.Own([failingResource, resource]);
 
-        ownedResources.Dispose();
-        ownedResources.Dispose();
+        await lifetime.DisposeAsync();
+        await lifetime.DisposeAsync();
 
+        Assert.Equal(1, failingResource.DisposeCount);
         Assert.Equal(1, resource.DisposeCount);
     }
 
@@ -1687,7 +1764,8 @@ public sealed class AppSurfaceDocsInstancesTests
                 HarvestProgressReporter!,
                 Aggregator!,
                 HarvestCoordinator!,
-                AssetVersioner!);
+                AssetVersioner!,
+                ownsHarvestLifetime: false);
         }
     }
 
@@ -1709,13 +1787,17 @@ public sealed class AppSurfaceDocsInstancesTests
         }
     }
 
-    private sealed class CountingDisposable : IDisposable
+    private sealed class CountingDisposable(bool throws = false) : IDisposable
     {
         public int DisposeCount { get; private set; }
 
         public void Dispose()
         {
             DisposeCount++;
+            if (throws)
+            {
+                throw new InvalidOperationException("Test resource cleanup failed.");
+            }
         }
     }
 }

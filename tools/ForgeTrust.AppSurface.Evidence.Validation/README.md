@@ -125,6 +125,9 @@ each Ubuntu, Windows and macOS lane must complete. Its final `Evidence manifest 
 verification in all three lanes. Configure that check as required in repository branch protection when
 adopting this workflow; a workflow file cannot configure branch protection itself.
 
+The macOS and Windows jobs have a 45-minute budget for package proofs and the Aspire and CLI lifecycle
+suites. The Ubuntu job has a 25-minute budget.
+
 | Selected profile | Required producers | Selection |
 | --- | --- | --- |
 | `no-evidence` | None | Only explicitly reviewed Markdown paths in the policy. |
