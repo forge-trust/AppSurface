@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -57,6 +58,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             var nativeContract = _settings.NativeCoverageContractVersion;
             if (nativeContract is not (2 or 3) || (nativeContract == 3 && (!nativeFanIn || !IsRepositoryCommit(_settings.DiffBase))))
                 throw new InvalidDataException("Native v3 requires native captures and a full pinned SHA-1 Git commit ID.");
+            if (_settings.IncludeKeycloakNativeCoverage && (!nativeFanIn || nativeContract != 3))
+                throw new InvalidDataException("Keycloak native coverage requires v3 fan-in and primary compiler symbols.");
             if (_settings.CoverageCliPath is { } coverageCli
                 && (!Path.IsPathFullyQualified(coverageCli) || !File.Exists(coverageCli)))
                 throw new InvalidOperationException("The installed coverage CLI must be an existing absolute executable.");
@@ -74,18 +77,18 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             Directory.CreateDirectory(coverage);
 
             stage = "collection";
+            (string Report, string Timings) collectedOutputs;
             if (_settings.CoverageCollectionDirectory is { } collection)
             {
                 if (!string.IsNullOrWhiteSpace(_settings.DiffFile))
                     throw new InvalidDataException("Collected CI coverage cannot be used for a local patch.");
-                await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(), cancellationToken).ConfigureAwait(false);
+                await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(), cancellationToken,
+                    _settings.IncludeKeycloakNativeCoverage).ConfigureAwait(false);
+                collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken);
             }
             else
-                await CollectCoverageAsync(root, coverage, proof, cancellationToken).ConfigureAwait(false);
-            var report = Path.Join(coverage, "coverage.cobertura.xml");
-            var timings = Path.Join(coverage, "timings.json");
-            ValidateTimings(timings, expected, cancellationToken);
-            if (!File.Exists(report) || new FileInfo(report).Length == 0) throw new InvalidDataException("The merged solution coverage report is missing.");
+                collectedOutputs = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
+            var (report, timings) = collectedOutputs;
 
             await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
 
@@ -105,8 +108,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             {
                 stage = "native-fan-in";
                 var fanInOutput = Path.Join(output, "coverage-fanin");
-                var nativeDirs = Directory.GetDirectories(_settings.NativeCoverageDirectory!).Order(StringComparer.Ordinal).ToArray();
-                if (nativeDirs.Length != 3) throw new InvalidDataException("Exactly three native coverage captures are required.");
+                var expectedNativeCaptures = NativeCoverageProducerInventory.Create(_settings.IncludeKeycloakNativeCoverage).Count;
+                if (Directory.GetDirectories(_settings.NativeCoverageDirectory!).Length != expectedNativeCaptures)
+                    throw new InvalidDataException($"Native coverage requires {expectedNativeCaptures} captures for the selected inventory.");
                 var run = WorkflowRun();
                 if (run.Values.Any(string.IsNullOrWhiteSpace) || string.IsNullOrWhiteSpace(_settings.DiffBase))
                     throw new InvalidDataException("Native fan-in requires complete workflow provenance and a pinned diff base.");
@@ -122,9 +126,15 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 };
                 if (nativeContract == 3)
                     dogfoodArgs.AddRange(["--diff-policy-id", CoverageFanInPolicy.VisualBaselinePngDiffPolicyId]);
+                if (_settings.IncludeKeycloakNativeCoverage)
+                {
+                    dogfoodArgs.AddRange(["--include-keycloak-native", "true", "--primary-compiler-symbols",
+                        SolutionCoverageHandoff.ResolveCompilerSymbolsDirectory(coverage)]);
+                }
                 await ExecuteAsync("coverage-fanin", dogfoodArgs, root, proof, cancellationToken, _settings.DotnetPath).ConfigureAwait(false);
                 nativeProof = await ValidateNativeFanInAsync(fanInOutput, nativeContract, _settings.DiffBase!,
-                    identity, run, cancellationToken).ConfigureAwait(false);
+                    identity, run, NativeCoverageProducerInventory.SelectV3ReportProfile(_settings.IncludeKeycloakNativeCoverage),
+                    cancellationToken).ConfigureAwait(false);
                 var primaryGateDir = PathUtils.PathUnder(coverage, "primary-gate");
                 Directory.CreateDirectory(primaryGateDir);
                 var primaryGate = PathUtils.PathUnder(primaryGateDir, "coverage-gate.json");
@@ -208,7 +218,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var coverage = Path.Join(Path.GetFullPath(_settings.OutputDirectory), "coverage");
-        if (!File.Exists(Path.Join(root, "ForgeTrust.AppSurface.slnx")) || ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx")).Count == 0
+        var solution = PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx");
+        var expected = File.Exists(solution) ? ReadInventory(solution) : [];
+        if (expected.Count == 0
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
@@ -219,9 +231,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
-        await CollectCoverageAsync(root, coverage, proof, cancellationToken).ConfigureAwait(false);
+        await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
-        await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken).ConfigureAwait(false);
+        await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken,
+            _settings.IncludeKeycloakNativeCoverage).ConfigureAwait(false);
     }
 
     private async Task<SolutionCoverageIdentity> ReadIdentityAsync(string root, List<CommandProof> proof, CancellationToken cancellationToken)
@@ -232,7 +245,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         return new SolutionCoverageIdentity(commit, tree, sdk);
     }
 
-    private async Task CollectCoverageAsync(string root, string coverage, List<CommandProof> proof,
+    /// <summary>Collects and validates coverage against the initial solution inventory before staging compiler inputs.</summary>
+    /// <remarks>Checks the source before staging symbols. Callers recheck the source before publishing a receipt or running gates.</remarks>
+    private async Task<(string Report, string Timings)> CollectCoverageAsync(string root, string coverage, string commit,
+        IReadOnlyList<string> expected, List<CommandProof> proof,
         CancellationToken cancellationToken)
     {
         var installedCli = _settings.CoverageCliPath;
@@ -252,10 +268,13 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath).ConfigureAwait(false);
-        ValidateTimings(Path.Join(coverage, "timings.json"), ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx")), cancellationToken);
-        var report = Path.Join(coverage, "coverage.cobertura.xml");
-        if (!File.Exists(report) || new FileInfo(report).Length == 0)
-            throw new InvalidDataException("The merged solution coverage report is missing.");
+        var collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken);
+        if (_settings.IncludeKeycloakNativeCoverage)
+        {
+            await RequireUnchangedSourceAsync(root, commit, proof, cancellationToken).ConfigureAwait(false);
+            await SolutionCoverageHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+        }
+        return collectedOutputs;
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,
@@ -294,6 +313,17 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         .Select(x => x.Attribute("Path")?.Value).Where(x => !string.IsNullOrWhiteSpace(x)
             && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
         .Select(x => x!.Replace('\\', '/')).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+
+    private static (string Report, string Timings) ValidateCollectedOutputs(
+        string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken)
+    {
+        var timings = PathUtils.PathUnder(coverage, "timings.json");
+        ValidateTimings(timings, expected, cancellationToken);
+        var report = PathUtils.PathUnder(coverage, "coverage.cobertura.xml");
+        if (!File.Exists(report) || new FileInfo(report).Length == 0)
+            throw new InvalidDataException("The merged solution coverage report is missing.");
+        return (report, timings);
+    }
 
     private static void ValidateTimings(string path, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
@@ -339,7 +369,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
 
     /// <summary>Requires the installed adapter's delivered acceptance and separate verification, retaining their artifact binding.</summary>
     private static async Task<NativeGateProof> ValidateNativeFanInAsync(string output, int contractVersion, string diffBase, SolutionCoverageIdentity identity,
-        IReadOnlyDictionary<string, string?> run, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, string?> run, string reportProfileId, CancellationToken cancellationToken)
     {
         string? policyDigest = null;
         JsonElement? applicability = null;
@@ -400,13 +430,14 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 PathUtils.PathUnder(output, "composed", "verification.json"), cancellationToken).ConfigureAwait(false))
             throw new InvalidDataException("Native acceptance differs from its retained gate or composition receipt.");
         if (applicability is { } verified)
-            await ValidateV3ApplicabilityAsync(accepted, receipt, verified, proof, diffBase, identity.Commit, cancellationToken).ConfigureAwait(false);
+            await ValidateV3ApplicabilityAsync(accepted, receipt, verified, proof, diffBase, identity.Commit, reportProfileId,
+                cancellationToken).ConfigureAwait(false);
         return proof;
     }
 
     /// <summary>Binds the independent v3 result to the applicability, diff and gate reports retained by the producer.</summary>
     private static async Task ValidateV3ApplicabilityAsync(string accepted, JsonElement receipt, JsonElement verified,
-        NativeGateProof proof, string diffBase, string commit, CancellationToken cancellationToken)
+        NativeGateProof proof, string diffBase, string commit, string reportProfileId, CancellationToken cancellationToken)
     {
         if (receipt.GetProperty("evaluationIntent").GetString() != "currentTrustedRun"
             || receipt.GetProperty("patchOutcome").GetString() != "PatchAccepted")
@@ -434,7 +465,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         using var applicability = JsonDocument.Parse(applicabilityBytes);
         var claim = applicability.RootElement;
         if (claim.GetProperty("schemaVersion").GetInt32() != 3
-            || claim.GetProperty("reportProfileId").GetString() != "coverlet-collector-cobertura-v1"
+            || claim.GetProperty("reportProfileId").GetString() != reportProfileId
             || new[] { "policyDigest", "source", "run", "diffSha256", "diffMetadataSha256" }
                 .Any(property => !JsonElement.DeepEquals(claim.GetProperty(property), receipt.GetProperty(property))))
             throw new InvalidDataException("Native v3 applicability does not bind the accepted policy, source, run and diff.");

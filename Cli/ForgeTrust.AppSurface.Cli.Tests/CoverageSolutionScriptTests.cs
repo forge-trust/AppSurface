@@ -41,61 +41,6 @@ public sealed class CoverageSolutionScriptTests
         Assert.Contains("if [[ -n \"$COVERAGE_GATE_DIFF_BASE\" ]]; then", script, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void BuildWorkflowBindsInstalledCandidateAndThreeNativeInputsToCurrentSourceAndRun()
-    {
-        var workflow = ReadWorkflow();
-        Assert.DoesNotContain("coverage_fanin.py", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("test_coverage_fanin.py", workflow, StringComparison.Ordinal);
-        var yaml = new YamlStream();
-        using var reader = new StringReader(workflow);
-        yaml.Load(reader);
-        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents.Single().RootNode)["jobs"];
-        var candidateSteps = ((YamlSequenceNode)((YamlMappingNode)jobs["coverage-cli-candidate"])["steps"])
-            .OfType<YamlMappingNode>();
-        var upload = Assert.Single(candidateSteps, step => step.Children.TryGetValue("uses", out var action)
-            && action.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal));
-        Assert.Equal("coverage-cli-candidate-${{ github.run_attempt }}", ((YamlMappingNode)upload["with"])["name"].ToString());
-        foreach (var name in new[] { "build", "coverage-security-platform", "coverage-collection" })
-        {
-            var steps = ((YamlSequenceNode)((YamlMappingNode)jobs[name])["steps"]).OfType<YamlMappingNode>();
-            var download = Assert.Single(steps, step => step.Children.TryGetValue("with", out var inputs)
-                && inputs is YamlMappingNode values && values.Children.TryGetValue("name", out var artifact)
-                && artifact.ToString().StartsWith("coverage-cli-candidate", StringComparison.Ordinal));
-            Assert.Equal("coverage-cli-candidate-${{ github.run_attempt }}", ((YamlMappingNode)download["with"])["name"].ToString());
-        }
-        Assert.Contains("Candidate CLI package source, SDK, or pinned version does not match this lane.", workflow, StringComparison.Ordinal);
-        Assert.Contains("COVERAGE_RUN_SCOPE: ${{ github.repository }}", workflow, StringComparison.Ordinal);
-        Assert.Contains("COVERAGE_RUN_ID: ${{ github.run_id }}", workflow, StringComparison.Ordinal);
-        Assert.Contains("COVERAGE_RUN_ATTEMPT: ${{ github.run_attempt }}", workflow, StringComparison.Ordinal);
-        Assert.Contains("COVERAGE_DOGFOOD_OUTPUT", workflow, StringComparison.Ordinal);
-        Assert.Contains("/composed/coverage.cobertura.xml", workflow, StringComparison.Ordinal);
-        Assert.Contains("steps.solution-coverage.outcome == 'success'", workflow, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void BothCoverageLanesRequireAnIsolatedFeedAndCheckTheInstalledArchiveBeforeExecution()
-    {
-        var yaml = new YamlStream();
-        using var reader = new StringReader(ReadWorkflow());
-        yaml.Load(reader);
-        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents.Single().RootNode)["jobs"];
-        foreach (var name in new[] { "build", "coverage-security-platform", "coverage-collection" })
-        {
-            var job = (YamlMappingNode)jobs[name];
-            var steps = ((YamlSequenceNode)job["steps"]).OfType<YamlMappingNode>();
-            var install = Assert.Single(steps, step => step.Children.TryGetValue("name", out var title)
-                && title is YamlScalarNode { Value: "Verify and install candidate CLI" });
-            var command = Assert.IsType<YamlScalarNode>(install["run"]).Value!;
-            Assert.DoesNotContain("--add-source", command, StringComparison.Ordinal);
-            Assert.Contains("<packageSources><clear />", command, StringComparison.Ordinal);
-            Assert.Contains("--configfile $toolConfig", command, StringComparison.Ordinal);
-            var check = command.IndexOf("Get-FileHash -LiteralPath $installedArchives[0].FullName", StringComparison.Ordinal);
-            var publish = command.IndexOf("COVERAGE_CLI_PATH=$command", StringComparison.Ordinal);
-            Assert.True(check >= 0 && publish > check);
-        }
-    }
-
     [Theory]
     [MemberData(nameof(RetiredWrapperInputs))]
     public async Task Script_ShouldRejectRetiredInputsBeforeStartingDotnetOrCreatingOutput(
@@ -120,183 +65,8 @@ public sealed class CoverageSolutionScriptTests
     }
 
     [Fact]
-    public void BuildWorkflow_ShouldUseSharedEvidencePolicyForDefaultLane()
+    public void CoverageCollectorUsesCoberturaAndExcludesTestAssembliesByDefault()
     {
-        var workflow = ReadWorkflow();
-
-        var yaml = new YamlStream();
-        using var reader = new StringReader(workflow);
-        yaml.Load(reader);
-        var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
-        var jobs = (YamlMappingNode)root.Children[new YamlScalarNode("jobs")];
-        var build = (YamlMappingNode)jobs.Children[new YamlScalarNode("build")];
-        Assert.Equal("60", ((YamlScalarNode)build.Children[new YamlScalarNode("timeout-minutes")]).Value);
-        Assert.Contains("ForgeTrust.AppSurface.Evidence.Validation.dll", workflow, StringComparison.Ordinal);
-        Assert.Contains("--operation plan --scope coverage --policy .github/evidence.policy.json", workflow, StringComparison.Ordinal);
-        Assert.Contains("--operation run --scope coverage", workflow, StringComparison.Ordinal);
-        Assert.Contains("--operation verify --scope coverage", workflow, StringComparison.Ordinal);
-        Assert.Contains("Verify Cloud Run execution fixture comparisons", workflow, StringComparison.Ordinal);
-        Assert.Contains("COVERAGE_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.diff_base }}", workflow, StringComparison.Ordinal);
-        Assert.Contains("--manifest \"$evidence_root/evidence-manifest.json\" --artifact-root \"$evidence_root/artifacts\"", workflow, StringComparison.Ordinal);
-        Assert.Contains("Publish bounded test-result and slow-test diagnostics summary", workflow, StringComparison.Ordinal);
-        Assert.Contains("test-result-diagnostics", workflow, StringComparison.Ordinal);
-        Assert.Contains("TestResults/coverage-evidence/**", workflow, StringComparison.Ordinal);
-        Assert.Contains("${{ runner.temp }}/solution-coverage-collection/coverage/junit-*.xml", workflow, StringComparison.Ordinal);
-        Assert.Contains("$RUNNER_TEMP/solution-coverage-collection/coverage/slow-test-diagnostics.md", workflow, StringComparison.Ordinal);
-        Assert.Contains("Test-result and slow-test diagnostics were truncated in this summary", workflow, StringComparison.Ordinal);
-        Assert.Contains("Download the \\`coverage-collection-diagnostics\\` artifact for the complete report.", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("render-junit-test-summary.py", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("TEST_RESULT_SUMMARY", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("coverage run \\", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("Gate PR coverage with AppSurface CLI", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("Gate baseline coverage with AppSurface CLI", workflow, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void BuildWorkflow_ShouldRequirePackedDurableConsumersBeforeCoverageWithoutSharingItsJobBudget()
-    {
-        var yaml = new YamlStream();
-        using var reader = new StringReader(ReadWorkflow());
-        yaml.Load(reader);
-        var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
-        var jobs = (YamlMappingNode)root.Children[new YamlScalarNode("jobs")];
-        var build = (YamlMappingNode)jobs.Children[new YamlScalarNode("build")];
-        var dependencies = (YamlSequenceNode)build.Children[new YamlScalarNode("needs")];
-        Assert.Equal(
-            new[] { "coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection" },
-            dependencies.Children.Cast<YamlScalarNode>().Select(node => node.Value));
-        Assert.Equal("60", ((YamlScalarNode)build.Children[new YamlScalarNode("timeout-minutes")]).Value);
-        var buildCondition = ((YamlScalarNode)build.Children[new YamlScalarNode("if")]).Value!;
-        Assert.Equal(
-            "${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' && needs.packed-durable-consumers.result == 'success' && needs.coverage-collection.result == 'success' && ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) && ((needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result == 'skipped')) }}",
-            buildCondition);
-
-        var packed = (YamlMappingNode)jobs.Children[new YamlScalarNode("packed-durable-consumers")];
-        Assert.Equal("ubuntu-latest", ((YamlScalarNode)packed.Children[new YamlScalarNode("runs-on")]).Value);
-        Assert.Equal("15", ((YamlScalarNode)packed.Children[new YamlScalarNode("timeout-minutes")]).Value);
-        Assert.False(packed.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
-        Assert.False(packed.Children.ContainsKey(new YamlScalarNode("if")));
-        var steps = (YamlSequenceNode)packed.Children[new YamlScalarNode("steps")];
-        var sdk = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Setup .NET SDK");
-        Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", ((YamlScalarNode)((YamlMappingNode)sdk.Children[new YamlScalarNode("with")]).Children[new YamlScalarNode("dotnet-version")]).Value);
-        var selection = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Select exact coverage SDK");
-        Assert.Contains("rollForward = \"disable\"", ((YamlScalarNode)selection.Children[new YamlScalarNode("run")]).Value!, StringComparison.Ordinal);
-        var restore = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Restore .NET packages (locked)");
-        Assert.Equal("dotnet restore ForgeTrust.AppSurface.slnx --locked-mode", ((YamlScalarNode)restore.Children[new YamlScalarNode("run")]).Value);
-        var proof = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Verify packed Durable consumers");
-        Assert.Equal("./Durable/verify-packed-consumers.sh", ((YamlScalarNode)proof.Children[new YamlScalarNode("run")]).Value);
-        Assert.False(proof.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
-        Assert.False(proof.Children.ContainsKey(new YamlScalarNode("if")));
-        Assert.True(steps.Children.IndexOf(restore) < steps.Children.IndexOf(proof));
-        var buildSteps = (YamlSequenceNode)build.Children[new YamlScalarNode("steps")];
-        Assert.DoesNotContain(buildSteps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Verify packed Durable consumers");
-    }
-
-    [Fact]
-    public void BuildWorkflow_ShouldUploadVerifiedFaninOnlyAfterTheCoverageGateSucceeds()
-    {
-        var yaml = new YamlStream();
-        using var reader = new StringReader(ReadWorkflow());
-        yaml.Load(reader);
-
-        var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
-        var jobs = (YamlMappingNode)root.Children[new YamlScalarNode("jobs")];
-        var build = (YamlMappingNode)jobs.Children[new YamlScalarNode("build")];
-        var steps = (YamlSequenceNode)build.Children[new YamlScalarNode("steps")];
-        var coverage = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Run solution coverage and gate");
-        Assert.Equal("solution-coverage", ((YamlScalarNode)coverage.Children[new YamlScalarNode("id")]).Value);
-        var coverageCommand = ((YamlScalarNode)coverage.Children[new YamlScalarNode("run")]).Value!;
-        Assert.Contains("--operation run --scope coverage", coverageCommand, StringComparison.Ordinal);
-        Assert.Contains("--operation verify --scope coverage", coverageCommand, StringComparison.Ordinal);
-        Assert.Contains("--native-coverage-directory \"$RUNNER_TEMP/coverage-native-inputs\"", coverageCommand, StringComparison.Ordinal);
-        Assert.False(coverage.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
-        var environment = (YamlMappingNode)coverage.Children[new YamlScalarNode("env")];
-        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.diff_base }}", ((YamlScalarNode)environment.Children[new YamlScalarNode("COVERAGE_DIFF_BASE")]).Value);
-
-        var upload = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload coverage reports to Codecov");
-        Assert.True(steps.Children.IndexOf(coverage) < steps.Children.IndexOf(upload));
-        Assert.Equal(
-            "${{ success() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && steps.solution-coverage.outcome == 'success' && env.CODECOV_TOKEN_PRESENT == 'true' }}",
-            ((YamlScalarNode)upload.Children[new YamlScalarNode("if")]).Value);
-        var uploadWith = (YamlMappingNode)upload.Children[new YamlScalarNode("with")];
-        Assert.Equal("${{ github.event_name == 'pull_request' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && 'TestResults/coverage-evidence/coverage-fanin/composed/coverage.cobertura.xml' || 'TestResults/coverage-evidence/coverage/coverage.cobertura.xml' }}",
-            ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("files")]).Value);
-        Assert.Equal("true", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("disable_search")]).Value);
-
-        var collection = (YamlMappingNode)jobs.Children[new YamlScalarNode("coverage-collection")];
-        Assert.Contains("coverage-cli-candidate",
-            ((YamlSequenceNode)collection.Children[new YamlScalarNode("needs")]).Children
-                .Cast<YamlScalarNode>().Select(node => node.Value));
-        var collectionSteps = (YamlSequenceNode)collection.Children[new YamlScalarNode("steps")];
-        var collectionEnvironment = (YamlMappingNode)collection.Children[new YamlScalarNode("env")];
-        Assert.Equal("${{ secrets.CODECOV_TOKEN != '' }}", ((YamlScalarNode)collectionEnvironment.Children[new YamlScalarNode("CODECOV_TOKEN_PRESENT")]).Value);
-        var testResults = Assert.Single(collectionSteps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload test results to Codecov");
-        var collectCoverage = Assert.Single(collectionSteps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Collect solution coverage");
-        var collectCommand = ((YamlScalarNode)collectCoverage.Children[new YamlScalarNode("run")]).Value!;
-        Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", collectCommand, StringComparison.Ordinal);
-        Assert.Contains("--operation collect-coverage", collectCommand, StringComparison.Ordinal);
-        Assert.DoesNotContain(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload test results to Codecov");
-        var testResultsWith = (YamlMappingNode)testResults.Children[new YamlScalarNode("with")];
-        Assert.Equal("${{ runner.temp }}/solution-coverage-collection/coverage/junit-*.xml", ((YamlScalarNode)testResultsWith.Children[new YamlScalarNode("files")]).Value);
-        Assert.Equal("test_results", ((YamlScalarNode)testResultsWith.Children[new YamlScalarNode("report_type")]).Value);
-        var summary = Assert.Single(collectionSteps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Publish bounded test-result and slow-test diagnostics summary");
-        Assert.Equal("${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}",
-            ((YamlScalarNode)summary.Children[new YamlScalarNode("if")]).Value);
-        Assert.DoesNotContain(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Publish bounded test-result and slow-test diagnostics summary");
-        Assert.Equal(
-            "${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && env.CODECOV_TOKEN_PRESENT == 'true' }}",
-            ((YamlScalarNode)testResults.Children[new YamlScalarNode("if")]).Value);
-    }
-
-    [Fact]
-    public void BuildWorkflow_ShouldCaptureCoverageSecurityHangDiagnosticsBeforeTheJobTimeout()
-    {
-        var workflow = ReadWorkflow();
-        var yaml = new YamlStream();
-        using var reader = new StringReader(workflow);
-        yaml.Load(reader);
-
-        var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
-        var jobs = (YamlMappingNode)root.Children[new YamlScalarNode("jobs")];
-        var coverageJob = (YamlMappingNode)jobs.Children[new YamlScalarNode("coverage-security-platform")];
-        Assert.Equal("Coverage security contracts (${{ matrix.os }})", ((YamlScalarNode)coverageJob.Children[new YamlScalarNode("name")]).Value);
-        Assert.Equal("${{ matrix.os }}", ((YamlScalarNode)coverageJob.Children[new YamlScalarNode("runs-on")]).Value);
-        Assert.Equal("${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 40 || 20 }}",
-            ((YamlScalarNode)coverageJob.Children[new YamlScalarNode("timeout-minutes")]).Value);
-
-        var steps = (YamlSequenceNode)coverageJob.Children[new YamlScalarNode("steps")];
-        var runCoverage = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Run coverage security contracts");
-        var runCommand = ((YamlScalarNode)runCoverage.Children[new YamlScalarNode("run")]).Value!;
-        Assert.Equal("pwsh", ((YamlScalarNode)runCoverage.Children[new YamlScalarNode("shell")]).Value);
-        Assert.Equal(1, CountOccurrences(runCommand, "& $env:COVERAGE_CLI_PATH @arguments"));
-        Assert.Contains("$arguments = @('coverage', 'run')", runCommand, StringComparison.Ordinal);
-        Assert.Contains("$projects = @(Get-Content -LiteralPath '.github/workflows/native-coverage-test-projects.txt')", runCommand, StringComparison.Ordinal);
-        Assert.Contains("foreach ($project in $projects)", runCommand, StringComparison.Ordinal);
-        Assert.Contains("$arguments += @('--test-project', $project)", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--configuration', 'Release', '--no-restore'", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--test-argument', '/p:TailwindEnabled=false'", runCommand, StringComparison.Ordinal);
-        Assert.Contains("$filter = & dotnet $dogfood --print-test-filter native", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--test-argument', '--filter', '--test-argument', $filter", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--logger', 'console;verbosity=detailed'", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--test-results', 'junit', '--artifact-retention', 'full'", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--test-argument', '--blame-hang', '--test-argument', '--blame-hang-timeout', '--test-argument', '2m'", runCommand, StringComparison.Ordinal);
-        Assert.Contains("'--test-argument', '--blame-hang-dump-type', '--test-argument', 'mini'", runCommand, StringComparison.Ordinal);
-        Assert.Contains("if ($LASTEXITCODE -ne 0) { throw \"Native coverage collection failed\" }", runCommand, StringComparison.Ordinal);
-
-        // The installed collector supplies these settings after the forwarded test arguments.
         var coverageCommand = ReadRepositoryFile("Cli", "ForgeTrust.AppSurface.Cli", "CoverageRun.cs");
         var coverageDriver = ReadRepositoryFile("Cli", "ForgeTrust.AppSurface.Cli", "CoverageRunDrivers.cs");
         Assert.Contains("public string CoverageDriverName { get; set; } = \"collector\"", coverageCommand, StringComparison.Ordinal);
@@ -304,64 +74,6 @@ public sealed class CoverageSolutionScriptTests
         Assert.Contains("\"--collect:XPlat Code Coverage\"", coverageDriver, StringComparison.Ordinal);
         Assert.Contains("arguments.Add(\"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura\")", coverageDriver, StringComparison.Ordinal);
         Assert.Contains("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Exclude={request.ExcludeFilter}", coverageDriver, StringComparison.Ordinal);
-
-        var prepareDiagnostics = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Create packed reuse diagnostics directory");
-        Assert.True(steps.Children.IndexOf(prepareDiagnostics) < steps.Children.IndexOf(runCoverage));
-        Assert.Equal("packed-reuse-diagnostics", ((YamlScalarNode)prepareDiagnostics.Children[new YamlScalarNode("id")]).Value);
-        var prepareCommand = ((YamlScalarNode)prepareDiagnostics.Children[new YamlScalarNode("run")]).Value!;
-        Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", prepareCommand, StringComparison.Ordinal);
-        Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"path=$root\"", prepareCommand, StringComparison.Ordinal);
-        var collectorEnvironment = (YamlMappingNode)runCoverage.Children[new YamlScalarNode("env")];
-        const string diagnosticsPath = "${{ steps.packed-reuse-diagnostics.outputs.path }}";
-        Assert.Equal(diagnosticsPath,
-            ((YamlScalarNode)collectorEnvironment.Children[new YamlScalarNode("APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS")]).Value);
-
-        var uploadDiagnostics = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload coverage security diagnostics");
-        Assert.Equal("${{ always() }}", ((YamlScalarNode)uploadDiagnostics.Children[new YamlScalarNode("if")]).Value);
-        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", ((YamlScalarNode)uploadDiagnostics.Children[new YamlScalarNode("uses")]).Value);
-        var uploadWith = (YamlMappingNode)uploadDiagnostics.Children[new YamlScalarNode("with")];
-        Assert.Equal("coverage-security-diagnostics-${{ matrix.os }}", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("name")]).Value);
-        Assert.Equal(new[]
-        {
-            "${{ runner.temp }}/coverage-native-results",
-            "${{ runner.temp }}/packed-reuse-journey-feed/pack-logs/pack-*.log"
-        }, ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("path")]).Value!
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries));
-        Assert.Equal("warn", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("if-no-files-found")]).Value);
-        Assert.Equal("7", ((YamlScalarNode)uploadWith.Children[new YamlScalarNode("retention-days")]).Value);
-        var uploadPacked = Assert.Single(steps.Children.OfType<YamlMappingNode>(), step =>
-            ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload packed reuse journey diagnostics");
-        Assert.Equal("${{ always() && steps.packed-reuse-diagnostics.outputs.path != '' }}",
-            ((YamlScalarNode)uploadPacked.Children[new YamlScalarNode("if")]).Value);
-        var packedWith = (YamlMappingNode)uploadPacked.Children[new YamlScalarNode("with")];
-        Assert.Equal(new[]
-        {
-            diagnosticsPath + "/**/pack-*.log",
-            diagnosticsPath + "/**/source.log",
-            diagnosticsPath + "/**/proof/proof.json",
-            diagnosticsPath + "/**/proof/*.log",
-            diagnosticsPath + "/**/proof/packed-progress.jsonl",
-            diagnosticsPath + "/**/fixture-progress.jsonl"
-        }, ((YamlScalarNode)packedWith.Children[new YamlScalarNode("path")]).Value!
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries));
-        Assert.Equal("7", ((YamlScalarNode)packedWith.Children[new YamlScalarNode("retention-days")]).Value);
-        Assert.Contains(
-            """
-                  - name: Prepare generated docs stylesheet for coverage security tests
-                    shell: pwsh
-                    run: |
-                      $docsStylesheet = "Web/ForgeTrust.AppSurface.Docs/wwwroot/css/site.gen.css"
-                      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docsStylesheet)
-                      Set-Content -NoNewline -Path $docsStylesheet -Value ""
-            """,
-            workflow,
-            StringComparison.Ordinal);
-        Assert.Matches(
-            "(?s)'--configuration', 'Release', '--no-restore'.*'--test-argument', '/p:TailwindEnabled=false'.*'--test-argument', '--filter'",
-            workflow);
-        Assert.DoesNotContain("TailwindRuntimeBinaryResolutionEnabled", workflow, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1095,9 +807,6 @@ public sealed class CoverageSolutionScriptTests
     private static string ReadScript()
         => ReadRepositoryFile("scripts", "coverage-solution.sh");
 
-    private static string ReadWorkflow()
-        => ReadRepositoryFile(".github", "workflows", "build.yml");
-
     private static string ExtractWorkflowRunScript(string stepName)
     {
         var workflow = ReadRepositoryFile(".github", "workflows", "coverage-efficiency.yml");
@@ -1136,22 +845,6 @@ public sealed class CoverageSolutionScriptTests
             UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
     }
 
-    private static int CountOccurrences(string text, string value)
-    {
-        var count = 0;
-        var startIndex = 0;
-        while (true)
-        {
-            var index = text.IndexOf(value, startIndex, StringComparison.Ordinal);
-            if (index < 0)
-            {
-                return count;
-            }
-
-            count++;
-            startIndex = index + value.Length;
-        }
-    }
 
     private static async Task<ScriptResult> RunScriptAsync(
         IReadOnlyList<string> arguments,

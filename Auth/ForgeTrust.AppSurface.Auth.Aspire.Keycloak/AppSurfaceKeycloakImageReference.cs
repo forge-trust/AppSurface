@@ -49,6 +49,9 @@ public sealed class AppSurfaceKeycloakImageReference
     /// </summary>
     public string Value => $"{Registry}/{Image}:{Tag}@sha256:{Sha256}";
 
+    /// <summary>Gets the registry, repository, and digest used for image identity comparisons.</summary>
+    internal string RepositoryDigest => FormatRepositoryDigest(Registry, Image, Sha256);
+
     /// <summary>
     /// Parses a fully-qualified immutable container image reference.
     /// </summary>
@@ -56,6 +59,22 @@ public sealed class AppSurfaceKeycloakImageReference
     /// <returns>The parsed image reference.</returns>
     /// <exception cref="AppSurfaceKeycloakException">The image reference is incomplete or non-deterministic.</exception>
     public static AppSurfaceKeycloakImageReference Parse(string value)
+    {
+        var parts = ParseParts(value, requireTag: true);
+        return new AppSurfaceKeycloakImageReference(parts.Registry, parts.Image, parts.Tag, parts.Sha256);
+    }
+
+    /// <summary>Parses a tagged or digest-only reference and returns its repository and digest.</summary>
+    internal static string ParseRepositoryDigest(string? value)
+    {
+        var parts = ParseParts(value, requireTag: false);
+        return FormatRepositoryDigest(parts.Registry, parts.Image, parts.Sha256);
+    }
+
+    private static string FormatRepositoryDigest(string registry, string image, string sha256) =>
+        $"{registry}/{image}@sha256:{sha256}";
+
+    private static (string Registry, string Image, string Tag, string Sha256) ParseParts(string? value, bool requireTag)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsWhiteSpace))
         {
@@ -79,20 +98,22 @@ public sealed class AppSurfaceKeycloakImageReference
         var firstSlash = repositoryAndTag.IndexOf('/', StringComparison.Ordinal);
         var lastSlash = repositoryAndTag.LastIndexOf('/');
         var tagSeparator = repositoryAndTag.LastIndexOf(':');
-        if (firstSlash <= 0 || tagSeparator <= lastSlash || tagSeparator == repositoryAndTag.Length - 1)
+        var hasTag = tagSeparator > lastSlash;
+        if (firstSlash <= 0 || (requireTag && !hasTag) || (hasTag && tagSeparator == repositoryAndTag.Length - 1))
         {
             throw Invalid("image reference must include registry, repository, and tag before its digest.");
         }
 
         var registry = repositoryAndTag[..firstSlash];
-        var image = repositoryAndTag[(firstSlash + 1)..tagSeparator];
-        var tag = repositoryAndTag[(tagSeparator + 1)..];
-        if (!IsValidRegistry(registry) || !RepositoryPattern.IsMatch(image) || !TagPattern.IsMatch(tag))
+        var repositoryEnd = hasTag ? tagSeparator : repositoryAndTag.Length;
+        var image = repositoryAndTag[(firstSlash + 1)..repositoryEnd];
+        var tag = hasTag ? repositoryAndTag[(tagSeparator + 1)..] : string.Empty;
+        if (!IsValidRegistry(registry) || !RepositoryPattern.IsMatch(image) || (hasTag && !TagPattern.IsMatch(tag)))
         {
             throw Invalid("image registry, repository, or tag contains unsupported characters.");
         }
 
-        return new AppSurfaceKeycloakImageReference(registry, image, tag, sha256);
+        return (registry, image, tag, sha256);
     }
 
     /// <inheritdoc />
