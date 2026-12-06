@@ -747,6 +747,78 @@ public sealed class EvidencePlannerTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NamedPlanning_ShouldRequireCoverageGateOrScopeInEveryProfile(bool missingRequirementIsSelected)
+    {
+        var validProfile = CreateCoverageProfile(EvidenceProfileScope.Targeted) with
+        {
+            Id = "valid",
+            Producers =
+            [
+                CreateCoverageProfile(EvidenceProfileScope.Targeted).Producers[0] with
+                {
+                    CoverageGate = new EvidenceCoverageGateRequirements(80, 70),
+                },
+            ],
+        };
+        var missingRequirementProfile = CreateCoverageProfile(EvidenceProfileScope.Targeted) with { Id = "missing-requirement" };
+        var policy = new EvidencePolicy("policy", "1", validProfile.Id,
+            missingRequirementIsSelected
+                ? [missingRequirementProfile, validProfile]
+                : [validProfile, missingRequirementProfile],
+            []);
+        var selectedProfileId = missingRequirementIsSelected ? missingRequirementProfile.Id : validProfile.Id;
+
+        var legacyPlan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("src/Feature.cs")]);
+
+        Assert.Equal(validProfile.Id, legacyPlan.Profile.Id);
+        AssertPlanningCode(() => new EvidencePlanner().ResolveProfile(policy, selectedProfileId), "ASEVD164");
+    }
+
+    [Fact]
+    public void Planner_ShouldRejectUndefinedProfileScopeInChangedPathAndNamedValidation()
+    {
+        var profile = CreateCoverageProfile((EvidenceProfileScope)99) with
+        {
+            Producers =
+            [
+                CreateCoverageProfile(EvidenceProfileScope.Targeted).Producers[0] with
+                {
+                    CoverageGate = new EvidenceCoverageGateRequirements(80, 70),
+                },
+            ],
+        };
+        var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
+
+        AssertPlanningCode(() => EvidencePlanner.ValidatePolicy(policy), "ASEVD165");
+        AssertPlanningCode(() => new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("src/Feature.cs")]), "ASEVD165");
+        AssertPlanningCode(() => new EvidencePlanner().ResolveProfile(policy, profile.Id), "ASEVD165");
+    }
+
+    [Theory]
+    [InlineData(EvidenceProfileScope.Targeted)]
+    [InlineData(EvidenceProfileScope.Release)]
+    public void Planner_ShouldAcceptDefinedProfileScopes(EvidenceProfileScope scope)
+    {
+        var profile = CreateCoverageProfile(scope) with
+        {
+            Producers =
+            [
+                CreateCoverageProfile(scope).Producers[0] with
+                {
+                    CoverageGate = new EvidenceCoverageGateRequirements(80, 70),
+                },
+            ],
+        };
+        var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
+
+        EvidencePlanner.ValidatePolicy(policy);
+        Assert.Equal(scope, new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("src/Feature.cs")]).Profile.Scope);
+        Assert.Equal(scope, new EvidencePlanner().ResolveProfile(policy, profile.Id).Profile.Scope);
+    }
+
+    [Theory]
     [InlineData("", "ASEVD129")]
     [InlineData("Release --no-restore", "ASEVD129")]
     [InlineData("Release/QA", "ASEVD129")]

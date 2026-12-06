@@ -60,9 +60,7 @@
           ]
         },
         "Parallelism": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 32
+          "type": "integer"
         },
         "CooperativeChildLifetime": {
           "type": "boolean",
@@ -318,11 +316,7 @@
           "$ref": "#/$defs/CoverageScope"
         },
         "CoverageArtifactRetention": {
-          "type": "string",
-          "enum": [
-            "managed",
-            "full"
-          ]
+          "type": "string"
         },
         "Inputs": {
           "$ref": "#/$defs/Inputs"
@@ -339,7 +333,40 @@
         "CoverageGate",
         "CoverageArtifactRetention"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "Kind": {
+                "type": "string",
+                "pattern": "^[cC][oO][vV][eE][rR][aA][gG][eE]$"
+              }
+            },
+            "required": [
+              "Kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "CoverageExecution": {
+                "properties": {
+                  "Parallelism": {
+                    "minimum": 1,
+                    "maximum": 32
+                  }
+                }
+              },
+              "CoverageArtifactRetention": {
+                "enum": [
+                  "managed",
+                  "full"
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "Resource": {
       "type": "object",
@@ -541,7 +568,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "\\S"
+          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028-\\u2029\\u202F\\u205F\\u3000]",
+          "description": "Exact, case-sensitive profile identifier. The planner enforces a 128 UTF-16 code-unit limit. JSON Schema maxLength counts Unicode code points and is intentionally looser for supplementary-plane characters."
         }
       },
       "required": [
@@ -576,7 +604,7 @@
         },
         "Sha256": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9A-Fa-f]{64}$"
         }
       },
       "required": [

@@ -26,6 +26,8 @@ An `EvidencePolicy` resolves into an immutable `EvidencePlan`. A run records dec
 
 The plan records the request. The manifest refers to it through `PlanDigest`. Named plans have empty `ChangedPaths` and `MatchedRuleIds`, `DiffDigest` equal to the canonical SHA-256 of the empty JSON path list, and no `PatchSha256` property. The reader and manifest APIs require the policy ID and selected profile to match the recorded policy snapshot. The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection) validates the complete policy during selection and replay.
 
+The 1.2 schema keeps `CoverageExecution.TestResults` within its known string enum and `CooperativeChildLifetime` true-only for every producer kind. It applies the `Parallelism` range and retention enum only when `Kind` matches the built-in `coverage` dispatch case-insensitively. Artifact-result SHA-256 values allow either hexadecimal case, while plan, manifest, and reuse-binding digests remain lowercase. The requested profile ID is case-sensitive and must contain a non-whitespace character under .NET's whitespace rules. JSON Schema counts Unicode code points for `maxLength`, so the planner remains authoritative for its 128 UTF-16 code-unit limit.
+
 The positional `EvidencePlan` constructor and deconstruction shape stay intact. The new init-only member is absent from legacy plans, so existing `1.0` and `1.1` canonical bytes remain unchanged. A 1.2 manifest inherits the 1.1 completion, artifact, resource, and reuse rules. Upgrade every reader, verifier, and prepared host before enabling a 1.2 writer. A reader limited to 1.0/1.1 cannot consume a named 1.2 bundle.
 
 | Type family | Purpose |

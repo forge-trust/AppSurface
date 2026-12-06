@@ -27,8 +27,10 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.DoesNotContain("--profile", doctor.AllText, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task Explain_ShouldResolveNamedProfileAndShowItsObligationsAndOverallCoverageThresholds()
+    [Theory]
+    [InlineData("--profile")]
+    [InlineData("--PROFILE")]
+    public async Task Explain_ShouldResolveNamedProfileAndShowItsObligationsAndOverallCoverageThresholds(string profileOption)
     {
         using var directory = TestDirectory.Create();
         var policyPath = await WritePolicyAsync(directory.Path);
@@ -37,7 +39,7 @@ public sealed class EvidenceNamedProfileCliTests
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
 
         var result = await InvokeCliAsync(
-            ["evidence", "explain", "--policy", policyPath, "--profile", "full", "--output", outputPath],
+            ["evidence", "explain", "--policy", policyPath, profileOption, "full", "--output", outputPath],
             workflow);
 
         Assert.Equal(0, result.ExitCode);
@@ -96,6 +98,26 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.Null(plan.PatchSha256);
     }
 
+    [Theory]
+    [InlineData("explain")]
+    [InlineData("run")]
+    public async Task NamedCoverageWithoutAGate_ShouldFailPlanningBeforeCreatingOutput(string command)
+    {
+        using var directory = TestDirectory.Create();
+        var policy = CreatePolicy();
+        var profiles = policy.Profiles.Select(profile => profile.Id == "full"
+            ? profile with { Producers = [profile.Producers.Single() with { CoverageGate = null }] }
+            : profile).ToArray();
+        var policyPath = await WritePolicyAsync(directory.Path, policy with { Profiles = profiles });
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+
+        var result = await InvokeCliAsync(["evidence", command, "--policy", policyPath, "--profile", "full", "--output", output]);
+
+        Assert.Contains("ASEVD164", result.AllText, StringComparison.Ordinal);
+        Assert.Equal(1, result.ExitCode);
+        Assert.False(Directory.Exists(output));
+    }
+
     [Fact]
     public async Task Run_ShouldAttributeNoEvidenceToTheSelectedProfile()
     {
@@ -135,8 +157,11 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.False(Directory.Exists(outputPath));
     }
 
-    [Fact]
-    public async Task RepeatedProfileOptions_ShouldBeRejectedBeforeReadingInputs()
+    [Theory]
+    [InlineData("explain", "--profile", "full")]
+    [InlineData("explain", "--PROFILE", null)]
+    [InlineData("run", "--profile", null)]
+    public async Task RepeatedProfileOptions_ShouldBeRejectedBeforeReadingInputs(string command, string secondOption, string? secondValue)
     {
         using var directory = TestDirectory.Create();
         var missingPolicy = TestPathUtils.PathUnder(directory.Path, "missing-policy.json");
@@ -144,17 +169,19 @@ public sealed class EvidenceNamedProfileCliTests
         var inputAccess = new TrackingEvidenceInputFileAccess();
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
 
+        string[] second = secondValue is null ? [secondOption] : [secondOption, secondValue];
         var result = await InvokeCliAsync(
-            ["evidence", "explain", "--policy", missingPolicy, "--profile", "full", "--profile", "full", "--output", outputPath],
+            ["evidence", command, "--policy", missingPolicy, "--output", outputPath, "--profile", "full", .. second],
             workflow);
 
-        Assert.NotEqual(0, result.ExitCode);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("ASEVD221", result.AllText, StringComparison.Ordinal);
         Assert.Equal(0, inputAccess.OpenCount);
         Assert.False(Directory.Exists(outputPath));
     }
 
     [Fact]
-    public async Task RepeatedProfileOptionsIncludingAnEmptyValue_ShouldRetainParserRejection()
+    public async Task RepeatedProfileOptionsIncludingAnEmptyJoinedValue_ShouldBeRejected()
     {
         using var directory = TestDirectory.Create();
         var missingPolicy = TestPathUtils.PathUnder(directory.Path, "missing-policy.json");
@@ -166,7 +193,8 @@ public sealed class EvidenceNamedProfileCliTests
             ["evidence", "explain", "--policy", missingPolicy, "--profile=", "--profile", "full", "--output", outputPath],
             workflow);
 
-        Assert.NotEqual(0, result.ExitCode);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("ASEVD221", result.AllText, StringComparison.Ordinal);
         Assert.Equal(0, inputAccess.OpenCount);
         Assert.False(Directory.Exists(outputPath));
     }
@@ -228,7 +256,32 @@ public sealed class EvidenceNamedProfileCliTests
     }
 
     [Theory]
+    [InlineData("--PROFILE", "", "--PATH", "docs/readme.md", "ASEVD220")]
+    [InlineData("--PROFILE", "", "--DIFF-FILE=", null, "ASEVD220")]
+    [InlineData("--PROFILE", "", null, null, "ASEVD121")]
+    [InlineData("--PROFILE=", null, null, null, "ASEVD121")]
+    [InlineData("--profile", null, "-z", null, "ASEVD121")]
+    public async Task MalformedNamedSelectorOptions_ShouldBeRejectedBeforeReadingPolicy(string option, string? value,
+        string? otherOption, string? otherValue, string diagnostic)
+    {
+        using var directory = TestDirectory.Create();
+        var missingPolicy = TestPathUtils.PathUnder(directory.Path, "missing-policy.json");
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+        var inputAccess = new TrackingEvidenceInputFileAccess();
+        var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
+        var selectors = new[] { option, value, otherOption, otherValue }.OfType<string>();
+
+        var result = await InvokeCliAsync(["evidence", "explain", "--policy", missingPolicy, "--output", output, .. selectors], workflow);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(diagnostic, result.AllText, StringComparison.Ordinal);
+        Assert.Equal(0, inputAccess.OpenCount);
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
     [InlineData("--help")]
+    [InlineData("--HELP")]
     [InlineData("-h")]
     public async Task HelpAfterProfileOption_ShouldBypassNamedProfileAdmission(string helpOption)
     {
@@ -397,10 +450,10 @@ public sealed class EvidenceNamedProfileCliTests
             "Overall coverage thresholds for \"inspection\": line 95.125%, branch 85.375%", StringComparison.Ordinal));
     }
 
-    private static async Task<string> WritePolicyAsync(string root)
+    private static async Task<string> WritePolicyAsync(string root, EvidencePolicy? policy = null)
     {
         var path = TestPathUtils.PathUnder(root, "evidence.policy.json");
-        await File.WriteAllBytesAsync(path, EvidenceCanonicalJson.Serialize(CreatePolicy()));
+        await File.WriteAllBytesAsync(path, EvidenceCanonicalJson.Serialize(policy ?? CreatePolicy()));
         return path;
     }
 

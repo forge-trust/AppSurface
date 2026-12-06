@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -338,6 +339,123 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
+    public void Version12SchemaKeepsCoverageConstraintsOnTheBuiltInDispatchKind()
+    {
+        using var schema = ReadSchema("1.2");
+        var definitions = schema.RootElement.GetProperty("$defs");
+        var executionProperties = definitions.GetProperty("CoverageExecution").GetProperty("properties");
+        Assert.Equal("string", executionProperties.GetProperty("TestResults").GetProperty("type").GetString());
+        Assert.Equal(new[] { "None", "Junit" }, executionProperties.GetProperty("TestResults").GetProperty("enum")
+            .EnumerateArray().Select(value => value.GetString()));
+        Assert.Equal("integer", executionProperties.GetProperty("Parallelism").GetProperty("type").GetString());
+        Assert.False(executionProperties.GetProperty("Parallelism").TryGetProperty("minimum", out _));
+        Assert.False(executionProperties.GetProperty("Parallelism").TryGetProperty("maximum", out _));
+        Assert.True(executionProperties.GetProperty("CooperativeChildLifetime").GetProperty("const").GetBoolean());
+
+        var producerShape = definitions.GetProperty("Producer");
+        var producerProperties = producerShape.GetProperty("properties");
+        Assert.Equal("string", producerProperties.GetProperty("CoverageArtifactRetention").GetProperty("type").GetString());
+        Assert.False(producerProperties.GetProperty("CoverageArtifactRetention").TryGetProperty("enum", out _));
+
+        var coverageCondition = Assert.Single(producerShape.GetProperty("allOf").EnumerateArray());
+        var kindPattern = coverageCondition.GetProperty("if").GetProperty("properties").GetProperty("Kind")
+            .GetProperty("pattern").GetString()!;
+        Assert.Equal("^[cC][oO][vV][eE][rR][aA][gG][eE]$", kindPattern);
+        Assert.Matches(kindPattern, "coverage");
+        Assert.Matches(kindPattern, "CoVeRaGe");
+        Assert.DoesNotMatch(kindPattern, "custom");
+
+        var coverageProperties = coverageCondition.GetProperty("then").GetProperty("properties");
+        var parallelism = coverageProperties.GetProperty("CoverageExecution").GetProperty("properties").GetProperty("Parallelism");
+        Assert.Equal(1, parallelism.GetProperty("minimum").GetInt32());
+        Assert.Equal(32, parallelism.GetProperty("maximum").GetInt32());
+        Assert.Equal(new[] { "managed", "full" }, coverageProperties.GetProperty("CoverageArtifactRetention").GetProperty("enum")
+            .EnumerateArray().Select(value => value.GetString()));
+
+        var full = FullProfile();
+        var customProducer = full.Producers[0] with
+        {
+            CoverageArtifactRetention = "custom-retention",
+            CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 0),
+        };
+        var unselected = full with { Id = "custom-profile", Producers = [customProducer] };
+        var policy = CreatePolicy(full) with { Profiles = [full, unselected] };
+        var plan = _planner.ResolveProfile(policy, full.Id);
+        using var emitted = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(plan));
+        var emittedProducer = emitted.RootElement.GetProperty("PolicySnapshot").GetProperty("Profiles").EnumerateArray()
+            .Single(profile => profile.GetProperty("Id").GetString() == unselected.Id)
+            .GetProperty("Producers").EnumerateArray().Single();
+        Assert.Equal("custom", emittedProducer.GetProperty("Kind").GetString());
+        Assert.Equal("custom-retention", emittedProducer.GetProperty("CoverageArtifactRetention").GetString());
+        Assert.Equal("None", emittedProducer.GetProperty("CoverageExecution").GetProperty("TestResults").GetString());
+        Assert.Equal(0, emittedProducer.GetProperty("CoverageExecution").GetProperty("Parallelism").GetInt32());
+        Assert.False(emittedProducer.GetProperty("CoverageExecution").TryGetProperty("CooperativeChildLifetime", out _));
+    }
+
+    [Fact]
+    public void Version12RequestedProfilePatternMatchesPlannerWhitespaceRules()
+    {
+        using var schema = ReadSchema("1.2");
+        var requestedProfileShape = schema.RootElement.GetProperty("$defs").GetProperty("Plan")
+            .GetProperty("properties").GetProperty("RequestedProfileId");
+        var pattern = requestedProfileShape.GetProperty("pattern").GetString()!;
+        var whitespaceOnlyIds = new[]
+        {
+            "\t", "\n", "\v", "\f", "\r", " ", "\u0085", "\u00a0", "\u1680",
+            "\u2000", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000",
+        };
+        Assert.All(whitespaceOnlyIds, value =>
+        {
+            Assert.True(string.IsNullOrWhiteSpace(value));
+            Assert.DoesNotMatch(pattern, value);
+        });
+
+        const string zeroWidthNoBreakSpace = "\uFEFF";
+        Assert.False(string.IsNullOrWhiteSpace(zeroWidthNoBreakSpace));
+        Assert.Matches(pattern, zeroWidthNoBreakSpace);
+        var plan = _planner.ResolveProfile(CreatePolicy(FullProfile() with { Id = zeroWidthNoBreakSpace }), zeroWidthNoBreakSpace);
+        using var emitted = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(plan));
+        Assert.Equal(zeroWidthNoBreakSpace, emitted.RootElement.GetProperty("RequestedProfileId").GetString());
+    }
+
+    [Fact]
+    public void Version12SchemaAllowsUppercaseArtifactDigestsAndKeepsBindingDigestsLowercase()
+    {
+        using var schema = ReadSchema("1.2");
+        var definitions = schema.RootElement.GetProperty("$defs");
+        var artifactDigestPattern = definitions.GetProperty("ArtifactResult").GetProperty("properties").GetProperty("Sha256")
+            .GetProperty("pattern").GetString()!;
+        Assert.Equal("^[0-9A-Fa-f]{64}$", artifactDigestPattern);
+
+        var slot = new EvidenceArtifactSlot("report", "reports", "application/json", Required: true, MaximumBytes: 64);
+        var producer = FullProfile().Producers[0] with { ArtifactSlots = [slot] };
+        var plan = _planner.ResolveProfile(CreatePolicy(FullProfile() with { Producers = [producer] }), "full");
+        var artifactBytes = "report"u8;
+        var uppercaseDigest = Convert.ToHexString(SHA256.HashData(artifactBytes));
+        var result = new EvidenceProducerResult("runner", EvidenceProducerOutcome.Passed, ["complete"],
+            Artifacts: [new EvidenceArtifactResult("report", "reports/result.json", "application/json", artifactBytes.Length, uppercaseDigest)]);
+        var manifest = EvidenceManifestBuilder.Build(plan, [result]);
+        Assert.Equal(EvidenceExecutionVerdict.Passed, manifest.ExecutionVerdict);
+        Assert.Equal(uppercaseDigest, Assert.Single(Assert.Single(manifest.ProducerResults).Artifacts!).Sha256);
+        Assert.Matches(artifactDigestPattern, uppercaseDigest);
+        Assert.DoesNotMatch(artifactDigestPattern, new string('g', 64));
+        Assert.DoesNotMatch(artifactDigestPattern, new string('a', 63));
+
+        var lowerCaseDigestPatterns = new[]
+        {
+            definitions.GetProperty("Plan").GetProperty("properties").GetProperty("PolicyDigest").GetProperty("pattern").GetString(),
+            definitions.GetProperty("Plan").GetProperty("properties").GetProperty("PlanDigest").GetProperty("pattern").GetString(),
+            definitions.GetProperty("Manifest").GetProperty("properties").GetProperty("PlanDigest").GetProperty("pattern").GetString(),
+            definitions.GetProperty("Manifest").GetProperty("properties").GetProperty("ManifestDigest").GetProperty("pattern").GetString(),
+            definitions.GetProperty("ProducerResult").GetProperty("properties").GetProperty("ProducerKey").GetProperty("pattern").GetString(),
+            definitions.GetProperty("ProducerResult").GetProperty("properties").GetProperty("OriginManifestDigest").GetProperty("pattern").GetString(),
+        };
+        Assert.All(lowerCaseDigestPatterns, pattern => Assert.Equal("^[0-9a-f]{64}$", pattern));
+        Assert.Equal(EvidenceDigest.Sha256("[]"u8), definitions.GetProperty("Plan").GetProperty("properties")
+            .GetProperty("DiffDigest").GetProperty("const").GetString());
+    }
+
+    [Fact]
     public void Version12SchemaPreservesTheSharedVersion11Definitions()
     {
         using var version11 = ReadSchema("1.1");
@@ -359,8 +477,27 @@ public sealed class EvidenceNamedPlanTests
         {
             Assert.True(version11Definitions.TryGetProperty(definition.Name, out var previousDefinition),
                 $"Version 1.1 is missing the inherited {definition.Name} definition.");
-            Assert.True(JsonElement.DeepEquals(previousDefinition, definition.Value),
-                $"The inherited {definition.Name} definition differs from version 1.1.");
+
+            var normalized = JsonNode.Parse(definition.Value.GetRawText())!;
+            switch (definition.Name)
+            {
+                case "CoverageExecution":
+                    normalized["properties"]!["Parallelism"] = JsonNode.Parse(
+                        previousDefinition.GetProperty("properties").GetProperty("Parallelism").GetRawText());
+                    break;
+                case "Producer":
+                    normalized.AsObject().Remove("allOf");
+                    normalized["properties"]!["CoverageArtifactRetention"] = JsonNode.Parse(
+                        previousDefinition.GetProperty("properties").GetProperty("CoverageArtifactRetention").GetRawText());
+                    break;
+                case "ArtifactResult":
+                    normalized["properties"]!["Sha256"] = JsonNode.Parse(
+                        previousDefinition.GetProperty("properties").GetProperty("Sha256").GetRawText());
+                    break;
+            }
+
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(previousDefinition.GetRawText()), normalized),
+                $"The inherited {definition.Name} definition differs from version 1.1 beyond its intentional 1.2 schema delta.");
         }
     }
 
@@ -410,9 +547,13 @@ public sealed class EvidenceNamedPlanTests
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"$ref\":\"#/$defs/Policy\"}"),
             version12Properties["PolicySnapshot"]));
         Assert.False(version12Properties.ContainsKey("PatchSha256"));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(
-                "{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"pattern\":\"\\\\S\"}"),
-            version12Properties["RequestedProfileId"]));
+        var requestedProfileId = version12Properties["RequestedProfileId"]!;
+        Assert.Equal("string", requestedProfileId["type"]!.GetValue<string>());
+        Assert.Equal(1, requestedProfileId["minLength"]!.GetValue<int>());
+        Assert.Equal(128, requestedProfileId["maxLength"]!.GetValue<int>());
+        Assert.Equal("[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028-\\u2029\\u202F\\u205F\\u3000]",
+            requestedProfileId["pattern"]!.GetValue<string>());
+        Assert.Contains("UTF-16 code-unit limit", requestedProfileId["description"]!.GetValue<string>(), StringComparison.Ordinal);
         Assert.Equal(version11Required.Append("RequestedProfileId").OrderBy(name => name, StringComparer.Ordinal),
             version12Required.OrderBy(name => name, StringComparer.Ordinal));
 

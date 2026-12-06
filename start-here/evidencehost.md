@@ -65,7 +65,7 @@ A filtered suite can close two kinds of assertion. The first is the [scoped patc
 | A changed path has no production code to cover: a workflow, a script, release tooling. | Preview [`test` producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview) | Runs the test projects the policy declares and closes one assertion only when every selected test ran and passed. It makes no coverage claim, and its filter is declared in the policy and bound into the plan. |
 | You only need numeric Cobertura thresholds. | [`appsurface coverage gate`](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate) | Keep the current private, local coverage gate; EvidenceHost does not hide its configured threshold. |
 
-Use `--profile <id>` only when the trusted workflow already chooses a declared profile and no changed-path routing is intended. The workflow must supply its policy and exact case-sensitive profile ID from the protected checkout. A named selector cannot satisfy patch-bound coverage without a captured patch. Upgrade CLI, contracts, planner, prepared-host, and verifier readers before writing 1.2 plans.
+Use `--profile <id>` when the trusted workflow already chooses a declared profile and no changed-path routing is intended. The workflow must supply its policy and exact case-sensitive profile ID from the protected checkout. Choose overall-only coverage for named runs. For [patch coverage](../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection), use changed-path selection with a captured patch. Upgrade CLI, contracts, planner, prepared-host, and verifier readers before writing 1.2 plans.
 
 ## Aspire HTTP readiness
 

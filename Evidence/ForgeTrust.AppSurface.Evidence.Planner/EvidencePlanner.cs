@@ -24,7 +24,8 @@ public sealed class EvidencePlanner
     /// <returns>A version 1.2 plan bound to the requested ID and the policy.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
     /// <exception cref="EvidencePlanningException">
-    /// The policy or ID is invalid, the profile is unknown, or it requires a patch for a built-in coverage producer.
+    /// The policy or ID is invalid, the profile is unknown, a built-in coverage producer lacks a coverage gate or scope,
+    /// or the selected profile requires a patch for coverage.
     /// </exception>
     /// <remarks>
     /// Use named selection for a predetermined run such as a scheduled full suite. Use <see cref="ResolvePatch"/>
@@ -266,6 +267,12 @@ public sealed class EvidencePlanner
 
     private static void ValidateProfile(EvidenceProfile profile, bool namedSelection)
     {
+        if (!Enum.IsDefined(profile.Scope))
+        {
+            throw new EvidencePlanningException("ASEVD165", $"Profile '{profile.Id}' has an unsupported evidence scope.",
+                "Use Targeted or Release.");
+        }
+
         if (EvidenceProfileLimits.ExceedsLimits(profile))
         {
             throw new EvidencePlanningException("ASEVD122", $"Profile '{profile.Id}' exceeds v1 EvidenceHost declaration limits.", "Split the profile into bounded evidence obligations.");
@@ -429,6 +436,19 @@ public sealed class EvidencePlanner
         if (profile.IsEmpty() && profile.Scope != EvidenceProfileScope.Targeted)
         {
             throw new EvidencePlanningException("ASEVD116", $"Release profile '{profile.Id}' cannot be empty.", "Use a targeted no-evidence profile only for explicit low-risk rules.");
+        }
+
+        if (namedSelection)
+        {
+            var coverageWithoutGateOrScope = profile.Producers.FirstOrDefault(static producer =>
+                producer.IsCoverageProducer() && producer.CoverageGate is null && producer.CoverageScope is null);
+            if (coverageWithoutGateOrScope is not null)
+            {
+                throw new EvidencePlanningException(
+                    "ASEVD164",
+                    $"Coverage producer '{coverageWithoutGateOrScope.Id}' must declare coverageGate or coverageScope for named planning.",
+                    "Declare an overall coverageGate or a scoped coverageScope for every built-in coverage producer.");
+            }
         }
     }
 
