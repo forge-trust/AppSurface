@@ -458,7 +458,7 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         await counterpartLink.FocusAsync();
         await counterpartLink.PressAsync("Enter");
         await page.WaitForFunctionAsync(
-            "expectedPath => window.location.pathname === expectedPath",
+            "expectedPath => window.location.pathname === expectedPath && window.location.hash === '#configure'",
             targetPath,
             new PageWaitForFunctionOptions { Timeout = 30_000 });
         await page.WaitForSelectorAsync("[data-docs-version-notice]", new PageWaitForSelectorOptions
@@ -471,8 +471,9 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         Assert.Equal("CSS1Compat", await page.EvaluateAsync<string>("() => document.compatMode"));
         Assert.Contains("This guide moved in 2.0.0", await page.Locator("[data-docs-version-notice]").InnerTextAsync(), StringComparison.Ordinal);
         Assert.Equal(1, await page.Locator("[data-docs-version-notice]").CountAsync());
-        Assert.Equal("configure", await page.EvaluateAsync<string>("() => document.activeElement?.id || ''"));
-        var describedBy = await page.Locator("#configure").GetAttributeAsync("aria-describedby");
+        var fragmentHeading = page.Locator("#configure");
+        await Assertions.Expect(fragmentHeading).ToBeFocusedAsync();
+        var describedBy = await fragmentHeading.GetAttributeAsync("aria-describedby");
         Assert.Equal(1, (describedBy ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Count(value => value == "docs-version-explanation"));
 
