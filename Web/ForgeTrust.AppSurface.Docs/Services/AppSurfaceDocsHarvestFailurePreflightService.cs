@@ -12,11 +12,12 @@ namespace ForgeTrust.AppSurface.Docs.Services;
 /// await that same task, so completed warmup is immediately visible to requests even with a zero request-wait budget.
 /// Strict mode fails startup only when the aggregate snapshot is failed.
 /// </remarks>
-internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedService
+internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedLifecycleService
 {
     private readonly AppSurfaceDocsOptions _options;
     private readonly DocAggregator _aggregator;
     private readonly AppSurfaceDocsHarvestCoordinator? _coordinator;
+    private readonly AppSurfaceDocsHarvestLifetime _lifetime;
     private readonly ILogger<AppSurfaceDocsHarvestFailurePreflightService> _logger;
 
     /// <summary>
@@ -35,21 +36,33 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedServ
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _aggregator = aggregator ?? throw new ArgumentNullException(nameof(aggregator));
         _coordinator = coordinator;
+        _lifetime = aggregator.HarvestLifetime;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
-    /// <summary>
-    /// Checks harvest health during host startup when strict harvest failure is enabled.
-    /// </summary>
+    /// <inheritdoc />
+    public Task StartAsync(CancellationToken cancellationToken) =>
+        RunStartupAsync(_options, _aggregator, _logger, _coordinator, cancellationToken);
+
+    /// <summary>Runs harvest warmup and strict validation for the runtime entering its startup phase.</summary>
+    /// <param name="options">The runtime's normalized Docs options.</param>
+    /// <param name="aggregator">The aggregator that owns the runtime's harvest work.</param>
+    /// <param name="logger">The logger for startup diagnostics.</param>
+    /// <param name="coordinator">The shared startup and request coordinator, when installed.</param>
     /// <param name="cancellationToken">Token observed while waiting for the cached harvest-health snapshot.</param>
-    /// <returns>A completed task when strict mode is disabled or the aggregate status is not failed.</returns>
+    /// <returns>A task that completes when the warmup has been scheduled or the blocking harvest has finished.</returns>
     /// <exception cref="AppSurfaceDocsHarvestFailedException">
     /// Thrown when <see cref="AppSurfaceDocsHarvestOptions.FailOnFailure"/> is enabled and the aggregate harvest status is
     /// <see cref="DocHarvestHealthStatus.Failed"/>.
     /// </exception>
-    public async Task StartAsync(CancellationToken cancellationToken)
+    internal static async Task RunStartupAsync(
+        AppSurfaceDocsOptions options,
+        DocAggregator aggregator,
+        ILogger<AppSurfaceDocsHarvestFailurePreflightService> logger,
+        AppSurfaceDocsHarvestCoordinator? coordinator,
+        CancellationToken cancellationToken)
     {
-        var harvestOptions = _options.Harvest;
+        var harvestOptions = options.Harvest;
         if (harvestOptions is null)
         {
             return;
@@ -64,19 +77,20 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedServ
         if (harvestOptions.StartupMode == AppSurfaceDocsHarvestStartupMode.Background
             && !harvestOptions.FailOnFailure)
         {
-            _ = Task.Run(
+            var lifetime = aggregator.HarvestLifetime;
+            lifetime.TryStart(
                 async () =>
                 {
                     try
                     {
                         await EnsureHarvestStarted();
                     }
-                    catch (Exception ex) when (!IsFatalException(ex))
+                    catch (Exception ex) when (!lifetime.IsStopping && !AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(ex))
                     {
-                        _logger.LogWarning(ex, "AppSurface Docs background harvest warmup failed.");
+                        AppSurfaceDocsHarvestDiagnostics.QueueWarning(logger, ex, static (warningLogger, error) =>
+                            warningLogger.LogWarning(error, "AppSurface Docs background harvest warmup failed."));
                     }
-                },
-                CancellationToken.None);
+                });
             return;
         }
 
@@ -87,30 +101,33 @@ internal sealed class AppSurfaceDocsHarvestFailurePreflightService : IHostedServ
         }
 
         var exception = new AppSurfaceDocsHarvestFailedException(health);
-        _logger.LogCritical(
+        AppSurfaceDocsHarvestDiagnostics.LogSafely(() => logger.LogCritical(
             exception,
             "AppSurface Docs strict harvest failed during startup. {Message}",
-            exception.Message);
+            exception.Message));
 
         throw exception;
+
+        Task<DocHarvestHealthSnapshot> EnsureHarvestStarted() =>
+            coordinator?.EnsureStarted() ?? aggregator.GetHarvestHealthAsync();
     }
 
-    /// <summary>
-    /// Stops the preflight service.
-    /// </summary>
-    /// <param name="cancellationToken">Unused cancellation token supplied by the host.</param>
-    /// <returns>A completed task because the preflight owns no background work.</returns>
-    public Task StopAsync(CancellationToken cancellationToken)
+    /// <inheritdoc />
+    public Task StartingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc />
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc />
+    public Task StoppingAsync(CancellationToken cancellationToken)
     {
+        _lifetime.BeginStop();
         return Task.CompletedTask;
     }
 
-    /// <summary>Shares request readiness when available, preserving hosts that remove the optional coordinator.</summary>
-    private Task<DocHarvestHealthSnapshot> EnsureHarvestStarted() =>
-        _coordinator?.EnsureStarted() ?? _aggregator.GetHarvestHealthAsync();
+    /// <inheritdoc />
+    public Task StopAsync(CancellationToken cancellationToken) => _lifetime.StopAsync(cancellationToken);
 
-    private static bool IsFatalException(Exception exception)
-    {
-        return exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
-    }
+    /// <inheritdoc />
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

@@ -42,6 +42,49 @@ public sealed class AppSurfaceDocsHarvestCoordinatorTests
     }
 
     [Fact]
+    public async Task WaitForCompletionAsync_WhenSnapshotAssemblyThrowsTimeout_PropagatesTheOriginalFailure()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var harvester = new BlockingHarvester();
+        var sanitizer = A.Fake<IAppSurfaceDocsHtmlSanitizer>();
+        var failure = new TimeoutException("The sanitizer timed out.");
+        A.CallTo(() => sanitizer.Sanitize(A<string>._)).Throws(failure);
+        var coordinator = CreateCoordinator(harvester, cache, services, sanitizer);
+
+        var wait = coordinator.WaitForCompletionAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        harvester.Complete(new DocNode("Ready", "README.md", "<p>Ready</p>"));
+
+        Assert.Same(failure, await Assert.ThrowsAsync<TimeoutException>(() => wait));
+    }
+
+    [Fact]
+    public async Task WaitForCompletionAsync_WhenCallerCancels_PreservesItsTokenAndKeepsSharedHarvestRunning()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        using var callerCancellation = new CancellationTokenSource();
+        var harvester = new BlockingHarvester();
+        var coordinator = CreateCoordinator(harvester, cache, services);
+        var budget = TimeSpan.FromSeconds(10);
+        var wait = coordinator.WaitForCompletionAsync(budget, callerCancellation.Token);
+
+        try
+        {
+            await callerCancellation.CancelAsync();
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
+            Assert.Equal(callerCancellation.Token, canceled.CancellationToken);
+        }
+        finally
+        {
+            harvester.Complete(new DocNode("Ready", "README.md", "<p>Ready</p>"));
+        }
+
+        Assert.True(await coordinator.WaitForCompletionAsync(budget, CancellationToken.None));
+        Assert.Equal(1, harvester.CallCount);
+    }
+
+    [Fact]
     public async Task WaitForCompletionAsync_WhenCalledConcurrently_StartsOnlyOneInitialHarvest()
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
@@ -343,6 +386,49 @@ public sealed class AppSurfaceDocsHarvestCoordinatorTests
     }
 
     [Fact]
+    public async Task EnsureStarted_ConsumesQueuedRebuildWhenReadinessWinsTheFaultedHandoff()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var harvester = new BlockingHarvester();
+        var handoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sanitizer = A.Fake<IAppSurfaceDocsHtmlSanitizer>();
+        var originalFailure = new InvalidOperationException("The initial sanitizer call failed.");
+        var sanitizeCalls = 0;
+        A.CallTo(() => sanitizer.Sanitize(A<string>._))
+            .ReturnsLazily((string value) => Interlocked.Increment(ref sanitizeCalls) == 1 ? throw originalFailure : value);
+        var coordinator = CreateCoordinator(
+            harvester, cache, services, sanitizer,
+            failureCacheDuration: TimeSpan.FromMinutes(1), queuedRebuildHandoff: handoff.Task);
+        var doc = new DocNode("Ready", "README.md", "<p>Ready</p>");
+        var timeout = TimeSpan.FromSeconds(5);
+
+        try
+        {
+            var active = coordinator.EnsureStarted();
+            await harvester.Started.Task.WaitAsync(timeout);
+            Assert.Equal(
+                AppSurfaceDocsHarvestRebuildRequestResult.Queued,
+                await coordinator.RequestRebuildAsync(CancellationToken.None));
+            harvester.Complete(doc);
+            Assert.Same(originalFailure,
+                await Assert.ThrowsAsync<InvalidOperationException>(() => active.WaitAsync(timeout)));
+
+            var recovered = await coordinator.EnsureStarted().WaitAsync(timeout);
+
+            Assert.Equal(1, recovered.TotalDocs);
+            Assert.Equal(2, harvester.CallCount);
+            Assert.False(coordinator.HasActiveOrQueuedHarvest);
+            Assert.Equal(AppSurfaceDocsHarvestRunState.Completed, coordinator.CurrentProgress.State);
+        }
+        finally
+        {
+            harvester.Complete(doc);
+            handoff.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async Task RequestRebuildAsync_WhenManyPostsRace_QueuesOnlyOneRebuild()
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
@@ -382,11 +468,11 @@ public sealed class AppSurfaceDocsHarvestCoordinatorTests
     [InlineData(typeof(OutOfMemoryException), true)]
     [InlineData(typeof(StackOverflowException), true)]
     [InlineData(typeof(AccessViolationException), true)]
-    public void IsFatalHarvestException_ShouldClassifyProcessFatalFailures(Type exceptionType, bool expected)
+    public void IsProcessFatal_ShouldClassifyProcessFatalFailures(Type exceptionType, bool expected)
     {
         var exception = (Exception)Activator.CreateInstance(exceptionType)!;
 
-        Assert.Equal(expected, AppSurfaceDocsHarvestCoordinator.IsFatalHarvestException(exception));
+        Assert.Equal(expected, AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception));
     }
 
     private static AppSurfaceDocsHarvestCoordinator CreateCoordinator(
@@ -397,7 +483,8 @@ public sealed class AppSurfaceDocsHarvestCoordinatorTests
         TimeSpan? failureCacheDuration = null,
         Action<AppSurfaceDocsOptions>? configureOptions = null,
         Func<TimeSpan, CancellationToken, Task>? testingPreHarvesterDelayAsync = null,
-        Func<TimeSpan, CancellationToken, Task>? testingPerHarvesterDelayAsync = null)
+        Func<TimeSpan, CancellationToken, Task>? testingPerHarvesterDelayAsync = null,
+        Task? queuedRebuildHandoff = null)
     {
         var environment = new TestWebHostEnvironment();
         if (sanitizer is null)
@@ -429,7 +516,8 @@ public sealed class AppSurfaceDocsHarvestCoordinatorTests
 
         return new AppSurfaceDocsHarvestCoordinator(
             aggregator,
-            progress);
+            progress,
+            queuedRebuildHandoff);
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate)

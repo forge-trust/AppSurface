@@ -135,7 +135,8 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
     /// still reserves the namespace when every target is unavailable. Install this hook after PathBase setup and before
     /// routing, authentication, authorization, static files and other response writers.
     /// Mounted <see cref="PhysicalFileProvider" /> instances are shared across mounts that point at the same exact tree
-    /// path and are disposed on <see cref="IHostApplicationLifetime.ApplicationStopping" />. Call this hook before
+    /// path. Standard Docs hosts release them during runtime disposal after shutdown drains. Hosts with a
+    /// consumer-supplied aggregator release them when the host signals application stopping. Call this hook before
     /// terminal middleware so mounted published-tree requests can short-circuit correctly.
     /// </remarks>
     /// <param name="context">The startup context for the module invocation.</param>
@@ -165,7 +166,19 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             return;
         }
 
-        RegisterMountedProviderDisposal(app.ApplicationServices, mountedProviders);
+        try
+        {
+            RegisterMountedProviderDisposal(app.ApplicationServices, mountedProviders);
+        }
+        catch
+        {
+            foreach (var provider in mountedProviders)
+            {
+                provider.Dispose();
+            }
+
+            throw;
+        }
 
         var publishedTreeHandler = new AppSurfaceDocsPublishedTreeHandler(
             mounts,
@@ -333,10 +346,20 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         return cache;
     }
 
-    private static void RegisterMountedProviderDisposal(IServiceProvider services, IReadOnlyList<PhysicalFileProvider> providers)
+    /// <summary>Transfers legacy file-provider disposal to the Docs lifetime or the host's stopping signal.</summary>
+    /// <remarks>Use the Docs lifetime only when the active aggregator uses the lifetime managed by DI.</remarks>
+    internal static void RegisterMountedProviderDisposal(IServiceProvider services, IReadOnlyList<IDisposable> providers)
     {
         if (providers.Count == 0)
         {
+            return;
+        }
+
+        if (services.GetService<DocAggregator>() is { OwnsHarvestLifetime: false } aggregator
+            && services.GetService<AppSurfaceDocsHarvestLifetime>() is { } diLifetime
+            && ReferenceEquals(aggregator.HarvestLifetime, diLifetime))
+        {
+            diLifetime.Own(providers);
             return;
         }
 
@@ -348,7 +371,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         lifetime.ApplicationStopping.Register(
             static state =>
             {
-                foreach (var provider in (IReadOnlyList<PhysicalFileProvider>)state!)
+                foreach (var provider in (IReadOnlyList<IDisposable>)state!)
                 {
                     provider.Dispose();
                 }
@@ -793,7 +816,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             }
         }
 
-        MapBrandingAssetDirectory(endpoints, options, applyInstanceConventions);
+        MapBrandingAssetDirectory(endpoints, options, applyInstanceConventions, runtime.OwnedHarvestLifetime);
         MapLegacyAssetRedirect(
             endpoints,
             urls.BuildAssetUrl("search.css"),
@@ -1504,7 +1527,8 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
     private static void MapBrandingAssetDirectory(
         IEndpointRouteBuilder endpoints,
         AppSurfaceDocsOptions options,
-        Action<IEndpointConventionBuilder>? applyConventions = null)
+        Action<IEndpointConventionBuilder>? applyConventions = null,
+        AppSurfaceDocsHarvestLifetime? harvestLifetime = null)
     {
         var directoryPath = ResolveBrandingAssetsDirectoryPath(endpoints.ServiceProvider, options);
         if (directoryPath is null)
@@ -1524,7 +1548,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             return;
         }
 
-        var provider = CreateLifetimeOwnedBrandingAssetProvider(endpoints.ServiceProvider, directoryPath);
+        var provider = CreateLifetimeOwnedBrandingAssetProvider(endpoints.ServiceProvider, directoryPath, harvestLifetime);
         var allowSvgAssets = options.Identity?.BrandingAssets?.AllowSvgAssets == true;
 
         var endpoint = endpoints.MapMethods(
@@ -1569,13 +1593,23 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
     [SuppressMessage(
         "Reliability",
         "CA2000:Dispose objects before losing scope",
-        Justification = "The provider is captured by the endpoint route and disposed through IHostApplicationLifetime when the host stops.")]
-    private static PhysicalFileProvider CreateLifetimeOwnedBrandingAssetProvider(IServiceProvider services, string directoryPath)
+        Justification = "The provider is captured by the endpoint route and released through Docs runtime ownership.")]
+    private static PhysicalFileProvider CreateLifetimeOwnedBrandingAssetProvider(
+        IServiceProvider services,
+        string directoryPath,
+        AppSurfaceDocsHarvestLifetime? harvestLifetime)
     {
         var provider = new PhysicalFileProvider(directoryPath);
         try
         {
-            RegisterMountedProviderDisposal(services, [provider]);
+            if (harvestLifetime is null)
+            {
+                RegisterMountedProviderDisposal(services, [provider]);
+            }
+            else
+            {
+                harvestLifetime.Own([provider]);
+            }
             return provider;
         }
         catch

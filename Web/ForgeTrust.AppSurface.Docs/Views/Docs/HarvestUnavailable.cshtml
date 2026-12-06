@@ -1,0 +1,12 @@
+@model string
+@{
+    ViewData["Title"] = "Documentation temporarily unavailable";
+    ViewData["SuppressSidebar"] = true;
+}
+<section class="docs-harvest-page">
+    <h1>Documentation temporarily unavailable</h1>
+    <p>The documentation harvest failed. Try loading the page again.</p>
+    <p class="docs-harvest-return-link">
+        <a href="@Model" data-turbo-frame="_top">Retry documentation</a>
+    </p>
+</section>
