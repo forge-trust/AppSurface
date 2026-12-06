@@ -13,8 +13,11 @@ public sealed class EvidencePlanningCommandTests
     [InlineData(new byte[] { 0xFF, 0x0A }, false, "ASEVD136")]
     [InlineData(new byte[] { 0xFF, 0x0A }, true, "ASEVD136")]
     [InlineData(new byte[] { }, false, "ASEVD207")]
-    [InlineData(new byte[] { 0x0A }, false, "ASEVD207")]
-    public async Task ExplainRejectsInvalidUtf8BeforeCheckingForChangedPaths(byte[] bytes, bool includePath, string diagnostic)
+    [InlineData(new byte[] { 0x20, 0x0A, 0x09 }, false, "ASEVD207")]
+    [InlineData(new byte[] { 0x23, 0x0A }, false, "ASEVD207")]
+    [InlineData(new byte[] { }, true, "ASEVD101")]
+    [InlineData(new byte[] { 0x20, 0x0A, 0x09 }, true, "ASEVD101")]
+    public async Task ExplainReportsPatchAdmissionDiagnostics(byte[] bytes, bool includePath, string diagnostic)
     {
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();

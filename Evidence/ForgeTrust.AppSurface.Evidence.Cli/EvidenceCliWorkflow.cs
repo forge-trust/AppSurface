@@ -160,9 +160,15 @@ internal sealed class EvidenceCliWorkflow
 
         var changedPaths = (EvidencePlanningRequest.Selection.ChangedPaths)request.Selector;
         var inputs = await ReadPathsAndSnapshotAsync(changedPaths, cancellationToken).ConfigureAwait(false);
-        var plan = inputs.Snapshot is null
+        var patch = inputs.Snapshot is { } snapshot ? new EvidenceParsedPatch(snapshot.Bytes.Span) : null;
+        if (inputs.Paths.Count == 0 && (patch?.ChangedPaths.Count ?? 0) == 0)
+        {
+            throw new EvidenceCliException("ASEVD207", "No changed paths were supplied.", "Pass --path at least once or provide --diff-file with a unified diff.");
+        }
+
+        var plan = patch is null
             ? _planner.Resolve(policy, inputs.Paths)
-            : _planner.ResolvePatch(policy, inputs.Snapshot.Bytes, inputs.Paths);
+            : _planner.ResolveParsedPatch(policy, patch, inputs.Paths);
         return new EvidencePlanningResolution(plan, inputs.Snapshot);
     }
 
@@ -549,15 +555,6 @@ internal sealed class EvidenceCliWorkflow
         if (!string.IsNullOrWhiteSpace(selection.DiffFile))
         {
             snapshot = await ReadDiffSnapshotAsync(selection.DiffFile, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (paths.Count == 0)
-        {
-            var diff = snapshot?.Text;
-            if (string.IsNullOrWhiteSpace(diff) || EvidenceUnifiedDiffReader.Read(diff).Count == 0)
-            {
-                throw new EvidenceCliException("ASEVD207", "No changed paths were supplied.", "Pass --path at least once or provide --diff-file with a unified diff.");
-            }
         }
 
         return (paths, snapshot);
@@ -1034,7 +1031,7 @@ internal sealed class EvidenceDiffSnapshot
     public string Sha256 { get; }
 
     /// <summary>
-    /// Gets the strict UTF-8 decoding of <see cref="Bytes"/> used by CLI admission and coverage.
+    /// Gets the strict UTF-8 decoding of <see cref="Bytes"/> used by coverage.
     /// </summary>
     /// <remarks>
     /// This value is derived only from the captured bytes. It must not be replaced with a fresh read of the original

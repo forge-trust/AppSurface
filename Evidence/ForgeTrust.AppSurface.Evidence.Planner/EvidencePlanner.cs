@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -56,20 +55,25 @@ public sealed class EvidencePlanner
     /// <summary>Resolves a plan that also binds the exact, strictly decoded UTF-8 patch captured by the caller.</summary>
     /// <remarks>Decoded patch paths must satisfy the normalized-path policy; filename characters are never discarded to select a different path.</remarks>
     /// <param name="policy">Versioned consumer policy.</param>
-    /// <param name="patch">Exact UTF-8 unified patch bytes; copied before strict decoding, parsing, and hashing. Invalid UTF-8 fails with ASEVD136. At most 20 MiB.</param>
+    /// <param name="patch">Exact UTF-8 unified patch bytes; copied before strict decoding, parsing, and hashing. At most 20 MiB.</param>
     /// <param name="additionalPaths">Optional normalized paths considered alongside paths read from the patch.</param>
     /// <returns>A plan whose digest covers the patch identity as well as policy selection.</returns>
+    /// <exception cref="EvidencePlanningException">The patch is empty, whitespace-only, or oversized (<c>ASEVD101</c>), contains malformed UTF-8 (<c>ASEVD136</c>), or cannot be used for policy selection.</exception>
     public EvidencePlan ResolvePatch(EvidencePolicy policy, ReadOnlyMemory<byte> patch,
-        IReadOnlyList<NormalizedDiffPath>? additionalPaths = null)
+        IReadOnlyList<NormalizedDiffPath>? additionalPaths = null) =>
+        ResolveParsedPatch(policy, new EvidenceParsedPatch(patch.Span), additionalPaths);
+
+    /// <summary>Resolves the policy using a patch already parsed for the current request.</summary>
+    /// <param name="policy">Versioned consumer policy.</param>
+    /// <param name="patch">Parsed paths and digest from the same captured bytes.</param>
+    /// <param name="additionalPaths">Explicit normalized paths to include in policy selection.</param>
+    /// <returns>A plan bound to the captured patch and all selected paths.</returns>
+    /// <remarks>Use after CLI admission has checked that the request supplies at least one changed path.</remarks>
+    internal EvidencePlan ResolveParsedPatch(EvidencePolicy policy, EvidenceParsedPatch patch,
+        IReadOnlyList<NormalizedDiffPath>? additionalPaths)
     {
-        if (patch.IsEmpty || patch.Length > EvidencePlan.MaximumCapturedPatchBytes)
-            throw new EvidencePlanningException("ASEVD101", "Evidence planning requires a bounded, nonempty patch.",
-                "Provide a unified patch no larger than 20 MiB, or plan from explicit paths only.");
-        var snapshot = patch.ToArray();
-        var diff = EvidenceUnifiedDiffReader.DecodeUtf8(snapshot);
-        var patchPaths = EvidenceUnifiedDiffReader.Read(diff);
-        return ResolveCore(policy, (additionalPaths ?? []).Concat(patchPaths).ToArray(),
-            Convert.ToHexStringLower(SHA256.HashData(snapshot)));
+        patch.RequireContent();
+        return ResolveCore(policy, (additionalPaths ?? []).Concat(patch.ChangedPaths).ToArray(), patch.Sha256);
     }
 
     /// <summary>Replays selection from the recorded policy using the plan's validated selection inputs.</summary>
@@ -980,7 +984,7 @@ public sealed class EvidencePlanner
 /// </summary>
 public static class EvidenceUnifiedDiffReader
 {
-    /// <summary>Decodes captured patch bytes with the same UTF-8 rules at CLI admission and plan resolution.</summary>
+    /// <summary>Decodes captured patch bytes with the same UTF-8 rules for planning and coverage.</summary>
     /// <param name="patch">Exact bytes from a bounded patch snapshot.</param>
     /// <returns>The decoded text, including any literal replacement characters.</returns>
     /// <exception cref="EvidencePlanningException">The snapshot contains malformed UTF-8 (<c>ASEVD136</c>).</exception>

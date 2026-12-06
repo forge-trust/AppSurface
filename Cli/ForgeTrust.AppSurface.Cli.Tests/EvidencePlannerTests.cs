@@ -544,7 +544,13 @@ public sealed class EvidencePlannerTests
         Assert.NotEqual(first.PlanDigest, second.PlanDigest);
         Assert.True(EvidenceManifestBuilder.Verify(first, EvidenceManifestBuilder.Build(first, [])));
         Assert.False(EvidenceManifestBuilder.Verify(first with { PatchSha256 = second.PatchSha256 }, EvidenceManifestBuilder.Build(first, [])));
-        Assert.Throws<EvidencePlanningException>(() => planner.ResolvePatch(policy, ReadOnlyMemory<byte>.Empty));
+        AssertPlanningCode(() => planner.ResolvePatch(policy, ReadOnlyMemory<byte>.Empty), "ASEVD101");
+        AssertPlanningCode(() => planner.ResolvePatch(policy, " \t\n"u8.ToArray(), paths), "ASEVD101");
+
+        var metadata = "# patch metadata\n"u8.ToArray();
+        var explicitPaths = planner.ResolvePatch(policy, metadata, paths);
+        Assert.Equal(pathOnly.DiffDigest, explicitPaths.DiffDigest);
+        Assert.Equal(EvidenceDigest.Sha256(metadata), explicitPaths.PatchSha256);
     }
 
     [Theory]

@@ -42,6 +42,8 @@ internal static class Program
                 Default local results are compact archives under TestResults/repository-evidence/local in the worktree.
                 Use --output with a fresh directory for complete unpacked results.
 
+                Evidence schema maintenance: --operation schema-generate|schema-verify [--repository <checkout>]
+
                 CI diff: --operation collect --repository <checkout> --event-file <event.json>
                 --event-name pull_request|push|workflow_dispatch --workflow-sha <sha> --output <fresh-directory>
 
@@ -94,6 +96,8 @@ internal static class Program
                 throw new ArgumentException("--no-restore requires --operation pack-candidate-feed.");
             if (operation is not null)
             {
+                if (operation is "schema-generate" or "schema-verify")
+                    return RunEvidenceContractSchemaOperation(operation, options);
                 if (operation == "pack-candidate-feed")
                     return await PackCandidateFeedAsync(options, cancellationToken);
                 if (operation == "reuse-package-proof")
@@ -198,6 +202,30 @@ internal static class Program
         for (var i = 0; i < args.Length; i += 2)
             if (!allowed.Contains(args[i], StringComparer.Ordinal) || !result.TryAdd(args[i], args[i + 1])) throw new ArgumentException("Unknown or duplicate validation option.");
         return result;
+    }
+
+    private static int RunEvidenceContractSchemaOperation(string operation, IReadOnlyDictionary<string, string> options)
+    {
+        string[] allowed = ["--operation", "--repository"];
+        if (options.Keys.Except(allowed, StringComparer.Ordinal).Any())
+            throw new ArgumentException("Unsupported Evidence Contracts schema option.");
+
+        var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
+        if (operation == "schema-generate")
+        {
+            EvidenceContractSchemaGenerator.Generate(repository);
+            Console.WriteLine("Generated the Evidence Contracts 1.2 schema.");
+            return 0;
+        }
+
+        if (EvidenceContractSchemaGenerator.IsCurrent(repository))
+        {
+            Console.WriteLine("The Evidence Contracts 1.2 schema matches its source and overlay.");
+            return 0;
+        }
+
+        Console.Error.WriteLine("The Evidence Contracts 1.2 schema has drifted. Run schema-generate to update it.");
+        return 1;
     }
 
     private static string Required(IReadOnlyDictionary<string, string> options, string key) =>

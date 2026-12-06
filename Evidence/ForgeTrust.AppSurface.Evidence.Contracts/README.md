@@ -4,7 +4,20 @@
 
 Start with the [EvidenceHost guide](https://github.com/forge-trust/AppSurface/blob/main/start-here/evidencehost.md) before installing a package. Use this package directly only when you are authoring a consumer-owned producer, policy tool, or gate integration. It starts no process, discovers no test code, provisions no resources, and sends no telemetry.
 
-Canonical emitted plan and manifest snapshots are described by the versioned [1.0 JSON Schema](https://github.com/forge-trust/AppSurface/blob/58f30b019939f4a79bd51685324ec7e070f85c04/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.0.schema.json), [1.1 JSON Schema](https://github.com/forge-trust/AppSurface/blob/58f30b019939f4a79bd51685324ec7e070f85c04/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.1.schema.json), and [1.2 JSON Schema](https://github.com/forge-trust/AppSurface/blob/5f9d16b08550919bf03ec2460d7c51f3dbd84ae0/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.2.schema.json). These schemas use canonical PascalCase property names and are reference shape checks. `EvidenceCanonicalJson.Deserialize` checks supported versions and contract read rules, but does not verify the manifest digest, plan binding, or artifact declarations. Use `EvidenceManifestBuilder.Verify` for integrity and `VerifyForGate` for gate admission, and obtain both the plan and manifest through a trusted channel; neither operation provides attestation. Policy authoring readers may accept case-insensitive property names, while these schemas intentionally describe canonical output only.
+Canonical emitted plan and manifest snapshots are described by the versioned [1.0 JSON Schema](https://github.com/forge-trust/AppSurface/blob/58f30b019939f4a79bd51685324ec7e070f85c04/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.0.schema.json), [1.1 JSON Schema](https://github.com/forge-trust/AppSurface/blob/58f30b019939f4a79bd51685324ec7e070f85c04/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.1.schema.json), and [1.2 JSON Schema](https://github.com/forge-trust/AppSurface/blob/c45a11fcaaca1e31be764d5e2e2202f1df11d868/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.2.schema.json). These schemas use canonical PascalCase property names and are reference shape checks. `EvidenceCanonicalJson.Deserialize` checks supported versions and contract read rules, but does not verify the manifest digest, plan binding, or artifact declarations. Use `EvidenceManifestBuilder.Verify` for integrity and `VerifyForGate` for gate admission, and obtain both the plan and manifest through a trusted channel; neither operation provides attestation. Policy authoring readers may accept case-insensitive property names, while these schemas intentionally describe canonical output only.
+
+## Maintaining the JSON Schemas
+
+The 1.2 schema is a complete, standalone JSON document generated from the 1.1 schema and the checked-in overlay at `Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.2.overlay.json`. The generator uses the repository's .NET maintenance validator and `System.Text.Json.Nodes`. The published schema is suitable for offline consumers, and the overlay remains a repository maintenance input.
+
+Run these commands from the repository root to regenerate the 1.2 schema and verify its exact checked-in bytes:
+
+```bash
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- --operation schema-generate --repository .
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- --operation schema-verify --repository .
+```
+
+The focused `EvidenceNamedPlanTests` suite also verifies that the generated UTF-8 output matches the checked-in schema byte for byte while retaining the plan and schema behavior checks.
 
 <!-- appsurface-release-guidance: begin -->
 ## Release Guidance

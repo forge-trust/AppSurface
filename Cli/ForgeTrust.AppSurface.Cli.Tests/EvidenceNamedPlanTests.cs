@@ -1,11 +1,11 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
+using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -458,118 +458,11 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
-    public void Version12SchemaPreservesTheSharedVersion11Definitions()
+    public void Version12SchemaMatchesTheCheckedInOverlayByteForByte()
     {
-        using var version11 = ReadSchema("1.1");
-        using var version12 = ReadSchema("1.2");
-        var version11Definitions = version11.RootElement.GetProperty("$defs");
-        var version12Definitions = version12.RootElement.GetProperty("$defs");
-        var expectedInheritedNames = version11Definitions.EnumerateObject()
-            .Where(definition => definition.Name is not ("NormalizedDiffPath" or "Plan" or "Manifest"))
-            .Select(definition => definition.Name)
-            .OrderBy(name => name, StringComparer.Ordinal)
-            .ToArray();
-        var inheritedDefinitions = version12Definitions.EnumerateObject()
-            .Where(definition => definition.Name is not ("Plan" or "Manifest"))
-            .OrderBy(definition => definition.Name, StringComparer.Ordinal)
-            .ToArray();
-
-        Assert.Equal(expectedInheritedNames, inheritedDefinitions.Select(definition => definition.Name));
-        foreach (var definition in inheritedDefinitions)
-        {
-            Assert.True(version11Definitions.TryGetProperty(definition.Name, out var previousDefinition),
-                $"Version 1.1 is missing the inherited {definition.Name} definition.");
-
-            var normalized = JsonNode.Parse(definition.Value.GetRawText())!;
-            switch (definition.Name)
-            {
-                case "CoverageExecution":
-                    normalized["properties"]!["Parallelism"] = JsonNode.Parse(
-                        previousDefinition.GetProperty("properties").GetProperty("Parallelism").GetRawText());
-                    break;
-                case "Producer":
-                    normalized.AsObject().Remove("allOf");
-                    normalized["properties"]!["CoverageArtifactRetention"] = JsonNode.Parse(
-                        previousDefinition.GetProperty("properties").GetProperty("CoverageArtifactRetention").GetRawText());
-                    break;
-                case "ArtifactResult":
-                    normalized["properties"]!["Sha256"] = JsonNode.Parse(
-                        previousDefinition.GetProperty("properties").GetProperty("Sha256").GetRawText());
-                    break;
-            }
-
-            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(previousDefinition.GetRawText()), normalized),
-                $"The inherited {definition.Name} definition differs from version 1.1 beyond its intentional 1.2 schema delta.");
-        }
-    }
-
-    [Fact]
-    public void Version12ManifestOnlyChangesTheContractVersionConstant()
-    {
-        using var version11 = ReadSchema("1.1");
-        using var version12 = ReadSchema("1.2");
-        var version11Manifest = JsonNode.Parse(version11.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!.AsObject();
-        var version12Manifest = JsonNode.Parse(version12.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!.AsObject();
-        var version11ContractVersion = version11Manifest["properties"]!["ContractVersion"]!.AsObject();
-        var version12ContractVersion = version12Manifest["properties"]!["ContractVersion"]!.AsObject();
-
-        Assert.Equal("1.1", version11ContractVersion["const"]!.GetValue<string>());
-        Assert.Equal("1.2", version12ContractVersion["const"]!.GetValue<string>());
-        version12ContractVersion["const"] = JsonValue.Create("1.1");
-
-        Assert.True(JsonNode.DeepEquals(version11Manifest, version12Manifest),
-            "The 1.2 Manifest differs from 1.1 beyond its ContractVersion constant.");
-    }
-
-    [Fact]
-    public void Version12PlanOnlyChangesForNamedProfileSelection()
-    {
-        using var version11 = ReadSchema("1.1");
-        using var version12 = ReadSchema("1.2");
-        var version11Plan = JsonNode.Parse(version11.RootElement.GetProperty("$defs").GetProperty("Plan").GetRawText())!.AsObject();
-        var version12Plan = JsonNode.Parse(version12.RootElement.GetProperty("$defs").GetProperty("Plan").GetRawText())!.AsObject();
-        var version11Properties = version11Plan["properties"]!.AsObject();
-        var version12Properties = version12Plan["properties"]!.AsObject();
-        var version11Required = version11Plan["required"]!.AsArray()
-            .Select(property => property!.GetValue<string>())
-            .ToArray();
-        var version12Required = version12Plan["required"]!.AsArray()
-            .Select(property => property!.GetValue<string>())
-            .ToArray();
-
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"const\":\"1.1\"}"), version11Properties["ContractVersion"]));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"const\":\"1.2\"}"), version12Properties["ContractVersion"]));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(
-                "{\"const\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}"),
-            version12Properties["DiffDigest"]));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"type\":\"array\",\"maxItems\":0}"),
-            version12Properties["ChangedPaths"]));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"type\":\"array\",\"maxItems\":0}"),
-            version12Properties["MatchedRuleIds"]));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("{\"$ref\":\"#/$defs/Policy\"}"),
-            version12Properties["PolicySnapshot"]));
-        Assert.False(version12Properties.ContainsKey("PatchSha256"));
-        var requestedProfileId = version12Properties["RequestedProfileId"]!;
-        Assert.Equal("string", requestedProfileId["type"]!.GetValue<string>());
-        Assert.Equal(1, requestedProfileId["minLength"]!.GetValue<int>());
-        Assert.Equal(128, requestedProfileId["maxLength"]!.GetValue<int>());
-        Assert.Equal("[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028-\\u2029\\u202F\\u205F\\u3000]",
-            requestedProfileId["pattern"]!.GetValue<string>());
-        Assert.Contains("UTF-16 code-unit limit", requestedProfileId["description"]!.GetValue<string>(), StringComparison.Ordinal);
-        Assert.Equal(version11Required.Append("RequestedProfileId").OrderBy(name => name, StringComparer.Ordinal),
-            version12Required.OrderBy(name => name, StringComparer.Ordinal));
-
-        version12Properties["ContractVersion"] = version11Properties["ContractVersion"]!.DeepClone();
-        version12Properties["DiffDigest"] = version11Properties["DiffDigest"]!.DeepClone();
-        version12Properties["ChangedPaths"] = version11Properties["ChangedPaths"]!.DeepClone();
-        version12Properties["MatchedRuleIds"] = version11Properties["MatchedRuleIds"]!.DeepClone();
-        version12Properties["PolicySnapshot"] = version11Properties["PolicySnapshot"]!.DeepClone();
-        version12Properties.Remove("RequestedProfileId");
-        version12Properties["PatchSha256"] = version11Properties["PatchSha256"]!.DeepClone();
-        version12Plan["required"] = JsonNode.Parse(JsonSerializer.Serialize(version11Required));
-
-        Assert.True(JsonNode.DeepEquals(version11Plan, version12Plan),
-            "The 1.2 Plan differs from 1.1 beyond the named-profile contract changes.");
+        var repositoryRoot = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
+        Assert.True(EvidenceContractSchemaGenerator.IsCurrent(repositoryRoot),
+            "Run schema-generate with ForgeTrust.AppSurface.Evidence.Validation to update the checked-in 1.2 schema.");
     }
 
     [Fact]
