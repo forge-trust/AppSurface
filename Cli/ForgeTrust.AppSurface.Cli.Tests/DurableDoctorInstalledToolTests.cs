@@ -10,7 +10,15 @@ using Npgsql;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
+/// <summary>Runs the cold CLI package build without other CLI test collections competing for build resources.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class InstalledCliToolCollection
+{
+    internal const string Name = "Installed CLI tool";
+}
+
 /// <summary>Proves the exact candidate CLI tool package against the real PostgreSQL doctor fixture.</summary>
+[Collection(InstalledCliToolCollection.Name)]
 public sealed class DurableDoctorInstalledToolTests
 {
     private const string CliPackageId = "ForgeTrust.AppSurface.Cli";

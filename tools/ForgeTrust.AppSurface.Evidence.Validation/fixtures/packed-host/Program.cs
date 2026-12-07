@@ -104,7 +104,8 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(pathPlan, r
     CheckPreparedRun(prepared.RequiredResourceIds.Count == 0, "all hit empty resource closure", prepared);
     second = await prepared.RunAsync((_, _) =>
     { secondFactoryCount++; throw new InvalidOperationException("All-hit factory must not start Kestrel"); });
-    CheckPreparedRun(second.ExecutionVerdict == EvidenceExecutionVerdict.Passed && second.ClaimKind == EvidenceClaimKind.LocalReusedComplete
+    CheckPreparedRun(second.ExecutionVerdict == EvidenceExecutionVerdict.Passed
+        && second.ClaimKind == EvidenceClaimKind.LocalReusedComplete
         && second.Eligibility == EvidenceClaimEligibility.Informational
         && second.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Reused }],
         "warm host informational reuse", prepared, second);
@@ -129,6 +130,7 @@ await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"), JsonSerializer.
     firstArtifactDirectory,
     secondVersion = second.ContractVersion, secondOriginManifestDigest = second.ProducerResults.Single().OriginManifestDigest
 }, new JsonSerializerOptions { WriteIndented = true }));
+
 static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }
 static void CheckPreparedRun(bool condition, string assertion, EvidencePreparedRun prepared, EvidenceManifest? manifest = null)
 {

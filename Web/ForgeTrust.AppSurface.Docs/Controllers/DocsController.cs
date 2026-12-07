@@ -265,9 +265,9 @@ public class DocsController : Controller
     /// </returns>
     public async Task<IActionResult> Index()
     {
-        if (await TryRenderHarvestingIfInitialHarvestPendingAsync() is { } harvestingResult)
+        if (await TryRenderInitialHarvestStatusAsync() is { } harvestStatusResult)
         {
-            return harvestingResult;
+            return harvestStatusResult;
         }
 
         var docs = await _aggregator.GetDocsAsync(HttpContext.RequestAborted);
@@ -327,9 +327,9 @@ public class DocsController : Controller
     /// </returns>
     public async Task<IActionResult> Section(string sectionSlug)
     {
-        if (await TryRenderHarvestingIfInitialHarvestPendingAsync() is { } harvestingResult)
+        if (await TryRenderInitialHarvestStatusAsync() is { } harvestStatusResult)
         {
-            return harvestingResult;
+            return harvestStatusResult;
         }
 
         var sections = await _aggregator.GetPublicSectionsAsync(HttpContext.RequestAborted);
@@ -397,9 +397,9 @@ public class DocsController : Controller
             return NotFound();
         }
 
-        if (await TryRenderHarvestingIfInitialHarvestPendingAsync() is { } harvestingResult)
+        if (await TryRenderInitialHarvestStatusAsync() is { } harvestStatusResult)
         {
-            return harvestingResult;
+            return harvestStatusResult;
         }
 
         var routeResolution = await _aggregator.ResolvePublicRouteAsync(resolvedPath, HttpContext.RequestAborted);
@@ -534,9 +534,9 @@ public class DocsController : Controller
     /// </returns>
     public async Task<IActionResult> Search()
     {
-        if (await TryRenderHarvestingIfInitialHarvestPendingAsync() is { } harvestingResult)
+        if (await TryRenderInitialHarvestStatusAsync() is { } harvestStatusResult)
         {
-            return harvestingResult;
+            return harvestStatusResult;
         }
 
         ViewData["Title"] = "Search";
@@ -660,19 +660,9 @@ public class DocsController : Controller
             return LocalRedirect(safeReturnUrl);
         }
 
-        SetNoStoreCacheControl();
         ViewData["Title"] = "Docs Harvest";
-        return View(
-            "Harvesting",
-            new AppSurfaceDocsHarvestingViewModel
-            {
-                Progress = _harvestCoordinator.CurrentProgress,
-                ReturnUrl = safeReturnUrl,
-                CompletionNavigationDelayMilliseconds = _harvestCoordinator.CompletionDelay,
-                CanUseLiveProgress = await CanUseLiveHarvestProgressAsync(),
-                HarvestProgressChannel = _harvestProgressChannel,
-                RebuildRequestResult = ParseHarvestRebuildRequestResult(rebuild)
-            });
+        return await RenderHarvestProgressAsync(
+            _harvestCoordinator, safeReturnUrl, ParseHarvestRebuildRequestResult(rebuild));
     }
 
     /// <summary>
@@ -1183,7 +1173,7 @@ public class DocsController : Controller
         return false;
     }
 
-    private async Task<IActionResult?> TryRenderHarvestingIfInitialHarvestPendingAsync()
+    private async Task<IActionResult?> TryRenderInitialHarvestStatusAsync()
     {
         var harvestOptions = _options.Harvest;
         if (_harvestCoordinator is null || harvestOptions is null || harvestOptions.StartupMode == AppSurfaceDocsHarvestStartupMode.Disabled)
@@ -1192,23 +1182,49 @@ public class DocsController : Controller
         }
 
         var waitBudget = TimeSpan.FromMilliseconds(Math.Max(0, harvestOptions.InitialRequestWaitBudgetMilliseconds));
-        var completed = await _harvestCoordinator.WaitForCompletionAsync(waitBudget, HttpContext.RequestAborted);
+        var requestAborted = HttpContext.RequestAborted;
+        bool completed;
+        try
+        {
+            completed = await _harvestCoordinator.WaitForCompletionAsync(waitBudget, requestAborted);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException
+                                          && !requestAborted.IsCancellationRequested
+                                          && !AppSurfaceDocsHarvestDiagnostics.IsProcessFatal(exception))
+        {
+            AppSurfaceDocsHarvestDiagnostics.LogSafely(() =>
+                _logger.LogWarning(exception, "AppSurface Docs could not finish the initial harvest."));
+            SetNoStoreCacheControl();
+            var unavailable = View("HarvestUnavailable", ResolveCurrentRequestReturnUrl());
+            unavailable.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return unavailable;
+        }
+
         if (completed)
         {
             return null;
         }
 
-        SetNoStoreCacheControl();
         ViewData["Title"] = "Assembling docs";
+        return await RenderHarvestProgressAsync(_harvestCoordinator, ResolveCurrentRequestReturnUrl());
+    }
+
+    private async Task<ViewResult> RenderHarvestProgressAsync(
+        AppSurfaceDocsHarvestCoordinator coordinator,
+        string returnUrl,
+        AppSurfaceDocsHarvestRebuildRequestResult? rebuildResult = null)
+    {
+        SetNoStoreCacheControl();
         return View(
             "Harvesting",
             new AppSurfaceDocsHarvestingViewModel
             {
-                Progress = _harvestCoordinator.CurrentProgress,
-                ReturnUrl = ResolveCurrentRequestReturnUrl(),
-                CompletionNavigationDelayMilliseconds = _harvestCoordinator.CompletionDelay,
+                Progress = coordinator.CurrentProgress,
+                ReturnUrl = returnUrl,
+                CompletionNavigationDelayMilliseconds = coordinator.CompletionDelay,
                 CanUseLiveProgress = await CanUseLiveHarvestProgressAsync(),
-                HarvestProgressChannel = _harvestProgressChannel
+                HarvestProgressChannel = _harvestProgressChannel,
+                RebuildRequestResult = rebuildResult
             });
     }
 
