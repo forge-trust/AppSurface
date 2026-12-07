@@ -1,0 +1,285 @@
+using ForgeTrust.AppSurface.RepositoryTooling;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Aspire.Tests;
+
+// The package proof and fingerprint compile the same scanner into separate tools.
+public sealed partial class LocalEvidenceFingerprintEdgeTests
+{
+    [Fact]
+    public void ParseIgnoredBuildDirectories_AcceptsOnlyGitIgnoredBuildDirectories()
+    {
+        var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(
+            " M src/obj/Project.csproj\0!! src/Bin/log.xml\0!! src/oBJ/\0?? src/BIN/\0!! src/other/\0!! src/Bin/\0");
+
+        Assert.Equal(new[] { "src/Bin", "src/oBJ" }, ignored.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EnumerateProjects_PrunesGitIgnoredAliasesAndPreservesLogicalProjectPaths(bool verifyPaths)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-project-paths-");
+        try
+        {
+            var generated = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "src", "Bin")).FullName;
+            File.WriteAllText(TestPathUtils.PathUnder(generated, "Generated.csproj"), "<Project />");
+            var input = TestPathUtils.PathUnder(root.FullName, "src", "Input.csproj");
+            File.WriteAllText(input, "<Project />");
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "workspace"), "src");
+            var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! src/Bin/\0");
+            var entries = new HashSet<string>(StringComparer.Ordinal);
+            var depths = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            var projects = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored,
+                resolvePath: verifyPaths ? ResolveCountedPath : null,
+                budget: verifyPaths ? (path => Assert.True(entries.Add(path)), (path, depth) => depths.Add(path, depth)) : null).ToArray();
+
+            var aliasedInput = TestPathUtils.PathUnder(root.FullName, "workspace", "Input.csproj");
+            Assert.Equal(new[] { input, aliasedInput }, projects.Select(project => project.LogicalPath).Order(StringComparer.Ordinal));
+            Assert.Equal(verifyPaths ? input : aliasedInput, Assert.Single(projects, project => project.LogicalPath == aliasedInput).ReadPath);
+            if (verifyPaths)
+            {
+                var pruned = TestPathUtils.PathUnder(root.FullName, "workspace", "Bin");
+                Assert.Contains(pruned, entries);
+                Assert.DoesNotContain(pruned, depths.Keys);
+                Assert.Equal(1, depths[TestPathUtils.PathUnder(root.FullName, "workspace")]);
+            }
+
+            var unpruned = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName,
+                verifyPaths ? new HashSet<string>(StringComparer.Ordinal) : null).ToArray();
+            Assert.Contains(unpruned, project => project.LogicalPath == TestPathUtils.PathUnder(root.FullName, "workspace", "Bin", "Generated.csproj"));
+
+            string ResolveCountedPath(string path, FileSystemInfo entry)
+            {
+                Assert.Contains(path, entries);
+                return entry.LinkTarget is null ? entry.FullName
+                    : RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, entry)
+                        ?? throw new IOException("Could not verify fixture link.");
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("src", "SRC", "bIn")]
+    [InlineData("caf\u00e9", "cafe\u0301", "Bin")]
+    public void EnumerateProjects_PrunesAlternateSpellingsOnlyForTheSameGeneratedDirectory(
+        string reportedParent, string alternateParent, string alternateBin)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-link-case-");
+        try
+        {
+            var generated = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, reportedParent, "Bin", "nested")).FullName;
+            File.WriteAllText(TestPathUtils.PathUnder(generated, "Generated.csproj"), "<Project />");
+            var alternate = TestPathUtils.PathUnder(root.FullName, alternateParent, alternateBin, "nested");
+            var sameDirectory = Directory.Exists(alternate);
+            if (!sameDirectory)
+            {
+                Directory.CreateDirectory(alternate);
+                File.WriteAllText(TestPathUtils.PathUnder(alternate, "Input.csproj"), "<Project />");
+            }
+
+            var alias = TestPathUtils.PathUnder(root.FullName, "workspace");
+            var secondAlias = TestPathUtils.PathUnder(root.FullName, "workspace-copy");
+            Directory.CreateSymbolicLink(alias, alternate);
+            Directory.CreateSymbolicLink(secondAlias, alternate);
+            var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories($"!! {reportedParent}/Bin/\0");
+            var projects = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored).ToArray();
+
+            Assert.DoesNotContain(projects, project => Path.GetFileName(project.LogicalPath) == "Generated.csproj");
+            if (sameDirectory)
+                Assert.Empty(projects);
+            else
+            {
+                Assert.Contains(projects, project => project.LogicalPath == TestPathUtils.PathUnder(alias, "Input.csproj"));
+                Assert.Contains(projects, project => project.LogicalPath == TestPathUtils.PathUnder(secondAlias, "Input.csproj"));
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GeneratedDirectoryPaths_ReusesSiblingScanAcrossRepeatedAliasLookups()
+    {
+        var parent = TestPathUtils.PathUnder(Path.GetTempPath(), "generated-directory-matcher");
+        var reported = TestPathUtils.PathUnder(parent, "Bin");
+        var alternate = TestPathUtils.PathUnder(parent, "bIn");
+        var siblingScans = 0;
+        var generated = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths([reported], CancellationToken.None,
+            directoryExists: _ => true, enumerateDirectories: FindSiblings);
+
+        Assert.True(generated.Contains(alternate));
+        Assert.True(generated.ContainsDirectoryOrAncestor(TestPathUtils.PathUnder(alternate, "child")));
+        Assert.Equal(1, siblingScans);
+
+        IEnumerable<string> FindSiblings(string directory)
+        {
+            Assert.Equal(parent, directory);
+            siblingScans++;
+            return [reported, TestPathUtils.PathUnder(parent, "sibling-\ufffe")];
+        }
+    }
+
+    [Fact]
+    public void GeneratedDirectoryPaths_ObservesCancellationBetweenSiblingEntries()
+    {
+        var parent = TestPathUtils.PathUnder(Path.GetTempPath(), "generated-directory-matcher");
+        var reported = TestPathUtils.PathUnder(parent, "Bin");
+        var alternate = TestPathUtils.PathUnder(parent, "bIn");
+        using var cancellation = new CancellationTokenSource();
+        var generated = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths([reported], cancellation.Token,
+            directoryExists: _ => true, enumerateDirectories: FindSiblings);
+
+        var failure = Assert.Throws<OperationCanceledException>(() => generated.Contains(alternate));
+
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
+
+        IEnumerable<string> FindSiblings(string directory)
+        {
+            Assert.Equal(parent, directory);
+            yield return reported;
+            cancellation.Cancel();
+            yield return TestPathUtils.PathUnder(parent, "other");
+        }
+    }
+
+    [Fact]
+    public void EnumerateProjects_LinuxNamesRejectedByNormalizationStillUseExactSpelling()
+    {
+        if (!OperatingSystem.IsLinux())
+            return; // Linux filesystems accept U+FFFE in directory names.
+
+        const string folder = "source-\ufffe";
+        var root = Directory.CreateTempSubdirectory("package-link-noncharacter-");
+        try
+        {
+            var generated = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, folder, "Bin")).FullName;
+            File.WriteAllText(TestPathUtils.PathUnder(generated, "Generated.csproj"), "<Project />");
+            var input = TestPathUtils.PathUnder(root.FullName, folder, "Input.csproj");
+            File.WriteAllText(input, "<Project />");
+            var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories($"!! {folder}/Bin/\0");
+
+            var project = Assert.Single(RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored));
+            Assert.Equal(input, project.LogicalPath);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EnumerateProjects_ObservesCancellationBeforeClassifyingResolvedDirectory()
+    {
+        var root = Directory.CreateTempSubdirectory("package-link-cancel-");
+        try
+        {
+            Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "workspace"));
+            var alternate = TestPathUtils.PathUnder(root.FullName, "bIn");
+            var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! Bin/\0");
+            using var cancellation = new CancellationTokenSource();
+            var failure = Assert.Throws<OperationCanceledException>(() =>
+                RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored, cancellation.Token,
+                    resolvePath: (_, _) =>
+                    {
+                        cancellation.Cancel();
+                        return alternate;
+                    }).ToArray());
+
+            Assert.Equal(cancellation.Token, failure.CancellationToken);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResolveWorktreeLink_HandlesTerminatingAndCyclicChains(bool cycle)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-link-chain-");
+        try
+        {
+            var target = TestPathUtils.PathUnder(root.FullName, "Project.csproj");
+            File.WriteAllText(target, "<Project />");
+            var first = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "first"), "second");
+            File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "second"), cycle ? "first" : "Project.csproj");
+
+            Assert.Equal(cycle ? null : target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, first));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResolveWorktreeLink_AcceptsParentTraversalOutOfAPlainDirectory(bool absolute)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-link-parent-");
+        try
+        {
+            Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "plain"));
+            var target = TestPathUtils.PathUnder(root.FullName, "Project.csproj");
+            File.WriteAllText(target, "<Project />");
+            var rawTarget = absolute ? Path.Combine(root.FullName, "plain", "..", "Project.csproj") : "./plain/../Project.csproj";
+            var link = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "alias.csproj"), rawTarget);
+
+            Assert.Equal(target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, link));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("levels/jump/../Project.csproj")]
+    [InlineData("levels/jump/child/../Project.csproj")]
+    [InlineData("levels/jump/Project.csproj")]
+    [InlineData("..")]
+    public void ResolveWorktreeLink_DeclinesUnverifiedParents(string target)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-link-unverified-");
+        try
+        {
+            var levels = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "levels")).FullName;
+            Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "actual", "child"));
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(levels, "jump"), "../actual");
+            var alias = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "alias.csproj"), target);
+
+            Assert.Null(RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, alias));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+}

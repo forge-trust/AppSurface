@@ -331,6 +331,16 @@ internal sealed class RepositoryGitChanges
         return fields;
     }
     private static List<string> ParsePathList(ReadOnlySpan<byte> data) => ParseFields(data).Select(ValidatePath).ToList();
+    /// <summary>Reads build directories that Git reports as wholly ignored in this checkout.</summary>
+    internal static async Task<IReadOnlySet<string>> ReadIgnoredBuildDirectoriesAsync(string root, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!Directory.Exists(root))
+            throw new DirectoryNotFoundException("Cannot read ignored build directories without the worktree.");
+        var status = await GitBytes(root, token, RepositoryPackageProjectPaths.GitIgnoredBuildDirectoriesArguments());
+        return RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(StrictUtf8.GetString(status));
+    }
+
     private static async Task<string> GitText(string root, CancellationToken ct, params string[] args) => StrictUtf8.GetString(await GitBytes(root, ct, args)).Trim();
     private static Task<byte[]> GitBytes(string root, CancellationToken ct, params string[] args) =>
         GitBytes(root, ct, ReadOnlyMemory<byte>.Empty, null, args);

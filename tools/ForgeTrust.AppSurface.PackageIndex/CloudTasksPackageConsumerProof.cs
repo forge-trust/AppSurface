@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.IO.Enumeration;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -108,7 +107,8 @@ internal sealed class CloudTasksPackageConsumerProof
             {
                 [cloudTasks.Id] = cloudTasks,
             }, baseline: false);
-            var isolationViolations = FindNeutralProjectReferenceViolations(request.RepositoryRoot);
+            var ignoredBuildDirectories = await ReadIgnoredBuildDirectoriesAsync(request.RepositoryRoot, cancellationToken);
+            var isolationViolations = FindNeutralProjectReferenceViolations(request.RepositoryRoot, ignoredBuildDirectories, cancellationToken);
             if (isolationViolations.Count != 0)
                 throw new PackageIndexException("Neutral Durable projects reference Cloud Tasks or Google transport packages: " + string.Join(", ", isolationViolations));
             var report = new CloudTasksPackageConsumerProofReport(
@@ -330,6 +330,14 @@ internal sealed class CloudTasksPackageConsumerProof
         if (revision.Length != 40 || revision.Any(static character => !Uri.IsHexDigit(character)))
             throw new PackageIndexException("Could not resolve a canonical 40-character candidate Git revision for the Cloud Tasks package proof.");
         return revision.ToLowerInvariant();
+    }
+
+    private async Task<IReadOnlySet<string>> ReadIgnoredBuildDirectoriesAsync(string repositoryRoot, CancellationToken token)
+    {
+        var status = await _runner.RunAsync(new CommandRunRequest("git", RepositoryPackageProjectPaths.GitIgnoredBuildDirectoriesArguments(),
+            repositoryRoot, "Cloud Tasks ignored build directories", "repository", "read", "listing Git-ignored build directories", 30_000,
+            new Dictionary<string, string?> { ["GIT_OPTIONAL_LOCKS"] = "0" }), token);
+        return RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(status.StandardOutput);
     }
 
     private async Task<string> ResolveBaselineMergeBaseAsync(string repositoryRoot, string baselineRef, string candidateCommit, CancellationToken token)
@@ -583,27 +591,21 @@ internal sealed class CloudTasksPackageConsumerProof
             throw new PackageIndexException("Packed Cloud Tasks package dependencies do not match its direct packages.lock.json roots.");
     }
 
-    internal static IReadOnlyList<string> FindNeutralProjectReferenceViolations(string repositoryRoot)
+    internal static IReadOnlyList<string> FindNeutralProjectReferenceViolations(string repositoryRoot,
+        IReadOnlySet<string>? ignoredBuildDirectories = null, CancellationToken token = default)
     {
         var result = new List<string>();
         var allowedCloudTasksConsumer = Path.GetFullPath(Path.Combine(repositoryRoot, "Durable", "packed-consumers", "CloudTasks", "CloudTasksConsumer.csproj.template"));
-        var projects = new FileSystemEnumerable<string>(repositoryRoot, static (ref FileSystemEntry entry) => entry.ToFullPath(),
-            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false })
+        foreach (var candidate in RepositoryPackageProjectPaths.EnumerateProjects(repositoryRoot, ignoredBuildDirectories, token))
         {
-            ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
-                !entry.IsDirectory && RepositoryPackageProjectPaths.IsProjectFile(entry.FileName),
-            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
-                !RepositoryPackageProjectPaths.ShouldSkipDirectory(Path.GetRelativePath(repositoryRoot, entry.ToFullPath())),
-        };
-        foreach (var project in projects)
-        {
+            var project = candidate.LogicalPath;
             var normalized = Path.GetFullPath(project);
             var isNeutral = NeutralProjectPackageIds.Any(id => string.Equals(Path.GetFileNameWithoutExtension(project), id, StringComparison.OrdinalIgnoreCase))
                 || normalized.Contains(Path.DirectorySeparatorChar + "Durable" + Path.DirectorySeparatorChar + "packed-consumers" + Path.DirectorySeparatorChar, StringComparison.Ordinal);
             isNeutral |= normalized.Contains(Path.DirectorySeparatorChar + "Cli" + Path.DirectorySeparatorChar, StringComparison.Ordinal)
                 || normalized.Contains(Path.DirectorySeparatorChar + "durable-worker" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
             if (!isNeutral) continue;
-            var doc = System.Xml.Linq.XDocument.Load(project);
+            var doc = System.Xml.Linq.XDocument.Load(candidate.ReadPath);
             foreach (var package in doc.Descendants().Where(element => element.Name.LocalName == "PackageReference"))
             {
                 var id = (string?)package.Attribute("Include") ?? (string?)package.Attribute("Update") ?? string.Empty;

@@ -1,13 +1,78 @@
 using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
-public sealed class LocalEvidenceFingerprintEdgeTests
+public sealed partial class LocalEvidenceFingerprintEdgeTests
 {
     private const long MaximumIgnoredInputBytes = 128L * 1024 * 1024;
+
+    [Theory]
+    [InlineData("levels/jump/../Bin")]
+    [InlineData("levels/jump/child")]
+    public async Task CapturePackageProjectsAsync_DeclinesLinksThroughUnverifiedParents(string target)
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var levels = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "levels")).FullName;
+        Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "actual", "nest", "child"));
+        Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "actual", "Bin"));
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(levels, "jump"), "../actual/nest");
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(repository.Root, "Cli"), target);
+
+        var snapshot = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository.Root, CancellationToken.None);
+
+        Assert.False(snapshot.IsCaptured);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable, snapshot.Reason);
+        Assert.Equal("Cli", snapshot.DiagnosticPath);
+    }
+
+    [Fact]
+    public async Task CapturePackageProjectsAsync_ReportsAnUnavailableInventoryWhenWorktreeIsMissing()
+    {
+        using var repository = await RepositoryFixture.CreateAsync();
+        var missingWorktree = TestPathUtils.PathUnder(repository.Root, "missing-worktree");
+
+        var snapshot = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(missingWorktree, CancellationToken.None);
+
+        Assert.True(snapshot.IsRequired);
+        Assert.False(snapshot.IsCaptured);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputsUnavailable, snapshot.Reason);
+        Assert.Null(snapshot.Digest);
+        Assert.Null(snapshot.DiagnosticPath);
+    }
+
+    [Fact]
+    public async Task CapturePackageProjectsAsync_AllowsProjectsAndPruningAtDirectoryDepthLimit()
+    {
+        using var repository = await RepositoryFixture.CreateAsync();
+        var directory = repository.Root;
+        for (var depth = 0; depth < 64; depth++)
+            directory = Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "d")).FullName;
+        var project = TestPathUtils.PathUnder(directory, "Project.csproj");
+        await File.WriteAllTextAsync(project, "<Project />");
+        Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "obj"));
+
+        var boundary = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository.Root, CancellationToken.None);
+        Assert.True(boundary.IsCaptured);
+
+        await File.WriteAllTextAsync(project, "<Project><ItemGroup /></Project>");
+        var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository.Root, CancellationToken.None);
+        Assert.True(changed.IsCaptured);
+        Assert.NotEqual(boundary.Digest, changed.Digest);
+
+        Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "too-deep"));
+
+        var exceeded = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository.Root, CancellationToken.None);
+        Assert.False(exceeded.IsCaptured);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded, exceeded.Reason);
+        Assert.EndsWith("/too-deep", exceeded.DiagnosticPath, StringComparison.Ordinal);
+    }
 
     [Fact]
     public async Task CaptureAsync_ReportsInputLimitForAnOversizedIgnoredFile()

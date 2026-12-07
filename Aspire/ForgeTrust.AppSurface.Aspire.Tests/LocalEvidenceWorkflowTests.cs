@@ -4,6 +4,7 @@ using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
@@ -653,6 +654,14 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
         await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nnode_modules/\n");
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "workspace-package"), project);
+        var generatedFile = "src/web/obj/first/generated.nuspec";
+        await ChangeAsync(fixture, generatedFile, "first generated file");
+        await ChangeAsync(fixture, "src/web/obj/second/generated.nuspec", "updated generated package output");
+        var outputAlias = TestPathUtils.PathUnder(modules, "generated-output");
+        var alternateCase = TestPathUtils.PathUnder(project, "oBJ", "first");
+        Directory.CreateSymbolicLink(outputAlias, Directory.Exists(alternateCase)
+            ? alternateCase
+            : TestPathUtils.PathUnder(project, "obj", "first"));
 
         var dependencyBin = Directory.CreateDirectory(TestPathUtils.PathUnder(modules, "registry-package", "bin")).FullName;
         var dependency = TestPathUtils.PathUnder(dependencyBin, "verify.js");
@@ -663,10 +672,154 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         await VerifyInitialReuseAsync(workflow, options);
 
         await ChangeAsync(fixture, "src/web/bin/compiled.dll", "generated build output");
-        await ChangeAsync(fixture, "src/web/obj/generated.nuspec", "generated package output");
+        await ChangeAsync(fixture, generatedFile, "updated generated package output");
+        await AssertReusedRunAsync(workflow, options);
+
+        Directory.Delete(outputAlias);
+        Directory.CreateSymbolicLink(outputAlias, TestPathUtils.PathUnder(project, "obj", "second"));
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
         await AssertReusedRunAsync(workflow, options);
 
         await File.WriteAllTextAsync(dependency, "console.log('after');");
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        await AssertReusedRunAsync(workflow, options);
+    }
+
+    [Fact]
+    public async Task ManagedPackageOutput_IgnoresGeneratedProjectsReachedThroughWorkspaceLinks()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var fixture = await CreateFixtureAsync();
+        await GitAsync(fixture.Root, "config", "core.ignorecase", "false");
+        await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nnode_modules/\n");
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        const string visibleProject = "src/web/Cli/Input.csproj";
+        await ChangeAsync(fixture, visibleProject, "<Project />");
+        await ChangeAsync(fixture, "src/web/Bin/nested/Generated.csproj", "<Project />");
+
+        var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "workspace"), "../src/web");
+        var alternateCase = TestPathUtils.PathUnder(fixture.Root, "src", "wEb", "bIN", "nested");
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "generated"),
+            Directory.Exists(alternateCase) ? alternateCase : "../src/web/Bin/nested");
+        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        Assert.Contains("src/web/Bin", ignored);
+
+        var options = Options(fixture, "local", "packages");
+        options.Remove("--output");
+        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+        var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(original.IsCaptured);
+
+        await ChangeAsync(fixture, "node_modules/generated/Generated.csproj", "<Project><ItemGroup /></Project>");
+        var afterBuild = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.Equal(original.Digest, afterBuild.Digest);
+        await AssertReusedRunAsync(workflow, options);
+
+        await ChangeAsync(fixture, visibleProject, "<Project><ItemGroup /></Project>");
+        var afterEdit = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(afterEdit.IsCaptured);
+        Assert.NotEqual(original.Digest, afterEdit.Digest);
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        await AssertReusedRunAsync(workflow, options);
+    }
+
+    [Fact]
+    public async Task ManagedPackageOutput_ReusesVerifiedPassWhenGitComposesGeneratedDirectoryName()
+    {
+        if (!OperatingSystem.IsMacOS())
+            return; // Git's precomposition support is specific to macOS.
+
+        const string decomposed = "cafe\u0301";
+        const string composed = "caf\u00e9";
+        var fixture = await CreateFixtureAsync();
+        await GitAsync(fixture.Root, "config", "core.precomposeunicode", "true");
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        var generatedProject = $"src/{decomposed}/Bin/Generated.csproj";
+        await ChangeAsync(fixture, generatedProject, "<Project />");
+        if (!Directory.Exists(TestPathUtils.PathUnder(fixture.Root, "src", composed, "Bin")))
+            return; // This volume stores the two spellings as distinct paths.
+
+        await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nnode_modules/\n");
+        var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "generated"),
+            TestPathUtils.PathUnder(fixture.Root, "src", decomposed, "Bin"));
+        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        Assert.Contains($"src/{composed}/Bin", ignored);
+        Assert.DoesNotContain($"src/{decomposed}/Bin", ignored);
+
+        var options = Options(fixture, "local", "packages");
+        options.Remove("--output");
+        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+        var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(original.IsCaptured);
+
+        await ChangeAsync(fixture, generatedProject, "<Project><ItemGroup /></Project>");
+        var afterBuild = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(afterBuild.IsCaptured);
+        Assert.Equal(original.Digest, afterBuild.Digest);
+        await AssertReusedRunAsync(workflow, options);
+    }
+
+    [Theory]
+    [InlineData(false, "Bin", "Obj")]
+    [InlineData(true, "BIN", "oBJ")]
+    public async Task ManagedPackageOutput_GitIgnoredBinAndObjPreserveReuse(bool ignoreCase, string bin, string obj)
+    {
+        var fixture = await CreateFixtureAsync();
+        await GitAsync(fixture.Root, "config", "core.ignorecase", ignoreCase ? "true" : "false");
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        var options = Options(fixture, "local", "packages");
+        options.Remove("--output");
+        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+
+        var binProject = $"src/{bin}/Cli/Generated.csproj";
+        var objProject = $"src/{obj}/Cli/Generated.csproj.template";
+        await ChangeAsync(fixture, binProject, "<Project />");
+        await ChangeAsync(fixture, objProject, "<Project />");
+        var ignored = await GitAsync(fixture.Root, "check-ignore", binProject, objProject);
+        Assert.Contains(binProject, ignored, StringComparison.Ordinal);
+        Assert.Contains(objProject, ignored, StringComparison.Ordinal);
+
+        await AssertReusedRunAsync(workflow, options);
+    }
+
+    [Theory]
+    [InlineData(false, false, "BIN")]
+    [InlineData(true, false, "BIN")]
+    [InlineData(true, true, "BIN")]
+    [InlineData(false, true, "Bin")]
+    public async Task ManagedPackageOutput_RetainsGitVisibleUppercaseProjectInputs(bool ignoreCase, bool tracked, string directory)
+    {
+        var fixture = await CreateFixtureAsync();
+        await GitAsync(fixture.Root, "config", "core.ignorecase", ignoreCase ? "true" : "false");
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        var project = $"src/{directory}/Cli/Input.csproj";
+        await ChangeAsync(fixture, project, "<Project />");
+        if (tracked)
+            await GitAsync(fixture.Root, "add", "-f", project);
+        else if (ignoreCase)
+            await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".gitignore"), $"!src/{directory}/\n");
+
+        var visible = await GitAsync(fixture.Root, "ls-files", "--cached", "--others", "--exclude-standard", "--", project);
+        Assert.Contains(project, visible, StringComparison.Ordinal);
+        var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(original.IsCaptured);
+
+        var options = Options(fixture, "local", "packages");
+        options.Remove("--output");
+        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+
+        await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
+        var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(changed.IsCaptured);
+        Assert.NotEqual(original.Digest, changed.Digest);
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
         await AssertReusedRunAsync(workflow, options);
     }
@@ -1071,12 +1224,18 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var exclude = TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude");
         await File.AppendAllTextAsync(exclude, "/.gstack/\n");
-        await ChangeAsync(fixture, ".gstack/first/Archived.csproj", "<Project />");
-        await ChangeAsync(fixture, ".gstack/second/Archived.csproj", "<Project><ItemGroup /></Project>");
+        await ChangeAsync(fixture, ".gstack/first-projects/Archived.csproj", "<Project />");
+        await ChangeAsync(fixture, ".gstack/second-projects/Archived.csproj", "<Project />");
+        const string unpackedProject = "TestResults/repository-evidence/local/unpacked/Cli/Unpacked.csproj.template";
+        await ChangeAsync(fixture, unpackedProject, "<Project />");
         var alias = TestPathUtils.PathUnder(fixture.Root, ".gstack", "Cli");
+        var first = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, ".gstack", "first")).FullName;
+        var second = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, ".gstack", "second")).FullName;
         try
         {
             Directory.CreateSymbolicLink(alias, "first");
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(first, "nested"), "../first-projects");
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(second, "nested"), "../second-projects");
         }
         catch (Exception exception) when (OperatingSystem.IsWindows()
             && exception is (IOException or UnauthorizedAccessException))
@@ -1089,11 +1248,33 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
-        await ChangeAsync(fixture, "TestResults/repository-evidence/local/.scratch/Cli/Generated.csproj", "<Project />");
+        var initialInventory = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(initialInventory.IsCaptured);
+
+        const string scratchProject = "TestResults/repository-evidence/local/.scratch/Cli/Generated.csproj";
+        await ChangeAsync(fixture, scratchProject, "<Project />");
+        var ignoredBuildDirectories = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var discovered = RepositoryPackageProjectPaths.EnumerateProjects(fixture.Root, ignoredBuildDirectories)
+            .Select(project => Path.GetRelativePath(fixture.Root, project.LogicalPath).Replace(Path.DirectorySeparatorChar, '/'))
+            .ToArray();
+        Assert.Contains(".gstack/Cli/nested/Archived.csproj", discovered);
+        Assert.Contains(unpackedProject, discovered);
+        Assert.DoesNotContain(scratchProject, discovered);
+        var withScratch = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.Equal(initialInventory.Digest, withScratch.Digest);
         await AssertReusedRunAsync(workflow, options);
+
+        await ChangeAsync(fixture, unpackedProject, "<Project><ItemGroup /></Project>");
+        var changedUnpacked = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(changedUnpacked.IsCaptured);
+        Assert.NotEqual(initialInventory.Digest, changedUnpacked.Digest);
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
 
         Directory.Delete(alias);
         Directory.CreateSymbolicLink(alias, "second");
+        var retargeted = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(retargeted.IsCaptured);
+        Assert.NotEqual(changedUnpacked.Digest, retargeted.Digest);
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
         await AssertReusedRunAsync(workflow, options);
     }
@@ -1134,7 +1315,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         }
 
         changeAfterCollection = true;
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
+        var failure = await Assert.ThrowsAsync<PackageProjectSnapshot.VerificationException>(() => workflow.RunAsync(options, CancellationToken.None));
         Assert.Contains("local package project inputs changed or could not be verified during evidence", failure.Message, StringComparison.Ordinal);
 
         if (managed)
@@ -1188,10 +1369,12 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
             return;
 
         mutateAfterProducer = true;
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var failure = await Assert.ThrowsAsync<PackageProjectSnapshot.VerificationException>(() =>
             workflow.RunAsync(options, CancellationToken.None));
 
         Assert.Contains("local package project inputs could not be captured before evidence", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("Could not resolve worktree link '.gstack/unpacked' within the checkout.", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_root, failure.Message, StringComparison.Ordinal);
         Assert.Equal(2, producerRuns);
         Assert.Equal(priorArchive, await File.ReadAllBytesAsync(archive));
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json")));
@@ -1199,10 +1382,17 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         Assert.NotNull(provisional);
         Assert.Equal(EvidenceClaimKind.ObservationOnly,
             EvidenceCanonicalJson.Deserialize<EvidenceManifest>(System.Text.Encoding.UTF8.GetBytes(provisional)).ClaimKind);
+        Assert.Contains("Could not resolve worktree link '.gstack/unpacked' within the checkout.",
+            ReadArchive(retained, "latest-failure.zip", "run-status.txt"), StringComparison.Ordinal);
+        var summary = ReadArchive(retained, "latest-failure.zip", "proof/evidence-summary.md");
+        Assert.Contains("\n    " + failure.Diagnostic + "\n\nClaim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task ExplicitPackageOutput_UnavailableInitialSnapshotRunsProducerAndPersistsObservationOnly()
+    [Theory]
+    [InlineData(false, "Could not resolve worktree link '.gstack/unpacked' within the checkout.")]
+    [InlineData(true, "The input inventory limit was reached at '.gstack/[draft](old).csproj'.")]
+    public async Task ExplicitPackageOutput_UnavailableInitialSnapshotRunsProducerAndPersistsObservationOnly(
+        bool exceedsBudget, string diagnostic)
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
@@ -1219,15 +1409,29 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
             return manifest;
         });
 
-        if (!await CreateExternalPackageDirectoryLinkAsync(fixture))
+        if (exceedsBudget)
+        {
+            await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "/.gstack/\n");
+            using var oversizedProject = File.Create(TestPathUtils.PathUnder(fixture.Root, ".gstack", "[draft](old).csproj"));
+            oversizedProject.SetLength(128L * 1024 * 1024 + 1);
+        }
+        else if (!await CreateExternalPackageDirectoryLinkAsync(fixture))
+        {
             return;
+        }
 
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var failure = await Assert.ThrowsAsync<PackageProjectSnapshot.VerificationException>(() =>
             workflow.RunAsync(options, CancellationToken.None));
 
         Assert.Contains("local package project inputs could not be captured before evidence", failure.Message, StringComparison.Ordinal);
+        Assert.Contains(diagnostic, failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_root, failure.Message, StringComparison.Ordinal);
         Assert.Equal(1, producerRuns);
         Assert.Equal(EvidenceClaimKind.ObservationOnly, ReadManifest(output).ClaimKind);
+        var summary = await File.ReadAllTextAsync(TestPathUtils.PathUnder(output, "proof", "evidence-summary.md"));
+        Assert.Contains(diagnostic, summary, StringComparison.Ordinal);
+        Assert.Contains("\n    " + failure.Diagnostic + "\n\nClaim downgraded to ObservationOnly", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain(_root, summary, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -1792,7 +1996,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
     {
         var root = TestPathUtils.PathUnder(parent ?? _root, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, ".gitignore"), "TestResults/\nbin/\nobj/\n");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, ".gitignore"), "TestResults/\n[Bb]in/\n[Oo]bj/\n");
         var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
         Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
         File.Copy(TestPathUtils.PathUnder(_repo, ".github", "evidence.policy.json"), policy);

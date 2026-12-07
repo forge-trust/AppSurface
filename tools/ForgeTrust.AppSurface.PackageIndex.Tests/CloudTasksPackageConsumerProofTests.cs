@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ForgeTrust.AppSurface.RepositoryTooling;
 
 namespace ForgeTrust.AppSurface.PackageIndex.Tests
 {
@@ -214,25 +215,39 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             finally { Directory.Delete(root, recursive: true); }
         }
 
-        // protects=the package scan prunes only validator-owned local scratch while still inspecting archived CLI projects; fails_when=the exact scratch subtree is scanned or the unpacked Archived.csproj reference is missed; why_new=the shared path policy adds one exact managed-evidence exclusion; seam=temporary repository tree; no_claim=does not validate other evidence directories.
-        [Fact]
-        public void FindNeutralProjectReferenceViolations_SkipsOnlyValidatorScratchAndScansArchivedProjects()
+        // protects=the package scan prunes generated output and validator-owned scratch while inspecting archived CLI projects; fails_when=a generated project is scanned or the unpacked project is missed; seam=temporary repository tree.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void FindNeutralProjectReferenceViolations_SkipsGeneratedOutputAndScansArchivedProjects(bool ignoreCase)
         {
             var root = TestPathUtils.PathUnder(Path.GetTempPath(), "cloudtasks-neutral-path-fixture", Guid.NewGuid().ToString("N"));
             try
             {
                 var scratchProject = TestPathUtils.PathUnder(root, "TestResults", "repository-evidence", "local", ".scratch", "Ignored.csproj");
                 var archivedProject = TestPathUtils.PathUnder(root, "TestResults", "repository-evidence", "local", "unpacked", "Cli", "Archived.csproj");
-                Directory.CreateDirectory(Path.GetDirectoryName(scratchProject)!);
-                Directory.CreateDirectory(Path.GetDirectoryName(archivedProject)!);
-                File.WriteAllText(scratchProject, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
-                File.WriteAllText(archivedProject, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+                var binProject = TestPathUtils.PathUnder(root, "Cli", "Bin", "Generated.csproj");
+                var objProject = TestPathUtils.PathUnder(root, "Cli", "Obj", "Generated.csproj.template");
+                var mixedBinProject = TestPathUtils.PathUnder(root, "Cli", "other", "BIN", "Candidate.csproj");
+                var mixedObjProject = TestPathUtils.PathUnder(root, "Cli", "other", "oBJ", "Candidate.csproj.template");
+                var authoredProject = TestPathUtils.PathUnder(root, "Cli", "authored", "Bin", "Retained.csproj");
+                foreach (var project in new[] { scratchProject, archivedProject, binProject, objProject, mixedBinProject, mixedObjProject, authoredProject })
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(project)!);
+                    File.WriteAllText(project, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+                }
 
-                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root);
+                var gitStatus = "!! Cli/Bin/\0!! Cli/Obj/\0!! Cli/authored/Bin/generated.txt\0";
+                if (ignoreCase)
+                    gitStatus += "!! Cli/other/BIN/\0!! Cli/other/oBJ/\0";
+                var additionalIgnored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(gitStatus);
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root, additionalIgnored);
 
-                Assert.Equal(
-                    new[] { Path.GetRelativePath(root, archivedProject) + ":Google.Cloud.Tasks.V2" },
-                    violations);
+                string[] expectedProjects = ignoreCase
+                    ? [archivedProject, authoredProject]
+                    : [archivedProject, mixedBinProject, mixedObjProject, authoredProject];
+                Assert.Equal(expectedProjects.Select(project => Path.GetRelativePath(root, project) + ":Google.Cloud.Tasks.V2")
+                    .Order(StringComparer.Ordinal), violations);
             }
             finally
             {
@@ -252,10 +267,13 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                 var project = TestPathUtils.PathUnder(projectSourceDirectory, "Archived.csproj");
                 var cliLink = TestPathUtils.PathUnder(root, ".gstack", "Cli");
                 var nestedLink = TestPathUtils.PathUnder(linkedProjectDirectory, "nested");
+                var generatedLink = TestPathUtils.PathUnder(linkedProjectDirectory, "generated");
+                var generatedDirectory = TestPathUtils.PathUnder(projectSourceDirectory, "Bin", "nested");
                 Directory.CreateDirectory(Path.GetDirectoryName(cliLink)!);
                 Directory.CreateDirectory(linkedProjectDirectory);
-                Directory.CreateDirectory(projectSourceDirectory);
+                Directory.CreateDirectory(generatedDirectory);
                 File.WriteAllText(project, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+                File.Copy(project, TestPathUtils.PathUnder(generatedDirectory, "Generated.csproj"));
 
                 try
                 {
@@ -265,13 +283,17 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                     Directory.CreateSymbolicLink(
                         nestedLink,
                         Path.GetRelativePath(Path.GetDirectoryName(nestedLink)!, projectSourceDirectory));
+                    Directory.CreateSymbolicLink(
+                        generatedLink,
+                        Path.GetRelativePath(Path.GetDirectoryName(generatedLink)!, generatedDirectory));
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException or NotSupportedException)
                 {
                     throw Xunit.Sdk.SkipException.ForSkip("This host does not allow the directory symlinks needed for the project-discovery check.");
                 }
 
-                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root);
+                var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! project-source/Bin/\0");
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root, ignored);
                 var logicalProject = TestPathUtils.PathUnder(root, ".gstack", "Cli", "nested", "Archived.csproj");
 
                 Assert.Equal(
@@ -281,6 +303,35 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             finally
             {
                 if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void FindNeutralProjectReferenceViolations_RetainsProjectsThroughAnAmbiguousDirectoryLink()
+        {
+            if (OperatingSystem.IsWindows())
+                return; // This fixture requires Unix traversal of ".." after a symbolic link.
+
+            var root = Directory.CreateTempSubdirectory("cloudtasks-ambiguous-directory-link-");
+            try
+            {
+                var levels = TestPathUtils.PathUnder(root.FullName, "levels");
+                Directory.CreateDirectory(TestPathUtils.PathUnder(levels, "Bin"));
+                Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "actual", "nest"));
+                var projectDirectory = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "actual", "Bin", "nested")).FullName;
+                File.WriteAllText(TestPathUtils.PathUnder(projectDirectory, "Authored.csproj"),
+                    "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+                Directory.CreateSymbolicLink(TestPathUtils.PathUnder(levels, "jump"), "../actual/nest");
+                Directory.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "Cli"), "levels/jump/../Bin");
+
+                var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! levels/Bin/\0");
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root.FullName, ignored);
+
+                Assert.Equal(new[] { Path.Combine("Cli", "nested", "Authored.csproj") + ":Google.Cloud.Tasks.V2" }, violations);
+            }
+            finally
+            {
+                root.Delete(recursive: true);
             }
         }
 
@@ -397,10 +448,13 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
         {
             using var fixture = new PackedProofFixture();
             var repositoryRoot = fixture.CreateRepositoryRootWithForbiddenReference();
-            File.Delete(Path.Combine(repositoryRoot, "Durable", "packed-consumers", "Adopter", "Adopter.csproj"));
+            var buildDirectory = Directory.CreateDirectory(Path.Combine(repositoryRoot, "Cli", "BIN")).FullName;
+            File.Move(Path.Combine(repositoryRoot, "Durable", "packed-consumers", "Adopter", "Adopter.csproj"),
+                Path.Combine(buildDirectory, "Generated.csproj"));
             var updatedProject = Path.Combine(repositoryRoot, "ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core.csproj");
             File.AppendAllText(updatedProject, Environment.NewLine + "<!-- later neutral source update -->");
-            var runner = new CloudTasksProofRunner(fixture.PackageArtifacts, Version, fixture.LockFilePath);
+            var runner = new CloudTasksProofRunner(fixture.PackageArtifacts, Version, fixture.LockFilePath)
+            { IgnoredBuildDirectoriesStatus = "!! Cli/BIN/\0" };
 
             var report = await new CloudTasksPackageConsumerProof(runner, fixture.CreateProofSourceAsync).RunAsync(
                 fixture.Request with { RepositoryRoot = repositoryRoot }, fixture.Artifacts);
@@ -866,6 +920,7 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             internal List<CommandRunRequest> BaselinePackRequests { get; } = [];
             internal List<CommandRunRequest> BaselineRestoreRequests { get; } = [];
             internal List<CommandRunRequest> ConsumerExecutionRequests { get; } = [];
+            internal string IgnoredBuildDirectoriesStatus { get; init; } = string.Empty;
 
             public Task<CommandRunResult> RunAsync(CommandRunRequest request, CancellationToken cancellationToken)
             {
@@ -876,6 +931,11 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                 {
                     CandidateRevisionRequests.Add(request);
                     return Task.FromResult(new CommandRunResult(candidateRevisionOutput ?? CandidateCommit, string.Empty));
+                }
+                if (request.OperationName == "Cloud Tasks ignored build directories")
+                {
+                    Assert.Equal(new[] { "-c", "core.fsmonitor=false", "status" }, request.Arguments.Take(3));
+                    return Task.FromResult(new CommandRunResult(IgnoredBuildDirectoriesStatus, string.Empty));
                 }
                 if (request.OperationName == "Cloud Tasks baseline merge-base")
                 {

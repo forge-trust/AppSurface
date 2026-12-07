@@ -45,6 +45,7 @@ internal static class LocalEvidenceInputFingerprint
         InputsUnavailable,
         UnsupportedIgnoredDirectory,
         InputLimitExceeded,
+        LinkUnavailable,
         ComparisonChanged,
         SdkUnavailable,
     }
@@ -89,14 +90,22 @@ internal static class LocalEvidenceInputFingerprint
     internal static async Task<Snapshot> CaptureAsync(Inputs inputs, RepositoryCommandSettlement settlement, CancellationToken cancellationToken)
     {
         var packageProjects = inputs.IncludesPackageChecks
-            ? await CapturePackageProjectsAsync(inputs.Repository, cancellationToken)
+            ? PackageProjectSnapshot.Unavailable(UnavailableReason.InputsUnavailable)
             : PackageProjectSnapshot.NotSelected;
-        if (packageProjects.IsRequired && !packageProjects.IsCaptured)
-            return new(null, packageProjects, UnavailableReason.InputsUnavailable);
 
         var failure = UnavailableReason.InputsUnavailable;
         try
         {
+            var ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
+                ? await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(inputs.Repository, cancellationToken)
+                : null;
+            if (inputs.IncludesPackageChecks)
+            {
+                packageProjects = await CapturePackageProjectsAsync(inputs.Repository, cancellationToken, ignoredBuildDirectories);
+                if (!packageProjects.IsCaptured)
+                    return new(null, packageProjects, packageProjects.Reason, packageProjects.DiagnosticPath);
+            }
+
             var comparison = await RepositoryGitChanges.ResolveLocalBaseAsync(inputs.Repository, inputs.ComparisonRevision, cancellationToken);
             if (comparison != inputs.ComparisonCommit)
                 return new(null, packageProjects, UnavailableReason.ComparisonChanged);
@@ -105,7 +114,7 @@ internal static class LocalEvidenceInputFingerprint
             SdkIdentity? sdk = null;
             if (inputs.Dotnet is { } dotnet)
             {
-                await CaptureIgnoredFilesAsync(inputs.Repository, files, cancellationToken);
+                await CaptureIgnoredFilesAsync(inputs.Repository, files, ignoredBuildDirectories, cancellationToken);
                 CaptureInheritedConfig(inputs.Repository, files, cancellationToken);
                 failure = UnavailableReason.SdkUnavailable;
                 sdk = await CaptureSdkAsync(inputs.Repository, dotnet, files, settlement, cancellationToken);
@@ -147,12 +156,7 @@ internal static class LocalEvidenceInputFingerprint
         }
         catch (InputInventoryException exception)
         {
-            var path = Path.GetRelativePath(inputs.Repository, exception.InputPath).Replace(Path.DirectorySeparatorChar, '/');
-            var sanitized = new string(path.Take(MaximumDiagnosticPathLength).Select(character => char.IsControl(character) ? '?' : character).ToArray());
-            if (path.Length > MaximumDiagnosticPathLength)
-                sanitized += "...";
-
-            return new(null, packageProjects, exception.Reason, sanitized);
+            return new(null, packageProjects, exception.Reason, DescribePath(inputs.Repository, exception.InputPath));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException
             or FormatException or InvalidOperationException or TimeoutException
@@ -165,56 +169,79 @@ internal static class LocalEvidenceInputFingerprint
     /// <summary>Fingerprints projects and templates under the package proof's logical discovery paths.</summary>
     /// <param name="repository">The absolute worktree root.</param>
     /// <param name="token">Cancels project enumeration or hashing.</param>
+    /// <param name="ignoredBuildDirectories">Additional ignored build directories already read for the full fingerprint.</param>
     /// <returns>The captured project inventory or an unavailable snapshot when it cannot be established.</returns>
-    internal static async Task<PackageProjectSnapshot> CapturePackageProjectsAsync(string repository, CancellationToken token)
+    internal static async Task<PackageProjectSnapshot> CapturePackageProjectsAsync(string repository, CancellationToken token,
+        IReadOnlySet<string>? ignoredBuildDirectories = null)
     {
         try
         {
+            ignoredBuildDirectories ??= await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(repository, token);
             var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
-            await HashInputsAsync(EnumeratePackageProjects(repository, token), files, MaximumPackageProjectBytes,
+            await HashInputsAsync(EnumeratePackageProjects(repository, ignoredBuildDirectories, token), files, MaximumPackageProjectBytes,
                 includeExecutePermissions: false, token);
             return PackageProjectSnapshot.Captured(EvidenceDigest.CanonicalSha256(files));
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        catch (InputInventoryException exception)
         {
-            return PackageProjectSnapshot.Unavailable;
+            return PackageProjectSnapshot.Unavailable(exception.Reason, DescribePath(repository, exception.InputPath));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
+            or ArgumentException or FormatException or InvalidOperationException or TimeoutException)
+        {
+            return PackageProjectSnapshot.Unavailable(UnavailableReason.InputsUnavailable);
         }
     }
 
-    private static IEnumerable<InputEntry> EnumeratePackageProjects(string repository, CancellationToken token) =>
-        WalkDirectory(repository, new(repository, repository, IsDirectory: true),
-            new(MaximumPackageDirectoryEntries, MaximumPackageDirectoryDepth),
-            includeEntry: static entry => entry is not DirectoryInfo && RepositoryPackageProjectPaths.IsProjectFile(entry.Name),
-            skipDirectory: (_, path) => RepositoryPackageProjectPaths.ShouldSkipDirectory(Path.GetRelativePath(repository, path)),
-            token);
+    private static IEnumerable<InputEntry> EnumeratePackageProjects(string repository, IReadOnlySet<string> ignoredBuildDirectories,
+        CancellationToken token)
+    {
+        var budget = new DirectoryWalkBudget(MaximumPackageDirectoryEntries, MaximumPackageDirectoryDepth);
+        return RepositoryPackageProjectPaths.EnumerateProjects(repository, ignoredBuildDirectories, token,
+                resolvePath: (path, entry) => ResolveInputPath(repository, path, entry),
+                budget: (budget.CountEntry, budget.CheckDepth))
+            .Select(project => new InputEntry(project.LogicalPath, project.ReadPath, IsDirectory: false));
+    }
 
-    private static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files, CancellationToken token)
+    private static string? DescribePath(string repository, string inputPath)
+    {
+        var path = Path.GetRelativePath(repository, inputPath).Replace(Path.DirectorySeparatorChar, '/');
+        if (Path.IsPathRooted(path) || path == ".." || path.StartsWith("../", StringComparison.Ordinal))
+            return null;
+
+        var sanitized = new string(path.Take(MaximumDiagnosticPathLength).Select(character => char.IsControl(character) ? '?' : character).ToArray());
+        return path.Length > MaximumDiagnosticPathLength ? sanitized + "..." : sanitized;
+    }
+
+    private static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files,
+        IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token)
     {
         var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(repository, token);
-        var inputs = EnumerateIgnoredInputs(repository, paths, token);
+        var inputs = EnumerateIgnoredInputs(repository, paths, ignoredBuildDirectories, token);
         await HashInputsAsync(inputs, files, MaximumIgnoredInputBytes, includeExecutePermissions: true, token);
     }
 
-    private static IEnumerable<InputEntry> EnumerateIgnoredInputs(string repository, IReadOnlyList<string> paths, CancellationToken token)
+    private static IEnumerable<InputEntry> EnumerateIgnoredInputs(string repository, IReadOnlyList<string> paths,
+        IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token)
     {
         var budget = new DirectoryWalkBudget(MaximumIgnoredInputEntries, MaximumIgnoredInputDepth);
         // pnpm workspace links can expose build directories a second time. Use Git's ignored directory
         // inventory so a registry package's own bin directory still contributes to the fingerprint.
-        var generatedDirectories = paths.Where(path => path.EndsWith('/'))
+        var builtInDirectories = paths.Where(path => path.EndsWith('/'))
             .Select(path => path.TrimEnd('/'))
-            .Where(RepositoryPackageProjectPaths.ShouldSkipDirectory)
-            .Select(path => PathUtils.PathUnder(repository, path))
-            .ToHashSet(StringComparer.FromComparison(PathComparison));
-        foreach (var root in EnumerateIgnoredRoots(repository, paths))
+            .Where(RepositoryPackageProjectPaths.ShouldSkipDirectory);
+        var generatedDirectories = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths(
+            builtInDirectories.Concat(ignoredBuildDirectories ?? Enumerable.Empty<string>())
+                .Select(path => PathUtils.PathUnder(repository, path)), token);
+        foreach (var root in EnumerateIgnoredRoots(repository, paths, generatedDirectories))
         {
             token.ThrowIfCancellationRequested();
             budget.CountEntry(root.LogicalPath);
             yield return root;
-            if (!root.IsDirectory)
+            if (!root.IsDirectory || generatedDirectories.ContainsDirectoryOrAncestor(root.PhysicalPath))
                 continue;
 
-            foreach (var entry in WalkDirectory(repository, root, budget, includeEntry: static _ => true,
-                         skipDirectory: (directory, _) => generatedDirectories.Contains(directory.FullName), token))
+            foreach (var entry in WalkIgnoredDirectory(repository, root, budget, generatedDirectories, token))
                 yield return entry;
         }
     }
@@ -260,7 +287,8 @@ internal static class LocalEvidenceInputFingerprint
         }
     }
 
-    private static IEnumerable<InputEntry> EnumerateIgnoredRoots(string repository, IReadOnlyList<string> paths)
+    private static IEnumerable<InputEntry> EnumerateIgnoredRoots(string repository, IReadOnlyList<string> paths,
+        RepositoryPackageProjectPaths.GeneratedDirectoryPaths generatedDirectories)
     {
         foreach (var path in paths)
         {
@@ -277,7 +305,7 @@ internal static class LocalEvidenceInputFingerprint
                 continue;
             }
 
-            if (RepositoryPackageProjectPaths.ShouldSkipDirectory(relative))
+            if (generatedDirectories.Contains(fullPath))
                 continue;
 
             // A producer can import build inputs or consume dependencies from these ignored trees.
@@ -290,8 +318,8 @@ internal static class LocalEvidenceInputFingerprint
         }
     }
 
-    private static IEnumerable<InputEntry> WalkDirectory(string repository, InputEntry root, DirectoryWalkBudget budget,
-        Func<FileSystemInfo, bool> includeEntry, Func<DirectoryInfo, string, bool> skipDirectory, CancellationToken token)
+    private static IEnumerable<InputEntry> WalkIgnoredDirectory(string repository, InputEntry root, DirectoryWalkBudget budget,
+        RepositoryPackageProjectPaths.GeneratedDirectoryPaths generatedDirectories, CancellationToken token)
     {
         var directories = new Stack<(DirectoryInfo Directory, string LogicalPath, int Depth)>();
         directories.Push((new DirectoryInfo(root.PhysicalPath), root.LogicalPath, 0));
@@ -305,18 +333,14 @@ internal static class LocalEvidenceInputFingerprint
                 token.ThrowIfCancellationRequested();
                 budget.CountEntry(pending.LogicalPath);
                 var isDirectory = entry is DirectoryInfo;
-                var include = includeEntry(entry);
-                if (!include && !isDirectory)
+                if (isDirectory && generatedDirectories.Contains(entry.FullName))
                     continue;
 
                 var logicalPath = PathUtils.PathUnder(pending.LogicalPath, entry.Name);
-                if (entry is DirectoryInfo directory && skipDirectory(directory, logicalPath))
-                    continue;
-
                 var physicalPath = ResolveInputPath(repository, logicalPath, entry);
-                if (include)
-                    yield return new(logicalPath, physicalPath, isDirectory);
-                if (isDirectory)
+                yield return new(logicalPath, physicalPath, isDirectory);
+                // Bind the link itself even when its target is inside Git-ignored build output.
+                if (isDirectory && (physicalPath == entry.FullName || !generatedDirectories.ContainsDirectoryOrAncestor(physicalPath)))
                     directories.Push((new DirectoryInfo(physicalPath), logicalPath, pending.Depth + 1));
             }
         }
@@ -329,23 +353,16 @@ internal static class LocalEvidenceInputFingerprint
             if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return entry.FullName;
 
-            var target = entry.ResolveLinkTarget(returnFinalTarget: true);
+            var target = RepositoryPackageProjectPaths.ResolveWorktreeLink(repository, entry);
             if (target is null)
                 throw new IOException("A worktree input has an unresolved link target.");
 
-            // Classify by the logical path, then resolve relative links inside an alias from their actual parent.
-            var relativeTarget = Path.GetRelativePath(repository, target.FullName);
-            var current = repository;
-            foreach (var segment in relativeTarget.Split(Path.DirectorySeparatorChar))
-            {
-                current = PathUtils.PathUnder(current, segment);
-                RepositoryEvidenceOutputLayout.RequirePlainPath(current);
-            }
-            return current;
+            RepositoryEvidenceOutputLayout.RequirePlainPath(target);
+            return target;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
         {
-            throw new InputInventoryException(UnavailableReason.InputsUnavailable, logicalPath, exception);
+            throw new InputInventoryException(UnavailableReason.LinkUnavailable, logicalPath, exception);
         }
     }
 

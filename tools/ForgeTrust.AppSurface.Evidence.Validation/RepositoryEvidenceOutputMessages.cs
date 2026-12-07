@@ -55,16 +55,25 @@ internal static class RepositoryEvidenceOutputMessages
     private static string DescribeUnavailableInputs(LocalEvidenceInputFingerprint.Snapshot inputs)
     {
         const string summary = "validation inputs could not be fingerprinted.";
-        if (inputs.DiagnosticPath is not { } path)
-            return summary;
+        var detail = DescribeInventoryFailure(inputs.Reason, inputs.DiagnosticPath);
+        return detail is null ? summary : summary + " " + detail;
+    }
 
-        return inputs.Reason switch
+    /// <summary>Describes an inventory failure using its sanitized worktree-relative path, when available.</summary>
+    internal static string? DescribeInventoryFailure(LocalEvidenceInputFingerprint.UnavailableReason reason, string? path)
+    {
+        if (path is null)
+            return null;
+
+        return reason switch
         {
             LocalEvidenceInputFingerprint.UnavailableReason.UnsupportedIgnoredDirectory =>
-                $"{summary} Ignored directory '{path}' is outside the supported input inventory.",
+                $"Ignored directory '{path}' is outside the supported input inventory.",
             LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded =>
-                $"{summary} The input inventory limit was reached at '{path}'.",
-            _ => $"{summary} Could not read worktree input '{path}'.",
+                $"The input inventory limit was reached at '{path}'.",
+            LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable =>
+                $"Could not resolve worktree link '{path}' within the checkout.",
+            _ => $"Could not read worktree input '{path}'.",
         };
     }
 

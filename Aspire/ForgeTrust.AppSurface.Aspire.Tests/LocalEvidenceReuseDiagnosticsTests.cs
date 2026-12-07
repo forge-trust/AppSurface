@@ -7,6 +7,16 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 [Collection("Native evidence program")]
 public sealed class LocalEvidenceReuseDiagnosticsTests
 {
+    [Fact]
+    public void AnnounceReuseMiss_RejectsAReusedPass()
+    {
+        var inputs = new LocalEvidenceInputFingerprint.Snapshot("verified-inputs", PackageProjectSnapshot.NotSelected,
+            LocalEvidenceInputFingerprint.UnavailableReason.None);
+
+        Assert.Throws<ArgumentOutOfRangeException>("decision", () =>
+            RepositoryEvidenceOutputMessages.AnnounceReuseMiss(LocalEvidenceReuse.Decision.Reused, inputs));
+    }
+
     [Theory]
     [InlineData((int)LocalEvidenceReuse.Decision.SdkUnavailable, (int)LocalEvidenceInputFingerprint.UnavailableReason.SdkUnavailable, null,
         "the selected .NET SDK could not be fingerprinted.")]
@@ -96,20 +106,20 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
 
             Assert.Equal("Local evidence reuse skipped: validation inputs could not be fingerprinted." + Environment.NewLine,
                 output.StandardOutput);
-            var verificationFailure = Assert.Throws<InvalidOperationException>(() =>
+            var verificationFailure = Assert.Throws<PackageProjectSnapshot.VerificationException>(() =>
                 result.Inputs.PackageProjects.Verify(PackageProjectSnapshot.NotSelected));
-            Assert.Contains("local package project inputs could not be captured before evidence", verificationFailure.Message,
+            Assert.Contains("local package project inputs could not be captured before evidence", verificationFailure.Diagnostic,
                 StringComparison.Ordinal);
 
             var inventoryRoot = TestPathUtils.PathUnder(temporaryRoot.FullName, "inventory-root");
             Directory.CreateDirectory(inventoryRoot);
             var capturedProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(
-                inventoryRoot, CancellationToken.None);
+                inventoryRoot, CancellationToken.None, new HashSet<string>(StringComparer.Ordinal));
             Assert.True(capturedProjects.IsCaptured);
-            var finalizationFailure = Assert.Throws<InvalidOperationException>(() =>
+            var finalizationFailure = Assert.Throws<PackageProjectSnapshot.VerificationException>(() =>
                 capturedProjects.Verify(PackageProjectSnapshot.NotSelected));
             Assert.Contains("local package project inputs changed or could not be verified during evidence",
-                finalizationFailure.Message, StringComparison.Ordinal);
+                finalizationFailure.Diagnostic, StringComparison.Ordinal);
         }
         finally
         {

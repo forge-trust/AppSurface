@@ -238,6 +238,8 @@ internal static class RepositoryEvidenceWorkflow
             var note = claimWasDowngraded
                 ? "\nClaim downgraded to ObservationOnly; rerun evidence.\n"
                 : "\nLocal evidence verification failed; rerun evidence.\n";
+            if (failure is PackageProjectSnapshot.VerificationException packageFailure)
+                note = "\n\n    " + packageFailure.Diagnostic + "\n" + note;
             await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note);
             throw;
         }
