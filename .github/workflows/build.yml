@@ -1272,6 +1272,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Show combined patch coverage
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          report=TestResults/coverage-evidence/coverage-fanin/accepted/composed-gate.json
+          if [[ -f "$report" && ! -L "$report" && "$(wc -c < "$report")" -le 65536 ]] &&
+            rows=$(jq -ers '
+              def row($label):
+                if .outcome == "measured" and ([.percent, .covered, .measurable] | all(type == "number")) then
+                  "- \($label): \(.percent)% (\(.covered)/\(.measurable) covered)"
+                elif .outcome == "notApplicable" then
+                  "- \($label): N/A (no reported patch points)"
+                else error("Invalid patch metric")
+                end;
+              if length == 1 then .[0] else error("Expected one gate report") end
+              | (.patchLine | row("Lines")), (.patchBranch | row("Branches"))
+            ' "$report" 2>/dev/null); then
+            printf '## Combined patch coverage\n\n%s\n' "$rows" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '## Combined patch coverage\n\nThe combined patch result is unavailable for this attempt. See the coverage job logs and the `coverage-gate-reports` artifact.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload coverage gate reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
