@@ -9,6 +9,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal static class EvidenceContractSchemaGenerator
 {
     private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
+    private static readonly JsonDocumentOptions UniquePropertyOptions = new() { AllowDuplicateProperties = false };
 
     /// <summary>Writes the generated 1.2 schema from the 1.1 schema and its checked-in overlay.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
@@ -31,42 +32,55 @@ internal static class EvidenceContractSchemaGenerator
 
     private static byte[] Compose(ReadOnlySpan<byte> baseSchemaBytes, ReadOnlySpan<byte> overlayBytes)
     {
-        var schema = ParseJson(baseSchemaBytes, "1.1 schema")
-            ?? throw new EvidenceContractSchemaException("The 1.1 schema must contain a JSON value.");
-        if (ParseJson(overlayBytes, "1.2 overlay") is not JsonArray overlay)
+        var schema = ReadBaseSchema(baseSchemaBytes);
+        var overlay = ReadJson(overlayBytes, "1.2 overlay");
+        if (overlay.ValueKind != JsonValueKind.Array)
         {
             throw new EvidenceContractSchemaException("The 1.2 overlay must be a JSON array.");
         }
 
-        for (var index = 0; index < overlay.Count; index++)
+        var operationNumber = 0;
+        foreach (var operation in overlay.EnumerateArray())
         {
+            operationNumber++;
             try
             {
-                if (overlay[index] is not JsonObject operation)
-                {
-                    throw new EvidenceContractSchemaException("each operation must be a JSON object.");
-                }
-
-                Apply(schema, ReadUniqueOperation(operation));
+                Apply(schema, ReadOperation(operation));
             }
             catch (EvidenceContractSchemaException exception)
             {
-                throw new EvidenceContractSchemaException($"Overlay operation {index + 1}: {exception.Message}");
+                throw new EvidenceContractSchemaException($"Overlay operation {operationNumber}: {exception.Message}");
             }
         }
 
         return Encoding.UTF8.GetBytes(schema.ToJsonString(IndentedJsonOptions) + "\n");
     }
 
-    private static JsonObject ReadUniqueOperation(JsonObject operation)
+    private static JsonNode ReadBaseSchema(ReadOnlySpan<byte> bytes)
     {
         try
         {
-            // Validate each object before accessing its properties so a duplicate retains the operation number.
-            return JsonNode.Parse(operation.ToJsonString(), documentOptions: new JsonDocumentOptions
-            {
-                AllowDuplicateProperties = false,
-            })!.AsObject();
+            return JsonNode.Parse(bytes, documentOptions: UniquePropertyOptions)
+                ?? throw new EvidenceContractSchemaException("The 1.1 schema must contain a JSON value.");
+        }
+        catch (JsonException)
+        {
+            // If permissive parsing also fails, report the syntax error before diagnosing duplicate names.
+            _ = ReadJson(bytes, "1.1 schema");
+            throw new EvidenceContractSchemaException("The 1.1 schema contains duplicate JSON property names.");
+        }
+    }
+
+    private static JsonObject ReadOperation(JsonElement operation)
+    {
+        if (operation.ValueKind != JsonValueKind.Object)
+        {
+            throw new EvidenceContractSchemaException("each operation must be a JSON object.");
+        }
+
+        try
+        {
+            return JsonNode.Parse(operation.GetRawText(), documentOptions: UniquePropertyOptions)!.AsObject();
         }
         catch (JsonException)
         {
@@ -74,11 +88,11 @@ internal static class EvidenceContractSchemaGenerator
         }
     }
 
-    private static JsonNode? ParseJson(ReadOnlySpan<byte> bytes, string input)
+    private static JsonElement ReadJson(ReadOnlySpan<byte> bytes, string input)
     {
         try
         {
-            return JsonNode.Parse(bytes);
+            return JsonElement.Parse(bytes);
         }
         catch (JsonException)
         {
@@ -168,8 +182,20 @@ internal static class EvidenceContractSchemaGenerator
             throw new EvidenceContractSchemaException("path must end with a nonempty property name.");
         }
 
-        return segments.Select(segment => segment.Replace("~1", "/", StringComparison.Ordinal)
-            .Replace("~0", "~", StringComparison.Ordinal)).ToArray();
+        return Array.ConvertAll(segments, DecodePointerSegment);
+    }
+
+    private static string DecodePointerSegment(string segment)
+    {
+        for (var escape = segment.IndexOf('~'); escape >= 0; escape = segment.IndexOf('~', escape + 2))
+        {
+            if (escape + 1 == segment.Length || segment[escape + 1] is not ('0' or '1'))
+            {
+                throw new EvidenceContractSchemaException("path contains an invalid JSON Pointer escape. Use '~0' for '~' and '~1' for '/'.");
+            }
+        }
+
+        return segment.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal);
     }
 
     private static JsonNode ResolveParent(JsonNode root, IReadOnlyList<string> segments)

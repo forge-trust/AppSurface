@@ -531,6 +531,9 @@ public sealed class EvidenceNamedPlanTests
     [InlineData("[null]", "Overlay operation 1: each operation must be a JSON object.")]
     [InlineData("""[{"op":"replace","path":"overlay-content-probe","value":{}}]""", "Overlay operation 1: path must be an absolute JSON Pointer")]
     [InlineData("""[{"op":"replace","path":"/","value":{}}]""", "Overlay operation 1: path must end with a nonempty property name.")]
+    [InlineData("""[{"op":"add","path":"/overlay-content-probe~","value":{}}]""", "Overlay operation 1: path contains an invalid JSON Pointer escape.")]
+    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"add","path":"/overlay-content-probe~2/child","value":{}}]""", "Overlay operation 2: path contains an invalid JSON Pointer escape.")]
+    [InlineData("""[{"op":"add","path":"/overlay-content-probe~2","value":{}}]""", "Overlay operation 1: path contains an invalid JSON Pointer escape.")]
     [InlineData("""[{"op":"replace","path":"/missing/child","value":{}}]""", "Overlay operation 1: path references a missing parent property.")]
     [InlineData("""[{"op":"remove","path":"/$defs/Plan/required/0"}]""", "Overlay operation 1: path must select an object property or append")]
     [InlineData("""[{"op":"add","path":"/$defs/Plan/required/0","value":"RequestedProfileId"}]""", "Overlay operation 1: path must select an object property or append")]
@@ -548,40 +551,36 @@ public sealed class EvidenceNamedPlanTests
         using var fixture = TestDirectory.Create();
         var generated = CreateSchemaMaintenanceRepository(fixture.Path,
             """{"$defs":{"Plan":{"required":["ContractVersion"]}}}""", overlay);
-        var existingOutput = Encoding.UTF8.GetBytes("existing schema bytes\n");
-        await File.WriteAllBytesAsync(generated, existingOutput);
-
-        foreach (var operation in new[] { "schema-generate", "schema-verify" })
-        {
-            using var standardOutput = new StringWriter();
-            using var standardError = new StringWriter();
-            var result = await ValidatorProgram.RunAsync(
-                ["--operation", operation, "--repository", fixture.Path],
-                standardOutput: standardOutput, standardError: standardError);
-
-            Assert.Equal(1, result);
-            Assert.Empty(standardOutput.ToString());
-            Assert.StartsWith($"Evidence Contracts {operation} failed. {expectedDiagnostic}", standardError.ToString(), StringComparison.Ordinal);
-            Assert.DoesNotContain("overlay-content-probe", standardError.ToString(), StringComparison.Ordinal);
-            Assert.Equal(existingOutput, await File.ReadAllBytesAsync(generated));
-        }
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, generated, expectedDiagnostic);
     }
 
     [Theory]
-    [InlineData("{", "The 1.1 schema is not valid JSON.")]
-    [InlineData("null", "The 1.1 schema must contain a JSON value.")]
-    public async Task SchemaGenerationReportsAnInvalidBaseDocument(string baseSchema, string expectedDiagnostic)
+    [InlineData("{", "[]", "The 1.1 schema is not valid JSON.")]
+    [InlineData("null", "[]", "The 1.1 schema must contain a JSON value.")]
+    [InlineData("""{"title":"first","title":"base-content-probe"}""", "[]", "The 1.1 schema contains duplicate JSON property names.")]
+    [InlineData("""{"title":"first","title":"base-content-probe"}""", """[{"op":"replace","path":"/title","value":"replacement"}]""", "The 1.1 schema contains duplicate JSON property names.")]
+    [InlineData("""{"$defs":{"title":{"test":1,"\u0074est":"base-content-probe"}}}""", "[]", "The 1.1 schema contains duplicate JSON property names.")]
+    public async Task SchemaCommandsReportAnInvalidBaseDocument(string baseSchema, string overlay, string expectedDiagnostic)
     {
         using var fixture = TestDirectory.Create();
-        var generated = CreateSchemaMaintenanceRepository(fixture.Path, baseSchema, "[]");
-        using var error = new StringWriter();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path, baseSchema, overlay);
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, generated, expectedDiagnostic);
+    }
 
-        var result = await ValidatorProgram.RunAsync(
-            ["--operation", "schema-generate", "--repository", fixture.Path], standardError: error);
+    [Fact]
+    public async Task SchemaCommandsDecodeEscapedPointerSegmentsOnce()
+    {
+        using var fixture = TestDirectory.Create();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path, """{"~parent":{"a/b":{}}}""",
+            """
+            [{"op":"add","path":"/~0parent/a~1b/~01","value":{}},
+             {"op":"add","path":"/~0parent/a~1b/~01/~1","value":true}]
+            """);
 
-        Assert.Equal(1, result);
-        Assert.Equal($"Evidence Contracts schema-generate failed. {expectedDiagnostic}", error.ToString().TrimEnd());
-        Assert.False(File.Exists(generated));
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-generate", "--repository", fixture.Path]));
+        using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(generated));
+        Assert.True(schema.RootElement.GetProperty("~parent").GetProperty("a/b").GetProperty("~1").GetProperty("/").GetBoolean());
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-verify", "--repository", fixture.Path]));
     }
 
     [Fact]
@@ -598,6 +597,27 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal(1, result);
         Assert.False(File.Exists(generated));
         Assert.False(File.Exists(alternateOutput));
+    }
+
+    private static async Task AssertSchemaCommandsRejectInputAsync(string repository, string generated, string expectedDiagnostic)
+    {
+        var existingOutput = Encoding.UTF8.GetBytes("existing schema bytes\n");
+        await File.WriteAllBytesAsync(generated, existingOutput);
+
+        foreach (var operation in new[] { "schema-generate", "schema-verify" })
+        {
+            using var standardOutput = new StringWriter();
+            using var standardError = new StringWriter();
+            var result = await ValidatorProgram.RunAsync(
+                ["--operation", operation, "--repository", repository],
+                standardOutput: standardOutput, standardError: standardError);
+
+            Assert.Equal(1, result);
+            Assert.Empty(standardOutput.ToString());
+            Assert.StartsWith($"Evidence Contracts {operation} failed. {expectedDiagnostic}", standardError.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("content-probe", standardError.ToString(), StringComparison.Ordinal);
+            Assert.Equal(existingOutput, await File.ReadAllBytesAsync(generated));
+        }
     }
 
     private static string CreateSchemaMaintenanceRepository(string repositoryRoot, string baseSchema, string overlay)
