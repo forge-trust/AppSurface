@@ -47,7 +47,7 @@ internal static class EvidenceContractSchemaGenerator
                     throw new EvidenceContractSchemaException("each operation must be a JSON object.");
                 }
 
-                Apply(schema, operation);
+                Apply(schema, ReadUniqueOperation(operation));
             }
             catch (EvidenceContractSchemaException exception)
             {
@@ -56,6 +56,22 @@ internal static class EvidenceContractSchemaGenerator
         }
 
         return Encoding.UTF8.GetBytes(schema.ToJsonString(IndentedJsonOptions) + "\n");
+    }
+
+    private static JsonObject ReadUniqueOperation(JsonObject operation)
+    {
+        try
+        {
+            // Validate each object before accessing its properties so a duplicate retains the operation number.
+            return JsonNode.Parse(operation.ToJsonString(), documentOptions: new JsonDocumentOptions
+            {
+                AllowDuplicateProperties = false,
+            })!.AsObject();
+        }
+        catch (JsonException)
+        {
+            throw new EvidenceContractSchemaException("operation contains duplicate JSON property names.");
+        }
     }
 
     private static JsonNode? ParseJson(ReadOnlySpan<byte> bytes, string input)

@@ -17,7 +17,7 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.
 dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- --operation schema-verify --repository .
 ```
 
-If an overlay operation fails, both commands report its one-based position and the reason. Correct the operation and run verification again. Generation preserves the previous file when an input fails. The focused `EvidenceNamedPlanTests` suite verifies exact UTF-8 output bytes and checks that the 1.2 manifest definition differs from 1.1 only in its version constant.
+If an overlay operation fails, both commands report its one-based position and the reason. Each operation and its nested objects must use unique JSON property names. Correct the operation and run verification again. Generation preserves the previous file when an input fails. The focused `EvidenceNamedPlanTests` suite verifies exact UTF-8 output bytes and checks that the 1.2 manifest definition differs from 1.1 only in its version constant.
 
 <!-- appsurface-release-guidance: begin -->
 ## Release Guidance
