@@ -410,27 +410,8 @@ internal static partial class PathPolicyVerifier
                     ? PathHelper.TestRelativePath : rootedHelper;
                 foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
                 {
-                    var location = finding.Source.GetLocation().GetLineSpan().StartLinePosition;
-                    var source = PathPolicySyntaxIdentity.Create(finding.Source);
-                    (string Tokens, string Statement)? sink = finding.Sink is { } sinkNode
-                        ? PathPolicySyntaxIdentity.Site(sinkNode) : null;
-                    var sinkBinding = sink.HasValue ? finding.Binding : null;
-                    var key = PathPolicyExceptions.Key(finding.Rule, context.Path, source, sink, sinkBinding);
-                    var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
-                        ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
-                    var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
-                    var pairingKey = new PairingKey(finding.Rule, finding.Binding,
-                        FindContainingMember(context.Model, finding.Source, cancellationToken),
-                        SourceTokens: PathPolicySyntaxIdentity.ExactTokens(finding.Source),
-                        SinkTokens: finding.Sink is null ? null : PathPolicySyntaxIdentity.ExactTokens(finding.Sink));
-                    var site = (PathPolicySyntaxIdentity.PairingSite(finding.Source),
-                        finding.Sink is null ? "" : PathPolicySyntaxIdentity.PairingSite(finding.Sink));
                     var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
-                    result.Add(new(context.Path, context.Owner, helper, finding.Rule, key, legacyKey, anchor,
-                        PairingKey: pairingKey, ApiBinding: finding.Binding, site,
-                        finding.Source.SpanStart, location.Line + 1, location.Character + 1,
-                        finding.Sink?.SpanStart, finding.Sink?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
-                        finding.Segments));
+                    result.Add(Occurrence.Create(context, finding, helper, cancellationToken));
                 }
             }
         }
@@ -616,13 +597,40 @@ internal static partial class PathPolicyVerifier
     private readonly record struct PairingKey(string Rule, string ApiBinding,
         (string? DeclarationId, string NestedSymbolName) ContainingMember, string SourceTokens, string? SinkTokens);
     private enum PathHelper { ProductionPathUnder, TestPathUnder, TestRelativePath }
-    private sealed record Occurrence(string Path, PathPolicyOwner Owner, PathHelper Helper, string Rule, string ExceptionKey,
+    private sealed record Occurrence(string Path, PathPolicyOwner Owner, PathHelper Helper, string ExceptionKey,
         string? CompatibilityKey, OccurrenceAnchor Anchor,
-        PairingKey PairingKey, string ApiBinding, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
+        PairingKey PairingKey, (string Source, string Sink) Site, int Start, int Line, int Column, int? SinkStart, int? SinkLine,
         IReadOnlyList<string>? Segments)
     {
+        internal string Rule => PairingKey.Rule;
         internal Position Position => new(Path, Start, SinkStart, Rule);
-        internal BoundPosition BoundPosition => new(Position, ApiBinding);
+        internal BoundPosition BoundPosition => new(Position, PairingKey.ApiBinding);
+
+        /// <summary>Projects a bound finding into its diagnostic, exception, and merge-base comparison identities.</summary>
+        internal static Occurrence Create(PathPolicySourceContext context, PathPolicyFinding finding, PathHelper helper,
+            CancellationToken cancellationToken)
+        {
+            var sourceNode = finding.Source;
+            var sinkNode = finding.Sink;
+            var location = sourceNode.GetLocation().GetLineSpan().StartLinePosition;
+            var source = PathPolicySyntaxIdentity.Create(sourceNode);
+            (string Tokens, string Statement)? sink = sinkNode is null ? null : PathPolicySyntaxIdentity.Site(sinkNode);
+            var sinkBinding = sink.HasValue ? finding.Binding : null;
+            var key = PathPolicyExceptions.Key(finding.Rule, context.Path, source, sink, sinkBinding);
+            var legacyKey = finding.Rule is "Path.Combine" or "Path.Join"
+                ? PathPolicyExceptions.Key(PathPolicyExceptions.CompatibilityCategory, context.Path, source) : null;
+            var anchor = new OccurrenceAnchor(finding.Rule, source, sink, sinkBinding);
+            var pairingKey = new PairingKey(finding.Rule, finding.Binding,
+                FindContainingMember(context.Model, sourceNode, cancellationToken),
+                SourceTokens: PathPolicySyntaxIdentity.ExactTokens(sourceNode),
+                SinkTokens: sinkNode is null ? null : PathPolicySyntaxIdentity.ExactTokens(sinkNode));
+            var site = (PathPolicySyntaxIdentity.PairingSite(sourceNode),
+                sinkNode is null ? "" : PathPolicySyntaxIdentity.PairingSite(sinkNode));
+            return new(context.Path, context.Owner, helper, key, legacyKey, anchor, pairingKey, site,
+                sourceNode.SpanStart, location.Line + 1, location.Character + 1,
+                sinkNode?.SpanStart, sinkNode?.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+                finding.Segments);
+        }
 
         internal IEnumerable<(string Category, string Key, BoundPosition BoundPosition)> ExceptionIdentities()
         {

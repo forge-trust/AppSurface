@@ -49,9 +49,8 @@ internal static class PathPolicyCompilation
         if (!Directory.Exists(snapshotRoot))
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
-        Directory.CreateDirectory(scratch);
-        var logs = PathUtils.PathUnder(scratch, "path-policy-logs");
-        Directory.CreateDirectory(logs);
+        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration);
+        Directory.CreateDirectory(workspace.LogDirectory);
 
         var requested = NormalizePaths(snapshotRoot, sourcePaths, "source");
         var expanded = NormalizePaths(snapshotRoot, expandOwners ?? [], "owner");
@@ -70,15 +69,14 @@ internal static class PathPolicyCompilation
         var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
             ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
             : [];
-        var inventories = await EvaluateProjectsAsync(snapshotRoot, projectPaths, dotnet, logs, configuration, cancellationToken)
+        var inventories = await EvaluateProjectsAsync(workspace, projectPaths, cancellationToken)
             .ConfigureAwait(false);
 
         var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
         var lateSources = lateSourceCandidates is null ? requested
             : NormalizePaths(snapshotRoot, lateSourceCandidates, "late source candidate");
         ExpandReferencingProjects(inventories.Values, expandedProjectPaths, cancellationToken);
-        var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, snapshotRoot,
-            configuration);
+        var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, workspace);
 
         var expandedSourcePaths = expanded
             .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -96,7 +94,7 @@ internal static class PathPolicyCompilation
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var evaluation = await EvaluateScriptAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, configuration, cancellationToken)
+            var evaluation = await EvaluateScriptAsync(workspace, scriptPath, cancellationToken)
                 .ConfigureAwait(false);
             if (evaluation.ProjectReferences.Any(expandedProjectPaths.Contains))
                 expandedScriptPaths.Add(scriptPath);
@@ -118,7 +116,7 @@ internal static class PathPolicyCompilation
         {
             cancellationToken.ThrowIfCancellationRequested();
             var isExpanded = expandedScriptPaths.Contains(scriptPath);
-            var loaded = await LoadScriptContextAsync(snapshotRoot, scriptPath, dotnet, scratch, logs, configuration, cancellationToken)
+            var loaded = await LoadScriptContextAsync(workspace, scriptPath, cancellationToken)
                 .ConfigureAwait(false);
             var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
             AddOwnedContexts(selected, loaded, result, isExpanded);
@@ -141,8 +139,8 @@ internal static class PathPolicyCompilation
             if (loadedProjects.TryGetValue(key, out var loaded))
                 return loaded;
 
-            loaded = await LoadProjectContextAsync(snapshotRoot, projectPath, targetFramework, dotnet, scratch,
-                logs, configuration, cancellationToken).ConfigureAwait(false);
+            loaded = await LoadProjectContextAsync(workspace, projectPath, targetFramework, cancellationToken)
+                .ConfigureAwait(false);
             loadedProjects.Add(key, loaded);
             return loaded;
         }
@@ -193,8 +191,8 @@ internal static class PathPolicyCompilation
     private static bool IsGeneratedDirectory(string name)
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
 
-    private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(string snapshotRoot,
-        IReadOnlyCollection<string> projectPaths, string dotnet, string logs, string configuration, CancellationToken cancellationToken)
+    private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(CompilerWorkspace workspace,
+        IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
     {
         using var concurrency = new SemaphoreSlim(MaximumEvaluationConcurrency);
         var results = new ConcurrentBag<ProjectInventory>();
@@ -203,7 +201,7 @@ internal static class PathPolicyCompilation
             await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                results.Add(await EvaluateProjectAsync(snapshotRoot, projectPath, dotnet, logs, configuration, cancellationToken)
+                results.Add(await EvaluateProjectAsync(workspace, projectPath, cancellationToken)
                     .ConfigureAwait(false));
             }
             finally
@@ -216,10 +214,10 @@ internal static class PathPolicyCompilation
             .ToDictionary(project => project.ProjectPath, PathComparer);
     }
 
-    private static async Task<ProjectInventory> EvaluateProjectAsync(string snapshotRoot, string projectPath,
-        string dotnet, string logs, string configuration, CancellationToken cancellationToken)
+    private static async Task<ProjectInventory> EvaluateProjectAsync(CompilerWorkspace workspace, string projectPath,
+        CancellationToken cancellationToken)
     {
-        var initial = await RunEvaluationAsync(snapshotRoot, projectPath, null, dotnet, logs, configuration, cancellationToken)
+        var initial = await RunEvaluationAsync(workspace, projectPath, null, cancellationToken)
             .ConfigureAwait(false);
         var targetFrameworks = initial.TargetFrameworks;
         var contexts = new List<ProjectEvaluationContext>();
@@ -228,7 +226,7 @@ internal static class PathPolicyCompilation
         {
             foreach (var framework in targetFrameworks)
             {
-                var inner = await RunEvaluationAsync(snapshotRoot, projectPath, framework, dotnet, logs, configuration, cancellationToken)
+                var inner = await RunEvaluationAsync(workspace, projectPath, framework, cancellationToken)
                     .ConfigureAwait(false);
                 contexts.Add(new(framework, inner.CompilePaths, inner.ProjectReferences));
             }
@@ -241,56 +239,56 @@ internal static class PathPolicyCompilation
         return new(projectPath, contexts);
     }
 
-    private static Task<EvaluationOutput> RunEvaluationAsync(string snapshotRoot, string projectPath,
-        string? targetFramework, string dotnet, string logs, string configuration, CancellationToken cancellationToken)
+    private static Task<EvaluationOutput> RunEvaluationAsync(CompilerWorkspace workspace, string projectPath,
+        string? targetFramework, CancellationToken cancellationToken)
     {
-        var relativeProject = RelativePath(snapshotRoot, projectPath);
+        var relativeProject = RelativePath(workspace.SnapshotRoot, projectPath);
         var stage = StageName("items", targetFramework is null ? relativeProject : relativeProject + "|" + targetFramework);
         var arguments = new List<string>
         {
-            "msbuild", projectPath, "-nologo", "-p:Configuration=" + configuration,
+            "msbuild", projectPath, "-nologo", "-p:Configuration=" + workspace.Configuration,
             "-getItem:Compile,ProjectReference", EvaluationProperties,
         };
         if (targetFramework is not null)
             arguments.Add("-p:TargetFramework=" + targetFramework);
         UseFixtureBuildContext(relativeProject, arguments);
 
-        var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"), EvaluationTimeout,
+        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
             operation: "MSBuild item evaluation", owner: relativeProject, cancellationToken);
     }
 
-    private static async Task<LoadedProjectContext> LoadProjectContextAsync(string snapshotRoot, string projectPath,
-        string targetFramework, string dotnet, string scratch, string logs, string configuration, CancellationToken cancellationToken)
+    private static async Task<LoadedProjectContext> LoadProjectContextAsync(CompilerWorkspace workspace, string projectPath,
+        string targetFramework, CancellationToken cancellationToken)
     {
-        var relativeProject = RelativePath(snapshotRoot, projectPath);
-        var owner = CreateOwner(relativeProject, targetFramework, configuration);
+        var relativeProject = RelativePath(workspace.SnapshotRoot, projectPath);
+        var owner = CreateOwner(relativeProject, targetFramework, workspace.Configuration);
         var ownerLabel = owner.ToString();
         var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
-        var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, configuration,
+        var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, workspace.Configuration,
             targetFramework: targetFramework);
 
-        var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, ownerLabel,
+        var output = await CaptureCompilerArgumentsAsync(workspace, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
-        return await CreateLoadedContextAsync(owner, output, projectPath, snapshotRoot, scratch, cancellationToken)
+        return await CreateLoadedContextAsync(workspace, owner, output, projectPath, cancellationToken)
             .ConfigureAwait(false);
     }
 
-    private static async Task<LoadedProjectContext> LoadScriptContextAsync(string snapshotRoot, string scriptPath,
-        string dotnet, string scratch, string logs, string configuration, CancellationToken cancellationToken)
+    private static async Task<LoadedProjectContext> LoadScriptContextAsync(CompilerWorkspace workspace, string scriptPath,
+        CancellationToken cancellationToken)
     {
-        var scriptRelative = RelativePath(snapshotRoot, scriptPath);
-        var artifacts = PathUtils.PathUnder(scratch, "path-policy-artifacts", Hash("script|" + scriptRelative));
+        var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
+        var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script", scriptRelative);
-        var arguments = CreateCompilerCaptureArguments(scriptPath, scriptRelative, configuration, artifactsPath: artifacts);
+        var arguments = CreateCompilerCaptureArguments(scriptPath, scriptRelative, workspace.Configuration, artifactsPath: artifacts);
 
-        var output = await CaptureCompilerArgumentsAsync(snapshotRoot, dotnet, scratch, logs, stage, scriptRelative,
+        var output = await CaptureCompilerArgumentsAsync(workspace, stage, scriptRelative,
             "File-based compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
-        var owner = CreateOwner(scriptRelative, output.TargetFramework, configuration);
-        return await CreateLoadedContextAsync(owner, output, scriptPath, snapshotRoot, scratch,
-            cancellationToken).ConfigureAwait(false);
+        var owner = CreateOwner(scriptRelative, output.TargetFramework, workspace.Configuration);
+        return await CreateLoadedContextAsync(workspace, owner, output, scriptPath, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
@@ -315,8 +313,8 @@ internal static class PathPolicyCompilation
         return arguments;
     }
 
-    private static async Task<EvaluationOutput> CaptureCompilerArgumentsAsync(string snapshotRoot, string dotnet,
-        string scratch, string logs, string stage, string owner, string operation, List<string> arguments,
+    private static async Task<EvaluationOutput> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
+        string stage, string owner, string operation, List<string> arguments,
         CancellationToken cancellationToken)
     {
         var output = await BuildAsync(stage + ".log", operation).ConfigureAwait(false);
@@ -325,38 +323,38 @@ internal static class PathPolicyCompilation
 
         // A prior build can let CoreCompile run incrementally without returning any arguments.
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
-        var forceOutput = PathUtils.PathUnder(scratch, stage + ".missing");
+        var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".missing");
         arguments.Add("-p:NonExistentFile=" + forceOutput);
         return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
 
         Task<EvaluationOutput> BuildAsync(string log, string operationName)
         {
-            var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-            return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(logs, log), CompilationTimeout,
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+            return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, log), CompilationTimeout,
                 operation: operationName, owner: owner, cancellationToken);
         }
     }
 
-    private static Task<EvaluationOutput> EvaluateScriptAsync(string snapshotRoot, string scriptPath,
-        string dotnet, string scratch, string logs, string configuration, CancellationToken cancellationToken)
+    private static Task<EvaluationOutput> EvaluateScriptAsync(CompilerWorkspace workspace, string scriptPath,
+        CancellationToken cancellationToken)
     {
-        var scriptRelative = RelativePath(snapshotRoot, scriptPath);
-        var artifacts = PathUtils.PathUnder(scratch, "path-policy-artifacts", Hash("script|" + scriptRelative));
+        var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
+        var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script-items", scriptRelative);
         var arguments = new List<string>
         {
-            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", configuration,
+            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", workspace.Configuration,
             "-getItem:Compile,ProjectReference", EvaluationProperties,
         };
         UseFixtureBuildContext(scriptRelative, arguments);
 
-        var start = PackedProofProcess.CreateStartInfo(dotnet, arguments, snapshotRoot);
-        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"), EvaluationTimeout,
+        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
             operation: "File-based SDK item evaluation", owner: scriptRelative, cancellationToken);
     }
 
-    private static async Task<LoadedProjectContext> CreateLoadedContextAsync(PathPolicyOwner owner, EvaluationOutput output,
-        string projectPath, string snapshotRoot, string scratch, CancellationToken cancellationToken)
+    private static async Task<LoadedProjectContext> CreateLoadedContextAsync(CompilerWorkspace workspace, PathPolicyOwner owner,
+        EvaluationOutput output, string projectPath, CancellationToken cancellationToken)
     {
         var ownerLabel = owner.ToString();
         if (output.CompilerArguments.Count == 0)
@@ -372,7 +370,7 @@ internal static class PathPolicyCompilation
         var references = ResolveMetadataReferences(parsedArguments, projectDirectory, ownerLabel);
 
         var generatedFilesDirectory = ResolveGeneratedFilesDirectory(output.CompilerGeneratedFilesOutputPath,
-            projectPath, snapshotRoot, scratch, ownerLabel);
+            projectPath, workspace.SnapshotRoot, workspace.ScratchRoot, ownerLabel);
         if (!Directory.Exists(generatedFilesDirectory))
             throw new DirectoryNotFoundException($"SDK did not create the compiler-generated source directory for '{ownerLabel}': '{generatedFilesDirectory}'.");
 
@@ -384,7 +382,7 @@ internal static class PathPolicyCompilation
             .Select(Path.GetFullPath)
             .OrderBy(path => path, PathComparer);
         var sourcePaths = compilerSourcePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
-        var trees = await ParseSyntaxTreesAsync(snapshotRoot, scratch, output.NuGetPackageRoot, sourcePaths,
+        var trees = await ParseSyntaxTreesAsync(workspace.SnapshotRoot, workspace.ScratchRoot, output.NuGetPackageRoot, sourcePaths,
             parsedArguments, cancellationToken).ConfigureAwait(false);
         var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(ownerLabel), trees,
             references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
@@ -634,7 +632,7 @@ internal static class PathPolicyCompilation
 
     private static IReadOnlyList<ProjectSelection> SelectProjectContexts(IEnumerable<ProjectInventory> inventories,
         IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlySet<string> expandedProjectPaths,
-        string snapshotRoot, string configuration)
+        CompilerWorkspace workspace)
     {
         var selections = new List<ProjectSelection>();
         foreach (var inventory in inventories)
@@ -645,9 +643,9 @@ internal static class PathPolicyCompilation
                 if (!isExpanded && !context.CompilePaths.Any(requestedByFullPath.ContainsKey))
                     continue;
 
-                var projectRelative = RelativePath(snapshotRoot, inventory.ProjectPath);
+                var projectRelative = RelativePath(workspace.SnapshotRoot, inventory.ProjectPath);
                 selections.Add(new(inventory.ProjectPath, context.TargetFramework,
-                    CreateOwner(projectRelative, context.TargetFramework, configuration), isExpanded));
+                    CreateOwner(projectRelative, context.TargetFramework, workspace.Configuration), isExpanded));
             }
         }
 
@@ -825,6 +823,16 @@ internal static class PathPolicyCompilation
             ? "Verify the pinned SDK, the project's restore inputs and repository build prerequisites."
             : diagnostic.Trim();
         return new($"{operation} failed for '{owner}' with exit code {process.ExitCode}. {detail}");
+    }
+
+    /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
+    private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration)
+    {
+        internal string SnapshotRoot { get; } = snapshotRoot;
+        internal string Dotnet { get; } = dotnet;
+        internal string ScratchRoot { get; } = scratchRoot;
+        internal string Configuration { get; } = configuration;
+        internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
     }
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);
