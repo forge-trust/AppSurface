@@ -150,7 +150,7 @@ verification in all three lanes. Configure that check as required in repository 
 adopting this workflow; a workflow file cannot configure branch protection itself.
 
 Native EvidenceHost acceptance has 25 minutes on Ubuntu and 45 minutes on macOS and Windows for
-package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 25 minutes
+package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 35 minutes
 on Ubuntu and 60 minutes on macOS and Windows, with a separate two-minute test hang detector.
 
 The native acceptance and [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path) jobs

@@ -240,7 +240,8 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            timeout: 25
+            # Include time for attestation and upload after the native suites finish.
+            timeout: 35
           - os: windows-latest
             timeout: 60
           - os: macos-latest
