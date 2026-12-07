@@ -134,6 +134,47 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GeneratedDirectoryPaths_RequiresBothSpellingsToResolve(bool reportedExists)
+    {
+        var parent = TestPathUtils.PathUnder(Path.GetTempPath(), "generated-directory-matcher");
+        var reported = TestPathUtils.PathUnder(parent, "Bin");
+        var alternate = TestPathUtils.PathUnder(parent, "bIn");
+        var existing = reportedExists ? reported : alternate;
+        var generated = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths([reported], CancellationToken.None,
+            directoryExists: path => path == existing,
+            enumerateDirectories: _ => throw new InvalidOperationException("A missing spelling should prevent sibling enumeration."));
+
+        Assert.False(generated.Contains(alternate));
+    }
+
+    [Fact]
+    public void GeneratedDirectoryPaths_RetainsDistinctSiblingsWithEquivalentSpellings()
+    {
+        var parent = TestPathUtils.PathUnder(Path.GetTempPath(), "generated-directory-matcher");
+        var reported = TestPathUtils.PathUnder(parent, "Bin");
+        var alternate = TestPathUtils.PathUnder(parent, "bIn");
+        var generated = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths([reported], CancellationToken.None,
+            directoryExists: _ => true, enumerateDirectories: _ => [reported, alternate]);
+
+        Assert.False(generated.Contains(alternate));
+    }
+
+    [Fact]
+    public void GeneratedDirectoryPaths_RequiresExactSpellingWhenNormalizationFails()
+    {
+        var parent = TestPathUtils.PathUnder(Path.GetTempPath(), "generated-directory-matcher-\ufffe");
+        var reported = TestPathUtils.PathUnder(parent, "Bin");
+        var alternate = TestPathUtils.PathUnder(parent, "bIn");
+        var generated = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths([reported], CancellationToken.None,
+            directoryExists: _ => throw new InvalidOperationException("Exact-only paths should bypass spelling verification."));
+
+        Assert.True(generated.Contains(reported));
+        Assert.False(generated.Contains(alternate));
+    }
+
     [Fact]
     public void GeneratedDirectoryPaths_ObservesCancellationBetweenSiblingEntries()
     {
