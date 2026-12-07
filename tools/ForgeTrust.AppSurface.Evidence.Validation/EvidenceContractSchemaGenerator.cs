@@ -16,7 +16,7 @@ internal static class EvidenceContractSchemaGenerator
     internal static void Generate(string repositoryRoot)
     {
         var paths = GetPaths(repositoryRoot);
-        var generated = Compose(File.ReadAllBytes(paths.BaseSchema), File.ReadAllBytes(paths.Overlay));
+        var generated = Compose(paths.BaseSchema, paths.Overlay);
         WriteAtomically(paths.GeneratedSchema, generated);
     }
 
@@ -25,15 +25,15 @@ internal static class EvidenceContractSchemaGenerator
     internal static bool IsCurrent(string repositoryRoot)
     {
         var paths = GetPaths(repositoryRoot);
-        var generated = Compose(File.ReadAllBytes(paths.BaseSchema), File.ReadAllBytes(paths.Overlay));
+        var generated = Compose(paths.BaseSchema, paths.Overlay);
         return File.Exists(paths.GeneratedSchema)
             && generated.AsSpan().SequenceEqual(File.ReadAllBytes(paths.GeneratedSchema));
     }
 
-    private static byte[] Compose(ReadOnlySpan<byte> baseSchemaBytes, ReadOnlySpan<byte> overlayBytes)
+    private static byte[] Compose(string baseSchemaPath, string overlayPath)
     {
-        var schema = ReadBaseSchema(baseSchemaBytes);
-        var overlay = ReadJson(overlayBytes, "1.2 overlay");
+        var schema = ReadBaseSchema(ReadSchemaInput(baseSchemaPath));
+        var overlay = ReadJson(ReadSchemaInput(overlayPath), "1.2 overlay");
         if (overlay.ValueKind != JsonValueKind.Array)
         {
             throw new EvidenceContractSchemaException("The 1.2 overlay must be a JSON array.");
@@ -58,6 +58,7 @@ internal static class EvidenceContractSchemaGenerator
 
     private static JsonNode ReadBaseSchema(ReadOnlySpan<byte> bytes)
     {
+        ValidateUnicode(ReadJson(bytes, "1.1 schema"), "The 1.1 schema");
         try
         {
             return JsonNode.Parse(bytes, documentOptions: UniquePropertyOptions)
@@ -65,8 +66,6 @@ internal static class EvidenceContractSchemaGenerator
         }
         catch (JsonException)
         {
-            // If permissive parsing also fails, report the syntax error before diagnosing duplicate names.
-            _ = ReadJson(bytes, "1.1 schema");
             throw new EvidenceContractSchemaException("The 1.1 schema contains duplicate JSON property names.");
         }
     }
@@ -78,6 +77,7 @@ internal static class EvidenceContractSchemaGenerator
             throw new EvidenceContractSchemaException("each operation must be a JSON object.");
         }
 
+        ValidateUnicode(operation, "operation");
         try
         {
             return JsonNode.Parse(operation.GetRawText(), documentOptions: UniquePropertyOptions)!.AsObject();
@@ -97,6 +97,58 @@ internal static class EvidenceContractSchemaGenerator
         catch (JsonException)
         {
             throw new EvidenceContractSchemaException($"The {input} is not valid JSON.");
+        }
+    }
+
+    private static byte[] ReadSchemaInput(string path)
+    {
+        try
+        {
+            return File.ReadAllBytes(path);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new EvidenceContractSchemaException($"Required schema input '{Path.GetFileName(path)}' was not found.");
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new EvidenceContractSchemaException($"Could not read schema input '{Path.GetFileName(path)}'.");
+        }
+    }
+
+    private static void ValidateUnicode(JsonElement element, string input)
+    {
+        try
+        {
+            DecodeStrings(element);
+        }
+        catch (InvalidOperationException)
+        {
+            throw new EvidenceContractSchemaException($"{input} contains invalid Unicode in a property name or string value.");
+        }
+
+        // System.Text.Json decodes names and string values on access. Do that before applying any operation.
+        static void DecodeStrings(JsonElement value)
+        {
+            switch (value.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var property in value.EnumerateObject())
+                    {
+                        _ = property.Name;
+                        DecodeStrings(property.Value);
+                    }
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in value.EnumerateArray())
+                    {
+                        DecodeStrings(item);
+                    }
+                    break;
+                case JsonValueKind.String:
+                    _ = value.GetString();
+                    break;
+            }
         }
     }
 
@@ -149,10 +201,10 @@ internal static class EvidenceContractSchemaGenerator
         }
     }
 
-    private static JsonNode RequiredValue(JsonObject operation) =>
-        operation.TryGetPropertyValue("value", out var value) && value is not null
-            ? value.DeepClone()
-            : throw new EvidenceContractSchemaException("value is required and must contain a JSON value.");
+    private static JsonNode? RequiredValue(JsonObject operation) =>
+        operation.TryGetPropertyValue("value", out var value)
+            ? value?.DeepClone()
+            : throw new EvidenceContractSchemaException("value is required.");
 
     private static string RequiredString(JsonObject operation, string propertyName)
     {

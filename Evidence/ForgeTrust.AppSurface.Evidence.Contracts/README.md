@@ -17,7 +17,9 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.
 dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- --operation schema-verify --repository .
 ```
 
-The 1.1 source schema and each overlay operation must use unique JSON property names at every nesting level. Overlay paths use `~0` for a literal tilde and `~1` for a literal slash in a property name. Both commands identify an invalid source schema by version and report the one-based operation number and reason for an invalid overlay operation. Generation preserves the previous file when an input fails. The focused `EvidenceNamedPlanTests` suite verifies exact UTF-8 output bytes and checks that the 1.2 manifest definition differs from 1.1 only in its version constant.
+The 1.1 source schema and each overlay operation must use unique JSON property names and valid Unicode at every nesting level. Overlay paths use `~0` for a literal tilde and `~1` for a literal slash in a property name. The `add` and `replace` operations require a `value` property and accept an explicit JSON `null`.
+
+Both commands name a missing or unreadable input file, identify an invalid source schema by version, and report the one-based operation number and reason for an invalid overlay operation. Generation preserves the previous file when an input fails. The focused `EvidenceNamedPlanTests` suite verifies exact UTF-8 output bytes and checks that the 1.2 manifest definition differs from 1.1 only in its version constant.
 
 <!-- appsurface-release-guidance: begin -->
 ## Release Guidance

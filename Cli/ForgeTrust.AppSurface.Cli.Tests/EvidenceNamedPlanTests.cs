@@ -546,6 +546,9 @@ public sealed class EvidenceNamedPlanTests
     [InlineData("""[{"op":"remove","path":"/$defs/Plan"},{"op":"remove","path":"/overlay-content-probe"}]""", "Overlay operation 2: remove requires an existing target property.")]
     [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"remove","path":"/$defs/Plan","\u0070ath":"/overlay-content-probe"}]""", "Overlay operation 2: operation contains duplicate JSON property names.")]
     [InlineData("""[{"op":"add","path":"/example","value":{"overlay-content-probe":1,"overlay-content-probe":2}}]""", "Overlay operation 1: operation contains duplicate JSON property names.")]
+    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"add","path":"/overlay-content-probe\uD800","value":true}]""", "Overlay operation 2: operation contains invalid Unicode")]
+    [InlineData("""[{"op":"add","path":"/example","value":{"overlay-content-probe\uD800":true}}]""", "Overlay operation 1: operation contains invalid Unicode")]
+    [InlineData("""[{"op":"add","path":"/example","value":{"examples":["overlay-content-probe\uDC00"]}}]""", "Overlay operation 1: operation contains invalid Unicode")]
     public async Task InvalidSchemaOverlaysReportTheReasonAndPreserveExistingOutput(string overlay, string expectedDiagnostic)
     {
         using var fixture = TestDirectory.Create();
@@ -560,11 +563,56 @@ public sealed class EvidenceNamedPlanTests
     [InlineData("""{"title":"first","title":"base-content-probe"}""", "[]", "The 1.1 schema contains duplicate JSON property names.")]
     [InlineData("""{"title":"first","title":"base-content-probe"}""", """[{"op":"replace","path":"/title","value":"replacement"}]""", "The 1.1 schema contains duplicate JSON property names.")]
     [InlineData("""{"$defs":{"title":{"test":1,"\u0074est":"base-content-probe"}}}""", "[]", "The 1.1 schema contains duplicate JSON property names.")]
+    [InlineData("""{"description":"base-content-probe\uD800"}""", "[]", "The 1.1 schema contains invalid Unicode")]
     public async Task SchemaCommandsReportAnInvalidBaseDocument(string baseSchema, string overlay, string expectedDiagnostic)
     {
         using var fixture = TestDirectory.Create();
         var generated = CreateSchemaMaintenanceRepository(fixture.Path, baseSchema, overlay);
         await AssertSchemaCommandsRejectInputAsync(fixture.Path, generated, expectedDiagnostic);
+    }
+
+    [Theory]
+    [InlineData("schemas", "evidence-contracts-1.1.schema.json", false)]
+    [InlineData("schema-generation", "evidence-contracts-1.2.overlay.json", false)]
+    [InlineData("schema-generation", "evidence-contracts-1.2.overlay.json", true)]
+    public async Task SchemaCommandsIdentifyUnavailableInputs(string directory, string fileName, bool isDirectory)
+    {
+        using var fixture = TestDirectory.Create();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path, "{}", "[]");
+        var input = TestPathUtils.PathUnder(fixture.Path, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts", directory, fileName);
+        File.Delete(input);
+        if (isDirectory)
+        {
+            Directory.CreateDirectory(input);
+        }
+
+        var expectedDiagnostic = isDirectory
+            ? $"Could not read schema input '{fileName}'."
+            : $"Required schema input '{fileName}' was not found.";
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, generated, expectedDiagnostic);
+    }
+
+    [Fact]
+    public async Task SchemaCommandsPreserveExplicitNullValues()
+    {
+        using var fixture = TestDirectory.Create();
+        var generated = CreateSchemaMaintenanceRepository(fixture.Path,
+            """{"properties":{"item":{"const":false,"examples":[]}}}""",
+            """
+            [{"op":"add","path":"/properties/item/default","value":null},
+             {"op":"replace","path":"/properties/item/const","value":null},
+             {"op":"add","path":"/properties/item/examples/-","value":null},
+             {"op":"add","path":"/title","value":"\uD83D\uDE00"}]
+            """);
+
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-generate", "--repository", fixture.Path]));
+        using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(generated));
+        var item = schema.RootElement.GetProperty("properties").GetProperty("item");
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("default").ValueKind);
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("const").ValueKind);
+        Assert.Equal(JsonValueKind.Null, Assert.Single(item.GetProperty("examples").EnumerateArray()).ValueKind);
+        Assert.Equal("\U0001F600", schema.RootElement.GetProperty("title").GetString());
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-verify", "--repository", fixture.Path]));
     }
 
     [Fact]
