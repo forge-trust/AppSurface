@@ -17,7 +17,14 @@ internal static class EvidenceContractSchemaGenerator
     {
         var paths = GetPaths(repositoryRoot);
         var generated = Compose(paths.BaseSchema, paths.Overlay);
-        WriteAtomically(paths.GeneratedSchema, generated);
+        try
+        {
+            WriteAtomically(paths.GeneratedSchema, generated);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new EvidenceContractSchemaException($"Could not write generated schema '{Path.GetFileName(paths.GeneratedSchema)}'.");
+        }
     }
 
     /// <summary>Returns whether the checked-in 1.2 schema matches the generated UTF-8 bytes.</summary>
@@ -26,8 +33,18 @@ internal static class EvidenceContractSchemaGenerator
     {
         var paths = GetPaths(repositoryRoot);
         var generated = Compose(paths.BaseSchema, paths.Overlay);
-        return File.Exists(paths.GeneratedSchema)
-            && generated.AsSpan().SequenceEqual(File.ReadAllBytes(paths.GeneratedSchema));
+        try
+        {
+            return generated.AsSpan().SequenceEqual(File.ReadAllBytes(paths.GeneratedSchema));
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new EvidenceContractSchemaException($"Could not read generated schema '{Path.GetFileName(paths.GeneratedSchema)}'.");
+        }
     }
 
     private static byte[] Compose(string baseSchemaPath, string overlayPath)
@@ -304,7 +321,7 @@ internal static class EvidenceContractSchemaGenerator
     }
 }
 
-/// <summary>A schema input failure whose message uses fixed descriptions and operation numbers.</summary>
+/// <summary>A schema maintenance failure whose message can identify a file or an overlay operation.</summary>
 internal sealed class EvidenceContractSchemaException : Exception
 {
     /// <summary>Creates a diagnostic suitable for command output without including schema input values.</summary>
