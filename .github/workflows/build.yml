@@ -1289,7 +1289,7 @@ jobs:
                 end;
               if length == 1 then .[0] else error("Expected one gate report") end
               | (.patchLine | row("Lines")), (.patchBranch | row("Branches"))
-            ' "$report" 2>/dev/null); then
+            ' "$report"); then
             printf '## Combined patch coverage\n\n%s\n' "$rows" >> "$GITHUB_STEP_SUMMARY"
           else
             printf '## Combined patch coverage\n\nThe combined patch result is unavailable for this attempt. See the coverage job logs and the `coverage-gate-reports` artifact.\n' >> "$GITHUB_STEP_SUMMARY"
