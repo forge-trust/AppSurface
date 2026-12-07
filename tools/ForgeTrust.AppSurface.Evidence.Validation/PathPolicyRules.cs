@@ -88,8 +88,11 @@ internal static partial class PathPolicyRules
             if (framework.IsPathMethod(method, "Combine") || framework.IsPathMethod(method, "Join"))
             {
                 var rule = method.Name == "Combine" ? CombineRule : JoinRule;
-                var argumentExpressions = invocation.Arguments.SelectMany(GetArgumentExpressions).ToArray();
-                var segments = GetArgumentSegments(invocation, model, method.Name == "Join");
+                var argumentExpressions = invocation.Arguments
+                    .OrderBy(argument => argument.Parameter!.Ordinal)
+                    .SelectMany(GetArgumentExpressions)
+                    .ToArray();
+                var segments = GetArgumentSegments(argumentExpressions, model, ignoreEmptyStrings: method.Name == "Join");
                 var supportsRelativeReplacement = argumentExpressions.Length > 0
                     && argumentExpressions.All(expression => IsStaticallyRelative(expression, model));
                 AddFinding(findings, new(syntax, null, rule, BindArguments(method, invocation.Arguments),
@@ -389,18 +392,15 @@ internal static partial class PathPolicyRules
     private static bool IsSeparatorCharacter(char character) => character is '/' or '\\';
 
     private static IReadOnlyList<string> GetArgumentSegments(
-        IInvocationOperation invocation, SemanticModel model, bool ignoreEmptyStrings)
+        IReadOnlyList<ExpressionSyntax> expressions, SemanticModel model, bool ignoreEmptyStrings)
     {
         var segments = new List<string>();
-        foreach (var argument in invocation.Arguments.OrderBy(item => item.Parameter!.Ordinal))
+        foreach (var expression in expressions)
         {
-            foreach (var expression in GetArgumentExpressions(argument))
-            {
-                if (ignoreEmptyStrings && TryGetStringConstant(expression, model, out var text) && text.Length == 0)
-                    continue;
+            if (ignoreEmptyStrings && TryGetStringConstant(expression, model, out var text) && text.Length == 0)
+                continue;
 
-                segments.Add(expression.ToString());
-            }
+            segments.Add(expression.ToString());
         }
         return segments;
     }

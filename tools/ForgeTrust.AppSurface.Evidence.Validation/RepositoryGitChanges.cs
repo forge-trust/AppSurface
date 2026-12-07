@@ -15,6 +15,11 @@ internal sealed record RepositoryChangeSet(string HeadCommit, string BaseCommit,
 /// <summary>A pinned regular-file blob identity and its Git executable mode.</summary>
 internal sealed record RepositoryTreeBlob(string ObjectId, bool IsExecutable);
 
+/// <summary>Associates a pinned path-policy commit with the file inventory read from its tree.</summary>
+/// <param name="Commit">The full Git commit ID used to read the inventory.</param>
+/// <param name="Files">Blob IDs and executable modes indexed by normalized repository-relative path.</param>
+internal sealed record RepositoryTreeSnapshot(string Commit, IReadOnlyDictionary<string, RepositoryTreeBlob> Files);
+
 /// <summary>Collects a deterministic, bounded Git change inventory for local development and workflow events.</summary>
 internal sealed class RepositoryGitChanges
 {
@@ -152,8 +157,12 @@ internal sealed class RepositoryGitChanges
         return Commit(result);
     }
 
-    /// <summary>Reads the pinned tree's normalized file inventory, blob identities and executable modes without consulting the checkout.</summary>
-    internal static async Task<IReadOnlyDictionary<string, RepositoryTreeBlob>> ReadPathPolicyTreeAsync(string repository, string commit, CancellationToken ct)
+    /// <summary>Reads the pinned tree's normalized file inventory without consulting the checkout.</summary>
+    /// <param name="repository">The Git repository from which to read the tree.</param>
+    /// <param name="commit">The full commit ID to read.</param>
+    /// <param name="ct">Cancels the Git tree read.</param>
+    /// <returns>The pinned commit and the regular files in its tree.</returns>
+    internal static async Task<RepositoryTreeSnapshot> ReadPathPolicyTreeAsync(string repository, string commit, CancellationToken ct)
     {
         var pinnedCommit = Commit(commit);
         var entries = ParseFields(await GitBytes(repository, ct, "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", pinnedCommit));
@@ -170,7 +179,7 @@ internal sealed class RepositoryGitChanges
             if (blob.Length != pinnedCommit.Length) throw new FormatException("Git tree blob identity uses a different object format from its commit.");
             result.Add(path, new(blob, header[0] == "100755"));
         }
-        return result;
+        return new(pinnedCommit, result);
     }
 
     /// <summary>Reads a committed text blob as UTF-8 or a BOM-marked Unicode encoding.</summary>
@@ -203,14 +212,19 @@ internal sealed class RepositoryGitChanges
     }
 
     /// <summary>Materializes raw blobs from a committed tree into an empty path-policy workspace.</summary>
+    /// <param name="repository">The Git repository that owns the snapshot's objects.</param>
+    /// <param name="snapshot">The pinned commit and file inventory to materialize.</param>
+    /// <param name="destination">The fresh or empty directory that will receive the files.</param>
+    /// <param name="scratch">The existing directory in which to stage the materialized tree.</param>
+    /// <param name="ct">Cancels materialization and cleans up the staging directory.</param>
     /// <remarks>Git's batch object stream bypasses archive attributes and checkout conversions.</remarks>
-    internal static async Task MaterializePathPolicyTreeAsync(string repository, string commit,
-        IReadOnlyDictionary<string, RepositoryTreeBlob> files, string destination, string scratch, CancellationToken ct)
+    internal static async Task MaterializePathPolicyTreeAsync(string repository, RepositoryTreeSnapshot snapshot,
+        string destination, string scratch, CancellationToken ct)
     {
         var root = Path.GetFullPath(repository);
-        var pinnedCommit = Commit(commit);
-        var blobs = new List<PathPolicyBlob>(files.Count);
-        foreach (var (path, treeBlob) in files)
+        var pinnedCommit = Commit(snapshot.Commit);
+        var blobs = new List<PathPolicyBlob>(snapshot.Files.Count);
+        foreach (var (path, treeBlob) in snapshot.Files)
         {
             ValidatePath(path);
             var objectId = Commit(treeBlob.ObjectId);

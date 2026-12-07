@@ -613,9 +613,6 @@ internal static partial class PathPolicyRules
             return (value.IsRelative, value.IsNonEmpty);
         }
 
-        private static void AddOrigin(Dictionary<OriginKey, PathOrigin> origins, PathOrigin origin) =>
-            origins.TryAdd(new(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule), origin);
-
         private readonly record struct ExceptionTypes(
             INamedTypeSymbol UpperBound, bool IsExact, ExcludedExceptionType? Exclusions = null)
         {
@@ -715,8 +712,13 @@ internal static partial class PathPolicyRules
             internal FlowPoint MoveTo(int destination) =>
                 this with { Ordinal = destination, Context = Context.At(destination) };
         }
+
         private readonly record struct OriginKey(SyntaxTree Tree, int Start, string Rule);
-        private sealed record PathOrigin(SyntaxNode Source, string Rule, IReadOnlyList<string> Segments);
+        private sealed record PathOrigin(SyntaxNode Source, string Rule, IReadOnlyList<string> Segments)
+        {
+            /// <summary>Identifies the same source occurrence independently of its inferred replacement segments.</summary>
+            internal OriginKey Key => new(Source.SyntaxTree, Source.SpanStart, Rule);
+        }
 
         private sealed class PathValue
         {
@@ -728,7 +730,7 @@ internal static partial class PathPolicyRules
                 IsNonEmpty = isNonEmpty;
                 var unique = new Dictionary<OriginKey, PathOrigin>();
                 foreach (var origin in origins)
-                    AddOrigin(unique, origin);
+                    unique.TryAdd(origin.Key, origin);
                 Origins = unique.Values.ToImmutableArray();
             }
 
@@ -745,6 +747,12 @@ internal static partial class PathPolicyRules
 
             internal static PathValue Concatenate(PathValue left, PathValue right) =>
                 new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty || right.IsNonEmpty);
+
+            /// <summary>Tests whether two values have the same path proofs and source origins.</summary>
+            internal bool HasSameFactsAndOrigins(PathValue other) =>
+                IsRelative == other.IsRelative
+                && IsNonEmpty == other.IsNonEmpty
+                && Origins.Select(origin => origin.Key).ToHashSet().SetEquals(other.Origins.Select(origin => origin.Key));
         }
 
         private sealed class State
@@ -784,7 +792,7 @@ internal static partial class PathPolicyRules
                     var left = current.GetValueOrDefault(key, PathValue.Unknown);
                     var right = incoming.GetValueOrDefault(key, PathValue.Unknown);
                     var merged = PathValue.Merge(left, right);
-                    if (Equivalent(left, merged))
+                    if (left.HasSameFactsAndOrigins(merged))
                         continue;
 
                     current[key] = merged;
@@ -793,13 +801,6 @@ internal static partial class PathPolicyRules
 
                 return changed;
             }
-
-            private static bool Equivalent(PathValue left, PathValue right) =>
-                left.IsRelative == right.IsRelative
-                && left.IsNonEmpty == right.IsNonEmpty
-                && left.Origins.Select(origin => new OriginKey(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule))
-                    .ToHashSet().SetEquals(right.Origins.Select(origin =>
-                        new OriginKey(origin.Source.SyntaxTree, origin.Source.SpanStart, origin.Rule)));
         }
     }
 }

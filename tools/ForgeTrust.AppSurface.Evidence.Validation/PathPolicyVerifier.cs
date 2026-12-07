@@ -31,7 +31,7 @@ internal static partial class PathPolicyVerifier
             (target is not null && (eventFile is not null || eventName is not null)))
             throw new ArgumentException("Choose --base <target-ref> or --event-file <event.json> --event-name pull_request.");
 
-        var dotnet = LocalEvidenceWorkflow.ResolveDotnet(options.GetValueOrDefault("--dotnet"));
+        var dotnet = DotnetHost.Resolve(options.GetValueOrDefault("--dotnet"));
         var git = new RepositoryGitChanges();
         RepositoryChangeSet range;
         try
@@ -46,11 +46,13 @@ internal static partial class PathPolicyVerifier
         }
 
         Console.WriteLine($"C# path policy: {range.BaseCommit}..{range.HeadCommit}");
-        var headFiles = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
-        var baseFiles = range.HeadCommit == range.BaseCommit ? headFiles
+        var headTree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
+        var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
+        var headFiles = headTree.Files;
+        var baseFiles = baseTree.Files;
         var exceptions = PathPolicyExceptions.Parse(await RepositoryGitChanges.ReadPathPolicyBlobAsync(
-            repository, range.HeadCommit, PathPolicyExceptions.RepositoryPath, cancellationToken));
+            repository, headTree.Commit, PathPolicyExceptions.RepositoryPath, cancellationToken));
 
         var renamed = range.Paths.Where(path => path.Kind == "renamed" && path.PreviousPath is not null)
             .ToDictionary(path => path.Path, path => path.PreviousPath!, StringComparer.Ordinal);
@@ -61,7 +63,7 @@ internal static partial class PathPolicyVerifier
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
         var (discoveredSources, changedOwners, partialTypes) = await ExpandAffectedSourcesAsync(
-            repository, range, headFiles, baseFiles, cancellationToken);
+            repository, range, headTree, baseTree, cancellationToken);
         var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
 
@@ -84,8 +86,7 @@ internal static partial class PathPolicyVerifier
             var scratch = PhysicalDirectory(temporary);
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
-            await MaterializeSnapshotsAsync(repository, range.HeadCommit, headFiles,
-                headRoot, scratch, cancellationToken);
+            await MaterializeSnapshotsAsync(repository, headTree, headRoot, scratch, cancellationToken);
             if (partialTypes.Count > 0)
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
@@ -106,8 +107,7 @@ internal static partial class PathPolicyVerifier
             {
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
-                await MaterializeSnapshotsAsync(repository, range.BaseCommit, baseFiles,
-                    baseRoot, scratch, cancellationToken);
+                await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
                 (before, _) = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
             }
 
@@ -193,10 +193,10 @@ internal static partial class PathPolicyVerifier
     }
 
     private static async Task<(HashSet<string> Sources, HashSet<string> Owners, HashSet<string> PartialTypes)> ExpandAffectedSourcesAsync(
-        string repository, RepositoryChangeSet range,
-        IReadOnlyDictionary<string, RepositoryTreeBlob> headFiles, IReadOnlyDictionary<string, RepositoryTreeBlob> baseFiles,
+        string repository, RepositoryChangeSet range, RepositoryTreeSnapshot headTree, RepositoryTreeSnapshot baseTree,
         CancellationToken cancellationToken)
     {
+        var headFiles = headTree.Files;
         var sources = new HashSet<string>(StringComparer.Ordinal);
         var owners = new HashSet<string>(StringComparer.Ordinal);
         var partialTypes = new HashSet<string>(StringComparer.Ordinal);
@@ -234,10 +234,10 @@ internal static partial class PathPolicyVerifier
             }
 
             if (!IsSource(path)) continue;
-            var before = baseFiles.ContainsKey(path)
-                ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.BaseCommit, path, cancellationToken) : "";
+            var before = baseTree.Files.ContainsKey(path)
+                ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, baseTree.Commit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
-                ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, range.HeadCommit, path, cancellationToken) : "";
+                ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, headTree.Commit, path, cancellationToken) : "";
             if (PathPolicyCompilation.HasLeadingFileBasedDirective(SourceText.From(after).Lines.Select(line => line.ToString())))
                 owners.Add(path);
             var previous = BindingDeclarations(before);
@@ -258,13 +258,13 @@ internal static partial class PathPolicyVerifier
         || extension is ".props" or ".targets" && !directoryBuildInput
         || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
 
-    private static async Task MaterializeSnapshotsAsync(string repository, string commit,
-        IReadOnlyDictionary<string, RepositoryTreeBlob> files, string root, string scratch, CancellationToken cancellationToken)
+    private static async Task MaterializeSnapshotsAsync(string repository, RepositoryTreeSnapshot snapshot,
+        string root, string scratch, CancellationToken cancellationToken)
     {
         // Projects can place generated files outside the SDK's usual configuration-specific output directories.
         foreach (var configuration in Configurations)
         {
-            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, commit, files,
+            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, snapshot,
                 PathUtils.PathUnder(root, configuration), scratch, cancellationToken);
         }
     }
