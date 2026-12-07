@@ -48,6 +48,7 @@ public sealed class EvidencePreparedFailureCoverageTests
 
     [Theory]
     [InlineData("digest", false)]
+    [InlineData("digest", true)]
     [InlineData("policy-resolution", false)]
     [InlineData("policy-resolution", true)]
     public async Task ForgedPlanCannotRegisterOrStartProducerWork(string defect, bool named)
