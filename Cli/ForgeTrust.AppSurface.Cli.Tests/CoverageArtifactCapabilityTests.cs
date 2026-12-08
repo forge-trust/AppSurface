@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -80,23 +81,37 @@ public sealed class CoverageArtifactCapabilityTests
     [Fact]
     public void GetArtifactObjectState_ShouldDetectSameLengthInPlaceMutation()
     {
+        const string name = "mutable.bin";
         using var tree = PrivateDirectory.Create();
         using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(tree.Path, false, true)!;
-        using var file = directory.OpenArtifactFile("mutable.bin", createNew: true);
-        file.Write([1, 2, 3, 4]);
-        file.Flush(flushToDisk: true);
-        var before = CoverageRunOutputLease.GetArtifactObjectState(file.SafeFileHandle);
+        using (var file = directory.OpenArtifactFile(name, createNew: true))
+        {
+            file.Write([1, 2, 3, 4]);
+        }
 
-        file.Position = 0;
-        file.Write([5, 6, 7, 8]);
-        file.Flush(flushToDisk: true);
-        var after = CoverageRunOutputLease.GetArtifactObjectState(file.SafeFileHandle);
+        // Give the baseline a distinct write time regardless of filesystem clock resolution.
+        var path = TestPathUtils.PathUnder(tree.Path, name);
+        File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch);
+        var before = ReadObjectState();
+
+        // Windows can defer timestamp updates until the writer closes.
+        using (var file = File.Open(path, FileMode.Open, FileAccess.Write))
+        {
+            file.Write([5, 6, 7, 8]);
+        }
+        var after = ReadObjectState();
 
         Assert.Equal(before.Identity, after.Identity);
         Assert.Equal(before.Length, after.Length);
         Assert.NotEqual(
             (before.ModifiedSeconds, before.ModifiedSubseconds, before.ChangedSeconds, before.ChangedSubseconds),
             (after.ModifiedSeconds, after.ModifiedSubseconds, after.ChangedSeconds, after.ChangedSubseconds));
+
+        CoverageArtifactObjectState ReadObjectState()
+        {
+            using var file = directory.OpenArtifactFile(name, createNew: false);
+            return CoverageRunOutputLease.GetArtifactObjectState(file.SafeFileHandle);
+        }
     }
 
     private sealed class PrivateDirectory : IDisposable

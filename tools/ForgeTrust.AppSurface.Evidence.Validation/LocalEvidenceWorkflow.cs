@@ -118,7 +118,7 @@ internal sealed class LocalEvidenceWorkflow
             token => RequireUnchangedAsync(git, repository, changes, policy, policyDigest, token));
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(verifySource, managedRun);
         await execution.VerifySourceAsync(cancellationToken);
-        var dotnet = plan.Profile.Producers.Count > 0 ? ResolveDotnet(options.GetValueOrDefault("--dotnet")) : null;
+        var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(options.GetValueOrDefault("--dotnet")) : null;
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, baseRevision, changes.ComparisonCommit,
             plan.PlanDigest, policyDigest, scope, dotnet, plan.Profile.Producers.Any(producer => producer.Id == "package-checks"));
         string? inputDigest = null;
@@ -213,20 +213,5 @@ internal sealed class LocalEvidenceWorkflow
         ValidationProof.Require(current.SourceDigest == original.SourceDigest
             && await ValidationProof.HashAsync(policy, cancellationToken) == policyDigest,
             "local source or policy changed during evidence; rerun from the new source state");
-    }
-
-    private static string ResolveDotnet(string? selected)
-    {
-        if (selected is not null)
-        {
-            if (!Path.IsPathFullyQualified(selected) || !File.Exists(selected)) throw new ArgumentException("Select an absolute existing dotnet host.");
-            return selected;
-        }
-        var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-        if (!string.IsNullOrWhiteSpace(host) && Path.IsPathFullyQualified(host) && File.Exists(host)) return host;
-        var executable = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
-        return (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator)
-            .Select(directory => Path.Join(directory, executable)).FirstOrDefault(File.Exists)
-            ?? throw new ArgumentException("Could not locate dotnet; supply --dotnet with an absolute host path.");
     }
 }

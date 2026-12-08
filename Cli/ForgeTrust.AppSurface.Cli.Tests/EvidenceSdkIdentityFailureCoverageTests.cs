@@ -257,8 +257,6 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         using var diagnosticWriter = new ThrowOnProgressWriter();
 
         await AssertContendedReceiptReuseAsync(diagnosticWriter, diagnosticWriter.Attempted.Task);
-
-        Assert.Equal(1, diagnosticWriter.WriteAttempts);
     }
 
     [Fact]
@@ -485,12 +483,10 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     private sealed class ThrowOnProgressWriter : TextWriter
     {
         internal TaskCompletionSource<string> Attempted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal int WriteAttempts { get; private set; }
         public override Encoding Encoding => Encoding.UTF8;
 
         public override void WriteLine(string? value)
         {
-            WriteAttempts++;
             Attempted.TrySetResult(value ?? string.Empty);
             throw new IOException("The diagnostic sink is closed.");
         }

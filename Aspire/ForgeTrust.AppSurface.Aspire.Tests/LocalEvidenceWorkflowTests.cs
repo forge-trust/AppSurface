@@ -201,6 +201,40 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("sdk")]
+    [InlineData("")]
+    public void DotnetHostSearch_ResolvesRelativeAndEmptyEntriesFromTheInvokingDirectory(string searchEntry)
+    {
+        var hostDirectory = searchEntry.Length == 0 ? _root : TestPathUtils.PathUnder(_root, searchEntry);
+        Directory.CreateDirectory(hostDirectory);
+        var executable = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        var host = TestPathUtils.PathUnder(hostDirectory, executable);
+        File.WriteAllText(host, string.Empty);
+        var originalDirectory = Directory.GetCurrentDirectory();
+        var originalHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        var originalPath = Environment.GetEnvironmentVariable("PATH");
+
+        try
+        {
+            Directory.SetCurrentDirectory(_root);
+            Environment.SetEnvironmentVariable("DOTNET_HOST_PATH", null);
+            Environment.SetEnvironmentVariable("PATH", string.Join(Path.PathSeparator, "missing", searchEntry));
+
+            var currentDirectory = Directory.GetCurrentDirectory();
+            var expected = searchEntry.Length == 0
+                ? TestPathUtils.PathUnder(currentDirectory, executable)
+                : TestPathUtils.PathUnder(currentDirectory, searchEntry, executable);
+            Assert.Equal(expected, DotnetHost.Resolve(selected: null));
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(originalDirectory);
+            Environment.SetEnvironmentVariable("PATH", originalPath);
+            Environment.SetEnvironmentVariable("DOTNET_HOST_PATH", originalHost);
+        }
+    }
+
     [Fact]
     public async Task FailedRunWorkflow_DoesNotPublishAProofManifest()
     {

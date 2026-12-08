@@ -1007,7 +1007,8 @@
         "dependencies": {
           "ForgeTrust.AppSurface.Core": "[0.1.0, )",
           "ForgeTrust.AppSurface.Evidence.Aspire": "[0.1.0, )",
-          "ForgeTrust.AppSurface.Evidence.Planner": "[0.1.0, )"
+          "ForgeTrust.AppSurface.Evidence.Planner": "[0.1.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.0.0, )"
         }
       },
       "forgetrust.appsurface.flow": {

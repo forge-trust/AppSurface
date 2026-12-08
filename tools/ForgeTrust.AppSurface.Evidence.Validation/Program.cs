@@ -46,6 +46,11 @@ internal static class Program
                 CI diff: --operation collect --repository <checkout> --event-file <event.json>
                 --event-name pull_request|push|workflow_dispatch --workflow-sha <sha> --output <fresh-directory>
 
+                C# path policy: --operation path-policy --repository <checkout>
+                --base <target-ref> OR --event-file <event.json> --event-name pull_request
+                [--dotnet <absolute-host>]
+                Compares committed HEAD with the merge base. Exits 0 pass, 1 violation, 2 check error, 130 cancelled.
+
                 Repository evidence: --operation plan|run|verify --policy <policy.json>
                 --changed-paths <git-paths.json> [--plan <planned/evidence-plan.json>]
                 [--scope all|native|coverage|packages]
@@ -85,6 +90,7 @@ internal static class Program
             return args.Length == 0 ? 2 : 0;
         }
 
+        var pathPolicy = args.Chunk(2).Any(pair => pair is ["--operation", "path-policy"]);
         try
         {
             var options = Parse(args);
@@ -108,6 +114,7 @@ internal static class Program
                         Required(options, "--source-commit"), cancellationToken);
                 }
                 if (operation is "local" or "local-plan") return await new LocalEvidenceWorkflow().RunAsync(options, cancellationToken);
+                if (operation == "path-policy") return await PathPolicyVerifier.RunAsync(options, cancellationToken);
                 if (operation == "collect-coverage") return await CollectCoverageAsync(options, cancellationToken, collectCoverage);
                 if (operation == "collect") return await CollectChangesAsync(options, cancellationToken);
                 if (operation == "capture-native") return await CaptureNativeAsync(options, cancellationToken);
@@ -178,6 +185,17 @@ internal static class Program
             foreach (var journey in receipt.Journeys)
                 Console.WriteLine($"{journey.ProducerId}: {journey.Outcome} {journey.Diagnostic}");
             return receipt.RunOutcome switch { "passed" => 0, "cancelled" => 130, _ => 1 };
+        }
+        catch (OperationCanceledException) when (pathPolicy && cancellationToken.IsCancellationRequested)
+        {
+            Console.Error.WriteLine("Path policy check cancelled.");
+            return 130;
+        }
+        catch (Exception exception) when (pathPolicy && exception is not (OutOfMemoryException or StackOverflowException
+            or AccessViolationException or AppDomainUnloadedException))
+        {
+            Console.Error.WriteLine($"Path policy check error: {PathPolicyVerifier.SafeText(exception.Message)}");
+            return 2;
         }
         catch (OperationCanceledException) { Console.Error.WriteLine("Validation cancelled; no package recipe was marked passed."); return 130; }
         catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException
