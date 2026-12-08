@@ -8,7 +8,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Composes and verifies the checked-in standalone Evidence Contracts schemas.</summary>
 internal static class EvidenceContractSchemaGenerator
 {
-    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true, NewLine = "\n" };
     private static readonly JsonDocumentOptions UniquePropertyOptions = new() { AllowDuplicateProperties = false };
 
     /// <summary>Writes the generated 1.2 schema from the 1.1 schema and its checked-in overlay.</summary>

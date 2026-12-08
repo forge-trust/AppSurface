@@ -503,7 +503,9 @@ public sealed class EvidenceNamedPlanTests
 
         await AssertSchemaCommandFailureAsync(fixture.Path, "schema-verify", drift);
         Assert.Equal(0, await RunAsync("schema-generate"));
-        Assert.Equal(expected, await File.ReadAllBytesAsync(paths.GeneratedSchema));
+        var generated = await File.ReadAllBytesAsync(paths.GeneratedSchema);
+        Assert.DoesNotContain((byte)'\r', generated);
+        Assert.Equal(expected, generated);
         Assert.Equal(0, await RunAsync("schema-verify"));
 
         await File.WriteAllTextAsync(paths.Overlay, """[{"op":"remove","path":"/missing"}]""");
