@@ -594,8 +594,8 @@ internal sealed class CloudTasksPackageConsumerProof
     internal static IReadOnlyList<string> FindNeutralProjectReferenceViolations(string repositoryRoot,
         IReadOnlySet<string>? ignoredBuildDirectories = null, CancellationToken token = default)
     {
+        const string allowedCloudTasksConsumer = "Durable/packed-consumers/CloudTasks/CloudTasksConsumer.csproj.template";
         var result = new List<string>();
-        var allowedCloudTasksConsumer = Path.GetFullPath(Path.Combine(repositoryRoot, "Durable", "packed-consumers", "CloudTasks", "CloudTasksConsumer.csproj.template"));
         foreach (var candidate in RepositoryPackageProjectPaths.EnumerateProjects(repositoryRoot, ignoredBuildDirectories, token))
         {
             var project = candidate.LogicalPath;
@@ -605,19 +605,20 @@ internal sealed class CloudTasksPackageConsumerProof
             isNeutral |= normalized.Contains(Path.DirectorySeparatorChar + "Cli" + Path.DirectorySeparatorChar, StringComparison.Ordinal)
                 || normalized.Contains(Path.DirectorySeparatorChar + "durable-worker" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
             if (!isNeutral) continue;
+            var relativeProject = Path.GetRelativePath(repositoryRoot, project);
             var doc = System.Xml.Linq.XDocument.Load(candidate.ReadPath);
             foreach (var package in doc.Descendants().Where(element => element.Name.LocalName == "PackageReference"))
             {
                 var id = (string?)package.Attribute("Include") ?? (string?)package.Attribute("Update") ?? string.Empty;
-                if (ForbiddenNeutralPrefixes.Any(prefix => id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) result.Add(Path.GetRelativePath(repositoryRoot, project) + ":" + id);
+                if (ForbiddenNeutralPrefixes.Any(prefix => id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) result.Add(relativeProject + ":" + id);
                 if (string.Equals(id, PackageId, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(normalized, allowedCloudTasksConsumer, StringComparison.Ordinal))
-                    result.Add(Path.GetRelativePath(repositoryRoot, project) + ":" + id);
+                    && !string.Equals(relativeProject.Replace(Path.DirectorySeparatorChar, '/'), allowedCloudTasksConsumer, StringComparison.Ordinal))
+                    result.Add(relativeProject + ":" + id);
             }
             foreach (var variable in doc.Descendants().Where(element => element.Name.LocalName == "ProjectReference"))
             {
                 var referenced = Path.GetFileNameWithoutExtension((string?)variable.Attribute("Include") ?? string.Empty);
-                if (referenced.Equals(PackageId, StringComparison.OrdinalIgnoreCase)) result.Add(Path.GetRelativePath(repositoryRoot, project) + ":" + referenced);
+                if (referenced.Equals(PackageId, StringComparison.OrdinalIgnoreCase)) result.Add(relativeProject + ":" + referenced);
             }
         }
         return result.Order(StringComparer.Ordinal).ToArray();

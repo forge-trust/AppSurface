@@ -215,6 +215,33 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             finally { Directory.Delete(root, recursive: true); }
         }
 
+        [Fact]
+        public void FindNeutralProjectReferenceViolations_AllowsOnlyTheDeclaredCloudTasksTemplate()
+        {
+            var root = Directory.CreateTempSubdirectory("cloudtasks-neutral-template-");
+            try
+            {
+                const string fileName = "CloudTasksConsumer.csproj.template";
+                var consumers = TestPathUtils.PathUnder(root.FullName, "Durable", "packed-consumers");
+                var allowed = TestPathUtils.PathUnder(consumers, "CloudTasks", fileName);
+                var sibling = TestPathUtils.PathUnder(consumers, "Another", fileName);
+                foreach (var project in new[] { allowed, sibling })
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(project)!);
+                    File.WriteAllText(project, $"<Project><ItemGroup><PackageReference Include=\"{CloudTasksPackageConsumerProof.PackageId}\" /></ItemGroup></Project>");
+                }
+
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root.FullName);
+
+                Assert.Equal($"{Path.GetRelativePath(root.FullName, sibling)}:{CloudTasksPackageConsumerProof.PackageId}",
+                    Assert.Single(violations));
+            }
+            finally
+            {
+                root.Delete(recursive: true);
+            }
+        }
+
         // protects=the package scan prunes generated output and validator-owned scratch while inspecting archived CLI projects; fails_when=a generated project is scanned or the unpacked project is missed; seam=temporary repository tree.
         [Theory]
         [InlineData(false)]
