@@ -24,6 +24,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  path-policy:
+    name: Pull request filesystem path policy
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact event head with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
+      - name: Select exact coverage SDK
+        shell: pwsh
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
+      - name: Restore and build validator
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
+      - name: Check pull request path policy
+        shell: bash
+        run: |
+          dotnet "$VALIDATOR_DLL" --operation path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
+
   config-package-contract:
     name: Config package contract (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -88,14 +119,10 @@ jobs:
           dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = 'disable' } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) 'global.json')
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw 'Coverage planning SDK selection failed' }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Coverage planning SDK selection failed"
       - name: Build validation tool
-        run: |
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
       - name: Collect and plan solution coverage
         id: plan
         shell: pwsh
@@ -105,7 +132,7 @@ jobs:
           GITHUB_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP "coverage-plan-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          $validation = Join-Path $env:GITHUB_WORKSPACE 'tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll'
+          $validation = $env:VALIDATOR_DLL
           $changes = Join-Path $root 'changes'
           $plan = Join-Path $root 'plan'
           dotnet $validation --operation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changes
@@ -165,10 +192,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore candidate CLI (locked)
         run: dotnet restore Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj --locked-mode
@@ -210,11 +234,19 @@ jobs:
     if: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
     # Leave time for the native suites, candidate installation, and evidence upload.
     # The test command still uses a separate two-minute hang detector.
-    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 45 || 25 }}
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            # Include time for attestation and upload after the native suites finish.
+            timeout: 35
+          - os: windows-latest
+            timeout: 60
+          - os: macos-latest
+            # The native test projects run serially. Leave time for coverage attestation after collection.
+            timeout: 60
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release
@@ -237,6 +269,27 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Select native evidence scratch
+        id: native-scratch
+        shell: pwsh
+        run: ./.github/scripts/select-native-evidence-scratch.ps1
+
+      - name: Define native coverage paths
+        id: native-coverage-paths
+        shell: pwsh
+        env:
+          COVERAGE_NATIVE_RUNNER: ${{ matrix.os }}
+        run: |
+          $collectionRoot = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'coverage-native-results'
+          $captureName = "coverage-native-$env:COVERAGE_NATIVE_RUNNER-$env:COVERAGE_RUN_ID-$env:COVERAGE_RUN_ATTEMPT"
+          $capturePath = Join-Path $env:APPSURFACE_NATIVE_SCRATCH $captureName
+          $reuseFeed = Join-Path $env:APPSURFACE_NATIVE_SCRATCH 'packed-reuse-journey-feed'
+          @(
+            "collection-root=$collectionRoot"
+            "capture-path=$capturePath"
+            "reuse-feed=$reuseFeed"
+          ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         env:
@@ -252,10 +305,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore coverage security tests (locked)
         shell: pwsh
@@ -330,14 +380,15 @@ jobs:
 
       - name: Prepare packed reuse journey feed
         shell: pwsh
+        env:
+          APPSURFACE_PACKED_JOURNEY_FEED: ${{ steps.native-coverage-paths.outputs.reuse-feed }}
         run: |
-          $feed = Join-Path $env:RUNNER_TEMP 'packed-reuse-journey-feed'
           dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --no-restore -- `
-            --operation pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $feed `
+            --operation pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $env:APPSURFACE_PACKED_JOURNEY_FEED `
             --version $env:COVERAGE_CLI_CANDIDATE_VERSION --source-commit $env:COVERAGE_SOURCE_COMMIT `
             --dotnet (Get-Command dotnet).Source --no-restore true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$feed"
+          Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$env:APPSURFACE_PACKED_JOURNEY_FEED"
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_VERSION=$env:COVERAGE_CLI_CANDIDATE_VERSION"
 
       - name: Create packed reuse diagnostics directory
@@ -350,6 +401,7 @@ jobs:
       - name: Run coverage security contracts
         shell: pwsh
         env:
+          COVERAGE_NATIVE_COLLECTION_ROOT: ${{ steps.native-coverage-paths.outputs.collection-root }}
           APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS: ${{ steps.packed-reuse-diagnostics.outputs.path }}
         run: |
           $dogfood = 'tools/ForgeTrust.AppSurface.Coverage.Dogfood/bin/Release/net10.0/ForgeTrust.AppSurface.Coverage.Dogfood.dll'
@@ -362,7 +414,7 @@ jobs:
             $arguments += @('--test-project', $project)
           }
           $arguments += @('--configuration', 'Release', '--no-restore',
-            '--output', "${{ runner.temp }}/coverage-native-results", '--test-results', 'junit', '--artifact-retention', 'full',
+            '--output', $env:COVERAGE_NATIVE_COLLECTION_ROOT, '--test-results', 'junit', '--artifact-retention', 'full',
             '--logger', 'console;verbosity=detailed', '--test-argument', '/p:TailwindEnabled=false',
             '--test-argument', '--filter', '--test-argument', $filter,
             '--test-argument', '--blame-hang', '--test-argument', '--blame-hang-timeout', '--test-argument', '2m',
@@ -374,7 +426,8 @@ jobs:
         id: capture-native-coverage
         shell: pwsh
         env:
-          COVERAGE_DOGFOOD_OUTPUT: ${{ runner.temp }}/coverage-native-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          COVERAGE_NATIVE_COLLECTION_ROOT: ${{ steps.native-coverage-paths.outputs.collection-root }}
+          COVERAGE_DOGFOOD_OUTPUT: ${{ steps.native-coverage-paths.outputs.capture-path }}
         run: |
           if (Test-Path -LiteralPath $env:COVERAGE_DOGFOOD_OUTPUT) { throw "Native coverage output path is not fresh." }
           $platform = if ($IsWindows) { "Windows" } elseif ($IsMacOS) { "Darwin" } else { "Linux" }
@@ -386,7 +439,7 @@ jobs:
           $adapter = @('--operation', 'native', '--contract-version', $contractVersion,
             '--repository', $PWD.Path, '--cli', $env:COVERAGE_CLI_PATH,
             '--output', $env:COVERAGE_DOGFOOD_OUTPUT, '--configuration', 'Release', '--native-platform', $platform,
-            '--collection-root', "${{ runner.temp }}/coverage-native-results",
+            '--collection-root', $env:COVERAGE_NATIVE_COLLECTION_ROOT,
             '--run-scope', $env:COVERAGE_RUN_SCOPE, '--run-id', $env:COVERAGE_RUN_ID, '--attempt', $env:COVERAGE_RUN_ATTEMPT)
           if ($contractVersion -eq '3') { $adapter += @('--diff-policy-id', 'appsurface-visual-baseline-png-v1') }
           if ($diffBase) { $adapter += @('--diff-base', $diffBase) }
@@ -424,19 +477,19 @@ jobs:
         with:
           name: coverage-capture-failure-${{ matrix.os }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/coverage-native-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}/native-result.json
-            ${{ runner.temp }}/coverage-native-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}.time.log
+            ${{ steps.native-coverage-paths.outputs.capture-path }}/native-result.json
+            ${{ steps.native-coverage-paths.outputs.capture-path }}.time.log
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Upload coverage security diagnostics
-        if: ${{ always() }}
+        if: ${{ always() && steps.native-coverage-paths.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-security-diagnostics-${{ matrix.os }}
           path: |
-            ${{ runner.temp }}/coverage-native-results
-            ${{ runner.temp }}/packed-reuse-journey-feed/pack-logs/pack-*.log
+            ${{ steps.native-coverage-paths.outputs.collection-root }}
+            ${{ steps.native-coverage-paths.outputs.reuse-feed }}/pack-logs/pack-*.log
           if-no-files-found: warn
           retention-days: 7
 
@@ -759,10 +812,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore .NET packages (locked)
         run: dotnet restore ForgeTrust.AppSurface.slnx --locked-mode
@@ -805,10 +855,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore .NET packages (locked, cache-aware)
         run: |
@@ -934,15 +981,18 @@ jobs:
           GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: dotnet run --file .github/scripts/coverage-schedule-history.cs -- restore --output "$RUNNER_TEMP/coverage-schedule/timings.json"
 
+      - name: Build validation tool
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
+
       - name: Collect solution coverage
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         env:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
         run: |
           set -euo pipefail
-          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+          validation="$VALIDATOR_DLL"
           args=(--operation collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection")
           if [[ -f "$RUNNER_TEMP/coverage-schedule/timings.json" ]]; then
             args+=(--coverage-schedule-timings "$RUNNER_TEMP/coverage-schedule/timings.json")
@@ -1053,10 +1103,7 @@ jobs:
 
       - name: Select exact coverage SDK
         shell: pwsh
-        run: |
-          $selection = @{ sdk = @{ version = "${{ env.COVERAGE_SDK_VERSION }}"; rollForward = "disable" } }
-          $selection | ConvertTo-Json | Set-Content -Path (Join-Path (Split-Path -Parent $PWD.Path) "global.json")
-          if ((dotnet --version) -ne "${{ env.COVERAGE_SDK_VERSION }}") { throw "Coverage SDK selection failed" }
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE
 
       - name: Restore .NET packages (locked, cache-aware)
         run: |
@@ -1147,6 +1194,10 @@ jobs:
           pattern: coverage-native-*-${{ github.run_attempt }}
           path: ${{ runner.temp }}/coverage-native-inputs
 
+      - name: Build validation tool
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
+
       - name: Run solution coverage and gate
         id: solution-coverage
         env:
@@ -1154,12 +1205,10 @@ jobs:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
         run: |
           set -euo pipefail
-          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
+          validation="$VALIDATOR_DLL"
           evidence_root="TestResults/coverage-evidence"
           changes="$RUNNER_TEMP/coverage-changes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           plan="$RUNNER_TEMP/coverage-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
           dotnet "$validation" --operation collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$changes"
           dotnet "$validation" --operation plan --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
           args=(--operation run --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")
@@ -1308,14 +1357,29 @@ jobs:
   coverage-manifest-gate:
     name: Coverage evidence gate
     if: ${{ always() }}
-    needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build]
+    needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build, path-policy]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless planning, selected native evidence, and the build passed
-        if: ${{ needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
-        run: exit 1
+        if: ${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
+        env:
+          PLAN_RESULT: ${{ needs.coverage-evidence-plan.result }}
+          NATIVE_REQUIRED: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage }}
+          NATIVE_RESULT: ${{ needs.coverage-security-platform.result }}
+          PACKED_CONSUMERS_RESULT: ${{ needs.packed-durable-consumers.result }}
+          COLLECTION_RESULT: ${{ needs.coverage-collection.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PATH_POLICY_RESULT: ${{ needs.path-policy.result }}
+        run: |
+          printf '%s\n' \
+            "coverage-evidence-plan: $PLAN_RESULT" \
+            "coverage-security-platform: $NATIVE_RESULT (required: ${NATIVE_REQUIRED:-unknown})" \
+            "packed-durable-consumers: $PACKED_CONSUMERS_RESULT" \
+            "coverage-collection: $COLLECTION_RESULT" \
+            "build: $BUILD_RESULT" \
+            "path-policy: $PATH_POLICY_RESULT"
+          exit 1
       - name: Confirm the selected coverage evidence gate passed
-        if: ${{ needs.coverage-evidence-plan.result == 'success' && needs.build.result == 'success' && needs.packed-durable-consumers.result == 'success' && needs.coverage-collection.result == 'success' && (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' || needs.coverage-security-platform.result == 'success') }}
         run: echo 'The selected coverage evidence gate passed.'
 
   export-appsurface-docs:
