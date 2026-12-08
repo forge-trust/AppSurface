@@ -182,7 +182,7 @@ internal static class Program
             var policy = new EvidencePolicy("appsurface-native-validation-" + inputDigest, "1.0.0", selected.Id, [selected], []);
             var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("tools/ForgeTrust.AppSurface.Evidence.Validation/Program.cs")]);
             Directory.CreateDirectory(output);
-            await File.WriteAllBytesAsync(Path.Join(output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(plan), cancellationToken);
+            await File.WriteAllBytesAsync(PathUtils.PathUnder(output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(plan), cancellationToken);
             Console.WriteLine("Native package journeys selected: " + string.Join(", ", declarations.Select(d => d.Id)));
             var receipt = await NativeValidationExecution.ExecuteAsync(
                 plan, producers, PathUtils.PathUnder(output, "artifacts"), inputDigest, cancellationToken);

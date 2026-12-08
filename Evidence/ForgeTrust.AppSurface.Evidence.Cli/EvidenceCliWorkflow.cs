@@ -336,7 +336,7 @@ internal sealed class EvidenceCliWorkflow
         var verified = await VerifyBindingAsync(planPath, manifestPath, mode, cancellationToken).ConfigureAwait(false);
         var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(manifestPath))!;
         var useDefaultRoot = string.IsNullOrWhiteSpace(artifactRoot);
-        var root = useDefaultRoot ? Path.Join(outputDirectory, "artifacts") : artifactRoot!;
+        var root = useDefaultRoot ? EvidenceArtifactValidation.GetContainedPath(outputDirectory, "artifacts") : artifactRoot!;
         foreach (var producer in verified.Manifest.ProducerResults)
         {
             foreach (var artifact in producer.Artifacts ?? [])
