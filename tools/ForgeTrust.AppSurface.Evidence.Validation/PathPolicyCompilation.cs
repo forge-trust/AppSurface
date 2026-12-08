@@ -31,12 +31,13 @@ internal static class PathPolicyCompilation
     /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
     /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
     /// <param name="configuration">Build configuration used for evaluation and compiler capture.</param>
+    /// <param name="configBaseline">Pinned Git tree providing historical Config fixture packages, when needed.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
         IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null,
-        string configuration = DefaultConfiguration)
+        string configuration = DefaultConfiguration, PathPolicyConfigFixtureBaseline? configBaseline = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -49,7 +50,7 @@ internal static class PathPolicyCompilation
         if (!Directory.Exists(snapshotRoot))
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
-        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration);
+        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, configBaseline);
         Directory.CreateDirectory(workspace.LogDirectory);
 
         var requested = NormalizePaths(snapshotRoot, sourcePaths, "source");
@@ -267,8 +268,14 @@ internal static class PathPolicyCompilation
         var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
+        var packageFamily = PathPolicyFixtureFeed.GetPackageFamily(relativeProject);
         var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, workspace.Configuration,
-            targetFramework: targetFramework);
+            targetFramework: targetFramework, useSnapshotLock: packageFamily is null);
+        if (packageFamily is { } family)
+        {
+            var feed = await workspace.GetFixtureFeedAsync(family, cancellationToken).ConfigureAwait(false);
+            feed.AddCompilerArguments(relativeProject, arguments);
+        }
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
@@ -292,7 +299,7 @@ internal static class PathPolicyCompilation
     }
 
     private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
-        string? artifactsPath = null, string? targetFramework = null)
+        string? artifactsPath = null, string? targetFramework = null, bool useSnapshotLock = true)
     {
         var arguments = new List<string> { "build", inputPath };
         if (artifactsPath is not null)
@@ -305,7 +312,7 @@ internal static class PathPolicyCompilation
             "-getItem:CscCommandLineArgs,Compile",
             EvaluationProperties,
         ]);
-        if (HasLockFile(inputPath))
+        if (useSnapshotLock && HasLockFile(inputPath))
             arguments.Add("-p:RestoreLockedMode=true");
         if (!string.IsNullOrEmpty(targetFramework))
             arguments.Add("-p:TargetFramework=" + targetFramework);
@@ -774,6 +781,9 @@ internal static class PathPolicyCompilation
         // Preserve their own package props and lockfile, without importing monorepo build defaults.
         if (project.StartsWith("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal))
             arguments.AddRange(["-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false"]);
+        else if (project == "examples/file-based-console/Program.cs")
+            // The published-package sample uses explicit SDK package directives outside the central package table.
+            arguments.Add("-p:ManagePackageVersionsCentrally=false");
     }
 
     private static bool IsContainedBy(string root, string path)
@@ -826,13 +836,26 @@ internal static class PathPolicyCompilation
     }
 
     /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
-    private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration)
+    private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration,
+        PathPolicyConfigFixtureBaseline? configBaseline)
     {
+        private readonly Dictionary<PathPolicyFixturePackages, PathPolicyFixtureFeed> _fixtureFeeds = [];
         internal string SnapshotRoot { get; } = snapshotRoot;
         internal string Dotnet { get; } = dotnet;
         internal string ScratchRoot { get; } = scratchRoot;
         internal string Configuration { get; } = configuration;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
+
+        internal async Task<PathPolicyFixtureFeed> GetFixtureFeedAsync(PathPolicyFixturePackages family, CancellationToken cancellationToken)
+        {
+            if (!_fixtureFeeds.TryGetValue(family, out var feed))
+            {
+                feed = await PathPolicyFixtureFeed.PrepareAsync(SnapshotRoot, ScratchRoot, Dotnet, Configuration,
+                    family, configBaseline, cancellationToken).ConfigureAwait(false);
+                _fixtureFeeds.Add(family, feed);
+            }
+            return feed;
+        }
     }
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);

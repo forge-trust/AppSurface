@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis.CSharp;
@@ -8,6 +9,271 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class PathPolicyCompilerContextTests
 {
+    [Theory]
+    [InlineData("<Project>", "failed to pack")]
+    [InlineData("""
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+            <TargetFramework>net10.0</TargetFramework>
+            <IsPackable>false</IsPackable>
+          </PropertyGroup>
+        </Project>
+        """, "did not produce")]
+    public async Task ConfigFixtureFeed_RejectsFailedOrMissingSourceBuiltPackages(string project, string diagnostic)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj", project);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyFixtureFeed.PrepareAsync(snapshot, compilerScratch, TestDotnetHost.ResolveExisting(),
+                "Release", PathPolicyFixturePackages.ConfigCandidate, baseline: null, CancellationToken.None));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        Assert.Contains("ForgeTrust.AppSurface.Core", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LoadAsync_UsesOneSnapshotPackageFamilyForConfigCandidateFixture()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteConfigPackageProjects(snapshot);
+        WriteFile(snapshot, "Config/ForgeTrust.AppSurface.Config/SnapshotConfig.cs", "public sealed class SnapshotConfig { }");
+        const string fixture = "tests/config-key-compatibility/candidate-bootstrap/";
+        WriteFile(snapshot, fixture + "CandidateBootstrap.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <AppSurfaceConfigPackageVersion Condition="'$(AppSurfaceConfigPackageVersion)' == ''">99.0.0</AppSurfaceConfigPackageVersion>
+              </PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="ForgeTrust.AppSurface.Core" Version="$(AppSurfaceCorePackageVersion)" />
+                <PackageReference Include="ForgeTrust.AppSurface.Config" Version="$(AppSurfaceConfigPackageVersion)" />
+                <PackageReference Include="ForgeTrust.AppSurface.Config.LocalSecrets" Version="$(AppSurfaceLocalSecretsPackageVersion)" />
+                <PackageReference Include="ForgeTrust.AppSurface.Config.GoogleSecretManager" Version="$(AppSurfaceGooglePackageVersion)" />
+              </ItemGroup>
+            </Project>
+            """);
+        var source = fixture + "Fixture.cs";
+        WriteFile(snapshot, source, "public sealed class Fixture { public SnapshotConfig Value { get; } = new(); }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(fixture + "CandidateBootstrap.csproj", context.Owner.EntryPath);
+        var config = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
+            context.Model.Compilation.GetTypeByMetadataName("SnapshotConfig"));
+        Assert.Equal("ForgeTrust.AppSurface.Config", config.ContainingAssembly.Name);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(snapshot, fixture.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Append("packages.lock.json").ToArray())));
+    }
+
+    [Fact]
+    public async Task LoadAsync_RejectsHistoricalConfigFixtureWithoutPinnedGitHistory()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string fixture = "tests/config-key-compatibility/previous-consumer/";
+        var source = fixture + "Fixture.cs";
+        WriteFile(snapshot, fixture + "PreviousConsumer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, source, "public sealed class Fixture { }");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyCompilation.LoadAsync(
+            snapshot, [source], TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Contains("requires repository history for the Config compatibility fixtures", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LoadAsync_BindsPreviousConfigFixturesToTheHistoricalFamily()
+    {
+        using var scratch = new ScratchDirectory();
+        var repository = TestPathUtils.PathUnder(scratch.Root, "repository");
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteConfigPackageProjects(repository);
+        const string archivedSource = "Config/ForgeTrust.AppSurface.Config/PreviousConfig.cs";
+        WriteFile(repository, archivedSource, """
+            #if !HISTORICAL_FIXTURE
+            #error The historical build overlay must be installed
+            #endif
+            public sealed class PreviousConfig { }
+            """);
+        WriteFile(repository, "Directory.Build.targets", "<Project />");
+
+        await RunGitAsync(repository, "init", "--quiet");
+        await RunGitAsync(repository, "add", "--", ".");
+        await RunGitAsync(repository, "-c", "user.name=Path Policy Test", "-c", "user.email=test@example.invalid",
+            "commit", "--quiet", "--no-gpg-sign", "-m", "Historical fixture input");
+        var commit = await RunGitAsync(repository, "rev-parse", "HEAD");
+        WriteFile(repository, archivedSource, "#error The working tree must not be used");
+        const string fixtureRoot = "tests/config-key-compatibility/";
+        WriteFile(snapshot, fixtureRoot + "old-build/Directory.Build.targets", """
+            <Project>
+              <PropertyGroup><DefineConstants>$(DefineConstants);HISTORICAL_FIXTURE</DefineConstants></PropertyGroup>
+            </Project>
+            """);
+        var fixtures = new[]
+        {
+            (Directory: "previous-consumer/", Project: "PreviousConsumer"),
+            (Directory: "previous-provider-plugin/", Project: "PreviousProviderPlugin"),
+        };
+        foreach (var fixture in fixtures)
+        {
+            var directory = fixtureRoot + fixture.Directory;
+            WriteFile(snapshot, directory + fixture.Project + ".csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <AppSurfacePackageVersion Condition="'$(AppSurfacePackageVersion)' == ''">99.0.0</AppSurfacePackageVersion>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="ForgeTrust.AppSurface.Config" Version="$(AppSurfacePackageVersion)" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, directory + "Fixture.cs",
+                "public sealed class Fixture { public PreviousConfig Value { get; } = new(); }");
+        }
+
+        const string originalLock = "Existing compatibility lock";
+        const string plugin = fixtureRoot + "previous-provider-plugin/";
+        WriteFile(snapshot, plugin + "packages.lock.json", originalLock);
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            fixtures.Select(fixture => fixtureRoot + fixture.Directory + "Fixture.cs").ToArray(),
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            configBaseline: new(repository, commit));
+
+        Assert.Equal(fixtures.Select(fixture => fixtureRoot + fixture.Directory + fixture.Project + ".csproj"),
+            contexts.Select(context => context.Owner.EntryPath));
+        foreach (var context in contexts)
+        {
+            var config = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
+                context.Model.Compilation.GetTypeByMetadataName("PreviousConfig"));
+            Assert.Equal("ForgeTrust.AppSurface.Config", config.ContainingAssembly.Name);
+        }
+        Assert.Equal(originalLock, File.ReadAllText(TestPathUtils.PathUnder(snapshot,
+            fixtureRoot.TrimEnd('/').Split('/').Concat(["previous-provider-plugin", "packages.lock.json"]).ToArray())));
+    }
+
+    [Fact]
+    public async Task LoadAsync_ResolvesDocsConsumerPackagesThroughATransitiveProjectReference()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string packageProject = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """;
+        foreach (var directory in new[]
+        {
+            "ForgeTrust.AppSurface.Core", "Auth/ForgeTrust.AppSurface.Auth", "Caching/ForgeTrust.AppSurface.Caching",
+            "Config/ForgeTrust.AppSurface.Config", "ForgeTrust.AppSurface.Theming", "Intelligence/ForgeTrust.AppSurface.Intelligence",
+            "tools/ForgeTrust.AppSurface.ReleaseContracts", "Web/ForgeTrust.AppSurface.Web.Tailwind", "Web/ForgeTrust.AppSurface.Web",
+            "Web/ForgeTrust.RazorWire", "Web/ForgeTrust.AppSurface.Docs",
+        })
+        {
+            WriteFile(snapshot, directory + "/" + Path.GetFileName(directory) + ".csproj", packageProject);
+        }
+
+        WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs/DocsFixtureApi.cs", "public sealed class DocsFixtureApi { }");
+        WriteFile(snapshot, "Directory.Packages.props", """
+            <Project>
+              <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+            </Project>
+            """);
+        const string fixture = "tests/fixtures/docs-native-consumer/";
+        WriteFile(snapshot, fixture + "Bridge/DocsNativeBridge.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="ForgeTrust.AppSurface.Docs" Version="[$(AppSurfacePackageVersion)]" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, fixture + "Transitive/DocsNativeTransitive.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../Bridge/DocsNativeBridge.csproj" /></ItemGroup>
+            </Project>
+            """);
+        const string consumer = fixture + "Transitive/Fixture.cs";
+        WriteFile(snapshot, consumer, "public sealed class Fixture { public DocsFixtureApi Value { get; } = new(); }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [consumer],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(fixture + "Transitive/DocsNativeTransitive.csproj", context.Owner.EntryPath);
+        var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
+            context.Model.Compilation.GetTypeByMetadataName("DocsFixtureApi"));
+        Assert.Equal("ForgeTrust.AppSurface.Docs", api.ContainingAssembly.Name);
+    }
+
+    [Fact]
+    public async Task LoadAsync_ResolvesTheStandaloneFileBasedConsolePackagePins()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Directory.Packages.props", """
+            <Project>
+              <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+            </Project>
+            """);
+        const string source = "examples/file-based-console/Program.cs";
+        WriteFile(snapshot, source, """
+            #:property PublishAot=false
+            #:package CliWrap@3.10.1
+            System.Console.WriteLine(typeof(CliWrap.Cli).Name);
+            """);
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(source, context.Owner.EntryPath);
+        var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
+            context.Model.Compilation.GetTypeByMetadataName("CliWrap.Cli"));
+        Assert.Equal("CliWrap", api.ContainingAssembly.Name);
+    }
+
+    private static void WriteConfigPackageProjects(string root)
+    {
+        foreach (var (id, directory) in new[]
+        {
+            ("ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core"),
+            ("ForgeTrust.AppSurface.Config", "Config/ForgeTrust.AppSurface.Config"),
+            ("ForgeTrust.AppSurface.Config.LocalSecrets", "Config/ForgeTrust.AppSurface.Config.LocalSecrets"),
+            ("ForgeTrust.AppSurface.Config.GoogleSecretManager", "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager"),
+        })
+        {
+            WriteFile(root, directory + "/" + id + ".csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+        }
+    }
+
+    private static async Task<string> RunGitAsync(string repository, params string[] arguments)
+    {
+        var result = await new EvidenceCommandRunner().RunAsync(
+            new EvidenceCommandRequest("git", arguments, repository, TimeSpan.FromSeconds(30)));
+        Assert.True(result.ExitCode == 0 && !result.OutputTruncated,
+            $"git {string.Join(' ', arguments)} failed ({result.ExitCode}). " +
+            $"stdout: {result.StandardOutput} stderr: {result.StandardError}");
+        return result.StandardOutput.Trim();
+    }
+
     [Theory]
     [InlineData("", "cannot be empty")]
     [InlineData("/", "normalized and repository-relative")]
