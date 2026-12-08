@@ -255,6 +255,23 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             }
         }
 
+        [Fact]
+        public void FindNeutralProjectReferenceViolations_ScansNativeDirectoryNames()
+        {
+            if (OperatingSystem.IsWindows()) return;
+
+            using var fixture = new PackedProofFixture();
+            var root = fixture.CreateRepositoryRootWithForbiddenReference();
+            var cli = Directory.CreateDirectory(TestPathUtils.PathUnder(root, "Cli"));
+            var nativeDirectory = cli.CreateSubdirectory(" ");
+            var project = TestPathUtils.PathUnder(nativeDirectory.FullName, "Candidate.csproj");
+            File.WriteAllText(project, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+
+            var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root);
+
+            Assert.Contains(Path.GetRelativePath(root, project) + ":Google.Cloud.Tasks.V2", violations);
+        }
+
         // protects=project discovery follows in-worktree directory links and reports the logical .gstack/Cli project path; fails_when=linked content is skipped or reported through its physical target; why_new=the shared package path policy must retain logical paths while pruning selected directories; seam=temporary repository tree with relative links; no_claim=does not scan links that leave the repository root.
         [Fact]
         public void FindNeutralProjectReferenceViolations_FollowsInWorktreeLinksAndReportsLogicalPath()

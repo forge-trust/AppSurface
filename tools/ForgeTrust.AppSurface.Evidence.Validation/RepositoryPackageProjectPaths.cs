@@ -1,5 +1,3 @@
-using ForgeTrust.AppSurface.Core;
-
 namespace ForgeTrust.AppSurface.RepositoryTooling;
 
 /// <summary>Defines which repository paths the package proof and local evidence fingerprint inspect.</summary>
@@ -49,7 +47,7 @@ internal static class RepositoryPackageProjectPaths
         (Action<string> CountEntry, Action<string, int> CheckDepth)? budget = null)
     {
         var ignoredPaths = new GeneratedDirectoryPaths(
-            ignoredBuildDirectories?.Select(path => PathUtils.PathUnder(repository, path)) ?? [], token);
+            ignoredBuildDirectories?.Select(path => Path.GetFullPath(JoinNativeRelativePath(repository, path))) ?? [], token);
         var pending = new Stack<(string LogicalPath, DirectoryInfo Directory, string? PhysicalPath, int Depth)>();
         pending.Push((repository, new DirectoryInfo(repository), repository, 0));
         while (pending.TryPop(out var parent))
@@ -58,7 +56,7 @@ internal static class RepositoryPackageProjectPaths
             foreach (var entry in parent.Directory.EnumerateFileSystemInfos())
             {
                 token.ThrowIfCancellationRequested();
-                var logicalPath = PathUtils.PathUnder(parent.LogicalPath, entry.Name);
+                var logicalPath = JoinNativeRelativePath(parent.LogicalPath, entry.Name);
                 budget?.CountEntry(logicalPath);
                 if (entry is DirectoryInfo directory)
                 {
@@ -86,12 +84,16 @@ internal static class RepositoryPackageProjectPaths
         }
     }
 
+    // These relative paths come from Git status, filesystem enumeration, or single link-target
+    // components. Preserve native filenames, including whitespace-only Unix names, without rebasing.
+    private static string JoinNativeRelativePath(string parent, string relativePath) => Path.Join(parent, relativePath);
+
     private static string? ResolveDirectoryPath(string repository, DirectoryInfo directory, string? parentPath)
     {
         if (parentPath is null)
             return null;
 
-        var path = PathUtils.PathUnder(parentPath, directory.Name);
+        var path = JoinNativeRelativePath(parentPath, directory.Name);
         if (!directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
             return path;
 
@@ -147,7 +149,7 @@ internal static class RepositoryPackageProjectPaths
             }
             else if (component != ".")
             {
-                current = PathUtils.PathUnder(current, component);
+                current = JoinNativeRelativePath(current, component);
                 newDepth++;
             }
         }
@@ -165,7 +167,7 @@ internal static class RepositoryPackageProjectPaths
         var parent = repository;
         foreach (var component in relative.Split(Path.DirectorySeparatorChar).SkipLast(1))
         {
-            parent = PathUtils.PathUnder(parent, component);
+            parent = JoinNativeRelativePath(parent, component);
             if (File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint))
                 return false;
         }

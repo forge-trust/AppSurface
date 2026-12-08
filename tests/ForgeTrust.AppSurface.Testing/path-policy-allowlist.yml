@@ -1,4 +1,4 @@
-# Intentional exceptions for the test fixture path policy.
+# Intentional exceptions for the repository filesystem path policy.
 #
 # Keep this list empty whenever possible. Entries must include key, category, path, and reason.
 # The policy test rejects stale or ambiguous entries, missing reasons, and expired entries.
@@ -11,3 +11,11 @@ entries:
     category: DynamicUnderBasePath
     path: Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs
     reason: README link policy intentionally resolves authored relative links with platform path semantics before asserting the result remains under the repository root.
+  - key: path-policy-v1:405478ad8c71863aef04becc12ddb275c50d336445a783e00e0544ec935b0707
+    category: Path.Join
+    path: Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceFingerprintEdgeTests.PackageProjects.cs
+    reason: The symlink fixture must retain the authored parent segment in its absolute target so the fingerprint resolves the link with native semantics.
+  - key: path-policy-v1:f743aca62b80bd0465ba5b33d07c4947f2cc9c59879c13f148dcf287fea33b0a
+    category: Path.Join
+    path: tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs
+    reason: Package discovery appends filesystem names, Git-reported relative paths, and parsed link components without rebasing or rejecting valid native names such as whitespace-only Unix names.
