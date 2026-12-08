@@ -284,10 +284,11 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         var root = Directory.CreateTempSubdirectory("package-link-parent-");
         try
         {
-            Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "plain"));
+            var plain = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "plain")).FullName;
             var target = TestPathUtils.PathUnder(root.FullName, "Project.csproj");
             File.WriteAllText(target, "<Project />");
-            var rawTarget = absolute ? Path.Combine(root.FullName, "plain", "..", "Project.csproj") : "./plain/../Project.csproj";
+            // The link must retain the parent segment so the scanner exercises its traversal check.
+            var rawTarget = absolute ? Path.Join(plain, "..", "Project.csproj") : "./plain/../Project.csproj";
             var link = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "alias.csproj"), rawTarget);
 
             Assert.Equal(target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, link));

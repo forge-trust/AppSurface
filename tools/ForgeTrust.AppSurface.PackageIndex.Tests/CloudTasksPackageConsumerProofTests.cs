@@ -327,7 +327,7 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                 var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! levels/Bin/\0");
                 var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root.FullName, ignored);
 
-                Assert.Equal(new[] { Path.Combine("Cli", "nested", "Authored.csproj") + ":Google.Cloud.Tasks.V2" }, violations);
+                Assert.Equal(new[] { TestPathUtils.RelativePath("Cli", "nested", "Authored.csproj") + ":Google.Cloud.Tasks.V2" }, violations);
             }
             finally
             {
@@ -448,10 +448,10 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
         {
             using var fixture = new PackedProofFixture();
             var repositoryRoot = fixture.CreateRepositoryRootWithForbiddenReference();
-            var buildDirectory = Directory.CreateDirectory(Path.Combine(repositoryRoot, "Cli", "BIN")).FullName;
-            File.Move(Path.Combine(repositoryRoot, "Durable", "packed-consumers", "Adopter", "Adopter.csproj"),
-                Path.Combine(buildDirectory, "Generated.csproj"));
-            var updatedProject = Path.Combine(repositoryRoot, "ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core.csproj");
+            var buildDirectory = Directory.CreateDirectory(TestPathUtils.PathUnder(repositoryRoot, "Cli", "BIN")).FullName;
+            File.Move(TestPathUtils.PathUnder(repositoryRoot, "Durable", "packed-consumers", "Adopter", "Adopter.csproj"),
+                TestPathUtils.PathUnder(buildDirectory, "Generated.csproj"));
+            var updatedProject = TestPathUtils.PathUnder(repositoryRoot, "ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core.csproj");
             File.AppendAllText(updatedProject, Environment.NewLine + "<!-- later neutral source update -->");
             var runner = new CloudTasksProofRunner(fixture.PackageArtifacts, Version, fixture.LockFilePath)
             { IgnoredBuildDirectoriesStatus = "!! Cli/BIN/\0" };

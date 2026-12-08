@@ -532,9 +532,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var counter = TestPathUtils.PathUnder(hook, "count");
         var armed = TestPathUtils.PathUnder(hook, "armed");
         var replacement = TestPathUtils.PathUnder(hook, "replacement");
-        var host = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator)
-            .Select(directory => Path.Join(directory, "dotnet")).First(File.Exists);
-        host = Path.GetFullPath(host);
+        var host = DotnetHost.Resolve(null);
         await File.WriteAllTextAsync(counter, "0\n");
         var script = "#!/bin/sh\nset -eu\n"
             + "if [ \"$#\" -eq 1 ] && [ \"$1\" = '--info' ] && [ -f " + ShellLiteral(armed) + " ]; then\n"

@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Core;
+
 namespace ForgeTrust.AppSurface.RepositoryTooling;
 
 /// <summary>Defines which repository paths the package proof and local evidence fingerprint inspect.</summary>
@@ -47,7 +49,7 @@ internal static class RepositoryPackageProjectPaths
         (Action<string> CountEntry, Action<string, int> CheckDepth)? budget = null)
     {
         var ignoredPaths = new GeneratedDirectoryPaths(
-            ignoredBuildDirectories?.Select(path => Path.GetFullPath(path, repository)) ?? [], token);
+            ignoredBuildDirectories?.Select(path => PathUtils.PathUnder(repository, path)) ?? [], token);
         var pending = new Stack<(string LogicalPath, DirectoryInfo Directory, string? PhysicalPath, int Depth)>();
         pending.Push((repository, new DirectoryInfo(repository), repository, 0));
         while (pending.TryPop(out var parent))
@@ -56,7 +58,7 @@ internal static class RepositoryPackageProjectPaths
             foreach (var entry in parent.Directory.EnumerateFileSystemInfos())
             {
                 token.ThrowIfCancellationRequested();
-                var logicalPath = Path.Combine(parent.LogicalPath, entry.Name);
+                var logicalPath = PathUtils.PathUnder(parent.LogicalPath, entry.Name);
                 budget?.CountEntry(logicalPath);
                 if (entry is DirectoryInfo directory)
                 {
@@ -89,7 +91,7 @@ internal static class RepositoryPackageProjectPaths
         if (parentPath is null)
             return null;
 
-        var path = Path.Combine(parentPath, directory.Name);
+        var path = PathUtils.PathUnder(parentPath, directory.Name);
         if (!directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
             return path;
 
@@ -126,7 +128,7 @@ internal static class RepositoryPackageProjectPaths
     {
         // The filesystem can follow a link before processing a later ".." in its path.
         var rootLength = Path.GetPathRoot(target.AsSpan()).Length;
-        var current = rootLength == 0 ? Path.GetFullPath("..", link) : target[..rootLength];
+        var current = rootLength == 0 ? Path.GetDirectoryName(link) ?? link : target[..rootLength];
         var newDepth = 0;
         foreach (var component in target[rootLength..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
                      StringSplitOptions.RemoveEmptyEntries))
@@ -141,11 +143,11 @@ internal static class RepositoryPackageProjectPaths
                     newDepth--;
                 }
 
-                current = Path.GetFullPath("..", current);
+                current = Path.GetDirectoryName(current) ?? current;
             }
             else if (component != ".")
             {
-                current = Path.Combine(current, component);
+                current = PathUtils.PathUnder(current, component);
                 newDepth++;
             }
         }
@@ -163,7 +165,7 @@ internal static class RepositoryPackageProjectPaths
         var parent = repository;
         foreach (var component in relative.Split(Path.DirectorySeparatorChar).SkipLast(1))
         {
-            parent = Path.Combine(parent, component);
+            parent = PathUtils.PathUnder(parent, component);
             if (File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint))
                 return false;
         }
