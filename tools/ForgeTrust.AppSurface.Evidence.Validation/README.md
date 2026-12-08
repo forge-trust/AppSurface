@@ -26,7 +26,7 @@ The Linux, macOS, and Windows coverage jobs run the validator's focused path-pol
 
 When a [Config compatibility fixture](../../tests/config-key-compatibility/README.md) needs a compiler context, path policy builds the four matching packages into a run-owned feed. The candidate fixture uses the tree and configuration being analyzed. The previous consumer and provider plugin use the pinned historical commit and the fixture's build overlay. Each family has a private package cache, and fixture locks are generated beside the private feed. An unavailable historical commit or failed package build fails the check. The scanner compiles the fixtures for analysis, while the compatibility verifier owns their runtime proof.
 
-The [packed Docs concept consumer](../../tests/fixtures/docs-concept-consumer/README.md) and the [native-package consumers](../../.github/workflows/docs-native-evidence.yml) use the Docs package and its first-party dependencies built from the compiler snapshot. The direct and transitive consumers share that private feed for the configuration being analyzed.
+The [packed Docs concept consumer](../../tests/fixtures/docs-concept-consumer/README.md) and the [native-package consumers](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/docs-native-evidence.yml) use the Docs package and its first-party dependencies built from the compiler snapshot. The direct and transitive consumers share that private feed for the configuration being analyzed.
 
 The [file-based Console sample](../../examples/file-based-console/README.md) restores its published packages using the version pins in its SDK directives, as it does outside the repository.
 
