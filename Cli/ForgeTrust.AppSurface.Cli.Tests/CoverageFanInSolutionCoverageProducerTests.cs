@@ -266,6 +266,10 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     [InlineData("source CLI", "requires the installed candidate CLI")]
     [InlineData("no slug", "noncanonical project coverage path")]
     [InlineData("invalid slug", "noncanonical project coverage path")]
+    [InlineData("empty slug", "noncanonical project coverage path")]
+    [InlineData("dot slug", "noncanonical project coverage path")]
+    [InlineData("parent slug", "noncanonical project coverage path")]
+    [InlineData("overlong slug", "noncanonical project coverage path")]
     [InlineData("duplicate slug", "noncanonical project coverage path")]
     [InlineData("different report", "noncanonical project coverage path")]
     [InlineData("report is a directory", "missing its canonical raw coverage report")]
@@ -329,7 +333,22 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
                 switch (defect)
                 {
                     case "no slug": secondProject["slug"] = null; break;
-                    case "invalid slug": secondProject["slug"] = "beta suite"; break;
+                    case "invalid slug":
+                    case "empty slug":
+                    case "dot slug":
+                    case "parent slug":
+                    case "overlong slug":
+                        var slug = defect switch
+                        {
+                            "invalid slug" => "beta suite",
+                            "empty slug" => "",
+                            "dot slug" => ".",
+                            "parent slug" => "..",
+                            _ => new string('a', 129),
+                        };
+                        secondProject["slug"] = slug;
+                        secondProject["coverageFile"] = $"projects/{slug}/coverage.cobertura.xml";
+                        break;
                     case "duplicate slug":
                         secondProject["slug"] = "alpha";
                         secondProject["coverageFile"] = projects[0]!["coverageFile"]!.GetValue<string>();

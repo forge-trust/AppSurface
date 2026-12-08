@@ -493,6 +493,32 @@ public sealed class LinuxOwnerActivationTests
     }
 
     [Fact]
+    public void ManagedArgumentsEnforceRoleSpecificUtf8PathByteLimits()
+    {
+        var components = Enumerable.Repeat(new string('é', 127) + "a", 16).ToArray();
+        components[0] = new string('é', 127);
+        var ownerLimitPath = "/" + string.Join('/', components);
+        components[0] += "a";
+        var workerLimitPath = "/" + string.Join('/', components);
+        var overWorkerLimitPath = ownerLimitPath + "/a";
+
+        Assert.Equal(4095, Encoding.UTF8.GetByteCount(ownerLimitPath));
+        Assert.Equal(4096, Encoding.UTF8.GetByteCount(workerLimitPath));
+        Assert.Equal(4097, Encoding.UTF8.GetByteCount(overWorkerLimitPath));
+        Assert.Equal(14, LinuxOwnerFacts.ManagedArguments(EvidenceProcessRole.Supervisor,
+            ownerLimitPath, "/tool/app.dll", "/run/request.json").Count);
+        Assert.Equal(14, LinuxOwnerFacts.ManagedArguments(EvidenceProcessRole.Worker,
+            workerLimitPath, "/tool/app.dll", "/run/request.json").Count);
+
+        var ownerError = Assert.Throws<EvidenceAdmissionException>(() => LinuxOwnerFacts.ManagedArguments(
+            EvidenceProcessRole.Supervisor, workerLimitPath, "/tool/app.dll", "/run/request.json"));
+        Assert.Equal("ASEVD402", ownerError.Code);
+        var workerError = Assert.Throws<EvidenceAdmissionException>(() => LinuxOwnerFacts.ManagedArguments(
+            EvidenceProcessRole.Worker, overWorkerLimitPath, "/tool/app.dll", "/run/request.json"));
+        Assert.Equal("ASEVD410", workerError.Code);
+    }
+
+    [Fact]
     public void MatchingRuntimeMetadataCannotTurnTheCommandIntoAnEnvironmentAssignment()
     {
         var facts = Sample();

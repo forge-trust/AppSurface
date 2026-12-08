@@ -235,16 +235,25 @@ public sealed class SupervisionTeardownDeadlineTests
         deadline.Dispose();
     }
 
-    [Fact]
-    public void TimerAcquisitionFailureCannotBeRetriedOrEchoItsException()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InitialTimerFailureCancelsBorrowersAndCannotBeRetried(bool failRearm)
     {
-        var clock = new ManualClock { OnCreate = () => throw new IOException("private-timer-canary") };
+        var clock = new ManualClock { FailInitialRearm = failRearm };
+        if (!failRearm) clock.OnCreate = () => throw new IOException("private-timer-canary");
         var deadline = new SupervisionTeardownDeadline(clock);
+        var borrower = deadline.Cancellation;
+
         Reject(() => deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)));
+
+        Assert.True(borrower.IsCancellationRequested);
         Reject(() => deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)));
         Assert.True(deadline.IsStarted);
         Assert.Equal(1, clock.CreatedTimers);
         Assert.Throws<InvalidOperationException>(() => deadline.Dispose());
+        Assert.Equal(failRearm ? 1 : 0, clock.DisposedTimers);
+        deadline.Dispose();
     }
 
     [Fact]
@@ -439,6 +448,7 @@ public sealed class SupervisionTeardownDeadlineTests
         internal DateTimeOffset Utc { get; set; } = new(2026, 10, 6, 0, 0, 0, TimeSpan.Zero);
         internal Action? OnCreate { get; set; }
         internal Action? OnTimerDispose { get; set; }
+        internal bool FailInitialRearm { get; init; }
         internal bool FailNextChange { get; set; }
         internal int CreatedTimers { get; private set; }
         internal int DisposedTimers { get; set; }
@@ -452,6 +462,7 @@ public sealed class SupervisionTeardownDeadlineTests
             var timer = new ManualTimer(this, callback, state);
             _timers.Add(timer);
             timer.Change(dueTime, period);
+            if (FailInitialRearm) FailNextChange = true;
             return timer;
         }
         internal void Advance(TimeSpan elapsed, bool fireTimers = true)

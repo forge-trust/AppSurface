@@ -4,7 +4,7 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Root-only readers reject unprivileged callers before protected filesystem acquisition.</summary>
+/// <summary>Root-only readers reject unprivileged callers before protected filesystem or bus acquisition.</summary>
 public sealed class LinuxPrivilegedObserverBoundaryTests
 {
     [UnprivilegedObserverFact]
@@ -34,6 +34,18 @@ public sealed class LinuxPrivilegedObserverBoundaryTests
         {
             Directory.Delete(root);
         }
+    }
+
+    [UnprivilegedObserverFact]
+    public async Task SystemdBackendRejectsBeforeBusAcquisition()
+    {
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            LinuxSystemdBackend.ConnectAsync(CancellationToken.None));
+
+        Assert.Equal("ASEVD402", error.Code);
+        Assert.StartsWith("ASEVD402: The C# supervisor requires root on supported Linux x64.", error.Message,
+            StringComparison.Ordinal);
+        Assert.Null(error.InnerException);
     }
 
     private sealed class UnprivilegedObserverFactAttribute : FactAttribute

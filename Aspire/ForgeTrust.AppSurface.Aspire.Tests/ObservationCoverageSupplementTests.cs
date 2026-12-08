@@ -123,12 +123,18 @@ public sealed class ObservationCoverageSupplementTests
         }, fixture.RepositoryRoot, fixture.Run);
     }
 
-    [Fact]
-    public async Task ComposeAsync_RejectsSelectorDirectoriesFromADifferentWorkflowRun()
+    [Theory]
+    [InlineData("GITHUB_RUN_ID", "222")]
+    [InlineData("GITHUB_RUN_ATTEMPT", "3")]
+    public async Task ComposeAsync_RejectsSelectorDirectoriesFromADifferentWorkflowGeneration(string key, string value)
     {
         using var fixture = new Fixture(runId: "111");
+        var run = key == "GITHUB_RUN_ID"
+            ? fixture.RunWith(value)
+            : fixture.RunWith("111", value);
+
         await fixture.AssertInputRejectedAsync("exactly the None selector directory",
-            run: fixture.RunWith(runId: "222"));
+            run: run);
     }
 
     [Theory]
@@ -1114,6 +1120,31 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Fact]
+    public async Task ComposeAsync_MergesDuplicateClassObservationsForTheSameSourceLines()
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        var supervision = fixture.SupervisionPackage(report);
+        var originalClass = supervision.Elements("classes").Elements("class").Single();
+        var duplicateClass = new XElement(originalClass);
+        duplicateClass.SetAttributeValue("name", "ForgeTrust.AppSurface.Evidence.Supervision.Duplicate");
+        foreach (var line in duplicateClass.Elements("lines").Elements("line"))
+        {
+            line.SetAttributeValue("hits", 0);
+            line.Attribute("branch")?.Remove();
+            line.Attribute("condition-coverage")?.Remove();
+        }
+        supervision.Element("classes")!.Add(duplicateClass);
+        await fixture.WriteBoundReportAsync(report);
+        var composed = fixture.ReportGeneratorOutput();
+
+        await fixture.ComposeAsync(fixture.MergeCallback(composed));
+
+        Assert.Equal(composed, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+    }
+
+    [Fact]
     public async Task ComposeAsync_RecordsTheSourcePointCountWhenCompositionLosesALine()
     {
         using var fixture = new Fixture();
@@ -1301,6 +1332,44 @@ public sealed class ObservationCoverageSupplementTests
 
         Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
         Assert.False(mergeCalled);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.True(File.Exists(fixture.RetainedFile(ObservationCoverageSupplement.ReceiptFileName)));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsNullCanonicalProjectReportInventory()
+    {
+        using var fixture = new Fixture();
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => ObservationCoverageSupplement.ComposeAsync(
+            fixture.InputDirectory, fixture.RepositoryRoot, fixture.CoverageDirectory, canonicalCoverageReports: null!,
+            fixture.Identity, fixture.Run, fixture.RepositoryRoot, "Linux", "true", fixture.CandidateCli,
+            (_, _, _) => throw new Xunit.Sdk.XunitException("A null shard inventory must not start merge."),
+            CancellationToken.None));
+
+        Assert.Contains("exact timings-attested project reports", error.Message, StringComparison.Ordinal);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.True(File.Exists(fixture.RetainedFile(ObservationCoverageSupplement.ReceiptFileName)));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsProjectReportNestedBelowItsCanonicalShardDirectory()
+    {
+        using var fixture = new Fixture();
+        var originalReport = fixture.RawReports[0];
+        var nestedDirectory = TestPathUtils.PathUnder(Path.GetDirectoryName(originalReport)!, "nested-shard");
+        Directory.CreateDirectory(nestedDirectory);
+        var nestedReport = TestPathUtils.PathUnder(nestedDirectory, ObservationCoverageSupplement.ReportFileName);
+        File.Move(originalReport, nestedReport);
+        var reports = fixture.RawReports.Skip(1).Append(nestedReport).ToArray();
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
+            (_, _, _) => throw new Xunit.Sdk.XunitException("A nested shard path must not start merge."),
+            rawReports: reports));
+
+        Assert.Contains("unique canonical project shards", error.Message, StringComparison.Ordinal);
         Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
         Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
         Assert.True(File.Exists(fixture.RetainedFile(ObservationCoverageSupplement.ReceiptFileName)));
@@ -1600,11 +1669,11 @@ public sealed class ObservationCoverageSupplementTests
         internal IReadOnlyDictionary<string, string?> Run { get; }
         internal string? ScratchRoot { get; private set; }
 
-        internal IReadOnlyDictionary<string, string?> RunWith(string runId) => new Dictionary<string, string?>
+        internal IReadOnlyDictionary<string, string?> RunWith(string runId, string runAttempt = Attempt) => new Dictionary<string, string?>
         {
             ["GITHUB_REPOSITORY"] = Repository,
             ["GITHUB_RUN_ID"] = runId,
-            ["GITHUB_RUN_ATTEMPT"] = Attempt,
+            ["GITHUB_RUN_ATTEMPT"] = runAttempt,
         };
 
         internal string SelectorDirectory()

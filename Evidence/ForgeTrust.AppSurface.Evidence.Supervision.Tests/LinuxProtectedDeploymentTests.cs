@@ -175,6 +175,20 @@ public sealed class LinuxProtectedDeploymentTests
     }
 
     [Fact]
+    public void AbsoluteSyntaxAcceptsTheTotalUtf8LimitAndRejectsOneByteMore()
+    {
+        var exactLimit = "/" + string.Join('/', Enumerable.Repeat(new string('a', 255), 16));
+        var overLimit = "/" + string.Join('/', Enumerable.Repeat(new string('a', 240), 17));
+
+        Assert.Equal(4096, Encoding.UTF8.GetByteCount(exactLimit));
+        Assert.Equal(4097, Encoding.UTF8.GetByteCount(overLimit));
+        LinuxProtectedDeployment.ValidateAbsolute(exactLimit);
+
+        var error = Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ValidateAbsolute(overLimit));
+        Assert.Equal("ASEVD402", error.Code);
+    }
+
+    [Fact]
     public void RejectedLaunchInputHasOnlyTheClosedDeploymentDiagnostic()
     {
         var failure = Assert.Throws<EvidenceAdmissionException>(() =>
