@@ -1395,27 +1395,6 @@ jobs:
     needs: [coverage-evidence-plan, coverage-security-platform, packed-durable-consumers, coverage-collection, build, path-policy]
     runs-on: ubuntu-latest
     steps:
-      - name: Explain why combined patch coverage was unavailable
-        if: ${{ !cancelled() && needs.build.result == 'skipped' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
-        env:
-          COLLECTION: ${{ needs.coverage-collection.result }}
-          PLATFORM: ${{ needs.coverage-security-platform.result }}
-          CONSUMERS: ${{ needs.packed-durable-consumers.result }}
-        run: |
-          {
-            echo "## Combined patch coverage"
-            echo
-            echo "The Build job was skipped before combined patch coverage could be measured."
-            echo
-            printf -- '- Solution collection: %s\n' "$COLLECTION"
-            printf -- '- Native platform coverage: %s\n' "$PLATFORM"
-            printf -- '- Packed consumers: %s\n' "$CONSUMERS"
-            if [[ "$COLLECTION" == skipped ]]; then
-              echo
-              echo "Check the CLI candidate and Observation worker qualification jobs for the reason collection was skipped."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Fail unless planning, selected native evidence, and the build passed
         if: ${{ (github.event_name == 'pull_request' && needs.path-policy.result != 'success') || needs.coverage-evidence-plan.result != 'success' || needs.build.result != 'success' || needs.packed-durable-consumers.result != 'success' || needs.coverage-collection.result != 'success' || (needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result != 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result != 'skipped' && needs.coverage-security-platform.result != 'success') }}
         env:
