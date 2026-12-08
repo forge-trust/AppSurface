@@ -608,6 +608,8 @@ The [native EvidenceHost acceptance workflow](https://github.com/forge-trust/App
 
 ### Packed named-profile package proof
 
+The named-profile proof archives the fixture subtree into an isolated checkout. Its only test project pins the SDK test runner, coverage collector, and test logger so the archived solution can restore independently. [Named-profile test project](./fixtures/named-profile/tests/NamedProfile.Tests/NamedProfile.Tests.csproj)
+
 Use the [candidate feed preparation command](#packed-producer-reuse-package-proof) with version `0.2.0-issue966.1` and the exact candidate source commit. The [named-profile fixture](https://github.com/forge-trust/AppSurface/blob/5f9d16b08550919bf03ec2460d7c51f3dbd84ae0/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/named-profile/evidence.policy.json) uses a real test project and an overall coverage gate. The [protected workflow recipe](../../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main) defines scheduled and manual `workflow_dispatch` triggers for `refs/heads/main`. Locally, the proof uses those event names as scenario labels for CLI journeys against empty and docs-only comparisons. For each comparison, it generates both prospective plans from separate verifier checkouts before running the packed named profile once, then verifies the shared bundle against both plans. Both receipt rows identify the paired scenario IDs that share the verified bundle. The recipe applies the same verification to admitted workflow artifacts.
 
 ```bash
