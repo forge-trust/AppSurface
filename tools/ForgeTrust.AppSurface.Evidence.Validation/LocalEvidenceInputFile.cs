@@ -1,10 +1,11 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using static ForgeTrust.AppSurface.Evidence.Coverage.CoverageFileSystemInterop;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Opens an inventory file for hashing and reads execute permissions from the same handle.</summary>
-internal static partial class LocalEvidenceInputFile
+internal static class LocalEvidenceInputFile
 {
     private const uint FileTypeMask = 0xF000;
     private const uint RegularFileType = 0x8000;
@@ -29,8 +30,7 @@ internal static partial class LocalEvidenceInputFile
             throw new IOException("Nonblocking evidence input inspection is unavailable on this platform.");
 
         // O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC. The numeric flags vary by OS and CPU.
-        var flags = mac ? 0x4 | 0x100 | 0x01000000
-            : 0x800 | (architecture == Architecture.X64 ? 0x20000 : 0x8000) | 0x80000;
+        var flags = (mac ? 0x4 | 0x01000000 : 0x800 | 0x80000) | UnixTraversalFlags(mac, architecture).NoFollow;
         var descriptor = UnixOpen(path, flags);
         if (descriptor < 0)
         {
@@ -46,14 +46,7 @@ internal static partial class LocalEvidenceInputFile
         var handle = new SafeFileHandle((nint)descriptor, ownsHandle: true);
         try
         {
-            var result = mac && architecture == Architecture.X64
-                ? DarwinX64FStat(handle, out var status)
-                : UnixFStat(handle, out status);
-            if (result != 0)
-                throw NativeError("Could not inspect the evidence input.");
-
-            var mode = mac ? status.DarwinMode
-                : architecture == Architecture.X64 ? status.LinuxX64Mode : status.LinuxArm64Mode;
+            var mode = ReadMode(descriptor, mac, architecture);
             if ((mode & FileTypeMask) != RegularFileType)
                 throw new IOException("The evidence input is not a regular file.");
 
@@ -67,24 +60,19 @@ internal static partial class LocalEvidenceInputFile
         }
     }
 
-    private static IOException NativeError(string message) =>
-        new($"{message} Native error {Marshal.GetLastPInvokeError()}.");
-
-    // Only the mode is read. The buffer holds the full native struct stat on the supported 64-bit ABIs.
-    [StructLayout(LayoutKind.Explicit, Size = 512)]
-    private struct UnixStat
+    private static uint ReadMode(int descriptor, bool mac, Architecture architecture)
     {
-        [FieldOffset(4)] internal ushort DarwinMode;
-        [FieldOffset(24)] internal uint LinuxX64Mode;
-        [FieldOffset(16)] internal uint LinuxArm64Mode;
+        var buffer = Marshal.AllocHGlobal(UnixStatBufferSize);
+        try
+        {
+            if (UnixFStat(descriptor, buffer) != 0)
+                throw new IOException($"Could not inspect the evidence input. Native error {Marshal.GetLastPInvokeError()}.");
+
+            return ReadUnixMode(buffer, mac, architecture);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
     }
-
-    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int UnixOpen(string path, int flags);
-
-    [LibraryImport("libc", EntryPoint = "fstat", SetLastError = true)]
-    private static partial int UnixFStat(SafeFileHandle descriptor, out UnixStat status);
-
-    [LibraryImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
-    private static partial int DarwinX64FStat(SafeFileHandle descriptor, out UnixStat status);
 }

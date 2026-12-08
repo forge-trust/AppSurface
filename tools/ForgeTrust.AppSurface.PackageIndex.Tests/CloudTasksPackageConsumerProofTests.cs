@@ -282,11 +282,9 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             }
         }
 
-        [Fact]
+        [UnixFileSystemFact]
         public void FindNeutralProjectReferenceViolations_ScansNativeDirectoryNames()
         {
-            if (OperatingSystem.IsWindows()) return;
-
             using var fixture = new PackedProofFixture();
             var root = fixture.CreateRepositoryRootWithForbiddenReference();
             var cli = Directory.CreateDirectory(TestPathUtils.PathUnder(root, "Cli"));
@@ -300,7 +298,7 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
         }
 
         // protects=project discovery follows in-worktree directory links and reports the logical .gstack/Cli project path; fails_when=linked content is skipped or reported through its physical target; why_new=the shared package path policy must retain logical paths while pruning selected directories; seam=temporary repository tree with relative links; no_claim=does not scan links that leave the repository root.
-        [Fact]
+        [DirectorySymlinkFact]
         public void FindNeutralProjectReferenceViolations_FollowsInWorktreeLinksAndReportsLogicalPath()
         {
             var root = TestPathUtils.PathUnder(Path.GetTempPath(), "cloudtasks-neutral-symlink-fixture", Guid.NewGuid().ToString("N"));
@@ -319,22 +317,15 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                 File.WriteAllText(project, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
                 File.Copy(project, TestPathUtils.PathUnder(generatedDirectory, "Generated.csproj"));
 
-                try
-                {
-                    Directory.CreateSymbolicLink(
-                        cliLink,
-                        Path.GetRelativePath(Path.GetDirectoryName(cliLink)!, linkedProjectDirectory));
-                    Directory.CreateSymbolicLink(
-                        nestedLink,
-                        Path.GetRelativePath(Path.GetDirectoryName(nestedLink)!, projectSourceDirectory));
-                    Directory.CreateSymbolicLink(
-                        generatedLink,
-                        Path.GetRelativePath(Path.GetDirectoryName(generatedLink)!, generatedDirectory));
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException or NotSupportedException)
-                {
-                    throw Xunit.Sdk.SkipException.ForSkip("This host does not allow the directory symlinks needed for the project-discovery check.");
-                }
+                Directory.CreateSymbolicLink(
+                    cliLink,
+                    Path.GetRelativePath(Path.GetDirectoryName(cliLink)!, linkedProjectDirectory));
+                Directory.CreateSymbolicLink(
+                    nestedLink,
+                    Path.GetRelativePath(Path.GetDirectoryName(nestedLink)!, projectSourceDirectory));
+                Directory.CreateSymbolicLink(
+                    generatedLink,
+                    Path.GetRelativePath(Path.GetDirectoryName(generatedLink)!, generatedDirectory));
 
                 var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! project-source/Bin/\0");
                 var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root, ignored);
@@ -350,12 +341,9 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             }
         }
 
-        [Fact]
+        [UnixFileSystemFact]
         public void FindNeutralProjectReferenceViolations_RetainsProjectsThroughAnAmbiguousDirectoryLink()
         {
-            if (OperatingSystem.IsWindows())
-                return; // This fixture requires Unix traversal of ".." after a symbolic link.
-
             var root = Directory.CreateTempSubdirectory("cloudtasks-ambiguous-directory-link-");
             try
             {

@@ -121,7 +121,7 @@ internal sealed class LocalEvidenceWorkflow
         var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(options.GetValueOrDefault("--dotnet")) : null;
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, baseRevision, changes.ComparisonCommit,
             plan.PlanDigest, policyDigest, scope, dotnet, plan.Profile.Producers.Any(producer => producer.Id == "package-checks"));
-        string? inputDigest = null;
+        string? initialInputDigest = null;
         var packageProjects = PackageProjectSnapshot.NotSelected;
         if (managedRun.Reuse is { } reuse)
         {
@@ -130,7 +130,7 @@ internal sealed class LocalEvidenceWorkflow
                 return LocalEvidenceOutput.RunOutcome.Reused;
 
             RepositoryEvidenceOutputMessages.AnnounceReuseMiss(result.Decision, result.Inputs);
-            inputDigest = result.Inputs.Digest;
+            initialInputDigest = result.Inputs.Digest;
             packageProjects = result.Inputs.PackageProjects;
         }
         else if (inputs.IncludesPackageChecks)
@@ -180,21 +180,20 @@ internal sealed class LocalEvidenceWorkflow
             }
         }
         var manifest = await _workflow(common, cancellationToken, execution);
-        var finalVerification = inputDigest is null && !packageProjects.IsRequired
-            ? execution
-            : new RepositoryEvidenceWorkflow.LocalExecutionContext(VerifyFinalInputsAsync, managedRun);
-        await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, finalVerification, cancellationToken);
-        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, inputDigest);
+        var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution,
+            cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);
+        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, reusableInputDigest);
 
-        async Task VerifyFinalInputsAsync(CancellationToken token)
+        async Task<string?> VerifyFinalInputsAsync(CancellationToken token)
         {
             var currentPackageProjects = PackageProjectSnapshot.NotSelected;
-            if (inputDigest is not null)
+            string? verifiedDigest = null;
+            if (initialInputDigest is not null)
             {
                 var current = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token);
                 currentPackageProjects = current.PackageProjects;
-                if (inputDigest != current.Digest)
-                    inputDigest = null;
+                if (initialInputDigest == current.Digest)
+                    verifiedDigest = current.Digest;
             }
             else if (packageProjects.IsCaptured)
             {
@@ -202,7 +201,7 @@ internal sealed class LocalEvidenceWorkflow
             }
 
             packageProjects.Verify(currentPackageProjects);
-            await execution.VerifySourceAsync(token);
+            return verifiedDigest;
         }
     }
 
