@@ -91,10 +91,7 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         Assert.Contains("Getting started with configuration", await page.Locator("main h1").First.TextContentAsync(), StringComparison.Ordinal);
         Assert.Equal("CSS1Compat", await page.EvaluateAsync<string>("() => document.compatMode"));
         Assert.Contains("This guide has a different location in 2.0.0.", await page.Locator("[data-docs-version-notice]").InnerTextAsync(), StringComparison.Ordinal);
-        Assert.Equal("configure", await page.EvaluateAsync<string>("() => document.activeElement?.id || ''"));
-        var describedBy = await page.Locator("#configure").GetAttributeAsync("aria-describedby");
-        Assert.Equal(1, (describedBy ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Count(value => value == "docs-version-explanation"));
+        await AssertFragmentFocusAndDescriptionAsync(page);
         var canonicalHref = await page.Locator("link[rel='canonical']").GetAttributeAsync("href");
         Assert.Equal(targetPath, new Uri(new Uri(host.BaseUrl), Assert.IsType<string>(canonicalHref)).AbsolutePath);
         await page.SetViewportSizeAsync(320, 900);
@@ -154,10 +151,7 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         Assert.Contains("connect-src 'none'", targetPolicy ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("This guide has a different location in 2.0.0.",
             await page.Locator("[data-docs-version-notice]").InnerTextAsync(), StringComparison.Ordinal);
-        Assert.Equal("configure", await page.EvaluateAsync<string>("() => document.activeElement?.id || ''"));
-        var describedBy = await page.Locator("#configure").GetAttributeAsync("aria-describedby");
-        Assert.Equal(1, (describedBy ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Count(value => value == "docs-version-explanation"));
+        await AssertFragmentFocusAndDescriptionAsync(page);
 
         await page.EvaluateAsync("""
             sourceUrl => {
@@ -458,7 +452,7 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         await counterpartLink.FocusAsync();
         await counterpartLink.PressAsync("Enter");
         await page.WaitForFunctionAsync(
-            "expectedPath => window.location.pathname === expectedPath",
+            "expectedPath => window.location.pathname === expectedPath && window.location.hash === '#configure'",
             targetPath,
             new PageWaitForFunctionOptions { Timeout = 30_000 });
         await page.WaitForSelectorAsync("[data-docs-version-notice]", new PageWaitForSelectorOptions
@@ -471,10 +465,7 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         Assert.Equal("CSS1Compat", await page.EvaluateAsync<string>("() => document.compatMode"));
         Assert.Contains("This guide moved in 2.0.0", await page.Locator("[data-docs-version-notice]").InnerTextAsync(), StringComparison.Ordinal);
         Assert.Equal(1, await page.Locator("[data-docs-version-notice]").CountAsync());
-        Assert.Equal("configure", await page.EvaluateAsync<string>("() => document.activeElement?.id || ''"));
-        var describedBy = await page.Locator("#configure").GetAttributeAsync("aria-describedby");
-        Assert.Equal(1, (describedBy ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Count(value => value == "docs-version-explanation"));
+        await AssertFragmentFocusAndDescriptionAsync(page);
 
         var canonicalHref = await page.Locator("link[rel='canonical']").GetAttributeAsync("href");
         Assert.Equal(targetPath, new Uri(new Uri(host.BaseUrl), Assert.IsType<string>(canonicalHref)).AbsolutePath);
@@ -854,6 +845,15 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         Assert.True(unexpectedFocus.Length == 0,
             $"Expected focus on {expectedHeadingSelector}; active element: {unexpectedFocus}");
         await AssertChoicePageTargetsAsync(page);
+    }
+
+    private static async Task AssertFragmentFocusAndDescriptionAsync(IPage page)
+    {
+        var fragmentHeading = page.Locator("#configure");
+        await Assertions.Expect(fragmentHeading).ToBeFocusedAsync();
+        var describedBy = await fragmentHeading.GetAttributeAsync("aria-describedby");
+        Assert.Equal(1, (describedBy ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Count(value => value == "docs-version-explanation"));
     }
 
     private static async Task AssertHostedChoicePageReloadKeyboardAsync(IPage page)

@@ -143,15 +143,14 @@ public sealed class EvidenceIdentityProcessCoverageTests
     [Fact]
     public async Task CallerCancellationKillsAndJoinsTheActualGitQuery()
     {
-        using var temporary = TestDirectory.Create();
-        using var fixture = new GitProcessFixture(temporary.Path, "cancel");
+        using var fixture = GitProcessFixture.CreateForCancellation();
         using var caller = new CancellationTokenSource();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         Process? process = null;
-        var building = EvidenceProducerIdentityBuilder.BuildAsync(Request(temporary.Path), caller.Token);
+        var building = EvidenceProducerIdentityBuilder.BuildAsync(Request(fixture.Root), caller.Token);
         try
         {
-            var pidPath = TestPathUtils.PathUnder(temporary.Path, "git-probe.pid");
+            var pidPath = TestPathUtils.PathUnder(fixture.Root, "git-probe.pid");
             while (!File.Exists(pidPath))
             {
                 deadline.Token.ThrowIfCancellationRequested();
@@ -169,7 +168,7 @@ public sealed class EvidenceIdentityProcessCoverageTests
         finally
         {
             caller.Cancel();
-            await File.WriteAllTextAsync(TestPathUtils.PathUnder(temporary.Path, "stop-git-probe"), "stop");
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(fixture.Root, "stop-git-probe"), "stop");
             try
             {
                 if (process is not null)
@@ -185,32 +184,39 @@ public sealed class EvidenceIdentityProcessCoverageTests
             }
             catch (OperationCanceledException) when (building.IsCompleted) { }
             finally { process?.Dispose(); }
-
-            if (OperatingSystem.IsWindows())
-            {
-                await DeleteExitedGitProbeAsync(fixture.ExecutablePath);
-            }
+            fixture.CompleteCleanupAfterExit();
         }
     }
 
-    private static async Task DeleteExitedGitProbeAsync(string executablePath)
+    [Fact]
+    public void CancellationFixtureRemovesItsDirectoryAfterExecutableDeletion()
     {
-        var started = Stopwatch.GetTimestamp();
-        var timeout = TimeSpan.FromSeconds(2);
-        while (true)
+        var fixture = GitProcessFixture.CreateForCancellation();
+        using var directoryCleanup = new TestDirectory(fixture.Root);
+        using (fixture)
         {
-            try
-            {
-                File.Delete(executablePath);
-                return;
-            }
-            catch (UnauthorizedAccessException) when (Stopwatch.GetElapsedTime(started) < timeout)
-            {
-                // The PID has exited, but Windows can still deny deletion of the executable image.
-                // gstack-timing-ok: bounded retry of the specific denied cleanup operation.
-                await Task.Delay(TimeSpan.FromMilliseconds(25));
-            }
+            fixture.CompleteCleanupAfterExit();
         }
+
+        Assert.False(Directory.Exists(fixture.Root));
+    }
+
+    [Fact]
+    public void CancellationFixtureRetainsDiagnosticsWhenExecutableDeletionFails()
+    {
+        var fixture = GitProcessFixture.CreateForCancellation();
+        using var directoryCleanup = new TestDirectory(fixture.Root);
+        string diagnostic;
+        using (fixture)
+        {
+            diagnostic = directoryCleanup.WriteFile("probe.log", "probe exited");
+            var failure = new IOException("The staged Git apphost could not be deleted.");
+
+            Assert.Same(failure,
+                Assert.Throws<IOException>(() => fixture.CompleteCleanupAfterExit(_ => throw failure)));
+        }
+
+        Assert.Equal("probe exited", File.ReadAllText(diagnostic));
     }
 
     private static EvidenceProducerIdentityRequest Request(string root, EvidenceProducerDeclaration? declaration = null)
@@ -225,11 +231,37 @@ public sealed class EvidenceIdentityProcessCoverageTests
     private sealed class GitProcessFixture : IDisposable
     {
         private readonly Dictionary<string, string?> _original;
+        private readonly string _executablePath;
+        private readonly TestDirectory? _ownedDirectory;
+        private bool _readyForDirectoryCleanup;
 
-        internal string ExecutablePath { get; }
+        /// <summary>Gets the Git probe fixture directory.</summary>
+        internal string Root { get; }
 
         internal GitProcessFixture(string root, string mode)
+            : this(root, mode, ownedDirectory: null)
         {
+        }
+
+        /// <summary>Stages the cancellation probe in a fixture-owned directory that can retain diagnostics.</summary>
+        internal static GitProcessFixture CreateForCancellation()
+        {
+            var directory = TestDirectory.Create();
+            try
+            {
+                return new GitProcessFixture(directory.Path, "cancel", directory);
+            }
+            catch
+            {
+                directory.Dispose();
+                throw;
+            }
+        }
+
+        private GitProcessFixture(string root, string mode, TestDirectory? ownedDirectory)
+        {
+            Root = root;
+            _ownedDirectory = ownedDirectory;
             if (mode.StartsWith("inventory-", StringComparison.Ordinal) || mode.StartsWith("common-", StringComparison.Ordinal))
             {
                 Directory.CreateDirectory(TestPathUtils.PathUnder(root, "common-a"));
@@ -241,7 +273,7 @@ public sealed class EvidenceIdentityProcessCoverageTests
                 File.WriteAllText(TestPathUtils.PathUnder(root, "git-probe-files.json"), JsonSerializer.Serialize(files));
             }
             var bin = TestPathUtils.PathUnder(root, "git-bin");
-            ExecutablePath = CoverageLeaseProbeStager.Stage(bin, "git");
+            _executablePath = CoverageLeaseProbeStager.Stage(bin, "git");
             var values = new Dictionary<string, string>
             {
                 ["APPSURFACE_IDENTITY_GIT_PROBE_ROOT"] = root,
@@ -255,12 +287,31 @@ public sealed class EvidenceIdentityProcessCoverageTests
             }
             catch
             {
-                Dispose();
+                RestoreEnvironment();
                 throw;
             }
         }
 
+        /// <summary>Enables directory cleanup after the settled probe's executable has been deleted.</summary>
+        /// <param name="deleteExecutable">An optional test seam for simulating an executable deletion failure.</param>
+        internal void CompleteCleanupAfterExit(Action<string>? deleteExecutable = null)
+        {
+            (deleteExecutable ?? CoverageLeaseProbeStager.DeleteAfterExit)(_executablePath);
+            _readyForDirectoryCleanup = true;
+        }
+
         public void Dispose()
+        {
+            RestoreEnvironment();
+            if (_ownedDirectory is null) return;
+
+            if (_readyForDirectoryCleanup)
+                _ownedDirectory.Dispose();
+            else
+                global::System.Console.Error.WriteLine($"Retained fixture diagnostics in {Root} because cleanup could not be confirmed.");
+        }
+
+        private void RestoreEnvironment()
         {
             foreach (var (name, value) in _original) Environment.SetEnvironmentVariable(name, value);
         }

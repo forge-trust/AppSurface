@@ -1,11 +1,13 @@
 # Intentional exceptions for the test fixture path policy.
 #
-# Keep this list empty whenever possible. Entries must include key, category, and reason.
-# The policy test rejects unmatched entries, missing reasons, and expired entries.
+# Keep this list empty whenever possible. Entries must include key, category, path, and reason.
+# The policy test rejects stale or ambiguous entries, missing reasons, and expired entries.
 entries:
-  - key: DynamicUnderBasePath|tests/ForgeTrust.AppSurface.Testing/TestPathUtils.cs|40|70|Path.Join|RelativePath(relativeSegments)
+  - key: path-policy-v1:581ba42293acd7b424ce12848dde5e8ada54286c998dc23c6a7ffaf93d060ff8
     category: DynamicUnderBasePath
+    path: tests/ForgeTrust.AppSurface.Testing/TestPathUtils.cs
     reason: TestPathUtils.PathUnder is the shared helper implementation and must join the validated relative path before checking containment.
-  - key: DynamicUnderBasePath|Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs|39|66|Path.Combine|pathPart
+  - key: path-policy-v1:e2b2be2cf6805b9e86fd2e7c2056d2e92a073111e41675f9b9df5f2616163e72
     category: DynamicUnderBasePath
+    path: Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs
     reason: README link policy intentionally resolves authored relative links with platform path semantics before asserting the result remains under the repository root.
