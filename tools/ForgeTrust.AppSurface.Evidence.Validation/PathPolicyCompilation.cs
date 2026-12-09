@@ -268,14 +268,11 @@ internal static class PathPolicyCompilation
         var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
-        var packageFamily = PathPolicyFixtureFeed.GetPackageFamily(relativeProject);
+        var fixtureFeed = PathPolicyFixtureFeed.GetPackageFamily(relativeProject) is { } family
+            ? await workspace.GetFixtureFeedAsync(family, cancellationToken).ConfigureAwait(false)
+            : null;
         var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, workspace.Configuration,
-            targetFramework: targetFramework, useSnapshotLock: packageFamily is null);
-        if (packageFamily is { } family)
-        {
-            var feed = await workspace.GetFixtureFeedAsync(family, cancellationToken).ConfigureAwait(false);
-            feed.AddCompilerArguments(relativeProject, arguments);
-        }
+            targetFramework: targetFramework, fixtureFeed: fixtureFeed);
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
@@ -299,7 +296,7 @@ internal static class PathPolicyCompilation
     }
 
     private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
-        string? artifactsPath = null, string? targetFramework = null, bool useSnapshotLock = true)
+        string? artifactsPath = null, string? targetFramework = null, PathPolicyFixtureFeed? fixtureFeed = null)
     {
         var arguments = new List<string> { "build", inputPath };
         if (artifactsPath is not null)
@@ -312,7 +309,9 @@ internal static class PathPolicyCompilation
             "-getItem:CscCommandLineArgs,Compile",
             EvaluationProperties,
         ]);
-        if (useSnapshotLock && HasLockFile(inputPath))
+        if (fixtureFeed is not null)
+            fixtureFeed.AddCompilerArguments(relativeInput, arguments);
+        else if (HasLockFile(inputPath))
             arguments.Add("-p:RestoreLockedMode=true");
         if (!string.IsNullOrEmpty(targetFramework))
             arguments.Add("-p:TargetFramework=" + targetFramework);
@@ -846,6 +845,10 @@ internal static class PathPolicyCompilation
         internal string Configuration { get; } = configuration;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
 
+        /// <summary>Prepares one feed per family for the sequential compiler captures in this workspace.</summary>
+        /// <param name="family">The package family required by the selected fixture entry.</param>
+        /// <param name="cancellationToken">Cancels feed preparation on a cache miss.</param>
+        /// <returns>The workspace's feed for the family.</returns>
         internal async Task<PathPolicyFixtureFeed> GetFixtureFeedAsync(PathPolicyFixturePackages family, CancellationToken cancellationToken)
         {
             if (!_fixtureFeeds.TryGetValue(family, out var feed))

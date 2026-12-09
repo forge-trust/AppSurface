@@ -394,11 +394,12 @@ internal static partial class PathPolicyVerifier
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
         var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
+        var configBaseline = new PathPolicyConfigFixtureBaseline(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
         foreach (var configuration in Configurations)
         {
             var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
                 PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration,
-                new(repository, PathPolicyFixtureFeed.HistoricalCommit));
+                configBaseline);
             coveredPaths.UnionWith(contexts.Select(context => context.Path));
             foreach (var context in contexts)
             {

@@ -9,6 +9,27 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class PathPolicyCompilerContextTests
 {
+    [Fact]
+    public void HistoricalBaseline_MatchesTheCheckedInCommit()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var file = TestPathUtils.PathUnder(repository, "tests", "config-key-compatibility", "baseline-commit.txt");
+
+        Assert.Equal(File.ReadAllText(file).TrimEnd('\r', '\n'), PathPolicyFixtureFeed.ReadHistoricalCommit());
+    }
+
+    [Theory]
+    [InlineData("tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj", "ConfigCandidate")]
+    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "ConfigHistorical")]
+    [InlineData("tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj", "ConfigHistorical")]
+    [InlineData("tests/fixtures/docs-concept-consumer/DocsConceptConsumer.csproj", "DocsCandidate")]
+    [InlineData("tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj", "DocsCandidate")]
+    [InlineData("tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj", "DocsCandidate")]
+    [InlineData("tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj", "DocsCandidate")]
+    [InlineData("tests/fixtures/docs-native-consumer/Unrelated.csproj", null)]
+    public void GetPackageFamily_SelectsTheMatchingFixture(string path, string? family) =>
+        Assert.Equal(family, PathPolicyFixtureFeed.GetPackageFamily(path)?.ToString());
+
     [Theory]
     [InlineData("<Project>", "failed to pack")]
     [InlineData("""
@@ -40,7 +61,7 @@ public sealed class PathPolicyCompilerContextTests
         using var scratch = new ScratchDirectory();
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        WriteConfigPackageProjects(snapshot);
+        WritePackageProjects(snapshot, PathPolicyFixturePackages.ConfigCandidate);
         WriteFile(snapshot, "Config/ForgeTrust.AppSurface.Config/SnapshotConfig.cs", "public sealed class SnapshotConfig { }");
         const string fixture = "tests/config-key-compatibility/candidate-bootstrap/";
         WriteFile(snapshot, fixture + "CandidateBootstrap.csproj", """
@@ -71,8 +92,10 @@ public sealed class PathPolicyCompilerContextTests
             .Append("packages.lock.json").ToArray())));
     }
 
-    [Fact]
-    public async Task LoadAsync_RejectsHistoricalConfigFixtureWithoutPinnedGitHistory()
+    [Theory]
+    [InlineData(false, "requires repository history for the Config compatibility fixtures")]
+    [InlineData(true, "Fetch the exact commit before running path policy")]
+    public async Task LoadAsync_RejectsHistoricalConfigFixtureWithoutPinnedGitHistory(bool missingCommit, string diagnostic)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
@@ -86,10 +109,21 @@ public sealed class PathPolicyCompilerContextTests
             """);
         WriteFile(snapshot, source, "public sealed class Fixture { }");
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyCompilation.LoadAsync(
-            snapshot, [source], TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+        PathPolicyConfigFixtureBaseline? baseline = null;
+        if (missingCommit)
+        {
+            var repository = Directory.CreateDirectory(TestPathUtils.PathUnder(scratch.Root, "repository")).FullName;
+            await RunGitAsync(repository, "init", "--quiet");
+            baseline = new(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
+        }
 
-        Assert.Contains("requires repository history for the Config compatibility fixtures", error.Message, StringComparison.Ordinal);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyCompilation.LoadAsync(
+            snapshot, [source], TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            configBaseline: baseline));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        if (baseline is { } pinned)
+            Assert.Contains(pinned.Commit, error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -99,7 +133,7 @@ public sealed class PathPolicyCompilerContextTests
         var repository = TestPathUtils.PathUnder(scratch.Root, "repository");
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        WriteConfigPackageProjects(repository);
+        WritePackageProjects(repository, PathPolicyFixturePackages.ConfigHistorical);
         const string archivedSource = "Config/ForgeTrust.AppSurface.Config/PreviousConfig.cs";
         WriteFile(repository, archivedSource, """
             #if !HISTORICAL_FIXTURE
@@ -170,21 +204,7 @@ public sealed class PathPolicyCompilerContextTests
         using var scratch = new ScratchDirectory();
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        const string packageProject = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-            </Project>
-            """;
-        foreach (var directory in new[]
-        {
-            "ForgeTrust.AppSurface.Core", "Auth/ForgeTrust.AppSurface.Auth", "Caching/ForgeTrust.AppSurface.Caching",
-            "Config/ForgeTrust.AppSurface.Config", "ForgeTrust.AppSurface.Theming", "Intelligence/ForgeTrust.AppSurface.Intelligence",
-            "tools/ForgeTrust.AppSurface.ReleaseContracts", "Web/ForgeTrust.AppSurface.Web.Tailwind", "Web/ForgeTrust.AppSurface.Web",
-            "Web/ForgeTrust.RazorWire", "Web/ForgeTrust.AppSurface.Docs",
-        })
-        {
-            WriteFile(snapshot, directory + "/" + Path.GetFileName(directory) + ".csproj", packageProject);
-        }
+        WritePackageProjects(snapshot, PathPolicyFixturePackages.DocsCandidate);
 
         WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs/DocsFixtureApi.cs", "public sealed class DocsFixtureApi { }");
         WriteFile(snapshot, "Directory.Packages.props", """
@@ -246,22 +266,15 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal("CliWrap", api.ContainingAssembly.Name);
     }
 
-    private static void WriteConfigPackageProjects(string root)
+    private static void WritePackageProjects(string root, PathPolicyFixturePackages family)
     {
-        foreach (var (id, directory) in new[]
-        {
-            ("ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core"),
-            ("ForgeTrust.AppSurface.Config", "Config/ForgeTrust.AppSurface.Config"),
-            ("ForgeTrust.AppSurface.Config.LocalSecrets", "Config/ForgeTrust.AppSurface.Config.LocalSecrets"),
-            ("ForgeTrust.AppSurface.Config.GoogleSecretManager", "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager"),
-        })
-        {
-            WriteFile(root, directory + "/" + id + ".csproj", """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-                </Project>
-                """);
-        }
+        const string packageProject = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """;
+        foreach (var project in PathPolicyFixtureFeed.GetProjectsToPack(family))
+            WriteFile(root, project, packageProject);
     }
 
     private static async Task<string> RunGitAsync(string repository, params string[] arguments)
@@ -929,6 +942,6 @@ public sealed class PathPolicyCompilerContextTests
             Directory.CreateDirectory(Root);
         }
 
-        public void Dispose() => Directory.Delete(Root, recursive: true);
+        public void Dispose() => NativeEvidenceTestDirectory.Delete(Root);
     }
 }

@@ -1,14 +1,24 @@
+using System.Collections.Immutable;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Identifies the Git tree that supplies the historical Config packages.</summary>
+/// <param name="Repository">Repository containing the pinned commit object.</param>
+/// <param name="Commit">Exact commit object ID used to materialize the historical source.</param>
 internal readonly record struct PathPolicyConfigFixtureBaseline(string Repository, string Commit);
 
+/// <summary>Identifies the source and dependency set needed by a fixture compiler context.</summary>
 internal enum PathPolicyFixturePackages
 {
+    /// <summary>The Config packages built from the snapshot under analysis.</summary>
     ConfigCandidate,
+
+    /// <summary>The Config packages built from the pinned previous source tree with the fixture overlay.</summary>
     ConfigHistorical,
+
+    /// <summary>The Docs package and its first-party dependencies built from the snapshot under analysis.</summary>
     DocsCandidate,
 }
 
@@ -16,18 +26,20 @@ internal enum PathPolicyFixturePackages
 /// <remarks>The compatibility verifier still owns execution of the historical and candidate fixtures.</remarks>
 internal sealed class PathPolicyFixtureFeed
 {
-    internal const string HistoricalCommit = "540b59f7e2a3e1cb072645d0d7bff519dcf55589";
+    private const string HistoricalCommitResource = "ForgeTrust.AppSurface.Evidence.Validation.ConfigBaselineCommit.txt";
     private const string HistoricalVersion = "0.1.0-previous.540b59f7";
     private const string CandidateVersion = "0.2.0-pathpolicy";
     private const string ConfigFixtureRoot = "tests/config-key-compatibility/";
-    private static readonly string[] ConfigProjects =
+    // Keep these package lists in sync with the first-party fixture dependency graphs.
+    // Source mapping causes restore to fail if the snapshot feed lacks a required first-party package.
+    private static readonly ImmutableArray<string> ConfigProjects =
     [
         "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
         "Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj",
         "Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj",
         "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj",
     ];
-    private static readonly string[] DocsProjects =
+    private static readonly ImmutableArray<string> DocsProjects =
     [
         "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
         "Auth/ForgeTrust.AppSurface.Auth/ForgeTrust.AppSurface.Auth.csproj",
@@ -56,7 +68,29 @@ internal sealed class PathPolicyFixtureFeed
         _family = family;
     }
 
+    /// <summary>Reads the full historical Config commit shared by the compatibility script and hosted job.</summary>
+    /// <returns>The lowercase SHA-1 object ID embedded in the validator.</returns>
+    /// <exception cref="InvalidOperationException">The commit resource is missing or invalid.</exception>
+    internal static string ReadHistoricalCommit()
+    {
+        using var resource = typeof(PathPolicyFixtureFeed).Assembly.GetManifestResourceStream(HistoricalCommitResource)
+            ?? throw new InvalidOperationException("The validator is missing the historical Config fixture baseline commit.");
+        using var reader = new StreamReader(resource);
+        var commit = reader.ReadToEnd().TrimEnd('\r', '\n');
+        if (commit.Length != 40 || !commit.All(char.IsAsciiHexDigitLower))
+            throw new InvalidOperationException("The historical Config fixture baseline must be a full lowercase SHA-1 commit.");
+
+        return commit;
+    }
+
+    /// <summary>Returns the immutable list of first-party projects packed for a fixture family.</summary>
+    /// <param name="family">The selected fixture package family.</param>
+    /// <returns>Repository-relative project paths in pack order.</returns>
+    internal static ImmutableArray<string> GetProjectsToPack(PathPolicyFixturePackages family) =>
+        family == PathPolicyFixturePackages.DocsCandidate ? DocsProjects : ConfigProjects;
+
     /// <summary>Returns the fixture's package family, or null for ordinary project builds.</summary>
+    /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
     internal static PathPolicyFixturePackages? GetPackageFamily(string project) => project switch
     {
         ConfigFixtureRoot + "candidate-bootstrap/CandidateBootstrap.csproj" => PathPolicyFixturePackages.ConfigCandidate,
@@ -70,6 +104,14 @@ internal sealed class PathPolicyFixtureFeed
     };
 
     /// <summary>Packs the fixture's current or historical source tree into a fresh local feed.</summary>
+    /// <param name="snapshotRoot">Configuration-specific source snapshot. Candidate packs build in this snapshot.</param>
+    /// <param name="scratch">Run-owned directory for the feed, historical snapshot, restore inputs and logs.</param>
+    /// <param name="dotnet">Pinned .NET SDK executable.</param>
+    /// <param name="configuration">Build configuration shared by package production and compiler capture.</param>
+    /// <param name="family">Package family selected for the fixture.</param>
+    /// <param name="baseline">Historical source identity. Required for the historical Config family.</param>
+    /// <param name="cancellationToken">Cancels Git materialization and SDK pack commands.</param>
+    /// <returns>The prepared feed used to configure subsequent compiler captures.</returns>
     internal static async Task<PathPolicyFixtureFeed> PrepareAsync(string snapshotRoot,
         string scratch, string dotnet, string configuration, PathPolicyFixturePackages family,
         PathPolicyConfigFixtureBaseline? baseline, CancellationToken cancellationToken)
@@ -84,16 +126,25 @@ internal sealed class PathPolicyFixtureFeed
             var historicalSource = baseline ?? throw new InvalidOperationException(
                 "Path policy requires repository history for the Config compatibility fixtures.");
             source = PathUtils.PathUnder(root, "source");
-            var tree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(historicalSource.Repository, historicalSource.Commit, cancellationToken)
-                .ConfigureAwait(false);
+            RepositoryTreeSnapshot tree;
+            try
+            {
+                tree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(
+                    historicalSource.Repository, historicalSource.Commit, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException exception)
+            {
+                throw new InvalidOperationException(
+                    $"Could not read the historical Config fixture baseline '{historicalSource.Commit}'. " +
+                    "Fetch the exact commit before running path policy. " + exception.Message, exception);
+            }
             await RepositoryGitChanges.MaterializePathPolicyTreeAsync(historicalSource.Repository, tree, source, root, cancellationToken)
                 .ConfigureAwait(false);
             File.Copy(PathUtils.PathUnder(snapshotRoot, "tests", "config-key-compatibility", "old-build", "Directory.Build.targets"),
                 PathUtils.PathUnder(source, "Directory.Build.targets"), overwrite: true);
         }
 
-        var projects = family == PathPolicyFixturePackages.DocsCandidate ? DocsProjects : ConfigProjects;
-        foreach (var relativeProject in projects)
+        foreach (var relativeProject in GetProjectsToPack(family))
         {
             var id = Path.GetFileNameWithoutExtension(relativeProject);
             var project = PathUtils.PathUnder(source, relativeProject.Split('/'));
@@ -132,6 +183,8 @@ internal sealed class PathPolicyFixtureFeed
     }
 
     /// <summary>Adds the fixture's exact versions, isolated package cache, and fresh per-project lock path.</summary>
+    /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
+    /// <param name="arguments">The SDK build arguments to extend with the fixture restore inputs.</param>
     internal void AddCompilerArguments(string project, List<string> arguments)
     {
         var lockRoot = Directory.CreateDirectory(PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project))).FullName;

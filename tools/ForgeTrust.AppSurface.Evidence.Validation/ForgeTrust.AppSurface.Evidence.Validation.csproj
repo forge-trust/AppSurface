@@ -14,6 +14,8 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Aspire.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli.Tests" />
     <EmbeddedResource Include="../../global.json" LogicalName="ForgeTrust.AppSurface.Evidence.Validation.PinnedSdk.global.json" />
+    <EmbeddedResource Include="../../tests/config-key-compatibility/baseline-commit.txt"
+                      LogicalName="ForgeTrust.AppSurface.Evidence.Validation.ConfigBaselineCommit.txt" />
     <Compile Remove="fixtures/**/*.cs" />
     <None Include="fixtures/**/*" Exclude="fixtures/**/bin/**;fixtures/**/obj/**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
