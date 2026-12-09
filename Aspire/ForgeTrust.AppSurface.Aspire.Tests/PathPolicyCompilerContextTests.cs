@@ -61,10 +61,11 @@ public sealed class PathPolicyCompilerContextTests
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
         var packageInputs = TestPathUtils.PathUnder(scratch.Root, "inputs");
         WriteCompatibilityPackages(packageInputs);
-        var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot);
+        var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot, CompatibilityPackageInventory);
         var project = "tests/config-key-compatibility/" + fixtureProject;
         var fixture = project[..project.LastIndexOf('/')];
         var source = fixture + "/Input.cs";
+        var lockFile = fixture + "/packages.lock.json";
         var condition = version == CandidatePackageVersion
             ? $"""
                 '$(AppSurfaceCorePackageVersion)' != '[{version}]'
@@ -75,7 +76,10 @@ public sealed class PathPolicyCompilerContextTests
             : $"'$(AppSurfacePackageVersion)' != '[{version}]'";
         WriteFile(snapshot, project, $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+              </PropertyGroup>
               <Target Name="RequireCoherentCompilerReferences" BeforeTargets="CoreCompile">
                 <Error Condition="{condition}"
                   Text="Compatibility compiler acquisition needs one exact package set." />
@@ -86,14 +90,24 @@ public sealed class PathPolicyCompilerContextTests
               </Target>
             </Project>
             """);
+        const string authoredLock = """{"version":1,"dependencies":{"net10.0":{}}}""";
+        WriteFile(snapshot, lockFile, authoredLock);
         WriteFile(snapshot, source, "public sealed class BootstrapCompilerInput { }");
 
+        var resolvedProjects = new List<string>();
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
             TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
-            compatibilityInputs: _ => Task.FromResult(inputs)));
+            resolveProjectRestoreArguments: (owner, _) =>
+            {
+                resolvedProjects.Add(owner);
+                return Task.FromResult<IReadOnlyList<string>?>(inputs.GetRestoreArguments(owner));
+            }));
 
         Assert.Equal(source, context.Path);
         Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
+        Assert.Equal(project, Assert.Single(resolvedProjects));
+        Assert.Equal(authoredLock, File.ReadAllText(TestPathUtils.PathUnder(snapshot, lockFile.Split('/'))));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(packageInputs, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json")));
     }
 
     [Theory]
@@ -101,6 +115,7 @@ public sealed class PathPolicyCompilerContextTests
     [InlineData("missing")]
     [InlineData("altered")]
     [InlineData("mixed")]
+    [InlineData("reduced-manifest")]
     public void CompatibilityInputs_RejectsAnUnverifiedPackageFamily(string change)
     {
         using var scratch = new ScratchDirectory();
@@ -119,15 +134,27 @@ public sealed class PathPolicyCompilerContextTests
                 File.Move(previous, TestPathUtils.PathUnder(scratch.Root, "previous",
                     $"ForgeTrust.AppSurface.Config.{CandidatePackageVersion}.nupkg"));
                 break;
+            case "reduced-manifest":
+                File.Delete(previous);
+                File.Delete(TestPathUtils.PathUnder(scratch.Root, "candidate",
+                    $"ForgeTrust.AppSurface.Config.{CandidatePackageVersion}.nupkg"));
+                var manifest = TestPathUtils.PathUnder(scratch.Root, "packages.tsv");
+                var rows = File.ReadAllLines(manifest)
+                    .Where(row => !row.Contains("\tForgeTrust.AppSurface.Config\t", StringComparison.Ordinal));
+                File.WriteAllLines(manifest, rows);
+                break;
         }
         var snapshot = change == "snapshot" ? new string('b', 40) : CompatibilitySnapshot;
 
-        Assert.Throws<InvalidDataException>(() => PathPolicyCompatibilityInputs.Load(scratch.Root, snapshot));
+        Assert.Throws<InvalidDataException>(() =>
+            PathPolicyCompatibilityInputs.Load(scratch.Root, snapshot, CompatibilityPackageInventory));
     }
 
     private const string CompatibilitySnapshot = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private const string PreviousPackageVersion = "1.0.0-historical";
     private const string CandidatePackageVersion = "2.0.0-candidate";
+    private static string CompatibilityPackageInventory => TestPathUtils.PathUnder(
+        FindRepositoryRoot(), "tests", "config-key-compatibility", "package-family.tsv");
 
     private static void WriteCompatibilityPackages(string root)
     {
@@ -135,13 +162,10 @@ public sealed class PathPolicyCompilerContextTests
         {
             $"1\t{CompatibilitySnapshot}\t{new string('c', 40)}\t{PreviousPackageVersion}\t{CandidatePackageVersion}",
         };
+        var packageIds = File.ReadAllLines(CompatibilityPackageInventory).Select(row => row.Split('\t')[0]).ToArray();
         foreach (var (family, version) in new[] { ("previous", PreviousPackageVersion), ("candidate", CandidatePackageVersion) })
         {
-            foreach (var id in new[]
-            {
-                "ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Config",
-                "ForgeTrust.AppSurface.Config.LocalSecrets", "ForgeTrust.AppSurface.Config.GoogleSecretManager",
-            })
+            foreach (var id in packageIds)
             {
                 var package = $"{family}/{id}.{version}.nupkg";
                 WriteFile(root, package, package);
@@ -461,9 +485,17 @@ public sealed class PathPolicyCompilerContextTests
             """);
         WriteFile(snapshot, consumer + "/Packaged.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+              </PropertyGroup>
+              <Target Name="RequireAuthoredLock" BeforeTargets="CoreCompile">
+                <Error Condition="'$(RestoreLockedMode)' != 'true'"
+                  Text="The default restore must retain the authored lock." />
+              </Target>
             </Project>
             """);
+        WriteFile(snapshot, consumer + "/packages.lock.json", """{"version":1,"dependencies":{"net10.0":{}}}""");
         WriteFile(snapshot, source, """
             #if REPOSITORY_ONLY
             #error Repository props do not describe an external package consumer.
@@ -472,7 +504,8 @@ public sealed class PathPolicyCompilerContextTests
             """);
 
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            resolveProjectRestoreArguments: (_, _) => Task.FromResult<IReadOnlyList<string>?>(null)));
 
         Assert.Equal("ExternalConsumer", GetDeclaredTypeName(context));
         Assert.Equal(new PathPolicyOwner(consumer + "/Packaged.csproj", "net10.0", "Release"), context.Owner);

@@ -2,6 +2,8 @@
 
 This fixture preserves a consumer compiled against commit `540b59f7e2a3e1cb072645d0d7bff519dcf55589`. It is an executable with no test framework and no direct third-party package references. Its only direct package references are the four historical AppSurface packages; their existing transitive dependencies are restored from NuGet.
 
+Each row of the build inventory gives the package ID, repository-relative project path, and candidate MSBuild version property, separated by tabs. Keep the fixture package references aligned with this inventory when changing the package family. The compatibility runner uses it to pack and restore the family, and path-policy independently uses it to check the generated package manifest before compiling each fixture. [Package inventory](package-family.tsv) · [Path-policy documentation](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#repository-filesystem-path-policy)
+
 Run the reproducible baseline verifier from the repository root:
 
 ```text

@@ -1,0 +1,4 @@
+ForgeTrust.AppSurface.Core	ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj	AppSurfaceCorePackageVersion
+ForgeTrust.AppSurface.Config	Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj	AppSurfaceConfigPackageVersion
+ForgeTrust.AppSurface.Config.LocalSecrets	Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj	AppSurfaceLocalSecretsPackageVersion
+ForgeTrust.AppSurface.Config.GoogleSecretManager	Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj	AppSurfaceGooglePackageVersion

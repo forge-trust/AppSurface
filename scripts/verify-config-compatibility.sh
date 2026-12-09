@@ -47,12 +47,50 @@ while (($# > 0)); do
   esac
 done
 
-required_ids=(
-  ForgeTrust.AppSurface.Core
-  ForgeTrust.AppSurface.Config
-  ForgeTrust.AppSurface.Config.LocalSecrets
-  ForgeTrust.AppSurface.Config.GoogleSecretManager
-)
+package_ids=()
+package_projects=()
+candidate_version_properties=()
+inventory_path="$repo_root/tests/config-key-compatibility/package-family.tsv"
+if [[ ! -f "$inventory_path" || -L "$inventory_path" ]]; then
+  echo "Compatibility package inventory is missing or not a regular file: $inventory_path" >&2
+  exit 2
+fi
+
+inventory_row_pattern=$'^([^\t]+)\t([^\t]+)\t([^\t]+)$'
+while IFS= read -r row || [[ -n "$row" ]]; do
+  row=${row%$'\r'}
+  if [[ ! "$row" =~ $inventory_row_pattern ]]; then
+    echo "Compatibility package inventory rows must contain exactly three fields." >&2
+    exit 2
+  fi
+  package_id=${BASH_REMATCH[1]}
+  project_path=${BASH_REMATCH[2]}
+  version_property=${BASH_REMATCH[3]}
+  if [[ ! "$package_id" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ||
+      ! "$project_path" =~ ^([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.csproj$ ||
+      ! "$version_property" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "Compatibility package inventory contains an invalid field." >&2
+    exit 2
+  fi
+  if ((${#package_ids[@]} > 0)); then
+    for existing_index in "${!package_ids[@]}"; do
+      if [[ "${package_ids[existing_index]}" == "$package_id" ||
+          "${package_projects[existing_index]}" == "$project_path" ||
+          "${candidate_version_properties[existing_index]}" == "$version_property" ]]; then
+        echo "Compatibility package inventory contains a duplicate ID, project, or version property." >&2
+        exit 2
+      fi
+    done
+  fi
+  package_ids+=("$package_id")
+  package_projects+=("$project_path")
+  candidate_version_properties+=("$version_property")
+done < "$inventory_path"
+
+if ((${#package_ids[@]} == 0)); then
+  echo "Compatibility package inventory is empty." >&2
+  exit 2
+fi
 
 package_path() {
   local root=$1 id=$2 version=$3
@@ -60,13 +98,9 @@ package_path() {
 }
 
 pack_family() {
-  local source_root=$1 version=$2 output=$3 restore_mode=$4 id project
-  for id in "${required_ids[@]}"; do
-    if [[ "$id" == ForgeTrust.AppSurface.Core ]]; then
-      project="$source_root/$id/$id.csproj"
-    else
-      project="$source_root/Config/$id/$id.csproj"
-    fi
+  local source_root=$1 version=$2 output=$3 restore_mode=$4 index project
+  for index in "${!package_ids[@]}"; do
+    project="$source_root/${package_projects[index]}"
     "$dotnet_host" restore "$project" "$restore_mode" --disable-build-servers -m:1
     "$dotnet_host" pack "$project" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
       -p:Version="$version" -p:PackageVersion="$version" --output "$output"
@@ -110,7 +144,7 @@ if [[ -n "$compiler_inputs" || -n "$snapshot_commit" ]]; then
     for family in previous candidate; do
       version=$old_package_version
       if [[ "$family" == candidate ]]; then version=$candidate_version; fi
-      for id in "${required_ids[@]}"; do
+      for id in "${package_ids[@]}"; do
         artifact=$(package_path "$compiler_inputs/$family" "$id" "$version")
         if command -v sha256sum >/dev/null; then
           digest=$(sha256sum < "$artifact")
@@ -149,7 +183,7 @@ apply_previous_overlay "$archive_root" "$repo_root"
 echo "Building previous package family from $old_commit"
 pack_family "$archive_root" "$old_package_version" "$package_root" --force-evaluate
 
-for id in "${required_ids[@]}"; do
+for id in "${package_ids[@]}"; do
   artifact=$(package_path "$package_root" "$id" "$old_package_version")
   if [[ ! -f "$artifact" ]]; then
     echo "Missing previous package: $artifact" >&2
@@ -221,21 +255,22 @@ if [[ ! -d "$candidate_root" ]]; then
 fi
 
 candidate_package_files=("$candidate_root"/*.nupkg)
-if [[ ! -e "${candidate_package_files[0]}" || ${#candidate_package_files[@]} -ne ${#required_ids[@]} ]]; then
-  echo "CANDIDATE FOUNDATION INCOMPLETE: expected exactly four AppSurface packages in $candidate_root" >&2
+if [[ ! -e "${candidate_package_files[0]}" || ${#candidate_package_files[@]} -ne ${#package_ids[@]} ]]; then
+  echo "CANDIDATE FOUNDATION INCOMPLETE: expected exactly ${#package_ids[@]} AppSurface packages in $candidate_root" >&2
   exit 2
 fi
 
-core_matches=("$candidate_root/ForgeTrust.AppSurface.Core."*.nupkg)
-if [[ ! -e "${core_matches[0]}" || ${#core_matches[@]} -ne 1 ]]; then
-  echo "CANDIDATE FOUNDATION INCOMPLETE: expected one Core package in $candidate_root" >&2
+reference_package_id=${package_ids[0]}
+reference_matches=("$candidate_root/$reference_package_id."*.nupkg)
+if [[ ! -e "${reference_matches[0]}" || ${#reference_matches[@]} -ne 1 ]]; then
+  echo "CANDIDATE FOUNDATION INCOMPLETE: expected one $reference_package_id package in $candidate_root" >&2
   exit 2
 fi
-core_filename=$(basename "${core_matches[0]}")
-candidate_version=${core_filename#ForgeTrust.AppSurface.Core.}
+reference_package_filename=$(basename "${reference_matches[0]}")
+candidate_version=${reference_package_filename#${reference_package_id}.}
 candidate_version=${candidate_version%.nupkg}
 
-for id in "${required_ids[@]}"; do
+for id in "${package_ids[@]}"; do
   artifact=$(package_path "$candidate_root" "$id" "$candidate_version")
   if [[ ! -f "$artifact" ]]; then
     echo "CANDIDATE FOUNDATION INVALID: missing exact $id package version $candidate_version in $candidate_root" >&2
@@ -248,23 +283,21 @@ candidate_bin="$run_root/candidate-bin"
 mkdir -p "$candidate_obj" "$candidate_bin"
 candidate_source="$repo_root/tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj"
 candidate_restore_log="$fixture_root/candidate-restore.log"
+candidate_version_args=()
+for property in "${candidate_version_properties[@]}"; do
+  candidate_version_args+=("-p:$property=$candidate_version")
+done
 dotnet restore "$candidate_source" --disable-build-servers -m:1 \
   --source "$candidate_root" \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
-  -p:AppSurfaceCorePackageVersion="$candidate_version" \
-  -p:AppSurfaceConfigPackageVersion="$candidate_version" \
-  -p:AppSurfaceLocalSecretsPackageVersion="$candidate_version" \
-  -p:AppSurfaceGooglePackageVersion="$candidate_version" \
+  "${candidate_version_args[@]}" \
   -p:NuGetLockFilePath="$candidate_obj/packages.lock.json" \
   -p:RestoreLockedMode=false \
   -p:BaseIntermediateOutputPath="$candidate_obj/" \
   -p:MSBuildProjectExtensionsPath="$candidate_obj/" 2>&1 | tee "$candidate_restore_log"
 dotnet build "$candidate_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
-  -p:AppSurfaceCorePackageVersion="$candidate_version" \
-  -p:AppSurfaceConfigPackageVersion="$candidate_version" \
-  -p:AppSurfaceLocalSecretsPackageVersion="$candidate_version" \
-  -p:AppSurfaceGooglePackageVersion="$candidate_version" \
+  "${candidate_version_args[@]}" \
   -p:NuGetLockFilePath="$candidate_obj/packages.lock.json" \
   -p:BaseIntermediateOutputPath="$candidate_obj/" \
   -p:MSBuildProjectExtensionsPath="$candidate_obj/" \

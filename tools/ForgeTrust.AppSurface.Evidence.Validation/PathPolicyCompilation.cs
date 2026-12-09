@@ -31,14 +31,14 @@ internal static class PathPolicyCompilation
     /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
     /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
     /// <param name="configuration">Build configuration used for evaluation and compiler capture.</param>
-    /// <param name="compatibilityInputs">Lazily supplies the package inputs for selected compatibility fixtures.</param>
+    /// <param name="resolveProjectRestoreArguments">Lazily resolves verified restore arguments for selected compatibility fixtures.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
         IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null,
         string configuration = DefaultConfiguration,
-        Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? compatibilityInputs = null)
+        Func<string, CancellationToken, Task<IReadOnlyList<string>?>>? resolveProjectRestoreArguments = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -51,7 +51,7 @@ internal static class PathPolicyCompilation
         if (!Directory.Exists(snapshotRoot))
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
-        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, compatibilityInputs);
+        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, resolveProjectRestoreArguments);
         Directory.CreateDirectory(workspace.LogDirectory);
 
         var requested = NormalizePaths(snapshotRoot, sourcePaths, "source");
@@ -269,15 +269,11 @@ internal static class PathPolicyCompilation
         var stage = StageName("compile", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
+        var restoreArguments = workspace.ResolveProjectRestoreArguments is null
+            ? null
+            : await workspace.ResolveProjectRestoreArguments(relativeProject, cancellationToken).ConfigureAwait(false);
         var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, workspace.Configuration,
-            targetFramework: targetFramework);
-        if (PathPolicyCompatibilityInputs.AppliesTo(relativeProject))
-        {
-            var prepare = workspace.CompatibilityInputs
-                ?? throw new InvalidOperationException($"Compatibility package inputs are required for '{relativeProject}'.");
-            var inputs = await prepare(cancellationToken).ConfigureAwait(false);
-            inputs.AddBuildArguments(relativeProject, arguments);
-        }
+            targetFramework: targetFramework, restoreArguments: restoreArguments);
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
@@ -301,7 +297,7 @@ internal static class PathPolicyCompilation
     }
 
     private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
-        string? artifactsPath = null, string? targetFramework = null)
+        string? artifactsPath = null, string? targetFramework = null, IReadOnlyList<string>? restoreArguments = null)
     {
         var arguments = new List<string> { "build", inputPath };
         if (artifactsPath is not null)
@@ -314,7 +310,9 @@ internal static class PathPolicyCompilation
             "-getItem:CscCommandLineArgs,Compile",
             EvaluationProperties,
         ]);
-        if (HasLockFile(inputPath) && !PathPolicyCompatibilityInputs.AppliesTo(relativeInput))
+        if (restoreArguments is not null)
+            arguments.AddRange(restoreArguments);
+        else if (HasLockFile(inputPath))
             arguments.Add("-p:RestoreLockedMode=true");
         if (!string.IsNullOrEmpty(targetFramework))
             arguments.Add("-p:TargetFramework=" + targetFramework);
@@ -836,13 +834,13 @@ internal static class PathPolicyCompilation
 
     /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
     private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration,
-        Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? compatibilityInputs)
+        Func<string, CancellationToken, Task<IReadOnlyList<string>?>>? resolveProjectRestoreArguments)
     {
         internal string SnapshotRoot { get; } = snapshotRoot;
         internal string Dotnet { get; } = dotnet;
         internal string ScratchRoot { get; } = scratchRoot;
         internal string Configuration { get; } = configuration;
-        internal Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? CompatibilityInputs { get; } = compatibilityInputs;
+        internal Func<string, CancellationToken, Task<IReadOnlyList<string>?>>? ResolveProjectRestoreArguments { get; } = resolveProjectRestoreArguments;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
     }
 
