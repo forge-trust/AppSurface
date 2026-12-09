@@ -310,8 +310,10 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         }
     }
 
-    [Fact]
-    public void EnumerateProofProjects_SkipsDirectoryLinksBackToAnAncestor()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EnumerateProofProjects_SkipsDirectoryLinksBackToAnAncestor(bool absolute)
     {
         if (OperatingSystem.IsWindows())
             return; // Creating symbolic links may require privileges on Windows.
@@ -322,10 +324,34 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             var source = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "src")).FullName;
             var project = TestPathUtils.PathUnder(source, "Project.csproj");
             File.WriteAllText(project, "<Project />");
-            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(source, "back-to-root"), "../");
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(source, "back-to-root"), absolute ? root.FullName : "../");
 
             Assert.Equal(new[] { new RepositoryPackageProjectPaths.Project(project, project) },
                 RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName + Path.DirectorySeparatorChar, null));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("Missing.csproj")]
+    [InlineData("Project.csproj/../Project.csproj")]
+    public void EnumerateProofProjects_SkipsUnreadableProjectAliases(string target)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Exercises native Unix link resolution.
+
+        var root = Directory.CreateTempSubdirectory("package-unreadable-link-");
+        try
+        {
+            var project = TestPathUtils.PathUnder(root.FullName, "Project.csproj");
+            File.WriteAllText(project, "<Project />");
+            File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "Alias.csproj"), target);
+
+            Assert.Equal(new[] { new RepositoryPackageProjectPaths.Project(project, project) },
+                RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null));
         }
         finally
         {
