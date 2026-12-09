@@ -65,8 +65,44 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             DockerEndpoint = "tcp://127.0.0.1:2375"
         };
 
-        await Assert.ThrowsAsync<IOException>(() => AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(
-            options, "appsurface-volume", Guid.NewGuid().ToString("N")));
+        await AssertRecoveryRejectedAsync(() => AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(
+            options, "appsurface-volume", Guid.NewGuid().ToString("N")), "InventoryUnavailable");
+        Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
+    }
+
+    [Theory]
+    [InlineData("lease-root", nameof(AppSurfaceKeycloakSupervisedOptions.LeaseRoot))]
+    [InlineData("run-root", nameof(AppSurfaceKeycloakSupervisedOptions.RunRoot))]
+    [InlineData("runtime-image", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
+    public async Task RecoveryRejectsInvalidRetainedSettingsBeforeDockerInventory(string setting, string optionName)
+    {
+        using var folder = new TempDirectory();
+        var options = new AppSurfaceKeycloakSupervisedOptions
+        {
+            LeaseRoot = TestPathUtils.PathUnder(folder.Path, "leases"),
+            RunRoot = TestPathUtils.PathUnder(folder.Path, "runs")
+        };
+        switch (setting)
+        {
+            case "lease-root": options.LeaseRoot = "leases"; break;
+            case "run-root": options.RunRoot = "runs"; break;
+            case "runtime-image": options.RuntimeImage = "registry.invalid/runtime:latest"; break;
+            default: throw new ArgumentOutOfRangeException(nameof(setting));
+        }
+
+        var inventory = new List<string>();
+        var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) =>
+        {
+            inventory.Add(args[0]);
+            throw new InvalidOperationException("Invalid retained settings must be rejected before Docker inventory.");
+        });
+        var error = await Assert.ThrowsAsync<AppSurfaceKeycloakException>(() =>
+            AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(
+                options, "appsurface-volume", Guid.NewGuid().ToString("N"), beforeClear: null, docker: docker));
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+        Assert.Contains($"SupervisedExecution.{optionName} is invalid", error.Message, StringComparison.Ordinal);
+        Assert.Empty(inventory);
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
 
@@ -83,6 +119,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     [InlineData("marker-invalid-json")]
     [InlineData("missing-roster")]
     [InlineData("incomplete-roster")]
+    [InlineData("anchor-without-fence")]
     [InlineData("invalid-container-init-flag")]
     [InlineData("invalid-container-server-flag")]
     [InlineData("invalid-container-historical-user")]
@@ -110,47 +147,42 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             Directory.CreateDirectory(runPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             using var process = Process.GetCurrentProcess();
             var started = process.StartTime.ToUniversalTime().Ticks;
-            var record = new
+            var completeRecord = RecoveryMarkerFixture.Create(
+                owner, daemon, volume, runPath, process.Id, started - TimeSpan.TicksPerSecond,
+                "/vol/data", new KeycloakVolumeIncarnation(0, 17, 123, 456, 789));
+            var record = completeRecord with
             {
-                Schema = 3,
+                Volume = condition == "volume-unrecorded" ? null : completeRecord.Volume,
                 OwnerId = condition == "owner-mismatch" ? Guid.NewGuid().ToString("N") : owner,
-                DaemonId = daemon,
-                VolumeName = volume,
-                Volume = condition == "volume-unrecorded" ? null : new
-                {
-                    Name = volume,
-                    CreatedAt = "created",
-                    Mountpoint = "/vol/data",
-                    Root = new { DeviceMajor = 0, DeviceMinor = 17, Inode = 123, BirthSeconds = 456, BirthNanoseconds = 789 }
-                },
                 RunRoot = condition == "wrong-run-root" ? TestPathUtils.PathUnder(root, "wrong") : runPath,
-                OwnerProcess = new
-                {
-                    Role = condition == "owner-invalid-role" ? "other" : "apphost",
-                    Pid = condition == "owner-invalid-pid" ? 0 : process.Id,
-                    StartTimeUtcTicks = condition switch
+                OwnerProcess = new QualifiedOwnedProcess(
+                    condition == "owner-invalid-role" ? "other" : "apphost",
+                    condition == "owner-invalid-pid" ? 0 : process.Id,
+                    condition switch
                     {
                         "owner-alive" => started,
                         "owner-invalid-birth" => 0,
                         _ => started - TimeSpan.TicksPerSecond
-                    }
-                },
+                    }),
                 Containers = condition switch
                 {
                     "missing-roster" => null,
-                    "incomplete-roster" => new object?[] { null },
-                    "invalid-container-init-flag" or "invalid-container-server-flag" or "invalid-container-historical-user" =>
-                    new object?[]
-                    {
+                    "incomplete-roster" => [null],
+                    "anchor-without-fence" =>
+                    [
                         new SupervisedKeycloakOwnership.OwnedContainer(
-                            "required-seed", "fixture-seed", null, "fixture-image", "fixture-image-id", "fixture-anchor",
-                            Init: condition == "invalid-container-init-flag",
-                            Server: condition == "invalid-container-server-flag", [], [])
-                        {
-                            HistoricalServerUser = condition == "invalid-container-historical-user"
-                        }
-                    },
-                    _ => Array.Empty<object?>()
+                            "anchor", "fixture-anchor", "fixture-anchor-id", "fixture-image", "fixture-image-id", null,
+                            Init: true, Server: false, [], [])
+                    ],
+                    "invalid-container-init-flag" or "invalid-container-server-flag" or "invalid-container-historical-user" =>
+                    [new SupervisedKeycloakOwnership.OwnedContainer(
+                        "required-seed", "fixture-seed", null, "fixture-image", "fixture-image-id", "fixture-anchor",
+                        Init: condition == "invalid-container-init-flag",
+                        Server: condition == "invalid-container-server-flag", [], [])
+                    {
+                        HistoricalServerUser = condition == "invalid-container-historical-user"
+                    }],
+                    _ => []
                 },
                 StagingComplete = condition != "staging-incomplete",
                 OwnerFenceEstablished = false,
@@ -176,20 +208,10 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 return Task.FromResult(args[0] == "info" ? daemon : string.Empty);
             });
 
-            if (condition == "volume-missing")
-            {
-                var error = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
-                    AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(options, volume, owner, beforeClear: null, docker: docker));
-                Assert.Equal("VolumeMissing", error.Kind);
-                Assert.Equal(["info --format", "volume ls"], commands);
-            }
-            else
-            {
-                var error = await Assert.ThrowsAsync<AppSurfaceKeycloakException>(() =>
-                    AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(options, volume, owner, beforeClear: null, docker: docker));
-                Assert.Equal("ASKEYC033", error.Code);
-                Assert.Equal(["info --format"], commands);
-            }
+            await AssertRecoveryRejectedAsync(() =>
+                AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(options, volume, owner, beforeClear: null, docker: docker),
+                condition == "volume-missing" ? "VolumeMissing" : null);
+            Assert.Equal(condition == "volume-missing" ? ["info --format", "volume ls"] : ["info --format"], commands);
 
             using var retained = SupervisedVolumeLease.Acquire(options.LeaseRoot, daemon, volume);
             if (condition == "missing") Assert.False(retained.HasActive);
@@ -209,11 +231,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
         {
             writer.WriteStartObject();
             if (duplicate) writer.WriteBoolean(launchFlag, true);
-            foreach (var property in record.EnumerateObject())
-            {
-                if (duplicate || !property.NameEquals(launchFlag))
-                    property.WriteTo(writer);
-            }
+            foreach (var property in record.EnumerateObject().Where(property => duplicate || !property.NameEquals(launchFlag)))
+                property.WriteTo(writer);
             writer.WriteEndObject();
         }
         return buffer.ToArray();
@@ -221,14 +240,20 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
 
     [Theory]
     [InlineData("verified")]
+    [InlineData("verified-with-invalid-startup-settings")]
     [InlineData("changed-root")]
     [InlineData("foreign-attachment")]
     [InlineData("observer-nonzero")]
+    [InlineData("helper-final-created")]
+    [InlineData("helper-final-exit-missing")]
+    [InlineData("helper-final-exit-nonzero")]
     [InlineData("observer-empty-metadata")]
+    [InlineData("observer-malformed-metadata")]
     [InlineData("observer-absent-before-remove")]
     [InlineData("observer-remove-unacknowledged")]
     [InlineData("changed-volume-during-observation")]
     [InlineData("marker-changed-before-clear")]
+    [InlineData("cancelled-before-clear")]
     public async Task RecoveryReadsOnlyPhysicalVolumeMetadataBeforeClearingTheExactStoppedOwner(string variant)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
@@ -248,34 +273,19 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 LeaseRoot = TestPathUtils.PathUnder(root, "leases"),
                 RunRoot = root
             };
+            if (variant == "verified-with-invalid-startup-settings")
+            {
+                options.KeycloakImage = "unqualified-startup-image";
+                options.TransportReadyTimeout = TimeSpan.Zero;
+                options.LocalSeedTimeout = TimeSpan.FromMinutes(11);
+            }
             var runPath = TestPathUtils.PathUnder(root, owner);
             Directory.CreateDirectory(runPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             using var process = Process.GetCurrentProcess();
-            var original = JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                Schema = 3,
-                OwnerId = owner,
-                DaemonId = daemon,
-                VolumeName = volume,
-                Volume = new
-                {
-                    Name = volume,
-                    CreatedAt = "created",
-                    Mountpoint = mountpoint,
-                    Root = new { DeviceMajor = 1, DeviceMinor = 2, Inode = 3, BirthSeconds = 4, BirthNanoseconds = 5 }
-                },
-                RunRoot = runPath,
-                OwnerProcess = new
-                {
-                    Role = "apphost",
-                    Pid = process.Id,
-                    StartTimeUtcTicks = process.StartTime.ToUniversalTime().Ticks - TimeSpan.TicksPerSecond
-                },
-                Containers = Array.Empty<object>(),
-                StagingComplete = true,
-                OwnerFenceEstablished = false,
-                LaunchUncertain = false
-            });
+            var original = JsonSerializer.SerializeToUtf8Bytes(RecoveryMarkerFixture.Create(
+                owner, daemon, volume, runPath, process.Id,
+                process.StartTime.ToUniversalTime().Ticks - TimeSpan.TicksPerSecond,
+                mountpoint, new KeycloakVolumeIncarnation(1, 2, 3, 4, 5)));
             string activeMarkerPath;
             using (var lease = SupervisedVolumeLease.Acquire(options.LeaseRoot, daemon, volume))
             {
@@ -285,40 +295,55 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             var replacementMarker = "{\"Phase\":\"newer-owner\"}"u8.ToArray();
 
             var actions = new List<string>();
+            var waitResults = new List<string>();
             string? observedName = null;
             var observedStatus = "created";
             var inspectVolumeCount = 0;
             string ListContainers(string filter) => filter.StartsWith("name=", StringComparison.Ordinal)
                 ? observedName is null ? string.Empty : containerId
                 : variant == "foreign-attachment" ? new string('b', 64) : string.Empty;
-            string Inspect() => JsonSerializer.Serialize(new[]
+            string Inspect()
             {
-                new
+                var state = new Dictionary<string, object?>
                 {
-                    Id = containerId,
-                    Name = "/" + observedName,
-                    Image = imageId,
-                    Config = new
+                    ["Running"] = false,
+                    ["Paused"] = false,
+                    ["Restarting"] = false,
+                    ["Pid"] = 0,
+                    ["Status"] = observedStatus
+                };
+                if (variant != "helper-final-exit-missing")
+                    state["ExitCode"] = variant == "helper-final-exit-nonzero" ? 17 : 0;
+
+                return JsonSerializer.Serialize(new[]
+                {
+                    new
                     {
-                        Image = options.RuntimeImage,
-                        User = "0:0",
-                        Labels = new Dictionary<string, string> { ["appsurface.run"] = owner }
-                    },
-                    HostConfig = new
-                    {
-                        PidMode = "private", NetworkMode = "none", Init = true,
-                        RestartPolicy = new { Name = "no" }, Privileged = false, ReadonlyRootfs = true,
-                        CapAdd = Array.Empty<string>(), CapDrop = new[] { "ALL" }, SecurityOpt = new[] { "no-new-privileges" },
-                        PidsLimit = 256, Memory = 512L * 1024 * 1024, Devices = Array.Empty<string>(), PortBindings = (object?)null
-                    },
-                    State = new { Running = false, Paused = false, Restarting = false, Pid = 0, Status = observedStatus },
-                    Mounts = new[]
-                    {
-                        new { Type = "bind", Source = TestPathUtils.PathUnder(runPath, "worker"), Destination = "/proof/code", RW = false },
-                        new { Type = "bind", Source = mountpoint, Destination = "/volume", RW = false }
+                        Id = containerId,
+                        Name = "/" + observedName,
+                        Image = imageId,
+                        Config = new
+                        {
+                            Image = options.RuntimeImage,
+                            User = "0:0",
+                            Labels = new Dictionary<string, string> { ["appsurface.run"] = owner }
+                        },
+                        HostConfig = new
+                        {
+                            PidMode = "private", NetworkMode = "none", Init = true,
+                            RestartPolicy = new { Name = "no" }, Privileged = false, ReadonlyRootfs = true,
+                            CapAdd = Array.Empty<string>(), CapDrop = new[] { "ALL" }, SecurityOpt = new[] { "no-new-privileges" },
+                            PidsLimit = 256, Memory = 512L * 1024 * 1024, Devices = Array.Empty<string>(), PortBindings = (object?)null
+                        },
+                        State = state,
+                        Mounts = new[]
+                        {
+                            new { Type = "bind", Source = TestPathUtils.PathUnder(runPath, "worker"), Destination = "/proof/code", RW = false },
+                            new { Type = "bind", Source = mountpoint, Destination = "/volume", RW = false }
+                        }
                     }
-                }
-            });
+                });
+            }
             var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) =>
             {
                 actions.Add(args[0]);
@@ -344,10 +369,13 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                     case "inspect": return Task.FromResult(Inspect());
                     case "start": return Task.FromResult(containerId);
                     case "wait":
-                        observedStatus = "exited";
-                        return Task.FromResult(variant == "observer-nonzero" ? "1" : "0");
+                        observedStatus = variant == "helper-final-created" ? "created" : "exited";
+                        var waitResult = variant == "observer-nonzero" ? "1" : "0";
+                        waitResults.Add(waitResult);
+                        return Task.FromResult(waitResult);
                     case "logs":
                         if (variant == "observer-empty-metadata") return Task.FromResult("null");
+                        if (variant == "observer-malformed-metadata") return Task.FromResult("{");
                         if (variant == "observer-absent-before-remove") observedName = null;
                         return Task.FromResult(JsonSerializer.Serialize(new
                         {
@@ -368,6 +396,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 }
             });
 
+            using var callerCancellation = new CancellationTokenSource();
             var recovered = false;
             async Task Recover()
             {
@@ -378,38 +407,49 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                         File.WriteAllBytes(activeMarkerPath, replacementMarker);
                         return Task.CompletedTask;
                     };
+                if (variant == "cancelled-before-clear")
+                    beforeClear = _ =>
+                    {
+                        callerCancellation.Cancel();
+                        return Task.CompletedTask;
+                    };
                 var result = await AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(
-                    options, volume, owner, beforeClear, docker: docker);
+                    options, volume, owner, beforeClear, callerCancellation.Token, docker);
                 Assert.Equal(new AppSurfaceKeycloakSupervisedRecoveryResult("RecoveryOnlyCompleted", false, true), result);
                 recovered = true;
             }
-            switch (variant)
+            if (variant is "verified" or "verified-with-invalid-startup-settings") await Recover();
+            else if (variant == "cancelled-before-clear") await Assert.ThrowsAnyAsync<OperationCanceledException>(Recover);
+            else await AssertRecoveryRejectedAsync(Recover, variant switch
             {
-                case "verified": await Recover(); break;
-                case "changed-root":
-                    var changed = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(Recover);
-                    Assert.Equal("VolumeChanged", changed.Kind);
-                    break;
-                case "marker-changed-before-clear":
-                    var markerChanged = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(Recover);
-                    Assert.Equal("MarkerChanged", markerChanged.Kind);
-                    break;
-                case "observer-remove-unacknowledged": await Assert.ThrowsAsync<IOException>(Recover); break;
-                default: await Assert.ThrowsAsync<AppSurfaceKeycloakException>(Recover); break;
-            }
+                "changed-root" => "VolumeChanged",
+                "marker-changed-before-clear" => "MarkerChanged",
+                "observer-remove-unacknowledged" => "InventoryUnavailable",
+                "observer-malformed-metadata" => "MalformedMetadata",
+                "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero" => "StoppedInventoryUnverified",
+                _ => "StoppedInventoryUnverified"
+            });
 
-            Assert.Equal(variant == "verified", recovered);
+            Assert.Equal(variant is "verified" or "verified-with-invalid-startup-settings", recovered);
             Assert.Single(actions, verb => verb == "create");
             Assert.Single(actions, verb => verb == "start");
+            if (variant is "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero")
+            {
+                Assert.Equal("0", Assert.Single(waitResults));
+                Assert.True(actions.IndexOf("wait") < actions.LastIndexOf("inspect"));
+            }
             var observerFailedBeforeRemoval = variant is "observer-nonzero" or "observer-empty-metadata"
-                or "observer-absent-before-remove" or "changed-volume-during-observation";
+                or "observer-malformed-metadata" or "observer-absent-before-remove" or "changed-volume-during-observation"
+                or "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero";
             if (observerFailedBeforeRemoval) Assert.DoesNotContain("rm", actions);
             else
             {
                 Assert.Single(actions, verb => verb == "rm");
                 Assert.True(actions.IndexOf("wait") < actions.IndexOf("rm"));
+                Assert.True(actions.LastIndexOf("inspect") < actions.IndexOf("rm"));
             }
             Assert.DoesNotContain("stop", actions);
+            Assert.DoesNotContain("kill", actions);
             using var after = SupervisedVolumeLease.Acquire(options.LeaseRoot, daemon, volume);
             if (recovered) Assert.False(after.HasActive);
             else if (observerFailedBeforeRemoval || variant == "observer-remove-unacknowledged")
@@ -429,4 +469,54 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    private static async Task AssertRecoveryRejectedAsync(Func<Task> recover, string? reason)
+    {
+        var error = await Assert.ThrowsAsync<AppSurfaceKeycloakException>(recover);
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.RecoveryRejected, error.Code);
+        if (reason is not null) Assert.Contains($"Reason: {reason}.", error.Message, StringComparison.Ordinal);
+        Assert.Contains("workloads started: false", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("fixture loses", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed record RecoveryMarkerFixture(
+        int Schema,
+        string OwnerId,
+        string DaemonId,
+        string VolumeName,
+        RecoveryVolumeFixture? Volume,
+        string RunRoot,
+        QualifiedOwnedProcess OwnerProcess,
+        SupervisedKeycloakOwnership.OwnedContainer?[]? Containers,
+        bool StagingComplete,
+        bool OwnerFenceEstablished,
+        bool LaunchUncertain)
+    {
+        internal static RecoveryMarkerFixture Create(
+            string ownerId,
+            string daemonId,
+            string volumeName,
+            string runRoot,
+            int ownerPid,
+            long ownerStartTimeUtcTicks,
+            string mountpoint,
+            KeycloakVolumeIncarnation root) => new(
+                Schema: 3,
+                OwnerId: ownerId,
+                DaemonId: daemonId,
+                VolumeName: volumeName,
+                Volume: new(volumeName, "created", mountpoint, root),
+                RunRoot: runRoot,
+                OwnerProcess: new("apphost", ownerPid, ownerStartTimeUtcTicks),
+                Containers: [],
+                StagingComplete: true,
+                OwnerFenceEstablished: false,
+                LaunchUncertain: false);
+    }
+
+    private sealed record RecoveryVolumeFixture(
+        string Name,
+        string CreatedAt,
+        string Mountpoint,
+        KeycloakVolumeIncarnation Root);
 }

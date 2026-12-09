@@ -190,6 +190,38 @@ public sealed class AppSurfaceKeycloakOwnerConnectionTests
         Assert.False(listener.Pending());
     }
 
+    [Fact]
+    public async Task FailedLossCallbackStillSettlesHeartbeatAndDisposesLifetime()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new InvalidOperationException("fixture loss callback failed");
+        var disposed = 0;
+        var connecting = AppSurfaceKeycloakOwnerConnection.ConnectAsync(
+            port, Guid.NewGuid().ToString("N"), () =>
+            {
+                lost.TrySetResult();
+                throw failure;
+            }, stop.Token,
+            lifetimeDisposed: () => Interlocked.Increment(ref disposed));
+        using var peer = await listener.AcceptTcpClientAsync(stop.Token);
+        var stream = peer.GetStream();
+        await stream.ReadExactlyAsync(new byte[33], stop.Token);
+        await stream.WriteAsync("R"u8.ToArray(), stop.Token);
+        using var connection = await connecting;
+
+        peer.Dispose();
+        await lost.Task.WaitAsync(stop.Token);
+
+        var observed = await Assert.ThrowsAsync<InvalidOperationException>(() => connection.ObserveStoppedAsync(stop.Token));
+        Assert.Same(failure, observed);
+        Assert.Equal(1, Volatile.Read(ref disposed));
+        Assert.False(listener.Pending());
+    }
+
     private static async Task AssertOwnerFramesDrainToEofAsync(NetworkStream stream, string owner, CancellationToken token)
     {
         var received = new List<byte>();

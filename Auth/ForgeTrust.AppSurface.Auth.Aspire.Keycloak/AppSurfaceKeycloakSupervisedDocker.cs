@@ -39,20 +39,27 @@ internal sealed class SupervisedDocker
         _clientExecutable = clientExecutable;
     }
 
+    /// <summary>Checks the endpoint and exact Docker command arguments without dispatching the command.</summary>
+    /// <exception cref="IOException">The endpoint or arguments fail local admission.</exception>
+    internal void ValidateCommandArguments(string[]? args)
+    {
+        if (!IsSupportedEndpoint(_endpoint) || args is null || args.Length > MaximumArgumentCount
+            || args.Any(argument => argument is null || argument.IndexOf('\0') >= 0)
+            || ArgumentBytes(args) > MaximumArgumentBytes)
+            throw Failure();
+    }
+
     /// <summary>Runs one Docker CLI argument vector without a shell and returns bounded, trimmed standard output.</summary>
     /// <param name="ct">Cancellation token for the command; cancellation kills the local Docker client.</param>
     /// <param name="args">Docker subcommand and arguments, passed individually through <see cref="ProcessStartInfo.ArgumentList"/>.</param>
     /// <returns>Standard output, limited to one mebibyte before UTF-8 decoding.</returns>
-    /// <remarks>After caller cancellation the client is killed without waiting to confirm its exit. Internal deadline cleanup is bounded to one second and is interrupted immediately if the caller cancels.</remarks>
+    /// <remarks>Standard error is discarded and has the same independent byte limit as standard output. After caller cancellation the client is killed without waiting to confirm its exit. Internal deadline cleanup is bounded to one second and is interrupted immediately if the caller cancels.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancelled the command.</exception>
     /// <exception cref="IOException">The endpoint, process, output, exit status, or command deadline could not be verified.</exception>
     internal async Task<string> RunAsync(CancellationToken ct, params string[] args)
     {
         ct.ThrowIfCancellationRequested();
-        if (!IsSupportedEndpoint(_endpoint) || args is null || args.Length > MaximumArgumentCount
-            || args.Any(argument => argument is null || argument.IndexOf('\0') >= 0)
-            || ArgumentBytes(args) > MaximumArgumentBytes)
-            throw Failure();
+        ValidateCommandArguments(args);
 
         if (_inventoryCommand is not null)
         {
@@ -91,7 +98,7 @@ internal sealed class SupervisedDocker
                 throw Failure();
 
             stdout = ReadStdoutAsync(process.StandardOutput.BaseStream, command);
-            stderr = DiscardStderrAsync(process.StandardError.BaseStream, command);
+            stderr = DrainPipeAsync(process.StandardError.BaseStream, Stream.Null, command);
             await process.WaitForExitAsync(command.Token).ConfigureAwait(false);
             var bytes = await stdout.ConfigureAwait(false);
             await stderr.ConfigureAwait(false);
@@ -198,17 +205,34 @@ internal sealed class SupervisedDocker
         catch { throw Failure(); }
     }
 
-    /// <summary>Observes a container by exact name, optional full identifier, and exact run-ownership label.</summary>
+    /// <summary>Observes liveness and completion by exact name, full identifier when known, and run label.</summary>
     /// <param name="name">The exact Docker container name, without Docker inspect's leading slash.</param>
     /// <param name="expectedId">The required full native identifier, or <see langword="null"/> when only the name is known.</param>
     /// <param name="expectedRun">The exact value required for the <c>appsurface.run</c> configuration label.</param>
     /// <param name="ct">Cancellation token for each bounded Docker command.</param>
-    /// <param name="requireProfile">Whether to read the additional fields used to verify ownership.</param>
     /// <returns>A detached observation, or <see langword="null"/> only when the required name and identifier are both absent.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled an inventory command.</exception>
     /// <exception cref="IOException">The name, identifier, inspect snapshot, run label, or required field shape could not be verified.</exception>
-    internal async Task<SupervisedObservedContainer?> ContainerAsync(string name, string? expectedId, string expectedRun,
-        CancellationToken ct, bool requireProfile = false)
+    internal Task<SupervisedContainerState?> ContainerStateAsync(
+        string name, string? expectedId, string expectedRun, CancellationToken ct) =>
+        InspectContainerAsync(name, expectedId, expectedRun, ct, static (_, _, state, _) => state);
+
+    /// <summary>Observes container state and its required execution profile from one exact inspect snapshot.</summary>
+    /// <param name="name">The exact Docker container name, without Docker inspect's leading slash.</param>
+    /// <param name="expectedId">The full recorded identifier, or <see langword="null"/> when only the name is known.</param>
+    /// <param name="expectedRun">The exact value required for the <c>appsurface.run</c> configuration label.</param>
+    /// <param name="ct">Cancellation token for each bounded Docker command.</param>
+    /// <returns>A detached inventory, or <see langword="null"/> only when the required name and identifier are both absent.</returns>
+    /// <exception cref="OperationCanceledException">The caller cancelled an inventory command.</exception>
+    /// <exception cref="IOException">The identity, state, or required profile fields could not be verified.</exception>
+    internal Task<SupervisedContainerInventory?> ContainerInventoryAsync(
+        string name, string? expectedId, string expectedRun, CancellationToken ct) =>
+        InspectContainerAsync(name, expectedId, expectedRun, ct,
+            static (item, host, state, execution) => new SupervisedContainerInventory(state, ReadProfile(item, host, execution)));
+
+    private async Task<T?> InspectContainerAsync<T>(string name, string? expectedId, string expectedRun,
+        CancellationToken ct, Func<JsonElement, JsonElement, SupervisedContainerState, SupervisedContainerExecutionSettings, T> project)
+        where T : class
     {
         try
         {
@@ -236,8 +260,15 @@ internal sealed class SupervisedDocker
                 throw Failure();
 
             var id = expectedId ?? byName[0];
-            return await ReadInspectAsync(ct, item => ReadObservedContainer(item, name, id, expectedRun, requireProfile),
-                "inspect", id).ConfigureAwait(false);
+            return await ReadInspectAsync(ct, item =>
+            {
+                var host = RequiredObject(item, "HostConfig");
+                var configuration = RequiredObject(item, "Config");
+                var state = ReadContainerState(item, configuration, name, id, expectedRun);
+                // State-only observations still qualify the required execution-setting fields.
+                var execution = ReadExecutionSettings(item, configuration, host);
+                return project(item, host, state, execution);
+            }, "inspect", id).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { throw; }
         catch { throw Failure(); }
@@ -246,22 +277,12 @@ internal sealed class SupervisedDocker
     private static async Task<byte[]> ReadStdoutAsync(Stream stream, CancellationTokenSource command)
     {
         using var output = new MemoryStream();
-        var buffer = new byte[8192];
-        while (true)
-        {
-            var count = await stream.ReadAsync(buffer, command.Token).ConfigureAwait(false);
-            if (count == 0)
-                return output.ToArray();
-            if (output.Length + count > MaximumOutputBytes)
-            {
-                command.Cancel();
-                throw Failure();
-            }
-            output.Write(buffer, 0, count);
-        }
+        await DrainPipeAsync(stream, output, command).ConfigureAwait(false);
+        return output.ToArray();
     }
 
-    private static async Task DiscardStderrAsync(Stream stream, CancellationTokenSource command)
+    /// <summary>Drains one pipe into its destination and cancels the command on per-pipe overflow.</summary>
+    private static async Task DrainPipeAsync(Stream stream, Stream destination, CancellationTokenSource command)
     {
         var buffer = new byte[8192];
         var total = 0;
@@ -276,6 +297,7 @@ internal sealed class SupervisedDocker
                 command.Cancel();
                 throw Failure();
             }
+            destination.Write(buffer, 0, count);
         }
     }
 
@@ -415,20 +437,38 @@ internal sealed class SupervisedDocker
         return new SupervisedVolume(name, driver, scope, createdAt, mountpoint);
     }
 
-    private static SupervisedObservedContainer ReadObservedContainer(JsonElement item, string expectedName, string expectedId,
-        string expectedRun, bool requireProfile)
+    private static SupervisedContainerState ReadContainerState(JsonElement item, JsonElement configuration,
+        string expectedName, string expectedId, string expectedRun)
     {
         var id = RequiredString(item, "Id");
         if (id != expectedId)
             throw Failure();
 
         var nativeName = RequiredString(item, "Name");
-        var configuration = RequiredObject(item, "Config");
-        var image = RequiredString(configuration, "Image");
-        var imageId = RequiredString(item, "Image");
         var labels = RequiredObject(configuration, "Labels");
         var run = RequiredString(labels, "appsurface.run");
-        var host = RequiredObject(item, "HostConfig");
+        var state = RequiredObject(item, "State");
+        var running = RequiredBoolean(state, "Running");
+        var paused = RequiredBoolean(state, "Paused");
+        var restarting = RequiredBoolean(state, "Restarting");
+        var hostPid = RequiredInt32(state, "Pid");
+        var status = RequiredString(state, "Status");
+
+        if (nativeName != "/" + expectedName || run != expectedRun || string.IsNullOrEmpty(status))
+            throw Failure();
+
+        return new SupervisedContainerState(id, expectedName, running, paused, restarting, hostPid, status,
+            OptionalInt32(state, "ExitCode"));
+    }
+
+    private static SupervisedContainerExecutionSettings ReadExecutionSettings(
+        JsonElement item, JsonElement configuration, JsonElement host)
+    {
+        var image = RequiredString(configuration, "Image");
+        var imageId = RequiredString(item, "Image");
+        if (string.IsNullOrEmpty(image) || string.IsNullOrEmpty(imageId))
+            throw Failure();
+
         var pidMode = RequiredString(host, "PidMode");
         var networkMode = RequiredString(host, "NetworkMode");
         var init = TryGetOptionalProperty(host, "Init", out var initElement)
@@ -443,23 +483,12 @@ internal sealed class SupervisedDocker
         var privileged = RequiredBoolean(host, "Privileged");
         var readonlyRoot = RequiredBoolean(host, "ReadonlyRootfs");
         var user = RequiredString(configuration, "User");
-        var state = RequiredObject(item, "State");
-        var running = RequiredBoolean(state, "Running");
-        var paused = RequiredBoolean(state, "Paused");
-        var restarting = RequiredBoolean(state, "Restarting");
-        var hostPid = RequiredInt32(state, "Pid");
-        var status = RequiredString(state, "Status");
-
-        if (nativeName != "/" + expectedName || run != expectedRun
-            || string.IsNullOrEmpty(image) || string.IsNullOrEmpty(imageId) || string.IsNullOrEmpty(status))
-            throw Failure();
-
-        return new SupervisedObservedContainer(id, expectedName, image, imageId, pidMode, networkMode, init,
-            running, paused, restarting, hostPid, status, restartPolicy, privileged, readonlyRoot, user,
-            OptionalInt32(state, "ExitCode"), requireProfile ? ReadProfile(item, host) : null);
+        return new SupervisedContainerExecutionSettings(image, imageId, pidMode, networkMode, init,
+            restartPolicy, privileged, readonlyRoot, user);
     }
 
-    private static SupervisedContainerProfileProof ReadProfile(JsonElement item, JsonElement host)
+    private static SupervisedContainerProfileProof ReadProfile(JsonElement item, JsonElement host,
+        SupervisedContainerExecutionSettings execution)
     {
         var added = RequiredProperty(host, "CapAdd");
         var capAdd = added.ValueKind switch
@@ -486,7 +515,7 @@ internal sealed class SupervisedDocker
             _ => throw Failure()
         };
 
-        return new SupervisedContainerProfileProof(capAdd, capDrop, securityOptions,
+        return new SupervisedContainerProfileProof(execution, capAdd, capDrop, securityOptions,
             RequiredProperty(host, "PidsLimit").GetInt64(), RequiredProperty(host, "Memory").GetInt64(),
             RequiredProperty(host, "Devices").GetArrayLength(), mounts, portBindings);
     }
@@ -591,28 +620,17 @@ internal sealed class SupervisedDocker
 /// <remarks>Record equality compares all five verified values using their normal ordinal string equality.</remarks>
 internal sealed record SupervisedVolume(string Name, string Driver, string Scope, string CreatedAt, string Mountpoint);
 
-/// <summary>Typed identity and liveness observation returned by <see cref="SupervisedDocker.ContainerAsync"/>.</summary>
+/// <summary>Typed identity and liveness observation returned by <see cref="SupervisedDocker.ContainerStateAsync"/>.</summary>
 /// <param name="Id">Full native 64-character lowercase hexadecimal container identifier.</param>
 /// <param name="Name">Exact container name without Docker inspect's leading slash.</param>
-/// <param name="Image">Configured image reference from <c>Config.Image</c>.</param>
-/// <param name="ImageId">Native image identifier from Docker's top-level <c>Image</c> field.</param>
-/// <param name="PidMode">Host PID mode, including the empty default value.</param>
-/// <param name="NetworkMode">Host network mode.</param>
-/// <param name="Init">Host init setting, with missing or null represented as false.</param>
 /// <param name="Running">Required container running state from the inspect result.</param>
 /// <param name="Paused">Required container paused state from the inspect result.</param>
 /// <param name="Restarting">Required container restarting state from the inspect result.</param>
 /// <param name="HostPid">Required host process identifier from Docker.</param>
 /// <param name="Status">Required nonempty human-readable Docker state status.</param>
-/// <param name="RestartPolicy">Restart policy name from the host configuration.</param>
-/// <param name="Privileged">Whether Docker reports privileged mode.</param>
-/// <param name="ReadonlyRoot">Whether Docker reports a read-only root filesystem.</param>
-/// <param name="User">Configured container user from <c>Config.User</c>.</param>
 /// <param name="ExitCode">Container exit code, when reported as an integer.</param>
-/// <param name="Profile">Typed proof-only details, parsed for ownership verification.</param>
-internal sealed record SupervisedObservedContainer(string Id, string Name, string Image, string ImageId,
-    string PidMode, string NetworkMode, bool Init, bool Running, bool Paused, bool Restarting, int HostPid, string Status,
-    string RestartPolicy, bool Privileged, bool ReadonlyRoot, string User, int? ExitCode, SupervisedContainerProfileProof? Profile)
+internal sealed record SupervisedContainerState(string Id, string Name, bool Running, bool Paused,
+    bool Restarting, int HostPid, string Status, int? ExitCode)
 {
     /// <summary>Requires an exited or created container with no live process, pause, or restart in progress.</summary>
     /// <remarks>This checks the observed process state. Removal also requires verification against the recorded ownership profile.</remarks>
@@ -622,11 +640,39 @@ internal sealed record SupervisedObservedContainer(string Id, string Name, strin
         if (Running || Paused || Restarting || HostPid != 0 || Status is not ("exited" or "created"))
             throw new IOException("Owned stopped state could not be verified.");
     }
+
+    /// <summary>Verifies stopped state and returns the exit code when the container exited and Docker reported a code.</summary>
+    /// <returns>The reported exit code, or null for a created container or an unreported exit code.</returns>
+    /// <exception cref="IOException">The observation does not establish a definite stopped state.</exception>
+    internal int? GetStoppedExitCode()
+    {
+        RequireStoppedState();
+        return Status == "exited" ? ExitCode : null;
+    }
 }
 
-/// <summary>Typed Docker details needed only for recorded-profile verification.</summary>
-internal sealed record SupervisedContainerProfileProof(string[]? CapAdd, string?[] CapDrop, string?[] SecurityOptions,
-    long ProcessLimit, long MemoryBytes, int DeviceCount, SupervisedObservedMount[] Mounts, SupervisedObservedPortBinding[] PortBindings);
+/// <summary>Required execution settings qualified in every inspect snapshot and compared with the recorded launch profile.</summary>
+/// <param name="Image">Configured image reference from <c>Config.Image</c>.</param>
+/// <param name="ImageId">Native image identifier from Docker's top-level <c>Image</c> field.</param>
+/// <param name="PidMode">Host PID mode, including the empty default value.</param>
+/// <param name="NetworkMode">Host network mode.</param>
+/// <param name="Init">Host init setting, with missing or null represented as false.</param>
+/// <param name="RestartPolicy">Restart policy name from the host configuration.</param>
+/// <param name="Privileged">Whether Docker reports privileged mode.</param>
+/// <param name="ReadonlyRoot">Whether Docker reports a read-only root filesystem.</param>
+/// <param name="User">Configured container user from <c>Config.User</c>.</param>
+internal sealed record SupervisedContainerExecutionSettings(string Image, string ImageId, string PidMode,
+    string NetworkMode, bool Init, string RestartPolicy, bool Privileged, bool ReadonlyRoot, string User);
+
+/// <summary>Pairs the state and required execution profile read from the same Docker inspect object.</summary>
+/// <param name="State">The exact container's detached identity and liveness observation.</param>
+/// <param name="Profile">The observed profile fields to compare with the recorded launch intent.</param>
+internal sealed record SupervisedContainerInventory(SupervisedContainerState State, SupervisedContainerProfileProof Profile);
+
+/// <summary>Typed Docker details used for recorded-profile verification.</summary>
+internal sealed record SupervisedContainerProfileProof(SupervisedContainerExecutionSettings Execution,
+    string[]? CapAdd, string?[] CapDrop, string?[] SecurityOptions, long ProcessLimit, long MemoryBytes,
+    int DeviceCount, SupervisedObservedMount[] Mounts, SupervisedObservedPortBinding[] PortBindings);
 
 /// <summary>Typed details for one Docker mount.</summary>
 internal sealed record SupervisedObservedMount(string? Type, string? Source, string? Name, string? Destination, bool? Writable);

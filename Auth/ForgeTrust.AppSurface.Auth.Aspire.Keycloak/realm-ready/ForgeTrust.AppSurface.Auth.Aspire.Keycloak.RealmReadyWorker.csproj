@@ -22,4 +22,10 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests" />
   </ItemGroup>
 
+  <!-- Reset the adapter-owned closure only when its Publish executes. MSBuild may reuse Publish during pack. -->
+  <Target Name="RefreshRealmReadyWorkerClosure" BeforeTargets="PrepareForPublish"
+          Condition="'$(_AppSurfaceKeycloakRefreshWorkerClosure)' == 'true'">
+    <RemoveDir Directories="$(PublishDir)" />
+  </Target>
+
 </Project>

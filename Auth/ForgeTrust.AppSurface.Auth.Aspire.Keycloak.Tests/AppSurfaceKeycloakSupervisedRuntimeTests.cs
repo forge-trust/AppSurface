@@ -26,7 +26,9 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         Acknowledged,
         StartAcknowledgementLost,
         MarkerSaveRefused,
-        AbsentAtVerification
+        AbsentAtVerification,
+        MarkerReplacedAfterCreateAcknowledgement,
+        MarkerReplacedAfterCreatedUnrecorded
     }
 
     [Theory]
@@ -34,6 +36,8 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
     [InlineData(AnchorLaunch.Acknowledged)]
     [InlineData(AnchorLaunch.MarkerSaveRefused)]
     [InlineData(AnchorLaunch.AbsentAtVerification)]
+    [InlineData(AnchorLaunch.MarkerReplacedAfterCreateAcknowledgement)]
+    [InlineData(AnchorLaunch.MarkerReplacedAfterCreatedUnrecorded)]
     public async Task RunAsyncSettlesAnchorLaunchAndCleansOnlyAfterVerifiedStop(AnchorLaunch launch)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
@@ -41,6 +45,9 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         var uncertain = launch == AnchorLaunch.StartAcknowledgementLost;
         var refuseMarkerSave = launch == AnchorLaunch.MarkerSaveRefused;
         var absent = launch == AnchorLaunch.AbsentAtVerification;
+        var markerReplacedAfterCreateAcknowledgement = launch == AnchorLaunch.MarkerReplacedAfterCreateAcknowledgement;
+        var markerReplacedAfterCreatedUnrecorded = launch == AnchorLaunch.MarkerReplacedAfterCreatedUnrecorded;
+        var markerReplaced = markerReplacedAfterCreateAcknowledgement || markerReplacedAfterCreatedUnrecorded;
         using var directory = new TempDirectory();
         var physicalRoot = Directory.ResolveLinkTarget("/var", returnFinalTarget: true) is { } varDirectory
             && directory.Path.StartsWith("/var/", StringComparison.Ordinal)
@@ -52,12 +59,9 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
 
         var commands = new ConcurrentQueue<string[]>();
         string? ownerId = null;
-        string? runLabel = null;
         string? nativeName = null;
-        string? nativeImage = null;
-        string? nativeUser = null;
-        string? nativeMounts = null;
-        string? nativePorts = null;
+        string? createdName = null;
+        SyntheticDockerCreateProjection? createProjection = null;
         var nativeStatus = "created";
         var docker = new SupervisedDocker(DockerEndpoint(), (ct, args) =>
         {
@@ -68,17 +72,20 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
             if (args[0] == "create")
             {
                 ownerId = args.Single(a => a.StartsWith("appsurface.run=", StringComparison.Ordinal))["appsurface.run=".Length..];
-                runLabel = ownerId;
-                nativeName = ValueAfter(args, "--name");
-                nativeImage = args[Array.IndexOf(args, "--entrypoint") + 2];
-                nativeUser = ValueAfter(args, "--user");
-                nativeMounts = JsonSerializer.Serialize(ReadMounts(args));
-                nativePorts = JsonSerializer.Serialize(ReadPublishedPorts(args));
+                createProjection = SyntheticDockerCreateProjection.FromArguments(ContainerId, ImageId, args);
+                nativeName = createProjection.Name;
+                createdName = nativeName;
                 return Task.FromResult(ContainerId);
             }
-            if (args[0] == "ps") return Task.FromResult(nativeName is null ? string.Empty : ContainerId);
+            if (args[0] == "ps")
+            {
+                var filter = ValueAfter(args, "--filter");
+                if (markerReplacedAfterCreateAcknowledgement && filter == "id=" + ContainerId)
+                    return Task.FromResult(ContainerId);
+                return Task.FromResult(nativeName is null ? string.Empty : ContainerId);
+            }
             if (args[0] == "inspect" && args[1] == ContainerId)
-                return Task.FromResult(InspectJson(runLabel!, nativeName!, nativeImage!, nativeUser!, nativeMounts!, nativePorts!, nativeStatus));
+                return Task.FromResult(createProjection!.InspectJson(nativeStatus, exitCode: 0, runningPid: 100));
             if (args[0] == "start" && args[1] == ContainerId)
             {
                 if (nativeName is null) throw new IOException("Synthetic container is absent.");
@@ -133,17 +140,36 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
             builder, registration.Desired, username, password);
         var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings, docker);
         var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
-        run.WithSeed(new("seed-workload", payload, "App.dll", []));
+        const string privateInputValue = "synthetic-private-input-value";
+        var seed = new AppSurfaceKeycloakSupervisedWorkload("seed-workload", payload, "App.dll", []);
+        if (markerReplaced)
+        {
+            var seedCredential = builder.AddParameter("seed-credential", () => privateInputValue, secret: true);
+            seed = seed with { PrivateInputs = seed.PrivateInputs.Add("SeedCredential", seedCredential) };
+        }
+        run.WithSeed(seed);
         run.WithWeb(new("web-workload", payload, "App.dll", []));
 
         var leaseKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("synthetic-daemon\ndisposable-" + run.OwnerId))).ToLowerInvariant();
         var leaseDirectory = TestPathUtils.PathUnder(execution.LeaseRoot, leaseKey);
         var markerPath = TestPathUtils.PathUnder(leaseDirectory, "active.json");
         UnixFileMode? originalLeaseMode = null;
+        byte[]? markerBytesAtReplacement = null;
         run.LifecycleObservation = (phase, _) =>
         {
             if (absent && phase == "anchor-created")
                 nativeName = null;
+            if (markerReplacedAfterCreateAcknowledgement && phase == "anchor-create-ack")
+            {
+                ReplaceMarkerWithSameBytesAtNewInode();
+                nativeName = null;
+            }
+            if (markerReplacedAfterCreatedUnrecorded && phase == "anchor-created-unrecorded")
+            {
+                ReplaceMarkerWithSameBytesAtNewInode();
+                // Model the exact acknowledged anchor as already stopped before its ID reaches the marker.
+                nativeStatus = "exited";
+            }
             if (refuseMarkerSave && phase == "anchor-start-ack")
             {
                 if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
@@ -175,7 +201,7 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
             if (originalLeaseMode is { } mode) File.SetUnixFileMode(leaseDirectory, mode);
         }
 
-        var retained = uncertain || refuseMarkerSave;
+        var retained = uncertain || refuseMarkerSave || markerReplaced;
         Assert.Equal(1, result.ExitCode);
         Assert.Equal(retained ? "ASKEYC034" : "ASKEYC031", result.Code);
         Assert.Equal(retained, result.ActiveRetained);
@@ -183,18 +209,31 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         Assert.InRange(result.StopSeconds, 0, 30);
         Assert.True(Guid.TryParseExact(ownerId, "N", out _));
         Assert.Equal(ownerId, run.OwnerId);
-        Assert.Equal(retained ? "appsurface-owned-" + ownerId + "-anchor" : null, nativeName);
-        Assert.Equal(execution.RuntimeImage, nativeImage);
-        Assert.Equal(runLabel, ownerId);
+        Assert.Equal(retained && !markerReplacedAfterCreateAcknowledgement ? "appsurface-owned-" + ownerId + "-anchor" : null,
+            nativeName);
+        Assert.NotNull(createProjection);
+        Assert.Equal(execution.RuntimeImage, createProjection.Image);
+        Assert.Equal(createProjection.RunLabel, ownerId);
 
         var observed = commands.ToArray();
         Assert.Contains(observed, command => command[0] == "info");
         Assert.Contains(observed, command => command[0] == "create" && command.Contains("appsurface.run=" + ownerId, StringComparer.Ordinal)
             && command.Contains("appsurface.supervised=1", StringComparer.Ordinal));
-        if (absent)
+        if (absent || markerReplacedAfterCreateAcknowledgement)
         {
+            Assert.NotNull(createdName);
+            Assert.Contains(observed, command => command.SequenceEqual(
+                ["ps", "-aq", "--no-trunc", "--filter", "name=^/" + createdName + "$"]));
             Assert.Contains(observed, command => command.SequenceEqual(["ps", "-aq", "--no-trunc", "--filter", "id=" + ContainerId]));
             Assert.DoesNotContain(observed, command => command[0] is "inspect" or "start");
+        }
+        else if (markerReplacedAfterCreatedUnrecorded)
+        {
+            Assert.NotNull(createdName);
+            Assert.Contains(observed, command => command.SequenceEqual(
+                ["ps", "-aq", "--no-trunc", "--filter", "name=^/" + createdName + "$"]));
+            Assert.Single(observed, command => command.SequenceEqual(["inspect", ContainerId]));
+            Assert.DoesNotContain(observed, command => command[0] == "start");
         }
         else
         {
@@ -210,7 +249,30 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         if (retained)
         {
             using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
-            Assert.True(marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
+            Assert.Equal(!markerReplacedAfterCreatedUnrecorded, marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
+            if (markerReplaced)
+            {
+                Assert.NotNull(markerBytesAtReplacement);
+                Assert.Equal(markerBytesAtReplacement, File.ReadAllBytes(markerPath));
+                var privateInputPath = TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "seed-workload", "input.json");
+                Assert.True(File.Exists(privateInputPath));
+                using var privateInput = JsonDocument.Parse(File.ReadAllText(privateInputPath));
+                Assert.Equal(privateInputValue, privateInput.RootElement.GetProperty("SeedCredential").GetString());
+                var anchor = Assert.Single(marker.RootElement.GetProperty("Containers").EnumerateArray());
+                Assert.Equal(JsonValueKind.Null, anchor.GetProperty("Id").ValueKind);
+            }
+        }
+
+        void ReplaceMarkerWithSameBytesAtNewInode()
+        {
+            if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
+            markerBytesAtReplacement = File.ReadAllBytes(markerPath);
+            var replacementPath = TestPathUtils.PathUnder(leaseDirectory, "active-replacement.json");
+            File.WriteAllBytes(replacementPath, markerBytesAtReplacement);
+            File.SetUnixFileMode(replacementPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            // A same-directory rename replaces the marker with a separate inode carrying the same bytes.
+            File.Move(replacementPath, markerPath, overwrite: true);
+            Assert.Equal(markerBytesAtReplacement, File.ReadAllBytes(markerPath));
         }
     }
 
@@ -234,55 +296,6 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
     }
 
     private static string ValueAfter(string[] arguments, string flag) => arguments[Array.IndexOf(arguments, flag) + 1];
-
-    private static object[] ReadMounts(string[] args)
-    {
-        var mounts = new List<object>();
-        for (var index = 0; index < args.Length; index++)
-        {
-            if (args[index] != "--mount") continue;
-            var values = args[++index].Split(',').Select(part => part.Split('=', 2)).Where(pair => pair.Length == 2).ToDictionary(pair => pair[0], pair => pair[1], StringComparer.Ordinal);
-            mounts.Add(new { Type = values["type"], Source = values["source"], Destination = values["target"], RW = !args[index].EndsWith(",readonly", StringComparison.Ordinal) });
-        }
-        return mounts.ToArray();
-    }
-
-    private static object ReadPublishedPorts(string[] args)
-    {
-        var ports = new Dictionary<string, object[]>();
-        for (var index = 0; index < args.Length; index++)
-        {
-            if (args[index] != "--publish") continue;
-            var fields = args[++index].Split(':');
-            ports.Add(fields[2] + "/tcp", [new { HostIp = fields[0], HostPort = fields[1] }]);
-        }
-        return ports;
-    }
-
-    private static string InspectJson(string runLabel, string name, string image, string user, string mountsJson, string portsJson, string status)
-    {
-        using var mounts = JsonDocument.Parse(mountsJson);
-        using var ports = JsonDocument.Parse(portsJson);
-        return JsonSerializer.Serialize(new[]
-        {
-            new
-            {
-                Id = ContainerId,
-                Name = "/" + name,
-                Image = ImageId,
-                Config = new { Image = image, Labels = new Dictionary<string, string> { ["appsurface.run"] = runLabel, ["appsurface.supervised"] = "1" }, User = user },
-                HostConfig = new
-                {
-                    PidMode = "", NetworkMode = "bridge", Init = true, RestartPolicy = new { Name = "no" }, Privileged = false,
-                    ReadonlyRootfs = true, CapAdd = Array.Empty<string>(), CapDrop = new[] { "ALL" }, SecurityOpt = new[] { "no-new-privileges" },
-                    PidsLimit = 256, Memory = 512L * 1024 * 1024, Devices = Array.Empty<object>(), PortBindings = ports.RootElement
-                },
-                State = new { Running = status == "running", Paused = false, Restarting = false,
-                    Pid = status == "running" ? 100 : 0, Status = status, ExitCode = 0 },
-                Mounts = mounts.RootElement
-            }
-        });
-    }
 
     private sealed class PublishAfterResourcesCreatedHostedService(IServiceProvider services) : IHostedService
     {

@@ -145,36 +145,39 @@ internal sealed class SupervisedVolumeLease : IDisposable
         CaptureActive();
     }
 
-    /// <summary>Removes the active marker only when identity and bytes still match the captured marker.</summary>
-    internal void ClearActive()
+    /// <summary>Clears the observed active marker within the original stop deadline.</summary>
+    /// <remarks>
+    /// Verify stopped workloads before calling. The lease rechecks the marker's file identity and bytes
+    /// before removal. If removal or the final deadline check fails, it attempts to restore the original
+    /// bytes under the same directory and lock identity, without overwriting any marker.
+    /// </remarks>
+    /// <param name="deadline">The deadline already used to verify stopped workloads.</param>
+    /// <param name="expected">The original record bytes when clearing through guarded recovery.</param>
+    /// <param name="syncDirectory">An optional directory sync substitute for testing uncertain removal.</param>
+    internal void ClearActive(
+        SupervisedKeycloakStopDeadline deadline, byte[]? expected = null, Func<bool>? syncDirectory = null)
     {
         ThrowIfDisposed();
-        VerifyActiveUnchanged();
         var original = _expectedActive ?? throw new QualifiedOwnershipFailure("MarkerChanged");
+        if (expected is not null && !original.Bytes.AsSpan().SequenceEqual(expected))
+            throw new QualifiedOwnershipFailure("MarkerChanged");
+
+        VerifyActiveUnchanged();
+        deadline.ThrowIfExpired();
         try
         {
-            _directory.Delete(ActiveMarkerName);
+            _directory.Delete(ActiveMarkerName, syncDirectory);
             _expectedActive = null;
+            deadline.ThrowIfExpired();
         }
         catch
         {
-            // Delete may unlink successfully and then report a directory-sync failure. Restore the
-            // exact acquired marker without clobbering a concurrent replacement while still leased.
+            _directory.VerifyAnchor();
             if (!_directory.Exists(ActiveMarkerName))
-            {
-                _directory.WriteNew(ActiveMarkerName, original.Bytes.ToArray());
-                CaptureActive();
-            }
+                WriteNewActive(original.Bytes);
             throw;
         }
     }
-
-    /// <summary>
-    /// Restores a marker with a no-clobber create, but only if the marker is missing while this
-    /// lease is held. Intended for recovery after a deadline failure; it never overwrites a marker.
-    /// </summary>
-    /// <param name="bytes">Opaque nonsecret marker bytes, from 2 bytes through 64 KiB.</param>
-    internal void RestoreActive(byte[] bytes) => WriteNewActive(bytes);
 
     /// <summary>Releases in-process and native locks without cleaning durable marker state.</summary>
     public void Dispose()

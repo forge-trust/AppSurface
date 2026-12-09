@@ -1,5 +1,8 @@
+extern alias DogfoodAssembly;
+
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Coverage;
+using CoverageDogfoodResultValidation = DogfoodAssembly::CoverageDogfoodResultValidation;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 

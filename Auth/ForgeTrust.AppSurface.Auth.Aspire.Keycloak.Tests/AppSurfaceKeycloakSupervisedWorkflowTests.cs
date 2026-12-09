@@ -89,6 +89,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: WorkloadFailure.SeedTimeout, Confidential: false, UnverifiedStop: false, Storage: null));
 
     [Fact]
+    public Task RejectsOversizedRequiredSeedArgumentsBeforeCreatingTheSeed()
+        => RunScenarioAsync(new WorkflowScenario(
+            Failure: WorkloadFailure.SeedArgumentsOverCommandBudget, Confidential: false, UnverifiedStop: false, Storage: null));
+
+    [Fact]
     public Task CallerCancellationDuringRequiredSeedStopsItBeforeCleanupAndWithholdsWeb()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.SeedCancelled, Confidential: false, UnverifiedStop: false, Storage: null));
@@ -184,6 +189,22 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: reservesOwnership ? WorkloadFailure.None : WorkloadFailure.UnownedProject,
             Confidential: false, UnverifiedStop: false, Storage: null, HostStopFailure: true));
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task HostStopPastDeadlineRetainsTheMarkerAndDefersDisposal(bool synchronous)
+        => RunScenarioAsync(new WorkflowScenario(
+            Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null,
+            HoldHostStopSynchronously: synchronous));
+
+    [Theory]
+    [InlineData("--pids-limit")]
+    [InlineData("--cap-drop")]
+    public Task MissingCreateFlagRejectsServerBeforeStart(string flag)
+        => RunScenarioAsync(new WorkflowScenario(
+            Failure: WorkloadFailure.ServerProfileMismatch, Confidential: false, UnverifiedStop: false, Storage: null,
+            OmittedServerCreateFlag: flag));
+
     [Fact]
     public Task CancellationBeforeDockerCreateAllowsVerifiedCleanup()
         => RunScenarioAsync(new WorkflowScenario(
@@ -194,13 +215,30 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.TransportUnavailable, Confidential: false, UnverifiedStop: false, Storage: null));
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task WorkflowPastStopDeadlineRetainsTheLeaseUntilTheLateWorkflowSettles(bool holdCancellationCallback)
+        => RunScenarioAsync(new WorkflowScenario(
+            Failure: WorkloadFailure.WorkflowPastStopDeadline, Confidential: false, UnverifiedStop: false, Storage: null,
+            HoldCancellationCallback: holdCancellationCallback));
+
     private enum WorkloadFailure
     {
         None, SeedNonzero, SeedTimeout, SeedCancelled, SeedSecretInArguments, SeedSecretInEnvironmentName, SeedSecretInEnvironmentValue,
+        SeedArgumentsOverCommandBudget,
         WebExit, ServerExit, WorkerNonzero, MissingReference, AnchorStartAcknowledgement, TransportUnavailable, OwnerLossDuringWorkflow,
-        FenceFailureAfterStop,
-        UnownedProject, CancelBeforeCreate, WorkerStillCreated, SeedStillCreated
+        FenceFailureAfterStop, ServerProfileMismatch,
+        UnownedProject, CancelBeforeCreate, WorkerStillCreated, SeedStillCreated, WorkflowPastStopDeadline
     }
+
+    private enum LastCreatedWorkload { None, Anchor, Server, Worker, Seed, Web }
+
+    private enum ShutdownTrigger { WorkflowExit, CancelAfterReady, FailAfterReady, CancelDuringSeed, HoldWorkflowAtReady }
+
+    private readonly record struct WorkflowOutcome(
+        string Code, string? FailurePhase, LastCreatedWorkload LastCreated,
+        ShutdownTrigger Shutdown = ShutdownTrigger.WorkflowExit, bool RetainMarker = false);
 
     private sealed record WorkflowScenario(
         WorkloadFailure Failure,
@@ -212,46 +250,80 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         bool PublicThemeAndSeeds = false,
         bool DelayedWebStop = false,
         bool AttachLifecycleObservation = true,
-        bool HostStopFailure = false)
+        bool HostStopFailure = false,
+        bool HoldCancellationCallback = false,
+        bool? HoldHostStopSynchronously = null,
+        string? OmittedServerCreateFlag = null)
     {
-        internal bool RetainActive => UnverifiedStop || InventoryDrift is not null
-            || Failure is WorkloadFailure.AnchorStartAcknowledgement or WorkloadFailure.FenceFailureAfterStop
-            || HostStopFailure && Failure != WorkloadFailure.UnownedProject;
-        internal string ExpectedCode => RetainActive || HostStopFailure || Failure == WorkloadFailure.OwnerLossDuringWorkflow ? "ASKEYC034"
-            : Failure switch
+        // Declare each fault's outcome and shutdown trigger independently of the fixture code that injects it.
+        private WorkflowOutcome FaultOutcome => Failure switch
+        {
+            WorkloadFailure.None => new("Completed", null, LastCreatedWorkload.Web, ShutdownTrigger.CancelAfterReady),
+            WorkloadFailure.SeedNonzero or WorkloadFailure.SeedTimeout or WorkloadFailure.SeedStillCreated
+                => new("ASKEYC031", "RequiredSeed", LastCreatedWorkload.Seed),
+            WorkloadFailure.SeedSecretInArguments or WorkloadFailure.SeedSecretInEnvironmentName or WorkloadFailure.SeedSecretInEnvironmentValue
+                or WorkloadFailure.SeedArgumentsOverCommandBudget
+                => new("ASKEYC031", "RequiredSeed", LastCreatedWorkload.Worker),
+            WorkloadFailure.SeedCancelled
+                => new("ASKEYC032", "AppHost", LastCreatedWorkload.Seed, ShutdownTrigger.CancelDuringSeed),
+            WorkloadFailure.WorkerNonzero or WorkloadFailure.WorkerStillCreated
+                => new("ASKEYC031", "RealmReconciliation", LastCreatedWorkload.Worker),
+            WorkloadFailure.TransportUnavailable
+                => new("ASKEYC031", "TransportReadiness", LastCreatedWorkload.Server),
+            WorkloadFailure.ServerProfileMismatch
+                => new("ASKEYC034", "TransportReadiness", LastCreatedWorkload.Server, RetainMarker: true),
+            WorkloadFailure.WebExit or WorkloadFailure.ServerExit
+                => new("ASKEYC031", "Monitoring", LastCreatedWorkload.Web, ShutdownTrigger.FailAfterReady),
+            WorkloadFailure.UnownedProject => new("ASKEYC028", "Preparation", LastCreatedWorkload.None),
+            WorkloadFailure.MissingReference => new("ASKEYC031", "OwnerFence", LastCreatedWorkload.Anchor),
+            WorkloadFailure.AnchorStartAcknowledgement
+                => new("ASKEYC034", "OwnerFence", LastCreatedWorkload.Anchor, RetainMarker: true),
+            WorkloadFailure.OwnerLossDuringWorkflow => new("ASKEYC034", "OwnerFence", LastCreatedWorkload.Anchor),
+            WorkloadFailure.CancelBeforeCreate => new("ASKEYC032", "AppHost", LastCreatedWorkload.None),
+            WorkloadFailure.FenceFailureAfterStop
+                => new("ASKEYC034", "Shutdown", LastCreatedWorkload.Web, ShutdownTrigger.CancelAfterReady, RetainMarker: true),
+            WorkloadFailure.WorkflowPastStopDeadline
+                => new("ASKEYC034", "Shutdown", LastCreatedWorkload.Web, ShutdownTrigger.HoldWorkflowAtReady, RetainMarker: true),
+            _ => throw new ArgumentOutOfRangeException(nameof(Failure))
+        };
+
+        internal WorkflowOutcome Expected
+        {
+            get
             {
-                WorkloadFailure.None => "Completed",
-                WorkloadFailure.SeedCancelled or WorkloadFailure.CancelBeforeCreate => "ASKEYC032",
-                WorkloadFailure.UnownedProject => "ASKEYC028",
-                _ => "ASKEYC031"
-            };
-        internal int ExpectedExitCode => ExpectedCode == "Completed" ? 0 : 1;
+                var outcome = FaultOutcome;
+                var retainMarker = outcome.RetainMarker || UnverifiedStop || InventoryDrift is not null
+                    || HoldHostStopSynchronously.HasValue || HostStopFailure && Failure != WorkloadFailure.UnownedProject;
+                return retainMarker || HostStopFailure
+                    ? outcome with { Code = "ASKEYC034", FailurePhase = outcome.FailurePhase ?? "Shutdown", RetainMarker = retainMarker }
+                    : outcome;
+            }
+        }
+
         internal bool KeepsSeedRunning => Failure is WorkloadFailure.SeedTimeout or WorkloadFailure.SeedCancelled;
-        internal bool StartsServer => Failure is not (
-            WorkloadFailure.MissingReference or WorkloadFailure.AnchorStartAcknowledgement or WorkloadFailure.OwnerLossDuringWorkflow);
-        internal bool StartsWorker => StartsServer && Failure != WorkloadFailure.TransportUnavailable;
-        internal bool ReachesReady => Failure is WorkloadFailure.None or WorkloadFailure.WebExit
-            or WorkloadFailure.ServerExit or WorkloadFailure.FenceFailureAfterStop;
+        internal bool HasServer => FaultOutcome.LastCreated >= LastCreatedWorkload.Server;
+        internal bool HasWorker => FaultOutcome.LastCreated >= LastCreatedWorkload.Worker;
         internal bool RejectsSecretBeforeSeed => Failure is WorkloadFailure.SeedSecretInArguments
             or WorkloadFailure.SeedSecretInEnvironmentName or WorkloadFailure.SeedSecretInEnvironmentValue;
-        internal bool ExpectsSeed => StartsWorker && !RejectsSecretBeforeSeed
-            && Failure is not (WorkloadFailure.WorkerNonzero or WorkloadFailure.WorkerStillCreated);
         internal bool ExpectsObservation => Storage is not null;
         internal bool ExpectsInitializer => Storage == "new";
-        internal bool ExpectsWeb => ReachesReady;
-        internal bool RetainsMarker => RetainActive;
-        internal bool ExpectsCleanup => !RetainActive && Failure != WorkloadFailure.UnownedProject;
+        internal bool ExpectsCleanup => !Expected.RetainMarker && Failure != WorkloadFailure.UnownedProject;
         internal string[] ExpectedRoles
         {
             get
             {
-                var roles = new List<string> { "anchor" };
-                if (StartsServer) roles.Add("keycloak");
+                var lastCreated = FaultOutcome.LastCreated;
+                var roles = new List<string>();
+                if (lastCreated >= LastCreatedWorkload.Anchor) roles.Add("anchor");
+                if (HasServer) roles.Add("keycloak");
                 if (ExpectsInitializer) roles.Add("initialize");
-                if (StartsWorker) roles.Add("worker");
-                if (ExpectsSeed) roles.Add("seed-workload");
-                if (PublicThemeAndSeeds && ExpectsSeed) roles.Add("second-seed");
-                if (ExpectsWeb) roles.Add("web-workload");
+                if (HasWorker) roles.Add("worker");
+                if (lastCreated >= LastCreatedWorkload.Seed)
+                {
+                    roles.Add("seed-workload");
+                    if (PublicThemeAndSeeds) roles.Add("second-seed");
+                }
+                if (lastCreated == LastCreatedWorkload.Web) roles.Add("web-workload");
                 return roles.ToArray();
             }
         }
@@ -273,8 +345,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
 
             var anchorStartUncertain = failure == WorkloadFailure.AnchorStartAcknowledgement;
             var transportUnavailable = failure == WorkloadFailure.TransportUnavailable;
-            var reachesReady = scenario.ReachesReady;
-            var cancelsDuringSeed = failure == WorkloadFailure.SeedCancelled;
+            var expected = scenario.Expected;
 
             using var directory = new TempDirectory();
             var physicalRoot = Directory.ResolveLinkTarget("/var", returnFinalTarget: true) is { } varDirectory
@@ -312,7 +383,9 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             builder.Configuration["DcpPublisher:DashboardPath"] = TestPathUtils.PathUnder(physicalRoot, "unused-dashboard");
             builder.Services.RemoveAll<IHostedService>();
             builder.Services.AddSingleton<IHostedService, PublishAfterResourcesCreatedHostedService>();
-            builder.Services.AddSingleton<IHostLifetime>(new RuntimeLifetime(scenario.HostStopFailure));
+            var heldHost = scenario.HoldHostStopSynchronously is { } synchronous ? new HeldHostStop(synchronous) : null;
+            var runtimeLifetime = new RuntimeLifetime(scenario.HostStopFailure);
+            builder.Services.AddSingleton<IHostLifetime>(_ => heldHost is null ? runtimeLifetime : heldHost);
 
             var username = builder.AddParameter("test-user", () => "test-user");
             var password = builder.AddParameter("test-password", () => SyntheticAdminPassword, secret: true);
@@ -335,6 +408,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             };
             options.SeededUsers.Clear();
             var expectedKeycloakImage = AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage;
+            string[]? stagedContainerRoles = null;
             if (publicThemeAndSeeds)
             {
                 expectedKeycloakImage = "quay.io/keycloak/keycloak:26.6@" + ImageId;
@@ -379,6 +453,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             }
             if (failure == WorkloadFailure.SeedSecretInArguments)
                 seed = seed with { Arguments = ["--fixture=" + SyntheticAdminPassword] };
+            if (failure == WorkloadFailure.SeedArgumentsOverCommandBudget)
+                seed = seed with { Arguments = Enumerable.Repeat(new string('a', 4096), 17).ToImmutableArray() };
             if (failure == WorkloadFailure.SeedSecretInEnvironmentName)
                 seed = seed with { Environment = seed.Environment.Add("FIXTURE_" + SyntheticAdminPassword, "fixture-value") };
             if (failure == WorkloadFailure.SeedSecretInEnvironmentValue)
@@ -393,10 +469,20 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             if (failure == WorkloadFailure.UnownedProject)
                 builder.AddResource(new ProjectResource("unowned-host-project"));
             using var appCancellation = new CancellationTokenSource();
+            var heldWorkflow = failure == WorkloadFailure.WorkflowPastStopDeadline
+                ? new HeldWorkflow(execution.LeaseRoot, run.OwnerId, scenario.HoldCancellationCallback)
+                : null;
             if (scenario.AttachLifecycleObservation) run.LifecycleObservation = Observe;
 
             async Task Observe(string phase, CancellationToken token)
             {
+                if (phase == "staged" && storage is not null)
+                {
+                    var activePath = Assert.Single(Directory.EnumerateFiles(execution.LeaseRoot, "active.json", SearchOption.AllDirectories));
+                    using var marker = JsonDocument.Parse(File.ReadAllBytes(activePath));
+                    stagedContainerRoles = marker.RootElement.GetProperty("Containers").EnumerateArray()
+                        .Select(container => container.GetProperty("Role").GetString()!).ToArray();
+                }
                 if (anchorStartUncertain && phase == "anchor-start-ack")
                     throw new IOException("Fixture loses the anchor start acknowledgement before saving it.");
                 if (failure == WorkloadFailure.OwnerLossDuringWorkflow && phase == "fence-ready")
@@ -406,7 +492,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                     await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     throw new IOException("Fixture workflow fails after owner connection loss.");
                 }
-                if (cancelsDuringSeed && phase == "seed-workload-started")
+                if (failure == WorkloadFailure.SeedCancelled && phase == "seed-workload-started")
                     shutdownMilestone.TrySetResult();
                 if (failure == WorkloadFailure.CancelBeforeCreate && phase == "anchor-intent")
                 {
@@ -415,6 +501,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 }
                 if (phase == "ready")
                 {
+                    if (heldWorkflow is not null)
+                        await heldWorkflow.WaitForReleaseAsync(token);
                     if (scenario.RejectsSecretBeforeSeed)
                         appCancellation.Cancel();
                     if (failure == WorkloadFailure.WebExit)
@@ -445,6 +533,18 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             run.BeforeCleanObservation = _ =>
             {
                 beforeClean = true;
+                if (storage is not null)
+                {
+                    Assert.NotNull(stagedContainerRoles);
+                    Assert.DoesNotContain("initialize", stagedContainerRoles!);
+                    Assert.DoesNotContain("observation", stagedContainerRoles!);
+                    var activePath = Assert.Single(Directory.EnumerateFiles(execution.LeaseRoot, "active.json", SearchOption.AllDirectories));
+                    using var marker = JsonDocument.Parse(File.ReadAllBytes(activePath));
+                    var roles = marker.RootElement.GetProperty("Containers").EnumerateArray()
+                        .Select(container => container.GetProperty("Role").GetString()!).ToArray();
+                    Assert.DoesNotContain("initialize", roles);
+                    Assert.DoesNotContain("observation", roles);
+                }
                 if (publicThemeAndSeeds)
                 {
                     foreach (var role in new[] { "seed-workload", "second-seed" })
@@ -491,52 +591,31 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             };
 
             var app = builder.Build();
-            var running = run.RunAsync(app, appCancellation.Token);
-            if (reachesReady || cancelsDuringSeed)
-            {
-                using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                var milestone = scenario.AttachLifecycleObservation ? shutdownMilestone.Task : ObservePublicReadiness();
-                Task first;
-                try
-                {
-                    first = await Task.WhenAny(milestone, running).WaitAsync(observation.Token);
-                }
-                catch (OperationCanceledException) when (observation.IsCancellationRequested)
-                {
-                    appCancellation.Cancel();
-                    await running.WaitAsync(TimeSpan.FromSeconds(30));
-                    throw;
-                }
-                if (first == running)
-                {
-                    observation.Cancel();
-                    if (dockerFixture.HeartbeatFixture is { IsFaulted: true } heartbeat)
-                        await heartbeat;
-                    if (dockerFixture.TlsFixture is not null) await dockerFixture.TlsFixture.WaitAsync(TimeSpan.FromSeconds(2));
-                    Assert.Fail("The supervised run exited before the expected lifecycle milestone with " + (await running).Code);
-                }
-                await milestone;
-                if (!scenario.AttachLifecycleObservation) Assert.Equal("Ready", run.DiagnosticCode);
-                if (failure is WorkloadFailure.None or WorkloadFailure.FenceFailureAfterStop || cancelsDuringSeed)
-                    appCancellation.Cancel();
-
-                async Task ObservePublicReadiness()
-                {
-                    while (run.DiagnosticCode != "Ready")
-                        await Task.Delay(TimeSpan.FromMilliseconds(20), observation.Token);
-                }
-            }
-            var result = await running.WaitAsync(TimeSpan.FromSeconds(30));
-            if (scenario.HostStopFailure) await app.DisposeAsync();
+            using var standardError = new StringWriter();
+            var running = run.RunAsync(app, appCancellation.Token,
+                heldWorkflow?.StopTimeProvider ?? heldHost?.StopTimeProvider ?? TimeProvider.System, standardError);
+            var result = expected.Shutdown == ShutdownTrigger.HoldWorkflowAtReady
+                ? await Assert.IsType<HeldWorkflow>(heldWorkflow).StopAndVerifyAsync(running, appCancellation, dockerFixture.AnchorStopped)
+                : heldHost is not null
+                    ? await heldHost.StopAndVerifyAsync(running, appCancellation, shutdownMilestone.Task)
+                    : await CompleteOrdinaryRunAsync();
+            if (heldWorkflow is not null) await runtimeLifetime.Disposed.WaitAsync(TimeSpan.FromSeconds(5));
             if (dockerFixture.HeartbeatFixture is not null) await dockerFixture.HeartbeatFixture.WaitAsync(TimeSpan.FromSeconds(2));
             if (usePinnedTransport)
                 await Assert.IsAssignableFrom<Task>(dockerFixture.TlsFixture).WaitAsync(TimeSpan.FromSeconds(2));
 
-            var expectedCode = scenario.ExpectedCode;
-            Assert.Equal(scenario.ExpectedExitCode, result.ExitCode);
-            Assert.Equal(expectedCode, result.Code);
+            Assert.Equal(expected.Code == "Completed" ? 0 : 1, result.ExitCode);
+            Assert.Equal(expected.Code, result.Code);
             Assert.Equal(result.Code, run.DiagnosticCode);
-            Assert.Equal(scenario.RetainActive, result.ActiveRetained);
+            var diagnostic = standardError.ToString();
+            if (expected.FailurePhase is { } expectedPhase)
+            {
+                Assert.Contains($"Code: {expected.Code}.", diagnostic, StringComparison.Ordinal);
+                Assert.Contains($"First failure phase: {expectedPhase}.", diagnostic, StringComparison.Ordinal);
+                Assert.DoesNotContain(SyntheticAdminPassword, diagnostic, StringComparison.Ordinal);
+            }
+            else Assert.Empty(diagnostic);
+            Assert.Equal(expected.RetainMarker, result.ActiveRetained);
             Assert.Equal(scenario.ExpectsCleanup, beforeClean);
             Assert.InRange(result.StopSeconds, 0, 30);
             if (failure == WorkloadFailure.UnownedProject)
@@ -560,7 +639,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 Assert.Equal(scenario.ExpectedRoles.Order(StringComparer.Ordinal),
                     roles.Where(role => role != "observation").Order(StringComparer.Ordinal));
                 if (scenario.ExpectsObservation) Assert.Contains("observation", roles);
-                if (scenario.StartsServer)
+                if (scenario.HasServer)
                 {
                     var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
                     Assert.Equal(expectedKeycloakImage, server.Image);
@@ -606,7 +685,16 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 });
                 var anchor = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "anchor");
                 Assert.Equal(confidential, anchor.Mounts.Any(mount => mount.Destination == "/proof/private"));
-                if (scenario.StartsWorker)
+                var expectedNamespace = "container:" + anchor.Id;
+                Assert.All(dockerFixture.Containers.Values.Where(item => item.Role is not ("anchor" or "observation" or "initialize")),
+                    member =>
+                    {
+                        Assert.Contains("--pid", member.CreateArguments);
+                        Assert.Equal(expectedNamespace, ValueAfter(member.CreateArguments, "--pid"));
+                        Assert.Contains("--network", member.CreateArguments);
+                        Assert.Equal(expectedNamespace, ValueAfter(member.CreateArguments, "--network"));
+                    });
+                if (scenario.HasWorker)
                 {
                     var worker = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "worker");
                     var assemblyIndex = Array.IndexOf(worker.CreateArguments, SupervisedKeycloakRunLayout.WorkerAssembly.ContainerPath);
@@ -615,7 +703,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         ["--appsurface-keycloak-reconcile", "/proof/public/desired.json", "/proof/private/bindings.json", "/proof/state/worker-result.json"];
                     Assert.Equal(expectedArgs, worker.CreateArguments[(assemblyIndex + 1)..]);
                 }
-                if (reachesReady)
+                if (expected.LastCreated == LastCreatedWorkload.Web)
                 {
                     var web = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "web-workload");
                     Assert.DoesNotContain(web.Mounts, mount => mount.Destination == "/proof/private");
@@ -629,6 +717,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             }
 
             var observed = dockerFixture.Commands.ToArray();
+            if (failure == WorkloadFailure.ServerProfileMismatch)
+            {
+                var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
+                Assert.DoesNotContain(scenario.OmittedServerCreateFlag!, server.CreateArguments);
+                Assert.DoesNotContain(observed, command => command[0] == "start" && command[1] == server.Id);
+            }
             if (scenario.ExpectsObservation)
             {
                 var observationNamePrefix = $"appsurface-owned-{run.OwnerId}-observe-";
@@ -653,7 +747,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             var firstRemove = Array.FindIndex(observed, command => command[0] == "rm"
                 && dockerFixture.Containers[command[1]].Role is not ("observation" or "initialize"));
             var stopIndex = Array.FindIndex(observed, command => command[0] == "stop");
-            if (scenario.RetainActive) Assert.Equal(-1, firstRemove);
+            if (expected.RetainMarker) Assert.Equal(-1, firstRemove);
             else Assert.True(firstRemove > stopIndex);
             string[] expectedRemoved;
             lock (dockerFixture.ContainersLock) expectedRemoved = scenario.ExpectsCleanup ? dockerFixture.Containers.Keys.Order(StringComparer.Ordinal).ToArray() : [];
@@ -672,7 +766,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             var leaseName = storage is null ? "disposable-" + dockerFixture.OwnerId : VolumeName;
             var leaseKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DaemonId + "\n" + leaseName))).ToLowerInvariant();
             var markerPath = TestPathUtils.PathUnder(execution.LeaseRoot, leaseKey, "active.json");
-            Assert.Equal(scenario.RetainsMarker, File.Exists(markerPath));
+            Assert.Equal(expected.RetainMarker, File.Exists(markerPath));
             if (anchorStartUncertain)
             {
                 using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
@@ -680,6 +774,221 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 Assert.False(marker.RootElement.GetProperty("OwnerFenceEstablished").GetBoolean());
             }
             if (transportUnavailable) Assert.True(transport.Calls >= 2);
+
+            async Task<AppSurfaceKeycloakSupervisedResult> CompleteOrdinaryRunAsync()
+            {
+                if (expected.Shutdown != ShutdownTrigger.WorkflowExit)
+                {
+                    using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    var milestone = scenario.AttachLifecycleObservation ? shutdownMilestone.Task : ObservePublicReadiness();
+                    Task first;
+                    try
+                    {
+                        first = await Task.WhenAny(milestone, running).WaitAsync(observation.Token);
+                    }
+                    catch (OperationCanceledException) when (observation.IsCancellationRequested)
+                    {
+                        appCancellation.Cancel();
+                        await running.WaitAsync(TimeSpan.FromSeconds(30));
+                        throw;
+                    }
+                    if (first == running)
+                    {
+                        observation.Cancel();
+                        if (dockerFixture.HeartbeatFixture is { IsFaulted: true } heartbeat)
+                            await heartbeat;
+                        if (dockerFixture.TlsFixture is not null) await dockerFixture.TlsFixture.WaitAsync(TimeSpan.FromSeconds(2));
+                        Assert.Fail("The supervised run exited before the expected lifecycle milestone with " + (await running).Code);
+                    }
+                    await milestone;
+                    if (!scenario.AttachLifecycleObservation) Assert.Equal("Ready", run.DiagnosticCode);
+                    if (expected.Shutdown is ShutdownTrigger.CancelAfterReady or ShutdownTrigger.CancelDuringSeed)
+                        appCancellation.Cancel();
+
+                    async Task ObservePublicReadiness()
+                    {
+                        while (run.DiagnosticCode != "Ready")
+                            await Task.Delay(TimeSpan.FromMilliseconds(20), observation.Token);
+                    }
+                }
+                return await running.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+        }
+    }
+
+    private sealed class HeldWorkflow(string leaseRoot, string ownerId, bool holdCancellationCallback)
+    {
+        private readonly string _volumeName = "disposable-" + ownerId;
+        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _cancelling = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly StopClock _clock = new();
+
+        internal TimeProvider StopTimeProvider => _clock;
+
+        internal async Task WaitForReleaseAsync(CancellationToken token)
+        {
+            using var registration = holdCancellationCallback
+                ? token.Register(() =>
+                {
+                    _cancelling.TrySetResult();
+                    // Cancellation callbacks are synchronous even though the caller must be able to stop waiting.
+                    _release.Task.GetAwaiter().GetResult();
+                })
+                : default;
+            _ready.TrySetResult();
+            // Model an in-flight operation that cannot settle until the test releases it.
+            await _release.Task;
+        }
+
+        internal async Task<AppSurfaceKeycloakSupervisedResult> StopAndVerifyAsync(
+            Task<AppSurfaceKeycloakSupervisedResult> running, CancellationTokenSource cancellation, Task anchorStopped)
+        {
+            var verifiedContention = false;
+            try
+            {
+                var first = await Task.WhenAny(_ready.Task, running).WaitAsync(TimeSpan.FromSeconds(20));
+                if (first == running)
+                    Assert.Fail("The supervised run exited before the held workflow reached readiness with " + (await running).Code);
+
+                cancellation.Cancel();
+                if (holdCancellationCallback)
+                    await _cancelling.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                // The exact anchor stop confirms shutdown has armed the timer before we advance it.
+                await anchorStopped.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(running.IsCompleted);
+                _clock.Expire();
+                var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(30d, result.StopSeconds);
+                var contention = Assert.Throws<QualifiedOwnershipFailure>(() =>
+                {
+                    using var unexpectedLease = SupervisedVolumeLease.Acquire(leaseRoot, DaemonId, _volumeName);
+                });
+                Assert.Equal("Contention", contention.Kind);
+                verifiedContention = true;
+                return result;
+            }
+            finally
+            {
+                _release.TrySetResult();
+                try
+                {
+                    if (!running.IsCompleted)
+                    {
+                        cancellation.Cancel();
+                        await running.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+
+                    if (_ready.Task.IsCompletedSuccessfully)
+                        await VerifyReleasedLeaseRetainsMarkerAsync();
+                }
+                catch when (!verifiedContention)
+                {
+                    // Preserve the original failure when settlement fails during teardown.
+                }
+            }
+        }
+
+        private async Task VerifyReleasedLeaseRetainsMarkerAsync()
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (true)
+            {
+                try
+                {
+                    using var lease = SupervisedVolumeLease.Acquire(leaseRoot, DaemonId, _volumeName);
+                    Assert.True(lease.HasActive);
+                    return;
+                }
+                catch (QualifiedOwnershipFailure error) when (error.Kind == "Contention")
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(10), observation.Token);
+                }
+            }
+        }
+    }
+
+    private sealed class HeldHostStop(bool synchronous) : IHostLifetime, IDisposable
+    {
+        private readonly StopClock _clock = new();
+        private readonly TaskCompletionSource _enteredStop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseStop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal TimeProvider StopTimeProvider => _clock;
+
+        public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken)
+        {
+            _enteredStop.TrySetResult();
+            if (synchronous) _releaseStop.Task.GetAwaiter().GetResult();
+            return _releaseStop.Task;
+        }
+
+        public void Dispose() => _disposed.TrySetResult();
+
+        internal async Task<AppSurfaceKeycloakSupervisedResult> StopAndVerifyAsync(
+            Task<AppSurfaceKeycloakSupervisedResult> running, CancellationTokenSource cancellation, Task ready)
+        {
+            var cancellationRequest = Task.CompletedTask;
+            try
+            {
+                var first = await Task.WhenAny(ready, running).WaitAsync(TimeSpan.FromSeconds(20));
+                if (first == running)
+                    Assert.Fail("The supervised run exited before the host stop test reached readiness with " + (await running).Code);
+
+                cancellationRequest = cancellation.CancelAsync();
+                await _enteredStop.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                _clock.Expire();
+                var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(30d, result.StopSeconds);
+                Assert.False(_disposed.Task.IsCompleted);
+                return result;
+            }
+            finally
+            {
+                _releaseStop.TrySetResult();
+                await cancellationRequest.WaitAsync(TimeSpan.FromSeconds(5));
+                if (_enteredStop.Task.IsCompleted)
+                    await _disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
+    private sealed class StopClock : TimeProvider, ITimer
+    {
+        private static readonly TimeSpan StopBound = TimeSpan.FromSeconds(30);
+        private long _timestamp;
+        private Action? _expire;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(StopBound, dueTime);
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            Assert.Null(Interlocked.CompareExchange(ref _expire, () => callback(state), null));
+            return this;
+        }
+
+        internal void Expire()
+        {
+            Interlocked.Exchange(ref _timestamp, StopBound.Ticks);
+            var expire = Interlocked.Exchange(ref _expire, null);
+            Assert.NotNull(expire);
+            expire();
+        }
+
+        bool ITimer.Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+
+        void IDisposable.Dispose() => Interlocked.Exchange(ref _expire, null);
+
+        ValueTask IAsyncDisposable.DisposeAsync()
+        {
+            ((IDisposable)this).Dispose();
+            return ValueTask.CompletedTask;
         }
     }
 
@@ -697,9 +1006,9 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         private readonly bool _anchorStartUncertain;
         private readonly bool _publicThemeAndSeeds;
         private readonly TaskCompletionSource _disconnectOwner = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _anchorStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private static readonly KeycloakVolumeIncarnation Stamp = new(1, 2, 3, 4, 5);
         private bool _volumeExists;
-        private bool _fenceRequested;
         private int _nextId = 1;
         private string? _ownerId;
         private string? _anchorId;
@@ -731,6 +1040,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         internal string? AnchorId => _anchorId;
         internal Task? HeartbeatFixture => _heartbeatFixture;
         internal Task? TlsFixture => _tlsFixture;
+        internal Task AnchorStopped => _anchorStopped.Task;
         internal bool SeedWasRunningAtFence { get; private set; }
         internal bool ObservedWebStillStopping { get; private set; }
 
@@ -746,7 +1056,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         {
             ct.ThrowIfCancellationRequested();
             Commands.Enqueue(args);
-            if (args[0] == "info") return Task.FromResult(_fenceRequested && _scenario.InventoryDrift == "changed-daemon" ? "replacement-daemon" : DaemonId);
+            if (args[0] == "info") return Task.FromResult(AnchorStopped.IsCompleted && _scenario.InventoryDrift == "changed-daemon" ? "replacement-daemon" : DaemonId);
             if (args[0] == "volume")
             {
                 if (_scenario.Storage is null) throw new InvalidOperationException("The disposable run must not use a named volume.");
@@ -773,10 +1083,15 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 var name = ValueAfter(args, "--name");
                 var role = name[("appsurface-owned-" + _ownerId + "-").Length..];
                 if (role.StartsWith("observe-", StringComparison.Ordinal)) role = "observation";
+                var createArguments = args;
+                if (role == "keycloak" && _scenario.OmittedServerCreateFlag is { } omittedFlag)
+                {
+                    var flagIndex = Array.IndexOf(args, omittedFlag);
+                    if (flagIndex >= 0) createArguments = [.. args[..flagIndex], .. args[(flagIndex + 2)..]];
+                }
                 var id = (_nextId++).ToString("x64", System.Globalization.CultureInfo.InvariantCulture);
-                var image = args[Array.IndexOf(args, "--entrypoint") + 2];
-                var state = new ContainerState(id, name, role, runLabel, image, ValueAfter(args, "--user"),
-                    role is "anchor" or "observation" or "initialize" ? null : _anchorId, ReadMounts(args), ReadPublishedPorts(args), args);
+                var projection = SyntheticDockerCreateProjection.FromArguments(id, ImageId, createArguments);
+                var state = new ContainerState(role, projection, createArguments);
                 lock (ContainersLock) Containers.Add(id, state);
                 if (role == "anchor") _anchorId = id;
                 return Task.FromResult(id);
@@ -848,8 +1163,9 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 lock (ContainersLock)
                 {
                     var container = Containers[args[1]];
-                    var snapshot = InspectJson(container, _publicThemeAndSeeds);
-                    if (_fenceRequested && _scenario.DelayedWebStop && container.Role == "web-workload" && container.Running)
+                    var snapshot = container.Projection.InspectJson(container.Running ? "running" : container.Status,
+                        container.ExitCode, runningPid: 123, translateTheme: _publicThemeAndSeeds);
+                    if (AnchorStopped.IsCompleted && _scenario.DelayedWebStop && container.Role == "web-workload" && container.Running)
                     {
                         ObservedWebStillStopping = true;
                         container.Running = false;
@@ -858,7 +1174,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                     var target = _scenario.InventoryDrift is "nonloopback-port" or "missing-anchor-port" or "extra-anchor-port"
                         or "multiple-anchor-bindings" or "invalid-anchor-port-mapping" or "alternate-host-port"
                         or "anchor-network" or "anchor-pid-namespace" ? "anchor" : "web-workload";
-                    return Task.FromResult(_fenceRequested && _scenario.InventoryDrift is not null && container.Role == target
+                    return Task.FromResult(AnchorStopped.IsCompleted && _scenario.InventoryDrift is not null && container.Role == target
                         ? WithInventoryDrift(snapshot, _scenario.InventoryDrift)
                         : snapshot);
                 }
@@ -894,7 +1210,6 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 if (_anchorId != args[^1]) throw new InvalidOperationException("Only the exact anchor may be fenced.");
                 lock (ContainersLock)
                 {
-                    _fenceRequested = true;
                     SeedWasRunningAtFence = Containers.Values.Any(container => container.Role == "seed-workload" && container.Running);
                     foreach (var container in Containers.Values.Where(container =>
                                  !(_scenario.DelayedWebStop && !ObservedWebStillStopping && container.Role == "web-workload")))
@@ -902,6 +1217,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         container.Running = false;
                         if (container.Status == "running") container.Status = "exited";
                     }
+                    _anchorStopped.TrySetResult();
                 }
                 if (_scenario.Failure == WorkloadFailure.FenceFailureAfterStop)
                 {
@@ -963,70 +1279,6 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
 
     private static string ValueAfter(string[] arguments, string flag) => arguments[Array.IndexOf(arguments, flag) + 1];
 
-    private static MountState[] ReadMounts(string[] args)
-    {
-        var mounts = new List<MountState>();
-        for (var index = 0; index < args.Length; index++)
-        {
-            if (args[index] != "--mount") continue;
-            var spec = args[++index];
-            var values = spec.Split(',').Select(part => part.Split('=', 2)).Where(pair => pair.Length == 2)
-                .ToDictionary(pair => pair[0], pair => pair[1], StringComparer.Ordinal);
-            mounts.Add(new(values["type"], values["source"], values["target"], !spec.EndsWith(",readonly", StringComparison.Ordinal)));
-        }
-        return mounts.ToArray();
-    }
-
-    private static object ReadPublishedPorts(string[] args)
-    {
-        var ports = new Dictionary<string, object[]>();
-        for (var index = 0; index < args.Length; index++)
-        {
-            if (args[index] != "--publish") continue;
-            var fields = args[++index].Split(':');
-            ports.Add(fields[2] + "/tcp", [new { HostIp = fields[0], HostPort = fields[1] }]);
-        }
-        return ports;
-    }
-
-    private static string InspectJson(ContainerState container, bool translateTheme)
-    {
-        var ports = JsonSerializer.SerializeToElement(container.Ports);
-        return JsonSerializer.Serialize(new[]
-        {
-            new
-            {
-                Id = container.Id,
-                Name = "/" + container.Name,
-                Image = ImageId,
-                Config = new { Image = container.Image, Labels = new Dictionary<string, string>
-                    { ["appsurface.run"] = container.RunLabel, ["appsurface.supervised"] = "1" }, User = container.User },
-                HostConfig = new
-                {
-                    PidMode = container.AnchorId is null ? "" : "container:" + container.AnchorId,
-                    NetworkMode = container.Role switch
-                    {
-                        "anchor" => "bridge", "observation" or "initialize" => "none", _ => "container:" + container.AnchorId
-                    },
-                    Init = container.Role is "anchor" or "observation" or "initialize" ? (bool?)true : null,
-                    RestartPolicy = new { Name = "no" }, Privileged = false,
-                    ReadonlyRootfs = container.Role != "keycloak",
-                    CapAdd = container.Role == "initialize" ? new[] { "CAP_CHOWN", "CAP_FOWNER" } : Array.Empty<string>(),
-                    CapDrop = new[] { "ALL" },
-                    SecurityOpt = new[] { "no-new-privileges" }, PidsLimit = 256,
-                    Memory = container.Role == "keycloak" ? 1024L * 1024 * 1024 : 512L * 1024 * 1024,
-                    Devices = Array.Empty<object>(), PortBindings = ports
-                },
-                State = new { Running = container.Running, Paused = false, Restarting = false, Pid = container.Running ? 123 : 0,
-                    Status = container.Running ? "running" : container.Status, ExitCode = container.ExitCode },
-                Mounts = container.Mounts.Select(mount => new { Type = mount.Type,
-                    Source = translateTheme && mount.Destination.StartsWith("/opt/keycloak/themes/", StringComparison.Ordinal)
-                        ? "/host_mnt" + mount.Source : mount.Source,
-                    Name = mount.Type == "volume" ? mount.Source : null, Destination = mount.Destination, RW = mount.Writable })
-            }
-        });
-    }
-
     private static string WithInventoryDrift(string snapshot, string drift)
     {
         var root = JsonNode.Parse(snapshot)!.AsArray();
@@ -1075,26 +1327,22 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         return root.ToJsonString();
     }
 
-    private sealed class ContainerState(string id, string name, string role, string runLabel, string image, string user,
-        string? anchorId, MountState[] mounts, object ports, string[] createArguments)
+    private sealed class ContainerState(string role, SyntheticDockerCreateProjection projection, string[] createArguments)
     {
-        public string Id { get; } = id;
-        public string Name { get; } = name;
+        public string Id => Projection.Id;
+        public string Name => Projection.Name;
         public string Role { get; } = role;
-        public string RunLabel { get; } = runLabel;
-        public string Image { get; } = image;
-        public string User { get; } = user;
-        public MountState[] Mounts { get; } = mounts;
-        public object Ports { get; } = ports;
+        public string Image => Projection.Image;
+        public string User => Projection.User;
+        public SyntheticDockerCreateProjection.MountProjection[] Mounts => Projection.Mounts;
+        public SyntheticDockerCreateProjection Projection { get; } = projection;
         public string[] CreateArguments { get; } = createArguments;
-        public string? AnchorId { get; } = anchorId;
         public bool Running { get; set; }
         public bool Removed { get; set; }
         public string Status { get; set; } = "created";
         public int ExitCode { get; set; }
     }
 
-    private sealed record MountState(string Type, string Source, string Destination, bool Writable);
 
     private sealed class TransportReadinessHandler(bool transientFailure, bool unavailable) : HttpMessageHandler
     {
@@ -1113,11 +1361,15 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         }
     }
 
-    private sealed class RuntimeLifetime(bool failStop) : IHostLifetime
+    private sealed class RuntimeLifetime(bool failStop) : IHostLifetime, IDisposable
     {
+        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task Disposed => _disposed.Task;
         public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task StopAsync(CancellationToken cancellationToken) => failStop
             ? Task.FromException(new IOException("Fixture host stop failed.")) : Task.CompletedTask;
+        public void Dispose() => _disposed.TrySetResult();
     }
 
     private sealed class PublishAfterResourcesCreatedHostedService(IServiceProvider services) : IHostedService

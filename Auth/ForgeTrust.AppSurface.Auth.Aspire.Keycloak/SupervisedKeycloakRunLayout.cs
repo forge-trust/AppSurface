@@ -20,12 +20,14 @@ internal static class SupervisedKeycloakRunLayout
     internal static readonly MountDirectory State = new("state", "/proof/state");
     /// <summary>The deliberately empty package cache mounted in the .NET workloads.</summary>
     internal static readonly MountDirectory EmptyNuGet = new("empty-nuget", "/nuget");
+    /// <summary>The container directory for seed, worker, and anchor private inputs.</summary>
+    internal const string PrivateContainerDirectory = "/proof/private";
     /// <summary>The confidential anchor's private input directory.</summary>
-    internal static readonly MountDirectory AnchorPrivate = new(PrivateDirectoryPrefix + "anchor", "/proof/private");
+    internal static readonly MountDirectory AnchorPrivate = new(PrivateDirectoryPrefix + "anchor", PrivateContainerDirectory);
     /// <summary>The Keycloak-only bootstrap and TLS directory.</summary>
     internal static readonly MountDirectory ServerPrivate = new(PrivateDirectoryPrefix + "server", "/proof/server");
     /// <summary>The generic worker's private bindings directory.</summary>
-    internal static readonly MountDirectory WorkerPrivate = new(PrivateDirectoryPrefix + "worker", "/proof/private");
+    internal static readonly MountDirectory WorkerPrivate = new(PrivateDirectoryPrefix + "worker", PrivateContainerDirectory);
 
     /// <summary>The worker executable, also used to enter the owner anchor.</summary>
     internal static readonly MountedFile WorkerAssembly = new(Worker, AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName + ".dll");
@@ -71,7 +73,7 @@ internal static class SupervisedKeycloakRunLayout
         /// <remarks>The file's parent is one workload-specific child of the run's private cleanup directory.</remarks>
         internal MountedFile? PrivateInput { get; } = web
             ? null
-            : new MountedFile(new(PrivateDirectoryPrefix + "workloads/" + name, WorkerPrivate.ContainerDirectory), "input.json");
+            : new MountedFile(new(PrivateDirectoryPrefix + "workloads/" + name, PrivateContainerDirectory), "input.json");
 
         /// <summary>Allows seeds to publish receipts while giving web read-only access to shared state.</summary>
         internal bool StateWritable => !IsWeb;

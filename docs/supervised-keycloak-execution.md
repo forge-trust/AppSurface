@@ -30,6 +30,9 @@ AddAppSurfaceKeycloak(
 It returns the ordinary [`AppSurfaceKeycloakResource`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakResource.cs). Its `SupervisedRun` property exposes the `AppSurfaceKeycloakSupervisedRun` helper for this candidate. Registration snapshots declarations and typed parameter identities; it does not resolve credential values or create run directories, imports, containers, or volumes. Credential values are resolved only after the run has acquired its owner lease.
 
 Use `RealmReady()` for the supervised reconciliation completion gate. The legacy `Readiness` and `RealmImportFile` properties throw `InvalidOperationException` on a supervised resource because that mode manages the realm through reconciliation.
+Keep the [dedicated worker payload](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#realm-ready-worker-package-payload)
+with the AppHost output when using a package or project reference. Supervised startup stages that worker directory
+for the owner fence and reconciliation containers.
 
 This example assumes `builder`, `payloadDirectory`, and `volumeName` are supplied by the local AppHost. The payload directory must contain the complete portable publish closure for both assemblies. The seed and web arguments shown are nonsecret paths understood by those consumer programs.
 
@@ -112,7 +115,13 @@ Registration uses the same `ASKEYC027` code for an unsupported resource name, se
 
 Before reserving persistent ownership, startup verifies that both pinned images are available on the selected local daemon. Load a missing pinned image into that daemon before retrying; launch still checks the image identity again when each container is created.
 
-Reconciliation has a 120-second execution budget that also limits retry admission. The adapter allows five additional seconds for receipt publication and process exit. After the worker and each required seed, the adapter requires an exited container with zero PID and exit code zero before starting the next workload.
+Reconciliation has a 120-second execution budget that also limits retry admission. The adapter allows five
+additional seconds for receipt publication and process exit. The worker requires a nonblank realm ID before
+client reconciliation and verifies the selected realm and client IDs during final readback. After an uncertain
+realm create, only confirmed absence permits a retry. After an uncertain update, readback must identify the
+selected realm before the worker can confirm the write or retry it. Inspect the realm before retrying an
+`UnknownWriteOutcome`. After the worker and each required seed, the adapter requires an exited container with
+zero PID and exit code zero before starting the next workload.
 
 Each [`AppSurfaceKeycloakSupervisedWorkload`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedOptions.cs) uses an absolute payload directory and a simple `.dll` assembly filename. Payload files are copied after ownership acquisition; symlinks/reparse points are rejected and the copy is bounded to 4,096 entries. Arguments are nonsecret, bounded to 32 entries, and each must be at most 4,096 characters. Nonsecret environment has bounded names and values. Workload names must be unique lowercase Docker-style names from 3 to 63 characters. `PrivateInputs` are typed parameters from the same AppHost; secret parameters must be secret, except the same registered admin username may be bound under `AdminUsername`. The admin username is limited to 256 UTF-16 code units. Passwords and secret values retain the 4,096-code-unit limit, including workload private inputs.
 
@@ -120,7 +129,7 @@ Each [`AppSurfaceKeycloakSupervisedWorkload`](../Auth/ForgeTrust.AppSurface.Auth
 
 The adapter sets `NUGET_PACKAGES` to the read-only empty cache mount and `HOME` to a directory under the container's temporary filesystem. `WithSeed` and `WithWeb` reserve those exact environment keys. Before creating a workload container, the adapter checks arguments and environment names and values for resolved secrets. Use a different key for consumer-specific settings and private typed bindings for credentials.
 
-`WithPublicInputs` accepts at most 32 string fields, with keys up to 128 characters and values up to 4,096 characters. Startup compares consumer keys with generated identity, path, and transport fields case-insensitively and rejects collisions before contacting Docker or reserving ownership. Before publishing these fields, the owner rejects keys or values containing any resolved administrator password, client secret, or provider secret. Keep arbitrary consumer text free of secrets as well.
+`WithPublicInputs` accepts at most 32 string fields, with keys up to 128 characters and values up to 4,096 characters. Startup compares consumer keys with generated identity, path, and transport fields case-insensitively and rejects collisions before contacting Docker or reserving ownership. The owner resolves and validates bindings, then checks public keys and values for resolved secrets, including seed-only secrets, before writing credential files. The public document uses the same consumer snapshot that passed screening. Keep arbitrary consumer text free of secrets as well.
 
 The required seed and secret administrator password apply to both client modes. For `Public`, leave `ClientSecret` unset in the typed bindings. The generated public workload configuration has `ClientMode` set to `"Public"` and `ReferencePath` set to null. Configure the web OIDC handler for PKCE without a client secret. For `Confidential`, supply a same-AppHost typed client-secret parameter. The configuration has `ClientMode` set to `"Confidential"` and a nonsecret `ReferencePath` to the sealed credential reference shared by the worker and web. In either mode, enabled identity-provider aliases require exactly matching same-AppHost typed secret bindings.
 
@@ -156,15 +165,23 @@ that normal stop and guarded recovery verify the same identity. The caller must 
 working typed administrator credentials. This path applies to the qualified pinned image and root ownership
 pair. See the [volume-root identity contract](local-keycloak-volume-identity.md).
 
+The initializer and observer both require Docker's successful wait result to agree with a final inspect of the
+exact helper showing an exited container, zero PID, and exit code zero. A normal run removes the helper's entry
+from the active marker after Docker acknowledges removal. Unconfirmed removal keeps the entry available for verification.
+
 ## Local theme edits and approved HTTPS issuers
 
 To try a live theme, set [`LoginTheme`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakThemeOptions.cs)
-to a validated source with `Platform = "linux/arm64"` and the supervised Keycloak image's exact repository and
-digest. Use a live source directory the operator can maintain throughout the run. The adapter mounts it read-only
-and disables Keycloak's theme template, theme, and static-resource caches. The source is validated at registration
-and remains editable during the run. The initial manifest digest identifies the validated source snapshot. The
-existing [exact-image theme release proof](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#theme-quickstart)
-keeps its own validation rules.
+to a live source with `Platform = "linux/arm64"` and the supervised Keycloak image's exact repository and
+digest. Registration validates the source and the image pin together. To check the configuration before
+registration, call [`AppSurfaceKeycloakOptions.Validate()`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakOptions.cs)
+with both `LoginTheme` and `SupervisedExecution` configured. The standalone theme `Validate()` method and
+`AppSurfaceKeycloakThemeBuildContract.Create()` require `linux/amd64` for
+[exact-image release qualification](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#theme-quickstart).
+
+The adapter mounts the source read-only and disables Keycloak's theme template, theme, and static-resource caches.
+The source remains editable on the host during the run. The initial manifest digest identifies the source snapshot
+validated at registration.
 
 For a public-looking local OIDC authority, add its exact HTTPS origin to `ApprovedHttpsOrigins`, set `Authority`
 to its `/realms/<realm>` URI, and declare the corresponding exact callback, signed-out callback, and web origins.
@@ -175,13 +192,17 @@ neither a route nor a trust certificate. See the [combined fixture proof](plans/
 
 ## Shutdown and guarded recovery
 
-Normal shutdown through `RunAsync` uses one fixed **30-second shared deadline** for stopping/fencing the owned namespace, waiting for bounded work to end, verifying every recorded container and (when configured) the persistent volume identity, removing verified stopped containers and private-input directories, and clearing the active marker last. The timer is shared across these phases; one slow phase does not receive a fresh 30 seconds. A successful stop command alone is not proof that owned work is stopped.
+Normal shutdown through `RunAsync` starts one fixed **30-second shared deadline** before requesting workflow cancellation. The same deadline covers cancellation callbacks, closing the heartbeat connection, fencing the namespace, verifying stopped ownership and volume identity, removing verified stopped containers and private inputs, and clearing the active marker last. Cleanup requires verified stopped state. If cancellation or the workflow is still settling when the deadline expires, shutdown fails and the lease stays held until that work settles, with the active marker retained.
+
+Aspire host stop and disposal share that deadline. Disposal starts only after the host stop call finishes. If the host sequence is still running at the deadline, `RunAsync` fails without clearing the active marker or cleaning up the owned containers and private inputs.
 
 Private-directory cleanup checks the deadline before listing the directories and before each deletion. A synchronous filesystem call already in progress can outlast the timer. The owner lease stays held through the call, and an overrun fails shutdown with the active marker retained.
 
 The adapter creates each owner-specific run directory exclusively. A path that already exists stays intact. If the directory acquired by the current run is replaced before cleanup, shutdown fails with `ASKEYC034` and retains the active marker for inspection.
 
 The AppHost preserves the first failure reported before shutdown begins. Caller cancellation during preparation returns `ASKEYC032` after verified cleanup. If owned shutdown cannot be verified, `RunAsync` returns `ASKEYC034` in place of the earlier failure code.
+
+The terminal error log includes `First failure phase` to distinguish transport readiness, realm reconciliation, required seed execution, web startup, and monitoring. Preparation, owner fencing, and AppHost failures have their own phase labels. A shutdown failure with no earlier failure reports `Shutdown`. The log uses fixed labels and omits supplied values and raw exception details.
 
 The candidate now binds the anchor to one AppHost-owned TCP heartbeat connection, published only on an exact
 loopback port. A nonsecret listener-ready file precedes connection setup. The initial accept plus exact GUID frame
@@ -195,11 +216,14 @@ These bounds start at worker entry/listener setup; the external proof measures w
 See the [AppHost-loss checkpoint](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) for actual results and remaining
 qualification limits. Do not infer that a retained marker means the containers have already stopped.
 
-`LaunchUncertain` is persisted before create/start daemon commands and cleared only after an acknowledged response
-and a successful marker update. An interrupted response or failed marker update leaves the AppHost using the prior
-ownership snapshot. It can still fence a known anchor using the observed container identity. Neither controlled cleanup
-nor recovery clears that reservation from an instantaneous absent/stopped census: the daemon-side operation may still
-commit later. Marker schema 3 also
+The rendered container command, including generated options and environment entries, must fit 128 arguments and
+64 KiB of UTF-8 argument text. The AppHost validates the command locally before persisting `LaunchUncertain` and
+dispatching it to Docker. It clears the flag only after an acknowledged response and a successful marker update.
+An interrupted response or failed marker update leaves the AppHost using the prior
+committed ownership snapshot. When Docker has returned an anchor ID, the AppHost can use that exact ID to fence the
+anchor while its marker update is pending. A pending anchor ID blocks cleanup until it is committed. Neither controlled
+cleanup nor recovery clears a launch-uncertain reservation from an instantaneous absent/stopped census because the
+daemon-side operation may still commit later. Marker schema 3 also
 requires the established owner fence when an anchor is recorded; historical schemas are rejected conservatively.
 Unknown in-flight operations and unsupported failure windows retain state for further investigation rather than
 granting a manual clear or replay. The no-reconnect heartbeat assumes the qualified host and daemon; it is not
@@ -224,11 +248,23 @@ if (recovery.Kind != "RecoveryOnlyCompleted" || recovery.WorkloadsStarted || !re
 return 0; // Exit. Remove the one-shot recovery request before a normal run.
 ```
 
-The call needs the same Docker socket, shared `LeaseRoot`, stable `RunRoot`, pinned runtime profile, exact physical volume name, and exact expected owner ID as the retained record. The run directory must still pass private-directory validation. Recovery validates the recorded AppHost process incarnation and container roster before observing the volume. Malformed active records fail with `ASKEYC033` and remain available for investigation. Recovery has its own bounded 30-second verification-and-clear attempt. It does not resolve admin, client, provider, or seed credentials and it never continues into ordinary startup. Its success result has `Kind == "RecoveryOnlyCompleted"`, `WorkloadsStarted == false`, and `Cleared == true`; a stale request, identity mismatch, unavailable inventory, cancellation, or timeout fails without authorizing a clear.
+The call needs the same Docker socket, shared `LeaseRoot`, stable `RunRoot`, pinned `RuntimeImage`, exact physical volume
+name, and exact expected owner ID as the retained record. These settings can be validated independently of
+`KeycloakImage`, `TransportReadyTimeout`, and `LocalSeedTimeout`, which apply to normal startup. The run directory must
+still pass private-directory validation. Recovery validates the recorded AppHost process incarnation and container
+roster before observing the volume. Expected verification refusals report `AppSurfaceKeycloakException` with
+code `ASKEYC033` and a safe reason in the message, such as `VolumeChanged` or `MarkerChanged`.
+
+Recovery has its own bounded 30-second verification-and-clear attempt. It does not resolve admin, client, provider,
+or seed credentials and it never continues into ordinary startup. Its success result has `Kind == "RecoveryOnlyCompleted"`,
+`WorkloadsStarted == false`, and `Cleared == true`. A stale request, identity mismatch, unavailable inventory, cancellation,
+or timeout fails without authorizing a clear. Caller cancellation and recovery deadline expiry retain their cancellation
+or timeout exceptions.
 
 Recovery performs metadata-only Docker inventory and may launch a short-lived package observer container to read the mounted persistent-volume root stamp. That observer uses a read-only mount at `/volume`; the [`volume-root identity contract`](local-keycloak-volume-identity.md) describes the `statx` stamp and its caller-side requirements. Recovery does **not** issue application/workload `start`, `stop`, or `kill` operations. If observation cannot establish the exact stopped owner and unchanged volume identity, it leaves the marker active. Recovery clears only the marker after verification; it is not a general stale-container cleanup or data-reset command, and it cannot stop containers still running after an unqualified failure or uncertain daemon operation.
 
-Recovery journals the observer's launch under the held lease. After verifying the observer stopped and removing it,
+Recovery journals the observer's launch under the held lease. The observer's successful wait must agree with a final
+inspect that shows an exited container with zero PID and exit code zero. After removing that exact observer,
 recovery restores the original active record bytes before deciding whether to clear. If observer completion is
 uncertain, its intent remains in the record. A missing or replaced volume blocks clear. The lease rechecks both the
 active file identity and its bytes before clear, so an edit during verification or an identical-byte file replacement

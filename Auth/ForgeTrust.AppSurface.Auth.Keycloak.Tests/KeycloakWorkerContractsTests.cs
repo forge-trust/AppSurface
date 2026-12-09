@@ -6,6 +6,24 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 
 public sealed class KeycloakWorkerContractsTests
 {
+    [Theory]
+    [InlineData((int)KeycloakWorkerInputRole.AdministratorUsername, 256)]
+    [InlineData((int)KeycloakWorkerInputRole.AdministratorPassword, 4096)]
+    [InlineData((int)KeycloakWorkerInputRole.ClientSecret, 4096)]
+    [InlineData((int)KeycloakWorkerInputRole.BrokerSecret, 4096)]
+    [InlineData((int)KeycloakWorkerInputRole.WorkloadPrivateInput, 4096)]
+    public void InputRolesUseTheirDeclaredCharacterLimits(int role, int expected)
+    {
+        Assert.Equal(expected, KeycloakWorkerProtocol.MaximumCharacters((KeycloakWorkerInputRole)role));
+    }
+
+    [Fact]
+    public void UnknownInputRoleCannotUseAGeneralCredentialLimit()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>("role", () =>
+            KeycloakWorkerProtocol.MaximumCharacters((KeycloakWorkerInputRole)(-1)));
+    }
+
     [Fact]
     public void ReconcileCommandPreservesTheLiteralArgumentLayout()
     {

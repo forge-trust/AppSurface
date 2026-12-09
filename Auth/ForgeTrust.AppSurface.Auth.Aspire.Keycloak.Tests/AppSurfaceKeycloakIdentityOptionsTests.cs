@@ -52,7 +52,11 @@ public sealed class AppSurfaceKeycloakIdentityOptionsTests
     [InlineData("https://example.test", "https://web.example.test")]
     [InlineData("https://app.example.test", "https://unknown.example.test")]
     [InlineData("app.example.test", "https://app.example.test")]
-    public void CreateDesiredConfiguration_RejectsUnapprovedOrRelativeCallbackOrigins(string approvedOrigin, string callbackOrigin)
+    [InlineData("https://app.example.test/path", "https://app.example.test")]
+    [InlineData("https://app.example.test?query=1", "https://app.example.test")]
+    [InlineData("https://app.example.test#fragment", "https://app.example.test")]
+    [InlineData("https://app.example.test", "https://app.example.test:8443")]
+    public void CreateDesiredConfiguration_RejectsCallbackWithoutExactApprovedHttpsAuthority(string approvedOrigin, string callbackOrigin)
     {
         var options = CreateApprovedHttpsOptions();
         options.ApprovedHttpsOrigins.RemoveAt(1);

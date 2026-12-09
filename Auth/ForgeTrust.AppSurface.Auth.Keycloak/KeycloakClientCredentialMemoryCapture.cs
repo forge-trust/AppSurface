@@ -177,7 +177,8 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
             if (before.Inode != identity.Inode) throw new InvalidDataException("Sealed credential file identity was rejected.");
             ValidateHolderStillOwnsFile(native, identity, before);
 
-            frame = ReadFully(native, descriptor, checked((int)before.Size));
+            frame = new byte[checked((int)before.Size)];
+            ReadFully(native, descriptor, frame);
             if (ReadOneByte(native, descriptor) != 0)
                 throw new InvalidDataException("Sealed credential frame length was rejected.");
 
@@ -203,44 +204,37 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
 
     private static string DecodeFrame(byte[] frame, string runId, string authority, string clientId, long nowTicks)
     {
-        byte[]? headerBytes = null;
-        byte[]? secret = null;
+        if (frame.Length < 12 || !frame.AsSpan(0, 4).SequenceEqual(Magic))
+            throw new InvalidDataException("Sealed credential frame was rejected.");
+        var headerLength = BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(4, 4));
+        var secretLength = BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(8, 4));
+        if (headerLength is 0 or > MaximumHeaderBytes || secretLength is 0 or > KeycloakClientCredentialText.MaximumBytes
+            || 12UL + headerLength + secretLength != (ulong)frame.Length)
+            throw new InvalidDataException("Sealed credential frame length was rejected.");
+
+        Header header;
         try
         {
-            if (frame.Length < 12 || !frame.AsSpan(0, 4).SequenceEqual(Magic))
-                throw new InvalidDataException("Sealed credential frame was rejected.");
-            var headerLength = BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(4, 4));
-            var secretLength = BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(8, 4));
-            if (headerLength is 0 or > MaximumHeaderBytes || secretLength is 0 or > KeycloakClientCredentialText.MaximumBytes
-                || 12UL + headerLength + secretLength != (ulong)frame.Length)
-                throw new InvalidDataException("Sealed credential frame length was rejected.");
-
-            headerBytes = frame.AsSpan(12, (int)headerLength).ToArray();
-            secret = frame.AsSpan(12 + (int)headerLength, (int)secretLength).ToArray();
-            var header = ParseHeader(headerBytes);
-            if (header.Run != runId || header.Authority != authority || header.Client != clientId
-                || header.Lifetime == ExpiringLifetime && header.ExpiresUtcTicks is { } expiry && expiry <= nowTicks)
-                throw new InvalidDataException("Sealed credential binding or expiry was rejected.");
-
-            string value;
-            try { value = KeycloakClientCredentialText.Decode(secret); }
-            catch (DecoderFallbackException) { throw new InvalidDataException("Sealed credential text was rejected."); }
-            if (!KeycloakClientCredentialText.IsValid(value))
-                throw new InvalidDataException("Sealed credential text was rejected.");
-            return value;
+            header = ParseHeader(frame.AsMemory(12, (int)headerLength));
         }
         catch (JsonException)
         {
             throw new InvalidDataException("Sealed credential header was rejected.");
         }
-        finally
-        {
-            if (headerBytes is not null) CryptographicOperations.ZeroMemory(headerBytes);
-            if (secret is not null) CryptographicOperations.ZeroMemory(secret);
-        }
+        if (header.Run != runId || header.Authority != authority || header.Client != clientId
+            || header.Lifetime == ExpiringLifetime && header.ExpiresUtcTicks is { } expiry && expiry <= nowTicks)
+            throw new InvalidDataException("Sealed credential binding or expiry was rejected.");
+
+        var secret = frame.AsSpan(12 + (int)headerLength, (int)secretLength);
+        string value;
+        try { value = KeycloakClientCredentialText.Decode(secret); }
+        catch (DecoderFallbackException) { throw new InvalidDataException("Sealed credential text was rejected."); }
+        if (!KeycloakClientCredentialText.IsValid(value))
+            throw new InvalidDataException("Sealed credential text was rejected.");
+        return value;
     }
 
-    private static Header ParseHeader(byte[] headerBytes)
+    private static Header ParseHeader(ReadOnlyMemory<byte> headerBytes)
     {
         using var document = JsonDocument.Parse(headerBytes, new JsonDocumentOptions { MaxDepth = 2 });
         if (document.RootElement.ValueKind != JsonValueKind.Object)
@@ -338,9 +332,9 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         }
     }
 
-    private static byte[] ReadFully(IMemoryNative native, int descriptor, int length)
+    /// <summary>Fills the frame buffer owned and cleared by the caller.</summary>
+    private static void ReadFully(IMemoryNative native, int descriptor, byte[] bytes)
     {
-        var bytes = new byte[length];
         var offset = 0;
         var interruptions = 0;
         while (offset < bytes.Length)
@@ -349,20 +343,13 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
             if (read < 0 && native.LastError == Interrupted)
             {
                 if (++interruptions > MaximumInterruptedCalls)
-                {
-                    CryptographicOperations.ZeroMemory(bytes);
                     throw new InvalidDataException("Sealed credential frame read was interrupted.");
-                }
                 continue;
             }
             if (read <= 0 || read > bytes.Length - offset)
-            {
-                CryptographicOperations.ZeroMemory(bytes);
                 throw new InvalidDataException("Sealed credential frame was incomplete.");
-            }
             offset += read;
         }
-        return bytes;
     }
 
     private static int ReadOneByte(IMemoryNative native, int descriptor)

@@ -37,6 +37,8 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
             "daemonId": daemon_id,
             "name": resource_name,
         }))
+        with self.cleanup.boundary.held_lock(root) as owner_lock:
+            owner_lock_identity = self.cleanup.boundary.owner_lock_identity(root, owner_lock)
 
         members = []
         for index, suffix in enumerate(("", "-worker", "-web", "-foreign")):
@@ -58,6 +60,7 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
                 "daemonId": daemon_id,
                 "imageId": image_id,
             },
+            "ownerLockIdentity": owner_lock_identity,
             "resources": members,
         }
         (root / "stopped-observation.json").write_text(json.dumps(observation))
@@ -76,6 +79,7 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
             "retainedAtObserverFailure": {"active": True, "privateInput": True},
             "runtimeRoot": str(root),
             "daemonId": daemon_id,
+            "ownerLockIdentity": owner_lock_identity,
         }).encode()
         replacement = b'{"receipt":"replaced after parse"}\n'
         receipt = root / "failed-receipt.json"
@@ -87,9 +91,16 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
         inputs = json.loads((root / "stopped-observation.json").read_text())
         return {
             "independentProcess": True, "leaseHeld": True, "activeHeld": True,
+            "ownerLockIdentity": inputs["ownerLockIdentity"],
             "states": [{"containerId": identifier, "status": "exited", "pid": 0}
                        for _, identifier in inputs["resources"]],
         }
+
+    def replace_owner_lock(self, root):
+        owner_lock = root / "owner.lock"
+        owner_lock.unlink()
+        owner_lock.write_bytes(b"replacement owner lock\n")
+        owner_lock.chmod(0o600)
 
     def test_copied_observer_starts_without_the_replay_driver_or_worker_reader(self):
         boundary = self.cleanup.boundary
@@ -141,39 +152,128 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
             self.assertTrue(result["originalFailurePreserved"])
             self.assertEqual(["container-0", "container-1", "container-2", "container-3"], result["resourcesRemoved"])
 
-    def test_malformed_observer_field_is_rejected_from_independent_receipt(self):
+    def test_failure_receipt_requires_independent_observer_and_original_lock(self):
         cleanup = self.cleanup
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            receipt = root / "malformed-receipt.json"
-            evidence = root / "cleanup-evidence"
-            receipt.write_text(json.dumps({
-                "passed": False,
-                "workerAnchor": "synthetic-anchor",
-                "injectedStopObserverFailure": True,
-                "fault": "AssertionError: independent-stop-before-clean",
-                "observerResult": {
-                    "exitCode": 75,
-                    "code": "InjectedStoppedObservationUnavailable",
-                    "leaseHeld": False,
-                    "activeHeld": True,
-                },
-                "retainedAtObserverFailure": {"active": True, "privateInput": True},
-            }))
+        for defect in ("observer refused", "missing original lock identity"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+                root = Path(temporary).resolve()
+                private_input, _, _, receipt, evidence = self.create_fixture(root)
+                marker_before = (root / "active.json").read_bytes()
+                failed = json.loads(receipt.read_text())
+                if defect == "observer refused":
+                    failed["observerResult"]["leaseHeld"] = False
+                    expected_error = "expected failed observer fixture"
+                else:
+                    del failed["ownerLockIdentity"]
+                    expected_error = "original fixture owner lock identity unavailable"
+                receipt.write_text(json.dumps(failed))
+                argv = ["cleanup-stopped-memory-fixture.py", "--receipt", str(receipt),
+                        "--evidence", str(evidence)]
+
+                with patch("sys.argv", argv), patch.object(cleanup.os, "umask"), \
+                        patch.object(cleanup.boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                        patch.object(cleanup.boundary, "Docker") as docker:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        cleanup.main()
+
+                docker.assert_not_called()
+                self.assertFalse(evidence.exists())
+                self.assertTrue(private_input.is_file())
+                self.assertEqual(marker_before, (root / "active.json").read_bytes())
+
+    def test_missing_or_replaced_owner_lock_fails_closed_before_observation(self):
+        cleanup = self.cleanup
+        for defect in ("missing", "replaced"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+                root = Path(temporary).resolve()
+                private_input, _, _, receipt, evidence = self.create_fixture(root)
+                owner_lock = root / "owner.lock"
+                if defect == "missing":
+                    owner_lock.unlink()
+                else:
+                    with cleanup.boundary.held_lock(root):
+                        self.replace_owner_lock(root)
+
+                marker_before = (root / "active.json").read_bytes()
+                argv = ["cleanup-stopped-memory-fixture.py", "--receipt", str(receipt),
+                        "--evidence", str(evidence)]
+                docker = Mock()
+                observe = Mock(return_value=CompletedProcess(
+                    [], 0, json.dumps(self.stopped_observation(root)), ""))
+                expected_error = ("fixture owner lock unavailable" if defect == "missing"
+                                  else "fixture owner lock changed")
+
+                with patch("sys.argv", argv), patch.object(cleanup.os, "umask"), \
+                        patch.object(cleanup.boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                        patch.object(cleanup.boundary, "Docker", return_value=docker), \
+                        patch.object(cleanup.boundary, "verify_stopped"), \
+                        patch.object(cleanup.boundary.subprocess, "run", observe):
+                    with self.assertRaisesRegex(RuntimeError, expected_error):
+                        cleanup.main()
+
+                observe.assert_not_called()
+                docker.run.assert_not_called()
+                self.assertTrue(private_input.is_file())
+                self.assertEqual(marker_before, (root / "active.json").read_bytes())
+                self.assertFalse((evidence / "preclean.json").exists())
+                self.assertFalse((evidence / "receipt.json").exists())
+                if defect == "missing":
+                    self.assertFalse(owner_lock.exists())
+                else:
+                    self.assertEqual(0o600, owner_lock.stat().st_mode & 0o777)
+
+    def test_replaced_owner_lock_after_observation_fails_before_removal(self):
+        cleanup = self.cleanup
+        with tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+            root = Path(temporary).resolve()
+            private_input, _, _, receipt, evidence = self.create_fixture(root)
+            marker_before = (root / "active.json").read_bytes()
             argv = ["cleanup-stopped-memory-fixture.py", "--receipt", str(receipt),
                     "--evidence", str(evidence)]
+            docker = Mock()
 
+            def observe_then_replace(*_args, **_kwargs):
+                response = CompletedProcess([], 0, json.dumps(self.stopped_observation(root)), "")
+                self.replace_owner_lock(root)
+                return response
+
+            observe = Mock(side_effect=observe_then_replace)
             with patch("sys.argv", argv), patch.object(cleanup.os, "umask"), \
-                    patch.object(cleanup.boundary, "Docker") as docker:
-                with self.assertRaisesRegex(ValueError, "expected failed observer fixture"):
+                    patch.object(cleanup.boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                    patch.object(cleanup.boundary, "Docker", return_value=docker), \
+                    patch.object(cleanup.boundary, "verify_stopped"), \
+                    patch.object(cleanup.boundary.subprocess, "run", observe):
+                with self.assertRaisesRegex(RuntimeError, "fixture owner lock changed"):
                     cleanup.main()
 
-            docker.assert_not_called()
-            self.assertFalse(evidence.exists())
+            observe.assert_called_once()
+            docker.run.assert_not_called()
+            self.assertTrue(private_input.is_file())
+            self.assertEqual(marker_before, (root / "active.json").read_bytes())
+            self.assertEqual(0o600, (root / "owner.lock").stat().st_mode & 0o777)
+
+    def test_independent_observer_rejects_stale_identity_when_replacement_is_held(self):
+        boundary = self.cleanup.boundary
+        with tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+            root = Path(temporary).resolve()
+            self.create_fixture(root)
+            observation = root / "stopped-observation.json"
+            docker = Mock()
+
+            with boundary.held_lock(root):
+                self.replace_owner_lock(root)
+                with boundary.held_lock(root):
+                    with patch.object(boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                            patch.object(boundary, "Docker", return_value=docker):
+                        with self.assertRaisesRegex(RuntimeError, "fixture owner lock changed"):
+                            boundary.observe_stop(observation, time.monotonic() + boundary.STOP_LIMIT)
+
+            docker.run.assert_not_called()
 
     def test_zero_exit_requires_proof_for_every_stopped_container(self):
         cleanup = self.cleanup
-        for defect in ("missing lease", "wrong container", "duplicate container", "running container"):
+        for defect in ("missing lease", "wrong container", "duplicate container", "running container",
+                       "missing owner lock identity", "mismatched owner lock identity"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
                 root = Path(temporary).resolve()
                 private_input, _, _, receipt, evidence = self.create_fixture(root)
@@ -184,6 +284,13 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
                     observation["states"][0]["containerId"] = "wrong"
                 elif defect == "duplicate container":
                     observation["states"][0] = observation["states"][1]
+                elif defect == "missing owner lock identity":
+                    del observation["ownerLockIdentity"]
+                elif defect == "mismatched owner lock identity":
+                    observation["ownerLockIdentity"] = {
+                        **observation["ownerLockIdentity"],
+                        "inode": observation["ownerLockIdentity"]["inode"] + 1,
+                    }
                 else:
                     observation["states"][0]["status"] = "running"
                 result = CompletedProcess([], 0, json.dumps(observation), "")
@@ -288,6 +395,54 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
             step = {"operation": "remove-container", "target": "container-2"}
             self.assertEqual(step, result["failure"]["step"])
             self.assertEqual(step, result["failure"]["unconfirmedRemoval"])
+
+    def test_changed_marker_blocks_every_removal_after_the_first_acknowledgement(self):
+        cleanup = self.cleanup
+        with tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+            root = Path(temporary).resolve()
+            private_input, original, _, receipt, evidence = self.create_fixture(root)
+            active_marker = root / "active.json"
+            replacement_marker = b'{"ownerId":"replacement-owner"}\n'
+            argv = ["cleanup-stopped-memory-fixture.py", "--receipt", str(receipt),
+                    "--evidence", str(evidence)]
+            docker = Mock()
+            remaining = {f"container-{index}" for index in range(4)}
+            dispatched_removals = []
+
+            def remove_then_change_marker(*command, **kwargs):
+                if command[0] == "rm":
+                    dispatched_removals.append(command[1])
+                    remaining.remove(command[1])
+                    if command[1] == "container-3":
+                        active_marker.write_bytes(replacement_marker)
+                else:
+                    self.assertEqual("ps", command[0])
+                return CompletedProcess(command, 0, "", "")
+
+            docker.run.side_effect = remove_then_change_marker
+            observed = CompletedProcess([], 0, json.dumps(self.stopped_observation(root)), "")
+            with patch("sys.argv", argv), patch.object(cleanup.os, "umask"), \
+                    patch.object(cleanup.boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                    patch.object(cleanup.boundary, "Docker", return_value=docker), \
+                    patch.object(cleanup.boundary, "verify_stopped"), \
+                    patch.object(cleanup.boundary.subprocess, "run", return_value=observed):
+                with self.assertRaisesRegex(RuntimeError, "failed active marker changed"):
+                    cleanup.main()
+
+            result = json.loads((evidence / "receipt.json").read_text())
+            self.assertFalse(result["passed"])
+            self.assertEqual(["container-3"], result["resourcesRemoved"])
+            self.assertEqual({"operation": "remove-container", "target": "container-2"},
+                             result["failure"]["step"])
+            self.assertIsNone(result["failure"]["unconfirmedRemoval"])
+            self.assertEqual(["container-3"], dispatched_removals)
+            self.assertEqual({"container-0", "container-1", "container-2"}, remaining)
+            self.assertTrue(private_input.is_file())
+            self.assertFalse(result["privateInputRemovedAfterObservation"])
+            self.assertTrue(result["activeMarkerRetained"])
+            self.assertFalse(result["retainedMarkerUnchanged"])
+            self.assertEqual(replacement_marker, active_marker.read_bytes())
+            self.assertEqual(hashlib.sha256(original).hexdigest(), result["originalReceiptSha256"])
 
 
 if __name__ == "__main__":

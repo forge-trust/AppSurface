@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// </remarks>
 public sealed class AppSurfaceKeycloakImageReference
 {
-    private static readonly Regex DigestPattern = new("^[a-f0-9]{64}$", RegexOptions.CultureInvariant);
+    private const string DigestMarker = "@sha256:";
     private static readonly Regex RegistryLabelPattern = new("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", RegexOptions.CultureInvariant);
     private static readonly Regex RepositoryPattern = new("^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$", RegexOptions.CultureInvariant);
     private static readonly Regex TagPattern = new("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", RegexOptions.CultureInvariant);
@@ -47,7 +47,7 @@ public sealed class AppSurfaceKeycloakImageReference
     /// <summary>
     /// Gets the canonical registry, image, tag, and digest reference.
     /// </summary>
-    public string Value => $"{Registry}/{Image}:{Tag}@sha256:{Sha256}";
+    public string Value => $"{Registry}/{Image}:{Tag}{DigestMarker}{Sha256}";
 
     /// <summary>Gets the registry, repository, and digest used for image identity comparisons.</summary>
     internal string RepositoryDigest => FormatRepositoryDigest(Registry, Image, Sha256);
@@ -72,28 +72,48 @@ public sealed class AppSurfaceKeycloakImageReference
     }
 
     private static string FormatRepositoryDigest(string registry, string image, string sha256) =>
-        $"{registry}/{image}@sha256:{sha256}";
+        $"{registry}/{image}{DigestMarker}{sha256}";
+
+    /// <summary>Checks that a Docker image name is followed by a single lowercase SHA-256 digest.</summary>
+    /// <remarks>Supervised launch preserves the supplied Docker name and delegates its resolution to Docker.</remarks>
+    internal static bool HasPinnedDigest(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Any(character => char.IsWhiteSpace(character) || char.IsControl(character)))
+            return false;
+
+        var marker = FindDigestMarker(value);
+        return marker >= 0 && IsSha256Digest(value.AsSpan(marker + DigestMarker.Length));
+    }
+
+    private static int FindDigestMarker(string value)
+    {
+        var marker = value.IndexOf(DigestMarker, StringComparison.Ordinal);
+        return marker > 0 && value.IndexOf(DigestMarker, marker + DigestMarker.Length, StringComparison.Ordinal) < 0
+            ? marker
+            : -1;
+    }
+
+    private static bool IsSha256Digest(ReadOnlySpan<char> digest)
+    {
+        if (digest.Length != 64) return false;
+        foreach (var character in digest)
+            if (character is not (>= '0' and <= '9' or >= 'a' and <= 'f')) return false;
+        return true;
+    }
 
     private static (string Registry, string Image, string Tag, string Sha256) ParseParts(string? value, bool requireTag)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsWhiteSpace))
-        {
             throw Invalid("image reference cannot be blank or contain whitespace.");
-        }
 
-        const string digestMarker = "@sha256:";
-        var digestIndex = value.IndexOf(digestMarker, StringComparison.Ordinal);
-        if (digestIndex <= 0 || value.IndexOf(digestMarker, digestIndex + digestMarker.Length, StringComparison.Ordinal) >= 0)
-        {
+        var digestIndex = FindDigestMarker(value);
+        if (digestIndex < 0)
             throw Invalid("image reference must include exactly one @sha256 digest marker.");
-        }
 
         var repositoryAndTag = value[..digestIndex];
-        var sha256 = value[(digestIndex + digestMarker.Length)..];
-        if (!DigestPattern.IsMatch(sha256))
-        {
+        var sha256 = value[(digestIndex + DigestMarker.Length)..];
+        if (!IsSha256Digest(sha256))
             throw Invalid("image digest must contain 64 lowercase hexadecimal characters.");
-        }
 
         var firstSlash = repositoryAndTag.IndexOf('/', StringComparison.Ordinal);
         var lastSlash = repositoryAndTag.LastIndexOf('/');

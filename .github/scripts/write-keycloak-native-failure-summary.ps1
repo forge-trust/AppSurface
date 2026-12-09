@@ -5,11 +5,11 @@ Projects the failed Keycloak coverage collection into a small CI diagnostic.
 Use the collection path selected by this run and the matching Keycloak producer from
 the workflow's native coverage inventory. The summary contains the declared producer and selected project, a
 recognized execution status, an integer exit code, and up to twenty distinct failing
-Keycloak test methods from that project's managed JUnit result. The inventory lists the
-exact admissible test namespaces for each project. When no nonzero exit is
-observed, the first declared project remains selected. Theory arguments and failure
-text stay local. Missing or unreadable inputs leave the corresponding diagnostic fields
-empty.
+Keycloak test methods from that project's managed JUnit result in the collection root.
+The inventory lists the exact admissible test namespaces for each project. When no
+nonzero exit is observed, the first declared project remains selected. Theory arguments
+and failure text stay local. Missing or unreadable inputs leave the corresponding
+diagnostic fields empty.
 #>
 param(
     [Parameter(Mandatory)] [string] $CollectionDirectory,
@@ -52,41 +52,100 @@ foreach ($projectPath in $declaredProjects) {
 }
 
 $primaryProject = $declaredProjects[0]
-$summary = [ordered] @{
-    schemaVersion = 2
-    producerId = $ProducerId
-    project = $primaryProject
-    executionStatus = 'unavailable'
-    exitCode = $null
-    failedTestMethods = @()
+
+function Read-TimingInput([string] $CollectionDirectory) {
+    $path = Join-Path $CollectionDirectory 'timings.json'
+    try {
+        $item = Get-Item -LiteralPath $path -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1MB) {
+        return $null
+    }
+
+    try {
+        $json = Get-Content -LiteralPath $item.FullName -Raw -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    try {
+        return (ConvertFrom-Json -InputObject $json -AsHashtable -Depth 64 -ErrorAction Stop)
+    } catch {
+        return $null
+    }
 }
 
-function Get-FailedTestMethods($Project, [string] $ProjectPath, [string[]] $AllowedNamespaces) {
-    $projectName = [IO.Path]::GetFileNameWithoutExtension($ProjectPath)
-    $namespaceAlternatives = ($AllowedNamespaces | ForEach-Object { [regex]::Escape($_) }) -join '|'
-    $classPattern = '\A(?:' + $namespaceAlternatives + ')\.[A-Za-z_][A-Za-z0-9_]{0,95}\z'
-    $reportPattern = '\Ajunit-coverage-[0-9]{1,4}-' + [regex]::Escape($projectName) + '-[a-f0-9]{8}\.xml\z'
+function Select-TimingProject($Timings, [string[]] $DeclaredProjects, [string] $PrimaryProject) {
+    if ($Timings -isnot [Collections.IDictionary] -or $Timings['projects'] -isnot [array]) { return $null }
+
+    $primary = $null
+    $selected = $null
+    foreach ($declaredProject in $DeclaredProjects) {
+        $entries = @($Timings['projects'] | Where-Object {
+            $_ -is [Collections.IDictionary] -and $_['project'] -ceq $declaredProject
+        })
+        if ($entries.Count -ne 1) { continue }
+
+        $entry = $entries[0]
+        $rawExitCode = $entry['exitCode']
+        $exitCode = if (($rawExitCode -is [int] -or $rawExitCode -is [long]) -and
+            $rawExitCode -ge [int]::MinValue -and $rawExitCode -le [int]::MaxValue) {
+            [int] $rawExitCode
+        } else { $null }
+        $candidate = @{
+            project = $declaredProject
+            timing = $entry
+            exitCode = $exitCode
+            failed = $null -ne $exitCode -and $exitCode -ne 0
+        }
+        if ($declaredProject -ceq $PrimaryProject) {
+            $primary = $candidate
+        }
+        if ($candidate.failed) {
+            $selected = $candidate
+            break
+        }
+    }
+    return $selected ?? $primary
+}
+
+function Get-FailedTestMethods($Project, [string] $CollectionDirectory, [string[]] $AllowedNamespaces) {
     $reports = @($Project['testResults'] | Where-Object {
-        $_ -is [Collections.IDictionary] -and $_['format'] -ceq 'junit' -and $_['parserStatus'] -cin @('available', 'parsed') -and
-        $_['path'] -is [string] -and $_['path'] -cmatch $reportPattern
+        $_ -is [Collections.IDictionary] -and $_['format'] -is [string] -and $_['format'] -ceq 'junit' -and
+        $_['parserStatus'] -cin @('available', 'parsed')
     })
     if ($reports.Count -ne 1) { return }
-    $file = Get-Item -LiteralPath (Join-Path $CollectionDirectory $reports[0]['path'])
+    # The managed reference names the report. Admit only a bounded XML filename in the collection root.
+    $reportName = $reports[0]['path']
+    if ($reportName -isnot [string] -or $reportName -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]{0,250}\.xml\z') { return }
+    try {
+        $file = Get-Item -LiteralPath (Join-Path $CollectionDirectory $reportName) -ErrorAction Stop
+    } catch {
+        return
+    }
     if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        $file.Length -gt 2MB) { return }
+        $file.Length -le 0 -or $file.Length -gt 2MB) { return }
 
     $settings = [Xml.XmlReaderSettings]::new()
     $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
     $settings.XmlResolver = $null
     $settings.MaxCharactersInDocument = 2MB
-    $reader = [Xml.XmlReader]::Create($file.FullName, $settings)
+    $reader = $null
     try {
+        $reader = [Xml.XmlReader]::Create($file.FullName, $settings)
         $document = [Xml.XmlDocument]::new()
         $document.Load($reader)
+    } catch {
+        return
     } finally {
-        $reader.Dispose()
+        if ($null -ne $reader) {
+            try { $reader.Dispose() } catch { }
+        }
     }
 
+    $namespaceAlternatives = ($AllowedNamespaces | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    $classPattern = '\A(?:' + $namespaceAlternatives + ')\.[A-Za-z_][A-Za-z0-9_]{0,95}\z'
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($case in $document.SelectNodes('/testsuites/testsuite/testcase[failure or error] | /testsuite/testcase[failure or error]')) {
         $className = $case.GetAttribute('classname')
@@ -99,56 +158,31 @@ function Get-FailedTestMethods($Project, [string] $ProjectPath, [string[]] $Allo
     }
 }
 
-try {
-    $item = Get-Item -LiteralPath (Join-Path $CollectionDirectory 'timings.json')
-    if (!$item.PSIsContainer -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-        $item.Length -le 1MB) {
-        $timings = Get-Content -LiteralPath $item.FullName -Raw | ConvertFrom-Json -AsHashtable -Depth 64
-        $timingProjects = @($timings['projects'])
-        $primary = $null
-        $selected = $null
-        foreach ($declaredProject in $declaredProjects) {
-            $entries = @($timingProjects | Where-Object {
-                $_ -is [Collections.IDictionary] -and $_['project'] -ceq $declaredProject
-            })
-            if ($entries.Count -ne 1) { continue }
-
-            $entry = $entries[0]
-            $rawExitCode = $entry['exitCode']
-            $exitCode = if (($rawExitCode -is [int] -or $rawExitCode -is [long]) -and
-                $rawExitCode -ge [int]::MinValue -and $rawExitCode -le [int]::MaxValue) {
-                [int] $rawExitCode
-            } else { $null }
-            $candidate = @{
-                project = $declaredProject
-                timing = $entry
-                exitCode = $exitCode
-                failed = $null -ne $exitCode -and $exitCode -ne 0
-            }
-            if ($declaredProject -ceq $primaryProject) {
-                $primary = $candidate
-            }
-            if ($candidate.failed) {
-                $selected = $candidate
-                break
-            }
-        }
-        $selected ??= $primary
-        if ($null -ne $selected) {
-            $summary.project = $selected.project
-            $summary.exitCode = $selected.exitCode
-            $status = $selected.timing['executionStatus']
-            if ($status -is [string] -and $status -cin @('pending', 'running', 'completed', 'terminated', 'skipped-after-terminal')) {
-                $summary.executionStatus = $status
-            }
-            if ($selected.failed) {
-                $allowedNamespaces = $namespaceInventory[$selected.project]
-                $summary.failedTestMethods = @(Get-FailedTestMethods $selected.timing $selected.project $allowedNamespaces)
-            }
-        }
+$timings = Read-TimingInput -CollectionDirectory $CollectionDirectory
+$selected = Select-TimingProject -Timings $timings -DeclaredProjects $declaredProjects -PrimaryProject $primaryProject
+$summaryProject = $primaryProject
+$executionStatus = 'unavailable'
+$exitCode = $null
+$failedTestMethods = @()
+if ($null -ne $selected) {
+    $summaryProject = $selected.project
+    $exitCode = $selected.exitCode
+    $status = $selected.timing['executionStatus']
+    if ($status -is [string] -and $status -cin @('pending', 'running', 'completed', 'terminated', 'skipped-after-terminal')) {
+        $executionStatus = $status
     }
-} catch {
-    # A failure can precede either report. Retain only the available bounded fields.
+    if ($selected.failed) {
+        $allowedNamespaces = $namespaceInventory[$selected.project]
+        $failedTestMethods = @(Get-FailedTestMethods -Project $selected.timing -CollectionDirectory $CollectionDirectory -AllowedNamespaces $allowedNamespaces)
+    }
 }
 
+$summary = [ordered] @{
+    schemaVersion = 2
+    producerId = $ProducerId
+    project = $summaryProject
+    executionStatus = $executionStatus
+    exitCode = $exitCode
+    failedTestMethods = $failedTestMethods
+}
 $summary | ConvertTo-Json -Compress | Set-Content -LiteralPath $OutputPath -Encoding utf8NoBOM

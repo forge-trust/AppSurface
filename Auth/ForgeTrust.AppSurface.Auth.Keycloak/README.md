@@ -62,6 +62,10 @@ and public API acceptance remain pending. Google configuration readback reports 
 as unverified; masked secret readback cannot resolve an unknown write. Real provider login, downstream adoption
 and coordinated publication remain separate gates.
 
+An uncertain create can be retried only when readback confirms absence. An uncertain update requires a readback
+of the selected identity before retrying a managed mismatch. An unresolved write reports `UnknownWriteOutcome`
+and requests inspection before retry.
+
 The [real browser continuation](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) exercises the unchanged
 local candidate through Chromium, the existing OIDC handler and consumer-owned subject lookup. Browser tooling
 remains a copied test prerequisite outside the runtime package; the Aspire-free library acquires no browser or

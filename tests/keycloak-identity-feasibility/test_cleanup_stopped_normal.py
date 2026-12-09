@@ -104,6 +104,9 @@ class CleanupEvidenceReservationTests(unittest.TestCase):
 
 
 class CleanupLeaseTests(unittest.TestCase):
+    FIRST_CONTAINER_ID = "a" * 64
+    SECOND_CONTAINER_ID = "b" * 64
+
     @classmethod
     def setUpClass(cls):
         cls.cleanup = load_cleanup_module()
@@ -232,7 +235,7 @@ class CleanupLeaseTests(unittest.TestCase):
 
         self.assertEqual([], self.removals)
 
-    def test_running_container_blocks_removal_of_preceding_stopped_container(self):
+    def assert_unverified_container_blocks_cleanup(self, state_overrides):
         owner = "2" * 32
         run = self.root / owner
         private = run / "private-fixture"
@@ -246,17 +249,18 @@ class CleanupLeaseTests(unittest.TestCase):
         def inventory(args, **kwargs):
             command = args[3:]
             if command == ["ps", "-aq", "--no-trunc", "--filter", f"label=appsurface.run={owner}"]:
-                return CompletedProcess(args, 0, "stopped\nrunning\n", "")
+                return CompletedProcess(args, 0, f"{self.FIRST_CONTAINER_ID}\n{self.SECOND_CONTAINER_ID}\n", "")
             if command[0] == "inspect":
                 container_id = command[1]
                 inspected.append(container_id)
-                running = container_id == "running"
+                state = {"Running": False, "Paused": False, "Restarting": False, "Pid": 0, "Status": "exited"}
+                if container_id == self.SECOND_CONTAINER_ID:
+                    state.update(state_overrides)
                 details = {
                     "Id": container_id,
                     "Name": f"/appsurface-owned-{owner}-{container_id}",
                     "Config": {"Labels": {"appsurface.run": owner}},
-                    "State": {"Running": running, "Paused": False, "Restarting": False,
-                              "Pid": 42 if running else 0, "Status": "running" if running else "exited"},
+                    "State": state,
                     "HostConfig": {"Privileged": False, "RestartPolicy": {"Name": "no"}},
                     "Mounts": [{"Type": "volume", "Name": self.volume}],
                 }
@@ -266,9 +270,35 @@ class CleanupLeaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "container is not definitely stopped"):
             self.run_cleanup(inventory)
 
-        self.assertEqual(["stopped", "running"], inspected)
+        self.assertEqual([self.FIRST_CONTAINER_ID, self.SECOND_CONTAINER_ID], inspected)
         self.assertEqual([], self.removals)
         self.assertTrue((private / "input.json").is_file())
+        self.assertFalse((self.evidence / "receipt.json").exists())
+
+    def test_running_container_blocks_removal_of_preceding_stopped_container(self):
+        self.assert_unverified_container_blocks_cleanup({"Running": True, "Pid": 42, "Status": "running"})
+
+    def test_boolean_pid_blocks_removal_of_preceding_stopped_container(self):
+        self.assert_unverified_container_blocks_cleanup({"Pid": False})
+
+    def test_short_container_id_blocks_cleanup_before_inspect(self):
+        owner = "2" * 32
+        private = self.root / owner / "private-fixture"
+        private.mkdir(parents=True)
+        case = self.root / "case"
+        case.mkdir()
+        (case / "registration.json").write_text(json.dumps({"OwnerId": owner, "RunDirectory": str(private.parent)}))
+
+        def short_inventory(args, **kwargs):
+            if args[3] == "ps":
+                return CompletedProcess(args, 0, self.FIRST_CONTAINER_ID[:12], "")
+            return self.docker(args, **kwargs)
+
+        with self.assertRaisesRegex(ValueError, "fixture cleanup requires a full container ID"):
+            self.run_cleanup(short_inventory)
+
+        self.assertEqual([], self.removals)
+        self.assertTrue(private.is_dir())
         self.assertFalse((self.evidence / "receipt.json").exists())
 
     def run_partial_cleanup_and_retry(self, failing_command):
@@ -277,7 +307,7 @@ class CleanupLeaseTests(unittest.TestCase):
         case = self.root / "case"
         case.mkdir()
         (case / "registration.json").write_text(json.dumps({"OwnerId": owner, "RunDirectory": str(run)}))
-        container_ids = ["first", "second"]
+        container_ids = [self.FIRST_CONTAINER_ID, self.SECOND_CONTAINER_ID]
         volume_present = True
         fail_once = True
         marker_bytes = json.dumps({"OwnerProcess": {"Pid": 123}, "Volume": self.identity}).encode()
@@ -340,19 +370,71 @@ class CleanupLeaseTests(unittest.TestCase):
         return failure, retry
 
     def test_failed_second_container_removal_records_first_and_retries_remaining(self):
-        failure, retry = self.run_partial_cleanup_and_retry(["rm", "second"])
+        failure, retry = self.run_partial_cleanup_and_retry(["rm", self.SECOND_CONTAINER_ID])
 
-        self.assertEqual(["first"], [item["id"] for item in failure["containersRemoved"]])
-        step = {"operation": "remove-container", "target": "second"}
+        self.assertEqual([self.FIRST_CONTAINER_ID], [item["id"] for item in failure["containersRemoved"]])
+        step = {"operation": "remove-container", "target": self.SECOND_CONTAINER_ID}
         self.assertEqual(step, failure["failure"]["step"])
         self.assertEqual(step, failure["failure"]["unconfirmedRemoval"])
-        self.assertEqual(["second"], [item["id"] for item in retry["containersRemoved"]])
+        self.assertEqual([self.SECOND_CONTAINER_ID], [item["id"] for item in retry["containersRemoved"]])
         self.assertTrue(retry["volumeRemoved"])
+
+    def test_marker_guard_refusal_records_prior_removal_without_dispatching_next(self):
+        owner = "2" * 32
+        run = self.root / owner
+        case = self.root / "case"
+        case.mkdir()
+        (case / "registration.json").write_text(json.dumps({"OwnerId": owner, "RunDirectory": str(run)}))
+        container_ids = [self.FIRST_CONTAINER_ID, self.SECOND_CONTAINER_ID]
+        original_marker = json.dumps({"OwnerProcess": {"Pid": 123}, "Volume": self.identity}).encode()
+        replacement_marker = b'{"OwnerProcess":{"Pid":123},"Volume":{"Name":"replacement"}}'
+        self.marker.write_bytes(original_marker)
+        dispatched_removals = []
+
+        def inventory(args, **kwargs):
+            command = args[3:]
+            if command[0] == "rm" or command[:2] == ["volume", "rm"]:
+                dispatched_removals.append(command)
+            if command == ["ps", "-aq", "--no-trunc", "--filter", f"label=appsurface.run={owner}"]:
+                return CompletedProcess(args, 0, "\n".join(container_ids), "")
+            if command[0] == "inspect":
+                container_id = command[1]
+                details = {
+                    "Id": container_id,
+                    "Name": f"/appsurface-owned-{owner}-{container_id}",
+                    "Config": {"Labels": {"appsurface.run": owner}},
+                    "State": {"Running": False, "Paused": False, "Restarting": False, "Pid": 0, "Status": "exited"},
+                    "HostConfig": {"Privileged": False, "RestartPolicy": {"Name": "no"}},
+                    "Mounts": [{"Type": "volume", "Name": self.volume}],
+                }
+                return CompletedProcess(args, 0, json.dumps([details]), "")
+            if command[0] == "rm":
+                self.assertEqual(self.FIRST_CONTAINER_ID, command[1])
+                container_ids.remove(command[1])
+                self.marker.write_bytes(replacement_marker)
+                return CompletedProcess(args, 0, "", "")
+            return self.docker(args, **kwargs)
+
+        with patch.object(self.cleanup.os, "kill", side_effect=ProcessLookupError):
+            with self.assertRaisesRegex(ValueError, "retained marker changed"):
+                self.run_cleanup(inventory)
+
+        failure = json.loads((self.evidence / "receipt.json").read_text())
+        refused_step = {"operation": "remove-container", "target": self.SECOND_CONTAINER_ID}
+        self.assertFalse(failure["passed"])
+        self.assertEqual([self.FIRST_CONTAINER_ID], [item["id"] for item in failure["containersRemoved"]])
+        self.assertEqual(refused_step, failure["failure"]["step"])
+        self.assertIsNone(failure["failure"]["unconfirmedRemoval"])
+        self.assertTrue(failure["activeMarkerRetained"])
+        self.assertFalse(failure["retainedMarkerUnchanged"])
+        self.assertEqual(replacement_marker, self.marker.read_bytes())
+        self.assertEqual([["rm", self.FIRST_CONTAINER_ID]], dispatched_removals)
 
     def test_failed_volume_acknowledgement_is_unconfirmed_and_retry_rechecks_inventory(self):
         failure, retry = self.run_partial_cleanup_and_retry(["volume", "rm", self.volume])
 
-        self.assertEqual(["first", "second"], [item["id"] for item in failure["containersRemoved"]])
+        self.assertEqual([self.FIRST_CONTAINER_ID, self.SECOND_CONTAINER_ID],
+                         [item["id"] for item in failure["containersRemoved"]])
         step = {"operation": "remove-volume", "target": self.volume}
         self.assertEqual(step, failure["failure"]["step"])
         self.assertEqual(step, failure["failure"]["unconfirmedRemoval"])

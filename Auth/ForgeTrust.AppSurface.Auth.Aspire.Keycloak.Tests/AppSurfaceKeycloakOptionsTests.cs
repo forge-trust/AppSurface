@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -480,6 +481,51 @@ public sealed class AppSurfaceKeycloakOptionsTests
 
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, generated.Code);
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, written.Code);
+        Assert.False(Directory.Exists(importDirectory));
+    }
+
+    [Theory]
+    [InlineData(nameof(AppSurfaceKeycloakOptions.Mappers))]
+    [InlineData(nameof(AppSurfaceKeycloakOptions.IdentityProviders))]
+    [InlineData(nameof(AppSurfaceKeycloakOptions.RemovedMapperNames))]
+    [InlineData(nameof(AppSurfaceKeycloakOptions.RemovedIdentityProviderAliases))]
+    public void RealmGenerator_RejectsManagedIdentityDeclarationsBeforeGenerationOrFilesystemWrites(string optionName)
+    {
+        using var directory = new TempDirectory();
+        var importDirectory = TestPathUtils.PathUnder(directory.Path, "managed-identity-import");
+        var options = new AppSurfaceKeycloakOptions
+        {
+            ClientMode = KeycloakClientMode.Public,
+            RealmImportDirectory = importDirectory,
+        };
+
+        switch (optionName)
+        {
+            case nameof(AppSurfaceKeycloakOptions.Mappers):
+                options.Mappers.Add(new KeycloakClaimMapper("appsurface-role", "appsurface_role", "founder"));
+                break;
+            case nameof(AppSurfaceKeycloakOptions.IdentityProviders):
+                options.IdentityProviders.Add(new KeycloakIdentityProviderConfiguration("google", "synthetic-google-client", "Google"));
+                break;
+            case nameof(AppSurfaceKeycloakOptions.RemovedMapperNames):
+                options.RemovedMapperNames.Add("retired-mapper");
+                break;
+            case nameof(AppSurfaceKeycloakOptions.RemovedIdentityProviderAliases):
+                options.RemovedIdentityProviderAliases.Add("retired-provider");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(optionName), optionName, "Unsupported test declaration.");
+        }
+
+        Assert.False(Directory.Exists(importDirectory));
+
+        var generated = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmGenerator.Generate(options));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, generated.Code);
+        Assert.Contains(optionName, generated.Message, StringComparison.Ordinal);
+
+        var written = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmGenerator.WriteRealmImport(options));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, written.Code);
+        Assert.Contains(optionName, written.Message, StringComparison.Ordinal);
         Assert.False(Directory.Exists(importDirectory));
     }
 

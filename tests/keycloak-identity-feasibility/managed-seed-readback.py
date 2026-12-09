@@ -6,6 +6,8 @@ import json
 import ssl
 from urllib.parse import quote, urlencode
 
+MANAGED_GOOGLE_ENDPOINTS = ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl', 'issuer')
+
 
 def observe(port, certificate, admin_password, *, realm_name='sample', client_id='sample-web', seed=False,
             legacy_users=False):
@@ -52,6 +54,19 @@ def observe(port, certificate, admin_password, *, realm_name='sample', client_id
                                        'standardFlowEnabled implicitFlowEnabled directAccessGrantsEnabled serviceAccountsEnabled')
         client_fields.update(redirectUris=sorted(client['redirectUris']), webOrigins=sorted(client['webOrigins']),
                              logout=client['attributes'].get('post.logout.redirect.uris'))
+
+        def project_broker(broker):
+            config = broker['config']
+            broker_config = fields(config, 'appsurface.issue888.managed clientId defaultScope syncMode')
+            if broker['providerId'] == 'google':
+                broker_config['managedEndpointOverridesSet'] = {
+                    key: config.get(key) is not None for key in MANAGED_GOOGLE_ENDPOINTS
+                }
+            return {
+                **fields(broker, 'alias providerId enabled trustEmail storeToken linkOnly'),
+                'config': broker_config,
+            }
+
         projection = {
             'realm': fields(realm, 'id realm enabled registrationAllowed sslRequired loginTheme'),
             'client': client_fields,
@@ -61,10 +76,7 @@ def observe(port, certificate, admin_password, *, realm_name='sample', client_id
                                                   'id.token.claim access.token.claim userinfo.token.claim '
                                                   'user.attribute user.session.note'),
             } for mapper in mappers},
-            'brokers': {broker['alias']: {
-                **fields(broker, 'alias providerId enabled trustEmail storeToken linkOnly'),
-                'config': fields(broker['config'], 'appsurface.issue888.managed clientId defaultScope syncMode'),
-            } for broker in brokers},
+            'brokers': {broker['alias']: project_broker(broker) for broker in brokers},
         }
         if legacy_users:
             projection['legacyUsers'] = {}
@@ -79,6 +91,10 @@ def observe(port, certificate, admin_password, *, realm_name='sample', client_id
                               if attribute['name'] == 'skoolit_app_user_id']
                 projection['seed']['applicationAttribute'] = user['attributes']['skoolit_app_user_id']
                 projection['seed']['applicationAttributePermissions'] = attribute['permissions']
+                multivalued = attribute.get('multivalued')
+                projection['seed']['applicationAttributeMultivalued'] = (
+                    multivalued if isinstance(multivalued, bool) else None
+                )
         return projection
     finally:
         connection.close()

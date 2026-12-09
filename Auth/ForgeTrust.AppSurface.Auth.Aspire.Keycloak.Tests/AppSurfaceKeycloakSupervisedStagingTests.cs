@@ -184,6 +184,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
     [Theory]
     [InlineData("reserved", 0, true)]
     [InlineData("staged", 3, false)]
+    [InlineData("staged-reused-binding", 3, false)]
     [InlineData("staged-cancellation", 3, false)]
     [InlineData("assembly-missing", 3, false)]
     [InlineData("assembly-drift", 3, false)]
@@ -264,14 +265,19 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(wrapper.SupervisedRun);
             if (phase == "public-input-seed-secret")
                 run.WithPublicInputs(new Dictionary<string, string> { ["DeclaredPublic"] = "fixture-seed-token" });
+            if (phase == "staged")
+            {
+                var publicInputs = new Dictionary<string, string> { ["mIxEdConsumerLabel"] = "fixture-original-public-value" };
+                run.WithPublicInputs(publicInputs);
+                publicInputs["mIxEdConsumerLabel"] = "fixture-mutated-public-value";
+            }
             File.WriteAllText(TestPathUtils.PathUnder(folder.Path, "Fixture.dll"), "staging-only payload");
             if (phase == "assembly-drift")
                 File.WriteAllText(TestPathUtils.PathUnder(folder.Path, "ForgeTrust.AppSurface.Auth.Keycloak.dll"), "drifted assembly");
             var seedAssembly = phase == "assembly-missing" ? "Missing.dll" : "Fixture.dll";
-            run.WithSeed(new("required-seed", folder.Path, seedAssembly, [])
-            {
-                PrivateInputs = ImmutableDictionary<string, IResourceBuilder<ParameterResource>>.Empty.Add("SeedToken", seedSecret)
-            });
+            var privateInputs = ImmutableDictionary<string, IResourceBuilder<ParameterResource>>.Empty.Add("SeedToken", seedSecret);
+            if (phase == "staged-reused-binding") privateInputs = privateInputs.Add("RepeatedToken", seedSecret);
+            run.WithSeed(new("required-seed", folder.Path, seedAssembly, []) { PrivateInputs = privateInputs });
             run.WithWeb(new("fixture-web", folder.Path, "Fixture.dll", []));
             var observations = new List<string>();
             var cancelDuringPreparation = phase == "staged-cancellation";
@@ -280,6 +286,15 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             var unownedFile = TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "unowned.txt");
             string? stagedPublicConfig = null;
             string? stagedSeedToken = null;
+            string? stagedRepeatedToken = null;
+            void AssertSensitiveInputsUnwritten()
+            {
+                Assert.False(File.Exists(SupervisedKeycloakRunLayout.AnchorInput.HostPath(run.RunDirectory)));
+                Assert.False(File.Exists(SupervisedKeycloakRunLayout.Bootstrap.HostPath(run.RunDirectory)));
+                Assert.False(File.Exists(SupervisedKeycloakRunLayout.ServerKey.HostPath(run.RunDirectory)));
+                Assert.False(File.Exists(SupervisedKeycloakRunLayout.WorkerBindings.HostPath(run.RunDirectory)));
+                Assert.False(File.Exists(SupervisedKeycloakRunLayout.PublicConfig.HostPath(run.RunDirectory)));
+            }
             void CreateUnownedRunDirectory()
             {
                 if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
@@ -303,7 +318,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 if (stage == "public-input-rejected")
                 {
                     Assert.Equal("public-input-seed-secret", phase);
-                    Assert.False(File.Exists(SupervisedKeycloakRunLayout.PublicConfig.HostPath(run.RunDirectory)));
+                    AssertSensitiveInputsUnwritten();
                 }
                 if (stage == "staged")
                 {
@@ -312,13 +327,15 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                     using var seedInput = JsonDocument.Parse(File.ReadAllText(
                         TestPathUtils.PathUnder(run.RunDirectory, "private-workloads", "required-seed", "input.json")));
                     stagedSeedToken = seedInput.RootElement.GetProperty("SeedToken").GetString();
+                    if (phase == "staged-reused-binding")
+                        stagedRepeatedToken = seedInput.RootElement.GetProperty("RepeatedToken").GetString();
                     if (cancelDuringPreparation)
                     {
                         callerCancellation.Cancel();
                         token.ThrowIfCancellationRequested();
                     }
                 }
-                if (stage == phase || stage == "staged" && phase == "run-directory-replaced")
+                if (stage == phase || stage == "staged" && phase is ("run-directory-replaced" or "staged-reused-binding"))
                     throw new InvalidOperationException("synthetic staging failure");
                 return Task.CompletedTask;
             };
@@ -327,7 +344,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             {
                 Assert.Single(Directory.EnumerateFiles(options.SupervisedExecution.LeaseRoot, "active.json", SearchOption.AllDirectories));
                 if (phase is "public-input-seed-secret" or "seed-binding-invalid")
-                    Assert.False(File.Exists(SupervisedKeycloakRunLayout.PublicConfig.HostPath(run.RunDirectory)));
+                    AssertSensitiveInputsUnwritten();
                 if (phase is "client-secret-utf8-overlong" or "client-secret-malformed-utf8")
                 {
                     var anchorInput = SupervisedKeycloakRunLayout.AnchorInput.HostPath(run.RunDirectory);
@@ -353,7 +370,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             Assert.Equal(expectedResolutions, registrations);
             string[] expectedObservations = phase switch
             {
-                "staged" or "staged-cancellation" or "run-directory-replaced" => ["reserved", "staged"],
+                "staged" or "staged-reused-binding" or "staged-cancellation" or "run-directory-replaced" => ["reserved", "staged"],
                 "public-input-seed-secret" => ["reserved", "public-input-rejected"],
                 _ => ["reserved"]
             };
@@ -368,6 +385,31 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 Assert.DoesNotContain("fixture-seed-token", publicConfig, StringComparison.Ordinal);
                 Assert.DoesNotContain("fixture-password", publicConfig, StringComparison.Ordinal);
                 Assert.Equal("fixture-seed-token", stagedSeedToken);
+                if (phase == "staged")
+                {
+                    using var stagedInputs = JsonDocument.Parse(publicConfig);
+                    Assert.Equal("fixture-original-public-value",
+                        stagedInputs.RootElement.GetProperty("mIxEdConsumerLabel").GetString());
+                    Assert.DoesNotContain("fixture-mutated-public-value", publicConfig, StringComparison.Ordinal);
+                }
+                if (phase == "staged-reused-binding")
+                    Assert.Equal(stagedSeedToken, stagedRepeatedToken);
+            }
+            if (phase == "staged")
+            {
+                const string aspireAssembly = "Aspire.Hosting.dll";
+                Assert.True(File.Exists(TestPathUtils.PathUnder(AppContext.BaseDirectory, aspireAssembly)));
+                var workerOutput = TestPathUtils.PathUnder(AppContext.BaseDirectory, "appsurface-keycloak-realm-ready");
+                var stagedWorker = SupervisedKeycloakRunLayout.Worker.HostPath(run.RunDirectory);
+                var publishedFiles = Directory.GetFiles(workerOutput, "*", SearchOption.AllDirectories)
+                    .Select(path => Path.GetRelativePath(workerOutput, path)).Order(StringComparer.Ordinal).ToArray();
+                var stagedFiles = Directory.GetFiles(stagedWorker, "*", SearchOption.AllDirectories)
+                    .Select(path => Path.GetRelativePath(stagedWorker, path)).Order(StringComparer.Ordinal).ToArray();
+                Assert.Equal(publishedFiles, stagedFiles);
+                Assert.DoesNotContain(aspireAssembly, stagedFiles);
+                foreach (var file in stagedFiles)
+                    Assert.Equal(File.ReadAllBytes(TestPathUtils.PathUnder(workerOutput, file)),
+                        File.ReadAllBytes(TestPathUtils.PathUnder(stagedWorker, file)));
             }
             var markers = Directory.EnumerateFiles(options.SupervisedExecution.LeaseRoot, "active.json", SearchOption.AllDirectories);
             if (retained) Assert.Single(markers);

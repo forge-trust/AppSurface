@@ -7,7 +7,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using ForgeTrust.AppSurface.Auth.AspNetCore.Oidc;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using Microsoft.AspNetCore.Authentication;
@@ -86,9 +85,7 @@ try
     if (clientMode == "Confidential")
     {
         stage = "credential-reference";
-        var referenceBytes = await File.ReadAllBytesAsync(Required(config.ReferencePath));
-        var reference = JsonSerializer.Deserialize<KeycloakClientCredentialReference>(referenceBytes, jsonOptions)
-            ?? throw new InvalidDataException();
+        var reference = await ReadCredentialReferenceAsync(Required(config.ReferencePath), jsonOptions);
         if (reference.RunId != expectedRunId || reference.ClientId != clientId
             || !string.Equals(reference.Authority.AbsoluteUri, authority, StringComparison.Ordinal))
             throw new InvalidDataException();
@@ -308,6 +305,24 @@ catch (Exception error)
 
 static string Required(string? value) => string.IsNullOrWhiteSpace(value) ? throw new InvalidDataException() : value;
 
+static async Task<KeycloakClientCredentialReference> ReadCredentialReferenceAsync(string path, JsonSerializerOptions options)
+{
+    // Match the worker's published reference byte limit in this standalone fixture.
+    const int maximumReferenceBytes = 16 * 1024;
+    await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1, useAsync: true);
+    var length = file.Length;
+    if (length is < 1 or > maximumReferenceBytes)
+        throw new InvalidDataException();
+
+    var bytes = new byte[(int)length];
+    await file.ReadExactlyAsync(bytes);
+    if (await file.ReadAsync(new byte[1]) != 0)
+        throw new InvalidDataException();
+
+    return JsonSerializer.Deserialize<KeycloakClientCredentialReference>(bytes, options)
+        ?? throw new InvalidDataException();
+}
+
 static bool IsAuthority(string authority, int port, string realm)
 {
     if (!Uri.TryCreate(authority, UriKind.Absolute, out var uri)) return false;
@@ -451,19 +466,6 @@ sealed class PublicConfiguration
     public string? SeedReceiptPath { get; init; }
     public string? CallbackPath { get; init; }
     public string? SignedOutCallbackPath { get; init; }
-}
-
-sealed class SeedReceipt
-{
-    [JsonPropertyName("createdOrPreserved")] public bool CreatedOrPreserved { get; init; }
-    [JsonPropertyName("expectedSubject")] public string? ExpectedSubject { get; init; }
-    [JsonPropertyName("code")] public string? Code { get; init; }
-    [JsonPropertyName("expectedRunId")] public string? ExpectedRunId { get; init; }
-    [JsonPropertyName("username")] public string? Username { get; init; }
-    [JsonPropertyName("clientId")] public string? ClientId { get; init; }
-    [JsonPropertyName("realm")] public string? Realm { get; init; }
-    [JsonPropertyName("issuer")] public string? Issuer { get; init; }
-    [JsonPropertyName("expectedAppSubject")] public string? ExpectedAppSubject { get; init; }
 }
 
 sealed record WebState(bool Authenticated, string? Subject, string[] Roles, string? Name, bool ApplicationSubjectMatched);

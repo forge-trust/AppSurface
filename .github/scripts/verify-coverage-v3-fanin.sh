@@ -19,6 +19,12 @@ expected_accounting_scope_id="$(jq -er '.accountingScopeId | select(type == "str
   echo "Native producer inventory is missing a valid v3 accounting scope ID." >&2
   exit 1
 }
+expected_accounting_limits="$(jq -ce '.accountingLimits | select(type == "object"
+  and (.maximumAdmittedRecords | type == "number" and . > 0 and . == floor)
+  and (.maximumStagedFiles | type == "number" and . > 0 and . == floor))' <<<"$COVERAGE_NATIVE_INVENTORY" 2>/dev/null)" || {
+  echo "Native producer inventory is missing valid v3 accounting limits." >&2
+  exit 1
+}
 
 check_v3_manifest() {
   local manifest_path="$1"
@@ -78,6 +84,7 @@ check_v3_proof() {
     --arg operation "$operation" \
     --argjson collector "$expected_collector" \
     --arg accounting_scope_id "$expected_accounting_scope_id" \
+    --argjson accounting_limits "$expected_accounting_limits" \
     'if (.schemaVersion == 1 and .contractVersion == 3 and .reportProfileId == $profile
      and .collector.packageId == $collector.packageId and .collector.verifiedVersion == $collector.version
      and .operation == $operation and .run.scope == $scope and .run.id == $run_id
@@ -87,9 +94,9 @@ check_v3_proof() {
      elif (.accounting.scopeId == $accounting_scope_id
      and .accounting.logicalOperationBudgetWithinTotalBytes == true
      and (.accounting.maximumAdmittedXmlBytes | type == "number" and . > 0)
-     and (.accounting.maximumAdmittedRecords | type == "number" and . > 0 and . <= 4000000)
+     and (.accounting.maximumAdmittedRecords | type == "number" and . > 0 and . <= $accounting_limits.maximumAdmittedRecords)
      and (.accounting.maximumStagedBytes | type == "number" and . > 0)
-     and (.accounting.maximumStagedFiles | type == "number" and . > 0 and . <= 10000)
+     and (.accounting.maximumStagedFiles | type == "number" and . > 0 and . <= $accounting_limits.maximumStagedFiles)
      and (.retainedOutput.bytes | type == "number" and . > 0)
      and (.retainedOutput.files | type == "number" and . > 0)
      and (.process.elapsedMilliseconds | type == "number" and . > 0)
@@ -144,7 +151,8 @@ for manifest_path in "${native_capture_manifests[@]}"; do
   }
   check_v3_manifest "$manifest_path" "$producer_id" "$expected_producer" "$expected_policy_supplements"
   native_root="${manifest_path%/capture/manifest.json}"
-  [[ -s "$native_root/shadow-proof.json" ]] || {
+  native_proof="$native_root/shadow-proof.json"
+  [[ -s "$native_proof" ]] || {
     native_failure "$producer_id" "Required v3 native proof is missing."
     exit 1
   }
@@ -152,15 +160,24 @@ for manifest_path in "${native_capture_manifests[@]}"; do
     native_failure "$producer_id" "Native capture source tree does not match the checkout."
     exit 1
   }
-  check_v3_proof "$native_root/shadow-proof.json" native "$source_tree" "$producer_id"
+  check_v3_proof "$native_proof" native "$source_tree" "$producer_id"
+  if ! manifest_hash_line="$(sha256sum -b 2>/dev/null < "$manifest_path")" ||
+    ! jq -e --arg producer "$producer_id" --arg digest "${manifest_hash_line%% *}" \
+      '.captureBinding.producerId == $producer and .captureBinding.manifestSha256 == $digest' \
+      "$native_proof" >/dev/null 2>&1; then
+    native_failure "$producer_id" "Native proof capture binding does not match the producer and manifest."
+    exit 1
+  fi
   expected_platform="$(jq -er '.nativePlatform' <<<"$expected_producer")"
   if [[ "$expected_platform" == Darwin ]]; then
-    jq -e '.maximumResidentSetBytes | type == "number" and . > 0' "$native_root/darwin-rss.json" >/dev/null 2>&1 || {
-      native_failure "$producer_id" "Darwin native RSS evidence is missing or invalid."
+    jq -es --slurpfile proof "$native_proof" \
+      'length == 1 and (.[0] | (.maximumResidentSetBytes | type == "number" and . > 0)
+         and .captureBinding == $proof[0].captureBinding)' "$native_root/darwin-rss.json" >/dev/null 2>&1 || {
+      native_failure "$producer_id" "Darwin native RSS evidence is missing, invalid, or does not match the capture."
       exit 1
     }
   else
-    jq -e '.process.peakWorkingSetBytes | type == "number" and . > 0' "$native_root/shadow-proof.json" >/dev/null 2>&1 || {
+    jq -e '.process.peakWorkingSetBytes | type == "number" and . > 0' "$native_proof" >/dev/null 2>&1 || {
       native_failure "$producer_id" "Native proof peak working set is missing or invalid."
       exit 1
     }
@@ -169,7 +186,7 @@ for manifest_path in "${native_capture_manifests[@]}"; do
   expected_process_arch="$(jq -er '.processArchitecture' <<<"$expected_producer")"
   jq -e --arg platform "$expected_platform" --arg os_arch "$expected_os_arch" --arg process_arch "$expected_process_arch" \
     '.host.platform == $platform and ($os_arch == "" or .host.osArchitecture == $os_arch) and ($process_arch == "" or .host.processArchitecture == $process_arch)' \
-    "$native_root/shadow-proof.json" >/dev/null 2>&1 || {
+    "$native_proof" >/dev/null 2>&1 || {
       native_failure "$producer_id" "Native proof architecture does not match the inventory."
       exit 1
     }

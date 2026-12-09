@@ -604,7 +604,154 @@ public sealed class RealmReconciliationTests
         Assert.Equal(1, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
         Assert.Equal(1, handler.Requests.Count(request => request.Method == HttpMethod.Post && request.PathAndQuery == "/admin/realms"));
+        Assert.Equal("realm-internal", result.RealmId);
+        Assert.Equal(2, handler.Requests.Count(request => request.Method == HttpMethod.Get && request.PathAndQuery == "/admin/realms/sample"));
         Assert.True(realmCreated);
+    }
+
+    [Theory]
+    [InlineData("absent", "AuthorizationDenied", 2)]
+    [InlineData("drifted", "UnknownWriteOutcome", 1)]
+    [InlineData("missing-id", "UnknownWriteOutcome", 1)]
+    public async Task UncertainRealmCreateRetriesOnlyAfterConfirmedAbsence(string readback, string expectedCode, int expectedWrites)
+    {
+        const string realmPath = "/admin/realms/sample";
+        const string clientPath = "/admin/realms/sample/clients?clientId=web-app";
+        var observed = JsonNode.Parse(RealmJson())!.AsObject();
+        if (readback == "drifted") observed["enabled"] = false;
+        if (readback == "missing-id") observed.Remove("id");
+        var writes = 0;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken,
+            (request, _) => request.RequestUri!.PathAndQuery switch
+            {
+                realmPath when writes == 0 || writes == 1 && readback == "absent" => Json(HttpStatusCode.NotFound, "{}"),
+                realmPath => Json(HttpStatusCode.OK, observed.ToJsonString()),
+                "/admin/realms" when request.Method == HttpMethod.Post =>
+                    Json(++writes == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Created, ""),
+                clientPath => Json(HttpStatusCode.Unauthorized, ""),
+                _ => null
+            });
+        using var client = Client(handler);
+
+        var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
+
+        Assert.Equal(expectedCode, result.Code);
+        Assert.False(result.Ready);
+        Assert.Equal(expectedWrites, writes);
+        Assert.Equal(1, result.UnknownWrites);
+        Assert.Equal(expectedWrites - 1, result.Retries);
+        if (expectedCode == "UnknownWriteOutcome")
+        {
+            Assert.Equal("realm-reconcile", result.Stage);
+            Assert.Equal("InspectBeforeRetry", result.Recovery);
+            Assert.DoesNotContain(handler.Requests, request => request.PathAndQuery == clientPath);
+        }
+        else
+        {
+            Assert.Equal("realm-internal", result.RealmId);
+            Assert.Single(handler.Requests, request => request.PathAndQuery == clientPath);
+        }
+    }
+
+    [Theory]
+    [InlineData("absent", "UnknownWriteOutcome", 1)]
+    [InlineData("missing-id", "UnknownWriteOutcome", 1)]
+    [InlineData("blank-id", "UnknownWriteOutcome", 1)]
+    [InlineData("replacement-matches", "UnknownWriteOutcome", 1)]
+    [InlineData("replacement-drifted", "UnknownWriteOutcome", 1)]
+    [InlineData("selected-matches", "AuthorizationDenied", 1)]
+    [InlineData("selected-drifted", "AuthorizationDenied", 2)]
+    public async Task UncertainRealmUpdateRequiresTheSelectedIdentity(string readback, string expectedCode, int expectedWrites)
+    {
+        const string realmPath = "/admin/realms/sample";
+        const string clientPath = "/admin/realms/sample/clients?clientId=web-app";
+        var selected = JsonNode.Parse(RealmJson())!.AsObject();
+        selected["enabled"] = false;
+        var observed = JsonNode.Parse(RealmJson())!.AsObject();
+        if (readback == "missing-id") observed.Remove("id");
+        if (readback == "blank-id") observed["id"] = " ";
+        if (readback.StartsWith("replacement-", StringComparison.Ordinal)) observed["id"] = "replacement-internal";
+        if (readback.EndsWith("-drifted", StringComparison.Ordinal)) observed["enabled"] = false;
+        var writes = 0;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken,
+            (request, _) => request.RequestUri!.PathAndQuery switch
+            {
+                realmPath when request.Method == HttpMethod.Put =>
+                    Json(++writes == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.NoContent, ""),
+                realmPath when writes == 0 => Json(HttpStatusCode.OK, selected.ToJsonString()),
+                realmPath when readback == "absent" => Json(HttpStatusCode.NotFound, "{}"),
+                realmPath => Json(HttpStatusCode.OK, observed.ToJsonString()),
+                clientPath => Json(HttpStatusCode.Unauthorized, ""),
+                _ => null
+            });
+        using var client = Client(handler);
+
+        var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
+
+        Assert.Equal(expectedCode, result.Code);
+        Assert.False(result.Ready);
+        Assert.Equal("realm-internal", result.RealmId);
+        Assert.Equal(expectedWrites, writes);
+        Assert.Equal(1, result.UnknownWrites);
+        Assert.Equal(expectedWrites - 1, result.Retries);
+        if (expectedCode == "UnknownWriteOutcome")
+        {
+            Assert.Equal("realm-reconcile", result.Stage);
+            Assert.Equal("Unknown", result.Effect);
+            Assert.Equal("InspectBeforeRetry", result.Recovery);
+            Assert.DoesNotContain(handler.Requests, request => request.PathAndQuery == clientPath);
+        }
+        else
+        {
+            Assert.Single(handler.Requests, request => request.PathAndQuery == clientPath);
+        }
+    }
+
+    [Fact]
+    public async Task TransientWriteResponseContentIsDisposedBeforeConfirmationRead()
+    {
+        const string realmPath = "/admin/realms/sample";
+        const string clientPath = "/admin/realms/sample/clients?clientId=web-app";
+        var selectedRealm = JsonNode.Parse(RealmJson())!.AsObject();
+        selectedRealm["enabled"] = false;
+        var writes = 0;
+        DisposalTrackingContent? writeContent = null;
+        var confirmationReadObservedDisposedContent = false;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken,
+            (request, _) =>
+            {
+                var path = request.RequestUri!.PathAndQuery;
+                if (path == realmPath && request.Method == HttpMethod.Get)
+                {
+                    if (writes == 0) return Json(HttpStatusCode.OK, selectedRealm.ToJsonString());
+
+                    confirmationReadObservedDisposedContent = writeContent?.IsDisposed == true;
+                    Assert.True(confirmationReadObservedDisposedContent,
+                        "The transient write response content must be disposed before confirmation readback starts.");
+                    return Json(HttpStatusCode.OK, RealmJson());
+                }
+
+                if (path == realmPath && request.Method == HttpMethod.Put)
+                {
+                    writes++;
+                    writeContent = new DisposalTrackingContent("scripted transient write failure");
+                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = writeContent };
+                }
+
+                if (path == clientPath) return Json(HttpStatusCode.Unauthorized, "{}");
+                return null;
+            });
+        using var client = Client(handler);
+
+        var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
+
+        Assert.False(result.Ready);
+        Assert.Equal("AuthorizationDenied", result.Code);
+        Assert.Equal(1, writes);
+        Assert.True(confirmationReadObservedDisposedContent);
+        Assert.True(writeContent!.IsDisposed);
+        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Put && request.PathAndQuery == realmPath);
+        Assert.Equal(2, handler.Requests.Count(request => request.Method == HttpMethod.Get && request.PathAndQuery == realmPath));
     }
 
     [Fact]
@@ -1002,6 +1149,68 @@ public sealed class RealmReconciliationTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task ExistingRealmWithoutStableInternalIdFailsBeforeClientReconciliation(string? id)
+    {
+        var realm = JsonNode.Parse(RealmJson())!.AsObject();
+        if (id is null) realm.Remove("id");
+        else realm["id"] = id;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Client,
+            (request, _) => request.RequestUri!.AbsolutePath == "/admin/realms/sample"
+                ? Json(HttpStatusCode.OK, realm.ToJsonString())
+                : null);
+        using var client = Client(handler);
+
+        var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
+
+        Assert.Equal(["/realms/master/protocol/openid-connect/token", "/admin/realms/sample"],
+            handler.Requests.Select(request => request.PathAndQuery));
+        Assert.False(result.Ready);
+        Assert.Equal("ReadbackMismatch", result.Code);
+        Assert.Equal("realm-reconcile", result.Stage);
+        Assert.Null(result.RealmId);
+        Assert.Equal(0, result.Writes);
+    }
+
+    [Theory]
+    [InlineData("other-internal")]
+    [InlineData(null)]
+    public async Task EffectiveReadbackRequiresTheSelectedRealmId(string? observedId)
+    {
+        var realm = JsonNode.Parse(RealmJson())!.AsObject();
+        if (observedId is null) realm.Remove("id");
+        else realm["id"] = observedId;
+        var realmReads = 0;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Client,
+            (request, _) => request.RequestUri!.AbsolutePath switch
+            {
+                "/admin/realms/sample" => Json(HttpStatusCode.OK, ++realmReads == 1 ? RealmJson() : realm.ToJsonString()),
+                "/admin/realms/sample/clients/client-internal/protocol-mappers/models" or
+                    "/admin/realms/sample/identity-provider/instances" => Json(HttpStatusCode.OK, "[]"),
+                "/realms/sample/.well-known/openid-configuration" =>
+                    Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}"),
+                "/realms/sample/protocol/openid-connect/auth" =>
+                    new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<form id=\"kc-form-login\"></form>") },
+                _ => null
+            });
+        using var client = Client(handler);
+
+        var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
+
+        Assert.False(result.Ready);
+        Assert.Equal("ReadbackMismatch", result.Code);
+        Assert.Equal("effective-readback", result.Stage);
+        Assert.Equal("realm-internal", result.RealmId);
+        Assert.Null(result.ManagedDigest);
+        Assert.Equal(0, result.Writes);
+        Assert.Equal(2, realmReads);
+        Assert.Single(handler.Requests, request => request.PathAndQuery == "/admin/realms/sample/clients?clientId=web-app");
+        Assert.DoesNotContain(handler.Requests, request => request.PathAndQuery.StartsWith("/realms/sample/", StringComparison.Ordinal));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task EffectiveReadbackRequiresTheSelectedClientId(bool confidential)
@@ -1039,14 +1248,19 @@ public sealed class RealmReconciliationTests
             request.PathAndQuery.EndsWith("/client-secret", StringComparison.Ordinal)));
     }
 
-    [Fact]
-    public async Task ExistingClientWithoutStableInternalIdFailsBeforeMutation()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task ExistingClientWithoutStableInternalIdFailsBeforeMutation(string? id)
     {
-        var clientWithoutId = JsonNode.Parse(ReconcileClientJson())!.AsObject();
-        clientWithoutId.Remove("id");
+        var observedClient = JsonNode.Parse(ReconcileClientJson())!.AsObject();
+        observedClient["enabled"] = false;
+        if (id is null) observedClient.Remove("id");
+        else observedClient["id"] = id;
         var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm | CommonSuccessRoutes.Client,
             (request, _) => request.RequestUri!.PathAndQuery == "/admin/realms/sample/clients?clientId=web-app"
-                ? Json(HttpStatusCode.OK, "[" + clientWithoutId.ToJsonString() + "]")
+                ? Json(HttpStatusCode.OK, "[" + observedClient.ToJsonString() + "]")
                 : null);
         using var client = Client(handler);
 
@@ -1055,6 +1269,7 @@ public sealed class RealmReconciliationTests
         Assert.False(result.Ready);
         Assert.Equal("ReadbackMismatch", result.Code);
         Assert.Equal("client-reconcile", result.Stage);
+        Assert.Null(result.ClientInternalId);
         Assert.Equal("None", result.Effect);
         Assert.Equal(0, result.Writes);
         Assert.DoesNotContain(handler.Requests, request => request.Method == HttpMethod.Put || request.Method == HttpMethod.Delete
@@ -1323,6 +1538,59 @@ public sealed class RealmReconciliationTests
     }
 
     [Theory]
+    [InlineData("authorizationUrl", false)]
+    [InlineData("tokenUrl", false)]
+    [InlineData("userInfoUrl", false)]
+    [InlineData("logoutUrl", false)]
+    [InlineData("issuer", false)]
+    [InlineData("logoutUrl", true)]
+    public async Task GoogleBrokerEndpointRemovalMustBeObserved(string key, bool uncertain)
+    {
+        const string brokersPath = "/admin/realms/sample/identity-provider/instances";
+        const string previousValue = "https://previous.example";
+        var broker = JsonNode.Parse("""
+            {"alias":"google","providerId":"google","enabled":true,"trustEmail":false,"storeToken":false,"linkOnly":false,
+             "config":{"appsurface.issue888.managed":"generic-feasibility","clientId":"google-client","clientSecret":"fixture-secret",
+                       "defaultScope":"openid profile email","syncMode":"IMPORT","consumer.setting":"keep-me"}}
+            """)!;
+        broker["config"]![key] = previousValue;
+        var writes = 0;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm | CommonSuccessRoutes.Client,
+            (request, _) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                if (path == brokersPath) return Json(HttpStatusCode.OK, "[" + broker.ToJsonString() + "]");
+                if (path == brokersPath + "/google" && request.Method == HttpMethod.Put)
+                {
+                    broker = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!;
+                    Assert.False(broker["config"]!.AsObject().ContainsKey(key));
+                    Assert.Equal("keep-me", broker["config"]!["consumer.setting"]?.GetValue<string>());
+                    if (++writes == 1) broker["config"]![key] = previousValue;
+                    return Json(uncertain && writes == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.NoContent, "");
+                }
+                if (path == "/admin/realms/sample/clients/client-internal/protocol-mappers/models")
+                    return Json(HttpStatusCode.OK, "[]");
+                if (path == "/realms/sample/.well-known/openid-configuration")
+                    return Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}""");
+                if (path == "/realms/sample/protocol/openid-connect/auth")
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<form id=\"kc-form-login\"></form>") };
+                return null;
+            });
+        using var client = Client(handler);
+        var desired = Desired() with { Brokers = [new RealmReconcileBroker("google", true, "google", "google-client")] };
+        var credentials = Credentials() with { BrokerSecrets = ImmutableDictionary<string, string>.Empty.Add("google", "fixture-secret") };
+
+        var result = await RealmReconciler.ReconcileAsync(client, desired, credentials, CancellationToken.None);
+
+        Assert.Equal(uncertain ? "Ready" : "ReadbackMismatch", result.Code);
+        Assert.Equal(uncertain, result.Ready);
+        Assert.Equal(uncertain ? 2 : 1, writes);
+        Assert.Equal(uncertain ? 1 : 0, result.UnknownWrites);
+        Assert.Equal(uncertain ? 1 : 0, result.Retries);
+        if (!uncertain) Assert.Equal("effective-readback", result.Stage);
+    }
+
+    [Theory]
     [InlineData("foreign", "UnmanagedCollision")]
     [InlineData("owned", "Ready")]
     public async Task ExistingManagedMapperUpdateRejectsForeignNameCollisionAndRetainsOtherConfig(string ownership, string expectedCode)
@@ -1480,6 +1748,40 @@ public sealed class RealmReconciliationTests
             handler.Requests.Any(request => request.Method == HttpMethod.Delete && request.PathAndQuery == brokerPath + "/legacy-provider"));
         Assert.DoesNotContain(handler.Requests,
             request => request.Method == HttpMethod.Delete && request.PathAndQuery.Contains("absent", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("update", null)]
+    [InlineData("update", "")]
+    [InlineData("update", " ")]
+    [InlineData("delete", null)]
+    [InlineData("delete", "")]
+    [InlineData("delete", " ")]
+    public async Task ManagedMapperWithoutStableInternalIdFailsBeforeMutation(string operation, string? id)
+    {
+        const string mapperPath = "/admin/realms/sample/clients/client-internal/protocol-mappers/models";
+        var observed = new JsonObject
+        {
+            ["name"] = "department",
+            ["config"] = new JsonObject { ["appsurface.issue888.managed"] = "generic-feasibility" }
+        };
+        if (id is not null) observed["id"] = id;
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm | CommonSuccessRoutes.Client,
+            (request, _) => request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == mapperPath
+                ? Json(HttpStatusCode.OK, "[" + observed.ToJsonString() + "]")
+                : null);
+        using var client = Client(handler);
+        var desired = operation == "delete"
+            ? Desired() with { RemoveMappers = ["department"] }
+            : Desired() with { Mappers = [new RealmReconcileMapper("department", "department", "sales")] };
+
+        var result = await RealmReconciler.ReconcileAsync(client, desired, Credentials(), CancellationToken.None);
+
+        Assert.False(result.Ready);
+        Assert.Equal("Unexpected", result.Code);
+        Assert.Equal("mapper-reconcile", result.Stage);
+        Assert.Equal(0, result.Writes);
+        Assert.DoesNotContain(handler.Requests, request => request.Method == HttpMethod.Put || request.Method == HttpMethod.Delete);
     }
 
     [Theory]
@@ -1852,6 +2154,7 @@ public sealed class RealmReconciliationTests
     [InlineData("mapper", false, "unchanged", true)]
     [InlineData("broker", false, "unchanged", true)]
     [InlineData("mapper", true, "unchanged", false)]
+    [InlineData("mapper", true, "blank-id", false)]
     [InlineData("broker", true, "unowned", false)]
     [InlineData("mapper", true, "absent", true)]
     [InlineData("broker", true, "absent", true)]
@@ -1893,6 +2196,7 @@ public sealed class RealmReconciliationTests
                     }
 
                     if (readback == "different-id") applied["id"] = "replacement-id";
+                    if (readback == "blank-id") applied["id"] = " ";
                     if (readback == "unowned") applied["config"]!.AsObject().Remove(ownerField);
                     observation = readback switch
                     {
@@ -2138,9 +2442,10 @@ public sealed class RealmReconciliationTests
     }
 
     [Theory]
-    [InlineData("administrative-readback", "realm-reconcile")]
-    [InlineData("login-challenge", "metadata-challenge")]
-    public async Task ResponseBodyLimitsAreEnforcedWhenContentLengthIsUnknown(string scenario, string expectedStage)
+    [InlineData("administrative-readback", "ResponseLimit", "realm-reconcile")]
+    [InlineData("login-challenge-at-limit", "Ready", "ready")]
+    [InlineData("login-challenge-over-limit", "ResponseLimit", "metadata-challenge")]
+    public async Task ResponseBodyLimitsAreEnforcedWhenContentLengthIsUnknown(string scenario, string expectedCode, string expectedStage)
     {
         const string realmPath = "/admin/realms/sample";
         var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm | CommonSuccessRoutes.Client,
@@ -2158,11 +2463,13 @@ public sealed class RealmReconciliationTests
                     return Json(HttpStatusCode.OK, "[]");
                 if (path == "/realms/sample/.well-known/openid-configuration")
                     return Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}");
-                if (scenario == "login-challenge" && path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
+                if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
                 {
+                    const string loginForm = "<form id=\"kc-form-login\"></form>";
+                    var bodyLength = scenario == "login-challenge-at-limit" ? 16 * 1024 : 16 * 1024 + 1;
                     var response = new HttpResponseMessage(HttpStatusCode.OK)
                     {
-                        Content = new StringContent(new string('x', 16 * 1024 + 8192), Encoding.UTF8, "text/html")
+                        Content = new StringContent(loginForm.PadRight(bodyLength, ' '), Encoding.UTF8, "text/html")
                     };
                     response.Content.Headers.ContentLength = null;
                     return response;
@@ -2173,8 +2480,8 @@ public sealed class RealmReconciliationTests
 
         var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
 
-        Assert.False(result.Ready);
-        Assert.Equal("ResponseLimit", result.Code);
+        Assert.Equal(expectedCode == "Ready", result.Ready);
+        Assert.Equal(expectedCode, result.Code);
         Assert.Equal(expectedStage, result.Stage);
         Assert.Equal(0, result.Writes);
         if (scenario == "administrative-readback")
@@ -2288,27 +2595,38 @@ public sealed class RealmReconciliationTests
     }
 
     [Theory]
-    [InlineData("absent")]
-    [InlineData("mismatch")]
-    public async Task UncertainClientCreateNeedsMatchingReadbackBeforeRetry(string observedState)
+    [InlineData(true, "absent", false, "AuthorizationDenied", 2)]
+    [InlineData(true, "drifted", false, "UnknownWriteOutcome", 1)]
+    [InlineData(false, "absent", false, "UnknownWriteOutcome", 1)]
+    [InlineData(false, "drifted", false, "AuthorizationDenied", 2)]
+    [InlineData(true, "absent", true, "RetryBudgetRejected", 1)]
+    public async Task UncertainClientWritesRetryOnlyWithQualifiedReadback(
+        bool creating, string readback, bool retryAfterExceedsBudget, string expectedCode, int expectedWrites)
     {
+        const string clientLookup = "/admin/realms/sample/clients?clientId=web-app";
+        var writePath = creating ? "/admin/realms/sample/clients" : "/admin/realms/sample/clients/client-internal";
+        var method = creating ? HttpMethod.Post : HttpMethod.Put;
+        var selected = JsonNode.Parse(ReconcileClientJson())!.AsObject();
+        selected["enabled"] = false;
         var clientReads = 0;
+        var writes = 0;
         var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm,
             (request, _) =>
             {
                 var path = request.RequestUri!.PathAndQuery;
-                if (path == "/admin/realms/sample/clients?clientId=web-app")
+                if (path == clientLookup)
                 {
-                    clientReads++;
-                    if (clientReads == 1 || observedState == "absent") return Json(HttpStatusCode.OK, "[]");
-                    var wrong = JsonNode.Parse(ReconcileClientJson())!;
-                    wrong["enabled"] = false;
-                    return Json(HttpStatusCode.OK, "[" + wrong.ToJsonString() + "]");
+                    var absent = ++clientReads == 1 ? creating : readback == "absent";
+                    return Json(HttpStatusCode.OK, absent ? "[]" : "[" + selected.ToJsonString() + "]");
                 }
-                if (path == "/admin/realms/sample/clients" && request.Method == HttpMethod.Post)
+                if (path == writePath && request.Method == method)
                 {
+                    // A second request proves readback authorized a retry. Stop there to isolate this decision.
+                    if (++writes > 1) return Json(HttpStatusCode.Forbidden, "{}");
+
                     var response = Json(HttpStatusCode.ServiceUnavailable, "{}");
-                    response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                    if (retryAfterExceedsBudget)
+                        response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
                     return response;
                 }
                 return null;
@@ -2318,14 +2636,15 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
 
         Assert.False(result.Ready);
-        Assert.Equal("RetryBudgetRejected", result.Code);
+        Assert.Equal(expectedCode, result.Code);
         Assert.Equal("client-reconcile", result.Stage);
-        Assert.Equal("Observed", result.Effect);
-        Assert.Equal(1, result.Writes);
+        Assert.Equal(expectedCode == "UnknownWriteOutcome" ? "Unknown" : "Observed", result.Effect);
+        Assert.Equal(expectedCode == "UnknownWriteOutcome" ? "InspectBeforeRetry" : "CorrectInput", result.Recovery);
+        Assert.Equal(expectedWrites, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
-        Assert.Equal(0, result.Retries);
+        Assert.Equal(expectedWrites - 1, result.Retries);
         Assert.Equal(2, clientReads);
-        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post && request.PathAndQuery == "/admin/realms/sample/clients");
+        Assert.Equal(expectedWrites, handler.Requests.Count(request => request.Method == method && request.PathAndQuery == writePath));
     }
 
     [Theory]
@@ -2564,13 +2883,11 @@ public sealed class RealmReconciliationTests
     }
 
     [Fact]
-    public async Task MissingRealmIdAndPublicClientFlagAreHandledWithoutInventingState()
+    public async Task ReconciliationRepairsMissingPublicClientFlag()
     {
         const string realmPath = "/admin/realms/sample";
         const string clientQuery = "/admin/realms/sample/clients?clientId=web-app";
         const string clientPath = "/admin/realms/sample/clients/client-internal";
-        var realm = JsonNode.Parse(RealmJson())!;
-        realm.AsObject().Remove("id");
         var currentClient = JsonNode.Parse(ReconcileClientJson())!;
         currentClient.AsObject().Remove("publicClient");
         JsonNode? effectiveClient = currentClient;
@@ -2579,7 +2896,7 @@ public sealed class RealmReconciliationTests
             (request, _) =>
             {
                 var path = request.RequestUri!.PathAndQuery;
-                if (path == realmPath) return Json(HttpStatusCode.OK, realm.ToJsonString());
+                if (path == realmPath) return Json(HttpStatusCode.OK, RealmJson());
                 if (path == clientQuery) return Json(HttpStatusCode.OK, "[" + effectiveClient!.ToJsonString() + "]");
                 if (path == clientPath && request.Method == HttpMethod.Put)
                 {
@@ -2601,7 +2918,7 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
 
         Assert.True(result.Ready, $"Expected ready reconciliation, got {result.Code} at {result.Stage}.");
-        Assert.Null(result.RealmId);
+        Assert.Equal("realm-internal", result.RealmId);
         Assert.Equal("client-internal", result.ClientInternalId);
         Assert.True(update?["publicClient"]?.GetValue<bool>() == true);
         Assert.Equal(1, result.Writes);
@@ -2665,6 +2982,17 @@ public sealed class RealmReconciliationTests
     {
         Content = new StringContent(json, Encoding.UTF8, "application/json")
     };
+
+    private sealed class DisposalTrackingContent(string content) : StringContent(content)
+    {
+        internal bool IsDisposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) IsDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
 
     private static string RealmJson() => """
         {"id":"realm-internal","realm":"sample","enabled":true,"registrationAllowed":false,"sslRequired":"external"}

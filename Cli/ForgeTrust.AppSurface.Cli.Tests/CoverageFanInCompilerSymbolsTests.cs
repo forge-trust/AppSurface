@@ -34,6 +34,8 @@ public sealed class CoverageFanInCompilerSymbolsTests
         using var temp = TestDirectory.Create();
         var request = new CoverageFanInEngineRequest(Policy(useAsyncProfile: true), temp.Path);
         Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture", request));
+        Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("collect", request));
+        CoverageFanInCompilerSymbols.ValidateRequest("collect", request with { ProducerId = "supplement" });
         Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture",
             request with { CompilerSymbolAssemblies = [] }));
         Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture",
@@ -41,9 +43,11 @@ public sealed class CoverageFanInCompilerSymbolsTests
         var assembly = TestPathUtils.PathUnder(temp.Path, "Example.dll");
         Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture",
             request with { CompilerSymbolAssemblies = [assembly, assembly] }));
-        var oversized = Enumerable.Repeat(assembly, CoverageFanInCompilerSymbols.MaximumAssemblies + 1).ToArray();
-        Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture",
-            request with { CompilerSymbolAssemblies = oversized }));
+        // Keep the dot segment in the request so the engine has to normalize it.
+        var normalizedDuplicate = Path.Join(Path.GetDirectoryName(assembly), ".", Path.GetFileName(assembly));
+        var duplicateError = Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture",
+            request with { CompilerSymbolAssemblies = [assembly, normalizedDuplicate] }));
+        Assert.Equal("Compiler symbol assembly paths must be unique.", duplicateError.Message);
         Assert.Throws<InvalidDataException>(() => CoverageFanInCompilerSymbols.RetainedFileNames(
             JsonSerializer.SerializeToElement(Array.Empty<string>())));
 
@@ -51,6 +55,25 @@ public sealed class CoverageFanInCompilerSymbolsTests
         CoverageFanInCompilerSymbols.ValidateRequest("capture", import);
         Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture",
             import with { CompilerSymbolAssemblies = [assembly] }));
+    }
+
+    [Theory]
+    [InlineData(8, true)]
+    [InlineData(9, false)]
+    public void Compiler_symbol_inventory_enforces_the_limit_and_allows_uppercase_extensions(int count, bool accepted)
+    {
+        using var temp = TestDirectory.Create();
+        var assemblies = Enumerable.Range(0, count)
+            .Select(index => TestPathUtils.PathUnder(temp.Path, $"Fixture{index}.DLL")).ToArray();
+        var request = new CoverageFanInEngineRequest(Policy(useAsyncProfile: true), temp.Path)
+        {
+            CompilerSymbolAssemblies = assemblies
+        };
+
+        if (accepted)
+            CoverageFanInCompilerSymbols.ValidateRequest("capture", request);
+        else
+            Assert.Throws<ArgumentException>(() => CoverageFanInCompilerSymbols.ValidateRequest("capture", request));
     }
 
     [Theory]

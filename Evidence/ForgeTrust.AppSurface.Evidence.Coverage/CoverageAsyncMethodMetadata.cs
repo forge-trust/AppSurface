@@ -66,11 +66,10 @@ internal static class CoverageAsyncMethodMetadata
                 var body = pe.GetMethodBody(moveNext.RelativeVirtualAddress);
                 var il = body.GetILBytes();
                 if (il is not { Length: > 0 }) continue;
-                var operandsShape = operands.Read(kickoff, moveNext, body, il);
-                if (operandsShape is null) continue;
+                if (operands.Read(kickoff, moveNext, body, il) is not { } bodyIdentity) continue;
 
                 var fingerprint = Fingerprint(assemblyName, sourceType, sourceMethod, stateMachineType, file,
-                    checksum, operandsShape, body, pointShape);
+                    checksum, bodyIdentity.Operands, pointShape, bodyIdentity.ExceptionRegions);
                 results.Add(new CoverageAsyncMethod(assemblyName, sourceType, sourceMethod, stateMachineType,
                     file, lines, fingerprint));
             }
@@ -197,17 +196,13 @@ internal static class CoverageAsyncMethodMetadata
     }
 
     private static string Fingerprint(string assembly, string type, string method, string stateMachine, string file,
-        string checksum, string operands, MethodBodyBlock body, string points)
+        string checksum, string operands, string points, string exceptionRegions)
     {
         var shape = new StringBuilder();
-        foreach (var value in new[] { assembly, type, method, stateMachine, file, checksum, operands, points, ExceptionShape(body) })
+        foreach (var value in new[] { assembly, type, method, stateMachine, file, checksum, operands, points, exceptionRegions })
             shape.Append(CultureInfo.InvariantCulture, $"{value.Length}:{value};");
         return "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(shape.ToString())));
     }
-
-    private static string ExceptionShape(MethodBodyBlock body) => string.Join(';', body.ExceptionRegions.Select(static region =>
-        string.Create(CultureInfo.InvariantCulture,
-            $"{(int)region.Kind}:{region.TryOffset}:{region.TryLength}:{region.HandlerOffset}:{region.HandlerLength}:{region.FilterOffset}")));
 
     private static bool TryGetTypeName(MetadataReader metadata, TypeDefinitionHandle handle, out string name)
     {

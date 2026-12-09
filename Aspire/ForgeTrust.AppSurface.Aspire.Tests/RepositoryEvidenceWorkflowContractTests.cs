@@ -569,9 +569,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("selection.requiresNativeCoverage", preflightRun);
         Assert.Contains("requires_native_coverage=$nativeRequired", preflightRun);
         Assert.Contains("$isPullRequest = $env:GITHUB_EVENT_NAME -eq 'pull_request'", preflightRun);
-        Assert.Contains("$useV3FanIn = $isPullRequest -and [bool]$selection.requiresNativeCoverage", preflightRun);
+        Assert.Contains("$useV3FanIn = $selection.useV3FanIn", preflightRun);
         Assert.Contains("use_v3_fanin=$($useV3FanIn.ToString().ToLowerInvariant())", preflightRun);
-        Assert.Contains("$includeKeycloakNative = $useV3FanIn -and [bool]$selection.requiresKeycloakNativeCoverage", preflightRun);
+        Assert.Contains("$includeKeycloakNative = $selection.includeKeycloakNativeCoverage", preflightRun);
+        Assert.Contains("$useV3FanIn -isnot [bool] -or $includeKeycloakNative -isnot [bool]", preflightRun);
+        Assert.Contains("$selection.requiresCoverage -isnot [bool] -or $selection.requiresNativeCoverage -isnot [bool]", preflightRun);
         Assert.Contains("include_keycloak_native_coverage=$($includeKeycloakNative.ToString().ToLowerInvariant())", preflightRun);
         Assert.Contains("--operation', 'native-coverage-inventory", preflightRun);
         Assert.Contains("if ($includeKeycloakNative) {\n  $inventoryArgs += @('--include-keycloak-native', 'true')", preflightRun);
@@ -672,6 +674,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("/usr/bin/time -l dotnet @command", capture);
         Assert.Contains("$resourceLog = \"$env:COVERAGE_DOGFOOD_OUTPUT.time.log\"", capture);
         Assert.Contains("darwin-rss.json", capture);
+        Assert.Contains("$proofPath = Join-Path $env:COVERAGE_DOGFOOD_OUTPUT 'shadow-proof.json'", capture);
+        Assert.Contains("captureBinding = $proof.captureBinding", capture);
         Assert.Contains("if ($rss.Count -ne 1) { throw \"Native coverage capture omitted the macOS maximum RSS.\" }", capture);
         var captureOutput = captureStep["env"].AsMapping()["COVERAGE_DOGFOOD_OUTPUT"].AsScalar();
         Assert.Equal("${{ runner.temp }}/coverage-native-${{ matrix.producerId }}-${{ github.run_id }}-${{ github.run_attempt }}", captureOutput);
@@ -717,7 +721,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             $docsStylesheet = "Web/ForgeTrust.AppSurface.Docs/wwwroot/css/site.gen.css"
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docsStylesheet)
             Set-Content -NoNewline -Path $docsStylesheet -Value ""
-            """, docsStylesheet["run"].AsScalar());
+            """.ReplaceLineEndings("\n"), docsStylesheet["run"].AsScalar().ReplaceLineEndings("\n"));
     }
 
     [Fact]
@@ -782,7 +786,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             $resourceLog = "$env:COVERAGE_DOGFOOD_OUTPUT.time.log"
             if (Test-Path -LiteralPath $resourceLog) { throw "Native coverage timing output is not fresh." }
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "capture-path=$env:COVERAGE_DOGFOOD_OUTPUT"
-            """, capture);
+            """.ReplaceLineEndings("\n"), capture.ReplaceLineEndings("\n"));
         Assert.True(capture.IndexOf("capture-path=", StringComparison.Ordinal) < capture.IndexOf("dotnet @command", StringComparison.Ordinal));
         Assert.DoesNotContain("python", capture, StringComparison.OrdinalIgnoreCase);
     }
@@ -827,7 +831,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("solution-coverage", run["id"].AsScalar());
         Assert.DoesNotContain(new YamlScalarNode("if"), run.Children.Keys);
         Assert.DoesNotContain(new YamlScalarNode("continue-on-error"), run.Children.Keys);
-        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.diff_base }}", run["env"].AsMapping()["COVERAGE_DIFF_BASE"].AsScalar());
+        var runEnvironment = run["env"].AsMapping();
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.diff_base }}", runEnvironment["COVERAGE_DIFF_BASE"].AsScalar());
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.requires_coverage }}", runEnvironment["COVERAGE_REQUIRED"].AsScalar());
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.requires_native_coverage }}", runEnvironment["COVERAGE_NATIVE_REQUIRED"].AsScalar());
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.include_keycloak_native_coverage }}",
+            runEnvironment["COVERAGE_INCLUDE_KEYCLOAK"].AsScalar());
         var command = run["run"].AsScalar();
         Assert.Contains("ForgeTrust.AppSurface.Evidence.Validation.dll", command);
         Assert.Contains("--operation plan --scope coverage --policy .github/evidence.policy.json", command);
@@ -881,7 +890,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var manifestGate = jobs["coverage-manifest-gate"].AsMapping();
         Assert.Equal("Coverage evidence gate", manifestGate["name"].AsScalar());
         Assert.Equal("${{ always() }}", manifestGate["if"].AsScalar());
-        Assert.Equal(["coverage-evidence-plan", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build"],
+        Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build"],
             manifestGate["needs"].AsSequence().Select(node => node.AsScalar()));
         var verdict = Assert.Single(manifestGate["steps"].AsSequence().Children).AsMapping();
         Assert.Equal("Verify coverage gate dependencies", verdict["name"].AsScalar());
@@ -891,12 +900,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         foreach (var (variable, job) in new[]
         {
             ("COVERAGE_PLAN_RESULT", "coverage-evidence-plan"),
+            ("COVERAGE_CLI_CANDIDATE_RESULT", "coverage-cli-candidate"),
             ("PACKED_DURABLE_CONSUMERS_RESULT", "packed-durable-consumers"),
             ("COVERAGE_COLLECTION_RESULT", "coverage-collection"),
             ("COVERAGE_NATIVE_RESULT", "coverage-security-platform"),
             ("COVERAGE_BUILD_RESULT", "build"),
         })
             Assert.Equal("${{ needs." + job + ".result }}", verdictInputs[variable].AsScalar());
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.requires_coverage }}",
+            verdictInputs["COVERAGE_REQUIRED"].AsScalar());
         Assert.Equal("${{ needs.coverage-evidence-plan.outputs.requires_native_coverage }}",
             verdictInputs["COVERAGE_NATIVE_REQUIRED"].AsScalar());
     }

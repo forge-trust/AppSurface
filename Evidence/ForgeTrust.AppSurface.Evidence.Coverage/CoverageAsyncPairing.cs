@@ -23,7 +23,7 @@ internal static class CoverageAsyncPairing
         var primaryMethods = GetUniqueMethods(metadata[0]);
         var result = inputs.ToArray();
         var promotions = new Dictionary<XElement, LinePromotion>();
-        XDocument? primaryDocument = null;
+        ProjectedReport? primaryReport = null;
         for (var index = 1; index < inputs.Count; index++)
         {
             var nativeMethods = GetUniqueMethods(metadata[index]);
@@ -32,14 +32,14 @@ internal static class CoverageAsyncPairing
                 .ToArray();
             if (pairs.Length == 0) continue;
 
-            primaryDocument ??= NormalizeCopy(inputs[0]);
-            var nativeDocument = NormalizeCopy(inputs[index]);
-            result[index] = (nativeDocument, inputs[index].SourceRoot);
+            primaryReport ??= new ProjectedReport(inputs[0]);
+            var nativeReport = new ProjectedReport(inputs[index]);
+            result[index] = (nativeReport.Document, inputs[index].SourceRoot);
             foreach (var pair in pairs)
-                AddObservations(primaryDocument, pair.Primary, metadata[0], nativeDocument, pair.Native!, promotions);
+                AddObservations(primaryReport, pair.Primary, metadata[0], nativeReport, pair.Native!, promotions);
         }
-        if (primaryDocument is null) return inputs;
-        result[0] = (primaryDocument, inputs[0].SourceRoot);
+        if (primaryReport is null) return inputs;
+        result[0] = (primaryReport.Document, inputs[0].SourceRoot);
 
         foreach (var (line, promotion) in promotions)
         {
@@ -55,9 +55,6 @@ internal static class CoverageAsyncPairing
         return result;
     }
 
-    private static XDocument NormalizeCopy((XDocument Document, string SourceRoot) input)
-        => CoverageFanInComposer.NormalizePaths(new XDocument(input.Document), input.SourceRoot);
-
     private static Dictionary<(string Assembly, string File, string SourceType, string SourceMethod, string StateMachineType), CoverageAsyncMethod> GetUniqueMethods(
         IReadOnlyList<CoverageAsyncMethod> methods)
     {
@@ -68,15 +65,15 @@ internal static class CoverageAsyncPairing
     }
 
     private static void AddObservations(
-        XDocument sourceDocument,
+        ProjectedReport sourceReport,
         CoverageAsyncMethod sourceMetadata,
         IReadOnlyList<CoverageAsyncMethod> sourceSymbols,
-        XDocument generatedDocument,
+        ProjectedReport generatedReport,
         CoverageAsyncMethod generatedMetadata,
         Dictionary<XElement, LinePromotion> promotions)
     {
-        var sourceClass = FindSourceClass(sourceDocument, sourceMetadata, out var projectedClassName);
-        var generatedClass = FindUniqueClass(generatedDocument, generatedMetadata.Assembly,
+        var sourceClass = FindSourceClass(sourceReport.Document, sourceMetadata, out var projectedClassName);
+        var generatedClass = FindUniqueClass(generatedReport.Document, generatedMetadata.Assembly,
             generatedMetadata.StateMachineType, generatedMetadata.File);
         if (sourceClass is null || generatedClass is null)
         {
@@ -85,20 +82,27 @@ internal static class CoverageAsyncPairing
 
         var sourceMethod = FindUniqueMethod(sourceClass, sourceMetadata.SourceMethod);
         var moveNext = FindUniqueMethod(generatedClass, "MoveNext");
-        if (sourceMethod is null || moveNext is null)
+        if (sourceMethod is null || moveNext is null
+            || sourceMethod.Elements("lines").Take(2).Count() != 1
+            || moveNext.Elements("lines").Take(2).Count() != 1)
         {
             return;
         }
 
-        var generatedLines = new HashSet<int>(generatedMetadata.Lines);
-        foreach (var lineNumber in sourceMetadata.Lines.Distinct())
+        var sourceRows = sourceReport.GetMethodRows(sourceClass);
+        var generatedRows = generatedReport.GetMethodRows(generatedClass);
+        foreach (var lineNumber in sourceMetadata.Lines.Intersect(generatedMetadata.Lines))
         {
-            if (!generatedLines.Contains(lineNumber)
-                || (projectedClassName is not null && !IsUniqueProjectedSourceLine(sourceSymbols, sourceMetadata, projectedClassName, lineNumber))
-                || !HasUniqueMethodLine(sourceClass, lineNumber)
-                || !HasUniqueMethodLine(generatedClass, lineNumber)
-                || !TryFindUniqueLine(sourceMethod, lineNumber, out var sourceLine)
-                || !TryFindUniqueLine(moveNext, lineNumber, out var generatedLine))
+            if (projectedClassName is not null
+                && !IsUniqueProjectedSourceLine(sourceSymbols, sourceMetadata, projectedClassName, lineNumber))
+            {
+                continue;
+            }
+
+            var sourceLine = sourceRows.GetValueOrDefault(lineNumber);
+            var generatedLine = generatedRows.GetValueOrDefault(lineNumber);
+            if (sourceLine is null || sourceLine.Parent?.Parent != sourceMethod
+                || generatedLine is null || generatedLine.Parent?.Parent != moveNext)
             {
                 continue;
             }
@@ -215,8 +219,7 @@ internal static class CoverageAsyncPairing
         }
 
         var matches = containers[0].Elements("line")
-            .Where(candidate => int.TryParse(candidate.Attribute("number")?.Value,
-                NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && number == lineNumber)
+            .Where(candidate => ReadLineNumber(candidate) == lineNumber)
             .ToArray();
         line = matches.Length == 1 ? matches[0] : null!;
         return matches.Length == 1;
@@ -249,16 +252,9 @@ internal static class CoverageAsyncPairing
         AddPromotion(generatedClassObservation, sourceClassLine, sourceClassObservation, promotions);
     }
 
-    private static bool HasUniqueMethodLine(XElement sourceClass, int lineNumber)
-    {
-        var matches = sourceClass.Elements("methods")
-            .SelectMany(container => container.Elements("method"))
-            .SelectMany(method => method.Elements("lines"))
-            .SelectMany(lines => lines.Elements("line"))
-            .Count(line => int.TryParse(line.Attribute("number")?.Value,
-                NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && number == lineNumber);
-        return matches == 1;
-    }
+    private static int? ReadLineNumber(XElement line) =>
+        int.TryParse(line.Attribute("number")?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+            ? number : null;
 
     private static void AddPromotion(
         LineObservation sourceObservation,
@@ -294,6 +290,31 @@ internal static class CoverageAsyncPairing
 
         var (covered, valid) = CoverageFanInComposer.ReadBranchCounts(line);
         return new LineObservation(hits, hasBranches, covered, valid);
+    }
+
+    /// <summary>Owns the normalized copy and indexes each inspected class once, before promotions are applied.</summary>
+    private sealed class ProjectedReport((XDocument Document, string SourceRoot) input)
+    {
+        private readonly Dictionary<XElement, Dictionary<int, XElement?>> methodRows = new();
+
+        /// <summary>The report copy that receives the deferred promotions.</summary>
+        internal XDocument Document { get; } =
+            CoverageFanInComposer.NormalizePaths(new XDocument(input.Document), input.SourceRoot);
+
+        /// <summary>Returns the sole method row for each line, or a null entry when multiple rows claim it.</summary>
+        internal IReadOnlyDictionary<int, XElement?> GetMethodRows(XElement sourceClass)
+        {
+            if (methodRows.TryGetValue(sourceClass, out var rows)) return rows;
+
+            rows = new Dictionary<int, XElement?>();
+            foreach (var line in sourceClass.Elements("methods").Elements("method").Elements("lines").Elements("line"))
+            {
+                if (ReadLineNumber(line) is { } number && !rows.TryAdd(number, line))
+                    rows[number] = null;
+            }
+            methodRows.Add(sourceClass, rows);
+            return rows;
+        }
     }
 
     private readonly record struct LinePromotion(long Hits, long? FullBranches);

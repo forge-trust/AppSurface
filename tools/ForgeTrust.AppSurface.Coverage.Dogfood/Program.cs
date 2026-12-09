@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Coverage;
@@ -20,12 +21,7 @@ return args.Length > 0 && args[0] == "--package-proof"
 internal static class CoverageDogfood
 {
     private const string ShadowProofFileName = "shadow-proof.json";
-    private static readonly JsonSerializerOptions Json = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, false) }
-    };
+    private static readonly JsonSerializerOptions Json = CoverageDogfoodPolicyWriter.Json;
 
     internal static async Task<int> RunAsync(string[] args)
     {
@@ -91,7 +87,7 @@ internal static class CoverageDogfood
                     !producer.Keycloak && producer.NativePlatform == nativeArguments.Platform),
                 _ => null
             };
-            var limits = new CoverageOperationLimits(TotalRecords: 4_000_000);
+            var limits = new CoverageOperationLimits(TotalRecords: NativeCoverageProducerInventory.V3MaximumAdmittedRecords);
             if (includeKeycloak)
                 limits = KeycloakCoverageCompilerInputs.ApplyFileByteLimit(limits);
             stage = "native-inputs";
@@ -144,7 +140,7 @@ internal static class CoverageDogfood
                 await ValidateCollectorVersionsAsync(root, collectorProjects.Distinct(StringComparer.Ordinal)
                     .Order(StringComparer.Ordinal).ToArray(), configuration, measurements);
             }
-            var policyElement = ToVersionedPolicyElement(policy, contractVersion);
+            var policyElement = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, contractVersion);
             stage = "pinned-patch";
             var expectedPatchSha256 = contractVersion == 3 && policy.Gate.Mode == CoverageGateMode.AggregateAndPatch
                 ? await DeriveExpectedPatchSha256Async(root, policyElement, policy.Limits!, measurements)
@@ -195,8 +191,12 @@ internal static class CoverageDogfood
                 }
                 stage = "native-proof";
                 if (contractVersion == 3)
-                    await WriteShadowProofAsync(output, "native", policy, gitVersion, measurements, accounting,
-                        expectedPatchSha256, policy.Limits!.TotalBytes);
+                {
+                    var manifestPath = EvidenceArtifactValidation.GetContainedPath(capture, "manifest.json");
+                    var captureBinding = ReadCaptureBinding(manifestPath, selectedProducer!.Id, policy.Limits!.TotalBytes);
+                    await WriteNativeShadowProofAsync(output, policy, gitVersion, measurements, accounting,
+                        expectedPatchSha256, policy.Limits!.TotalBytes, captureBinding);
+                }
             }
             else if (fanIn is not null)
             {
@@ -227,7 +227,7 @@ internal static class CoverageDogfood
                     CoverageDogfoodResultValidation.RequireV3AcceptedResult(
                         Path.Join(output, "verify-result.json"), "verify", policy.Gate.Mode);
                     stage = "fan-in-proof";
-                    await WriteShadowProofAsync(output, "fanin", policy, gitVersion, measurements, accounting,
+                    await WriteFanInShadowProofAsync(output, policy, gitVersion, measurements, accounting,
                         expectedPatchSha256, policy.Limits!.TotalBytes);
                 }
             }
@@ -313,38 +313,10 @@ internal static class CoverageDogfood
     {
         var started = Stopwatch.GetTimestamp();
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        using var process = new Process
-        {
-            StartInfo = new(executable)
-            {
-                WorkingDirectory = root,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            }
-        };
-        foreach (var arg in arguments) process.StartInfo.ArgumentList.Add(arg);
-        process.Start();
-        var stdout = process.StandardOutput.ReadToEndAsync(deadline.Token); var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
-        long? peakWorkingSet = null;
-        try
-        {
-            var exit = process.WaitForExitAsync(deadline.Token);
-            while (!exit.IsCompleted)
-            {
-                // Some runtimes cannot query a reaped child. Resource telemetry is optional and
-                // must not turn a successful v2/v3 command into a failed operation.
-                if (CoverageProcessTelemetry.TryGetPeakWorkingSet(process) is { } observed)
-                    peakWorkingSet = Math.Max(peakWorkingSet ?? 0, observed);
-                await Task.WhenAny(exit, Task.Delay(25, deadline.Token));
-            }
-            await exit;
-        }
-        catch { try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } throw; }
-        var result = await stdout; var errors = await stderr;
-        measurements?.Record(stage, Stopwatch.GetElapsedTime(started).TotalMilliseconds, peakWorkingSet, process.ExitCode);
-        if (process.ExitCode != 0 || result.Length > 1048576 || errors.Length > 1048576) throw new InvalidDataException();
-        return result.Trim();
+        var result = await CoverageDogfoodCommand.RunAsync(root, executable, arguments, deadline.Token);
+        measurements?.Record(stage, Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+            result.PeakWorkingSetBytes, result.ExitCode);
+        return result.RequireSuccessfulOutput();
     }
 
     private static async Task<string> RunGitAsync(string root, string attributeSource, string[] arguments,
@@ -401,39 +373,6 @@ internal static class CoverageDogfood
         measurements.Record("expected-patch-diff", Stopwatch.GetElapsedTime(started).TotalMilliseconds,
             null, 0);
         return Convert.ToHexStringLower(SHA256.HashData(diff.Patch));
-    }
-
-    /// <summary>Explicit v2/v3 policy wire whitelist. Never serialize CoverageFanInPolicy itself.</summary>
-    private static JsonElement ToVersionedPolicyElement(CoverageFanInPolicy policy, int contractVersion)
-    {
-        if (policy.ContractVersion != contractVersion || contractVersion is not (2 or 3)
-            || contractVersion == 2 && (policy.ReportProfileId is not null || policy.DiffPolicyId is not null)
-            || contractVersion == 3 && policy.ReportProfileId is not (CoverageFanInReportProfiles.CoverletCobertura
-                or CoverageFanInReportProfiles.CoverletCoberturaAsync))
-            throw new InvalidDataException("The explicit fan-in policy version/profile selection is inconsistent.");
-        var supplements = policy.Supplements.OrderBy(x => x.Id, StringComparer.Ordinal)
-            .Select(x => x with { TestProjects = x.TestProjects?.Order(StringComparer.Ordinal).ToArray() }).ToArray();
-        var sortedPolicy = policy with
-        {
-            Gate = policy.Gate with { },
-            Instrumentation = policy.Instrumentation is null ? new() : policy.Instrumentation with { },
-            Limits = policy.Limits is null ? new() : policy.Limits with { },
-            Run = policy.Run with { },
-            Source = policy.Source with { },
-            Supplements = supplements,
-            TestProjects = policy.TestProjects.Order(StringComparer.Ordinal).ToArray()
-        };
-        object projection = contractVersion switch
-        {
-            2 => new PolicyV2Document(sortedPolicy.Gate, sortedPolicy.Instrumentation!, sortedPolicy.Limits!,
-                sortedPolicy.Run, sortedPolicy.Source, sortedPolicy.Supplements, sortedPolicy.TestProjects),
-            3 => new PolicyV3Document(3, sortedPolicy.ReportProfileId!, sortedPolicy.Gate, sortedPolicy.Instrumentation!,
-                sortedPolicy.Limits!, sortedPolicy.Run, sortedPolicy.Source, sortedPolicy.Supplements, sortedPolicy.TestProjects, sortedPolicy.DiffPolicyId),
-            _ => throw new InvalidDataException("Unsupported fan-in contract version.")
-        };
-        // Keep this explicit v2/v3 whitelist because CoveragePolicyEncoding is internal to
-        // the Coverage assembly. The CLI remains the owner of canonical decoding/digest checks.
-        return JsonSerializer.SerializeToElement(projection, projection.GetType(), Json);
     }
 
     private static NativeCoverageProducer SelectKeycloakProducer(IReadOnlyList<NativeCoverageProducer> producers,
@@ -500,14 +439,27 @@ internal static class CoverageDogfood
         var record = new OperationAccounting(operation, used, limit, Counter("xmlBytes"), Counter("jsonBytes"),
             Counter("lineRecords"), Counter("branchRecords"), Counter("stagedBytes"), Counter("stagedFiles"));
         if (record.XmlBytes > used || record.JsonBytes > used || record.StagedBytes > used
-            || record.LineRecords + record.BranchRecords > 4_000_000 || record.StagedFiles > 10_000)
+            || record.LineRecords + record.BranchRecords > NativeCoverageProducerInventory.V3MaximumAdmittedRecords
+            || record.StagedFiles > NativeCoverageProducerInventory.V3MaximumStagedFiles)
             throw new InvalidDataException("V3 proof counters exceed unchanged admission limits.");
         return record;
     }
 
-    private static async Task WriteShadowProofAsync(string output, string operation, CoverageFanInPolicy policy,
+    internal static Task WriteNativeShadowProofAsync(string output, CoverageFanInPolicy policy,
+        string gitVersion, InvocationMeasurements measurements, IReadOnlyList<OperationAccounting> accounting,
+        string? expectedPatchSha256, long totalBytesLimit, CaptureBinding captureBinding)
+        => WriteShadowProofAsync(output, policy, gitVersion, measurements, accounting,
+            expectedPatchSha256, totalBytesLimit, captureBinding);
+
+    internal static Task WriteFanInShadowProofAsync(string output, CoverageFanInPolicy policy,
         string gitVersion, InvocationMeasurements measurements, IReadOnlyList<OperationAccounting> accounting,
         string? expectedPatchSha256, long totalBytesLimit)
+        => WriteShadowProofAsync(output, policy, gitVersion, measurements, accounting,
+            expectedPatchSha256, totalBytesLimit, null);
+
+    private static async Task WriteShadowProofAsync(string output, CoverageFanInPolicy policy,
+        string gitVersion, InvocationMeasurements measurements, IReadOnlyList<OperationAccounting> accounting,
+        string? expectedPatchSha256, long totalBytesLimit, CaptureBinding? captureBinding)
     {
         if (accounting.Count == 0 || accounting.Any(x => x.UsedBytes > x.LimitBytes))
             throw new InvalidDataException("The v3 shadow is missing operation-local decoded/staged budget accounting.");
@@ -520,6 +472,7 @@ internal static class CoverageDogfood
         var observedPeaks = measurements.Processes.Where(x => x.PeakWorkingSetBytes is > 0)
             .Select(x => x.PeakWorkingSetBytes!.Value).Concat(ownPeak is { } ownValue ? [ownValue] : Array.Empty<long>()).ToArray();
         var commandsWithinDeadline = measurements.Processes.All(x => x.ElapsedMilliseconds <= policy.Limits!.OperationSeconds * 1000d);
+        var operation = captureBinding is null ? "fanin" : "native";
         var proof = new
         {
             schemaVersion = 1,
@@ -570,18 +523,25 @@ internal static class CoverageDogfood
             },
             completed = true
         };
-        if (!commandsWithinDeadline || !proof.accounting.logicalOperationBudgetWithinTotalBytes)
+        if (!commandsWithinDeadline || !accounting.All(x => x.UsedBytes <= x.LimitBytes && x.LimitBytes == totalBytesLimit))
             throw new InvalidDataException("The v3 shadow exceeded a recorded existing operation limit.");
-        await File.WriteAllBytesAsync(Path.Join(output, ShadowProofFileName), JsonSerializer.SerializeToUtf8Bytes(proof, Json));
+        var proofPath = Path.Join(output, ShadowProofFileName);
+        if (captureBinding is null)
+            await File.WriteAllBytesAsync(proofPath, JsonSerializer.SerializeToUtf8Bytes(proof, Json));
+        else
+        {
+            var proofJson = JsonSerializer.SerializeToNode(proof, Json)!.AsObject();
+            proofJson.Add("captureBinding", JsonSerializer.SerializeToNode(captureBinding, Json));
+            await File.WriteAllBytesAsync(proofPath, JsonSerializer.SerializeToUtf8Bytes(proofJson, Json));
+        }
     }
 
-    private sealed record PolicyV2Document(CoverageGatePolicy Gate, CoverageInstrumentation Instrumentation,
-        CoverageOperationLimits Limits, CoverageRunIdentity Run, CoverageSourceIdentity Source,
-        IReadOnlyList<CoverageSupplement> Supplements, IReadOnlyList<string> TestProjects);
-    private sealed record PolicyV3Document(int ContractVersion, string ReportProfileId, CoverageGatePolicy Gate,
-        CoverageInstrumentation Instrumentation, CoverageOperationLimits Limits, CoverageRunIdentity Run,
-        CoverageSourceIdentity Source, IReadOnlyList<CoverageSupplement> Supplements, IReadOnlyList<string> TestProjects,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DiffPolicyId);
+    internal static CaptureBinding ReadCaptureBinding(string manifestPath, string producerId, long maximumBytes)
+    {
+        using var manifest = File.OpenRead(manifestPath);
+        return new(producerId, CoverageFanInIO.HashStream(manifest, maximumBytes, CancellationToken.None));
+    }
+
     private sealed record CaptureRequestProjection(JsonElement Policy, string RepositoryRoot, string OutputDirectory,
         string ProducerId, string? CoveragePath, string? TimingsPath, string? RawCoveragePath, string? ImportDirectory,
         string? OriginalSourceRoot, CoverageOutputMode OutputMode, IReadOnlyDictionary<string, string>? RawCoveragePaths,
@@ -600,11 +560,12 @@ internal static class CoverageDogfood
     private sealed record VerifyRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
         IReadOnlyList<string> SupplementaryCaptureDirectories, string ComposedOutputDirectory, string AcceptedOutputDirectory,
         CoverageEvaluationIntent EvaluationIntent);
-    private sealed record OperationAccounting(string Operation, long UsedBytes, long LimitBytes,
+    internal sealed record OperationAccounting(string Operation, long UsedBytes, long LimitBytes,
         long XmlBytes, long JsonBytes, long LineRecords, long BranchRecords, long StagedBytes, long StagedFiles);
-    private sealed record ProcessMeasurement(string Stage, double ElapsedMilliseconds, long? PeakWorkingSetBytes, int ExitCode);
+    internal sealed record CaptureBinding(string ProducerId, string ManifestSha256);
+    internal sealed record ProcessMeasurement(string Stage, double ElapsedMilliseconds, long? PeakWorkingSetBytes, int ExitCode);
 
-    private sealed class InvocationMeasurements
+    internal sealed class InvocationMeasurements
     {
         internal long StartedAt { get; } = Stopwatch.GetTimestamp();
         internal List<ProcessMeasurement> Processes { get; } = [];

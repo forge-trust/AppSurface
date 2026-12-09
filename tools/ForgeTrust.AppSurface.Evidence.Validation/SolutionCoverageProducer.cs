@@ -77,7 +77,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             Directory.CreateDirectory(coverage);
 
             stage = "collection";
-            (string Report, string Timings) collectedOutputs;
+            CollectedCoverage collectedOutputs;
             if (_settings.CoverageCollectionDirectory is { } collection)
             {
                 if (!string.IsNullOrWhiteSpace(_settings.DiffFile))
@@ -88,7 +88,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             }
             else
                 collectedOutputs = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
-            var (report, timings) = collectedOutputs;
+            var (report, timings, _) = collectedOutputs;
 
             await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
 
@@ -108,9 +108,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             {
                 stage = "native-fan-in";
                 var fanInOutput = Path.Join(output, "coverage-fanin");
-                var expectedNativeCaptures = NativeCoverageProducerInventory.Create(_settings.IncludeKeycloakNativeCoverage).Count;
-                if (Directory.GetDirectories(_settings.NativeCoverageDirectory!).Length != expectedNativeCaptures)
-                    throw new InvalidDataException($"Native coverage requires {expectedNativeCaptures} captures for the selected inventory.");
                 var run = WorkflowRun();
                 if (run.Values.Any(string.IsNullOrWhiteSpace) || string.IsNullOrWhiteSpace(_settings.DiffBase))
                     throw new InvalidDataException("Native fan-in requires complete workflow provenance and a pinned diff base.");
@@ -231,10 +228,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
-        await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
+        var collected = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof, cancellationToken).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken,
-            _settings.IncludeKeycloakNativeCoverage).ConfigureAwait(false);
+            collected.StagedCompilerSymbols).ConfigureAwait(false);
     }
 
     private async Task<SolutionCoverageIdentity> ReadIdentityAsync(string root, List<CommandProof> proof, CancellationToken cancellationToken)
@@ -247,7 +244,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
 
     /// <summary>Collects and validates coverage against the initial solution inventory before staging compiler inputs.</summary>
     /// <remarks>Checks the source before staging symbols. Callers recheck the source before publishing a receipt or running gates.</remarks>
-    private async Task<(string Report, string Timings)> CollectCoverageAsync(string root, string coverage, string commit,
+    private async Task<CollectedCoverage> CollectCoverageAsync(string root, string coverage, string commit,
         IReadOnlyList<string> expected, List<CommandProof> proof,
         CancellationToken cancellationToken)
     {
@@ -272,7 +269,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.IncludeKeycloakNativeCoverage)
         {
             await RequireUnchangedSourceAsync(root, commit, proof, cancellationToken).ConfigureAwait(false);
-            await SolutionCoverageHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+            var symbols = await SolutionCoverageHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+            collectedOutputs = collectedOutputs with { StagedCompilerSymbols = symbols };
         }
         return collectedOutputs;
     }
@@ -314,7 +312,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
         .Select(x => x!.Replace('\\', '/')).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
 
-    private static (string Report, string Timings) ValidateCollectedOutputs(
+    private static CollectedCoverage ValidateCollectedOutputs(
         string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
         var timings = PathUtils.PathUnder(coverage, "timings.json");
@@ -322,7 +320,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var report = PathUtils.PathUnder(coverage, "coverage.cobertura.xml");
         if (!File.Exists(report) || new FileInfo(report).Length == 0)
             throw new InvalidDataException("The merged solution coverage report is missing.");
-        return (report, timings);
+        return new(report, timings);
     }
 
     private static void ValidateTimings(string path, IReadOnlyList<string> expected, CancellationToken cancellationToken)
@@ -566,6 +564,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     { ["GITHUB_REPOSITORY"] = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY"), ["GITHUB_RUN_ID"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), ["GITHUB_RUN_ATTEMPT"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") };
     private static EvidenceProducerResult Failed(string message) => new(ProducerId, EvidenceProducerOutcome.Failed, [], message);
     private static EvidenceProducerResult Invalid(string message) => new(ProducerId, EvidenceProducerOutcome.Invalid, [], message);
+    /// <summary>The validated collector outputs and, for a fresh Keycloak collection, the digests verified during symbol staging.</summary>
+    private sealed record CollectedCoverage(string Report, string Timings, IReadOnlyDictionary<string, string>? StagedCompilerSymbols = null);
+
     private sealed record NativeGateProof(string ReceiptSha256, ReadOnlyMemory<byte> Primary, ReadOnlyMemory<byte> Composed);
     private sealed record CommandProof(string Name, int ExitCode, long ElapsedMilliseconds, bool Truncated, string StandardOutputSha256, string StandardErrorSha256);
 }

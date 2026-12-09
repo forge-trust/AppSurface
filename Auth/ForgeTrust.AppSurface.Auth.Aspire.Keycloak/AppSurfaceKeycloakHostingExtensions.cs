@@ -81,8 +81,7 @@ public static class AppSurfaceKeycloakHostingExtensions
             throw AppSurfaceKeycloakSupervisedOptions.InvalidRegistration(
                 "This overload requires SupervisedExecution.",
                 "Set SupervisedExecution to a configured AppSurfaceKeycloakSupervisedOptions instance.");
-        AppSurfaceKeycloakLocalSeedPolicy.EnsureRunOperation(builder);
-        AppSurfaceKeycloakLocalSeedPolicy.EnsureAllowedEnvironment(builder, new[] { "Development", "Test", "Testing" }.Concat(snapshot.AdditionalLocalEnvironmentNames));
+        AppSurfaceKeycloakLocalSeedPolicy.EnsureLocalKeycloakRegistration(builder, snapshot.AdditionalLocalEnvironmentNames);
         var binding = credentials.CreateSnapshot(builder, registration.Desired, adminUsername, adminPassword);
         return AppSurfaceKeycloakSupervisedRun.Register(builder, name, registration, binding);
     }
@@ -103,12 +102,9 @@ public static class AppSurfaceKeycloakHostingExtensions
         configure?.Invoke(options);
         var registration = options.CreateRegistrationSnapshot();
         var snapshot = registration.Options;
-        AppSurfaceKeycloakLocalSeedPolicy.EnsureRunOperation(builder);
-        AppSurfaceKeycloakLocalSeedPolicy.EnsureAllowedEnvironment(
-            builder,
-            new[] { "Development", "Test", "Testing" }.Concat(snapshot.AdditionalLocalEnvironmentNames));
-        if (snapshot.RemovedMapperNames.Count != 0 || snapshot.RemovedIdentityProviderAliases.Count != 0)
-            throw LegacyOptionRequiresSupervisedExecution("RemovedMapperNames/RemovedIdentityProviderAliases", "removal reconciliation is available only in supervised execution");
+        AppSurfaceKeycloakLocalSeedPolicy.EnsureLocalKeycloakRegistration(builder, snapshot.AdditionalLocalEnvironmentNames);
+        if (AppSurfaceKeycloakRealmGenerator.UnsupportedRemovalOption(snapshot) is { } removalOption)
+            throw LegacyOptionRequiresSupervisedExecution(removalOption, "removal reconciliation is available only in supervised execution");
         if (!KeycloakWorkerProtocol.IsSupportedLoopbackHost(registration.Desired.Authority.Host)
             || snapshot.RedirectUris.Any(uri => !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host))
             || snapshot.PostLogoutRedirectUris.Any(uri => !KeycloakWorkerProtocol.IsSupportedLoopbackHost(uri.Host)))
@@ -120,10 +116,8 @@ public static class AppSurfaceKeycloakHostingExtensions
             { SupervisedExecution: not null } => nameof(snapshot.SupervisedExecution),
             { PersistentVolumeName: not null } => nameof(snapshot.PersistentVolumeName),
             { ClientMode: not KeycloakClientMode.Public } => nameof(snapshot.ClientMode),
-            { Mappers.Count: > 0 } => nameof(snapshot.Mappers),
-            { IdentityProviders.Count: > 0 } => nameof(snapshot.IdentityProviders),
-            { RequireIdentitySeed: true } => nameof(snapshot.RequireIdentitySeed),
-            _ => null
+            _ => AppSurfaceKeycloakRealmGenerator.UnsupportedAdditionOption(snapshot)
+                ?? (snapshot.RequireIdentitySeed ? nameof(snapshot.RequireIdentitySeed) : null)
         };
         if (supervisedOption is not null)
             throw LegacyOptionRequiresSupervisedExecution(supervisedOption, "the legacy realm import and readiness worker cannot apply this setting",

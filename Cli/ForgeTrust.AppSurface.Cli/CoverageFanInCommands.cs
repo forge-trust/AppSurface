@@ -749,7 +749,7 @@ internal static class CoverageFanInCliCodec
         return key switch
         {
             "contractVersion" => value == "3",
-            "reportProfileId" => value is ReportProfileId or CoverageFanInReportProfiles.CoverletCoberturaAsync,
+            "reportProfileId" => CoverageFanInReportProfileContract.IsSupported(value),
             "baseCommit" or "headCommit" => (value.Length is 40 or 64) && value.All(Uri.IsHexDigit),
             "gitExitCode" => int.TryParse(value, System.Globalization.NumberStyles.AllowLeadingSign,
                 System.Globalization.CultureInfo.InvariantCulture, out _),
@@ -931,13 +931,12 @@ internal static class CoverageFanInRequestReader
         {
             case CoverageCaptureRequest capture:
                 RequireProducer(capture.Policy, capture.ProducerId);
-                ValidateCompilerSymbols(capture.Policy, capture.CompilerSymbolAssemblies,
-                    required: capture.ProducerId == "primary" && capture.ImportDirectory is null);
+                ValidateCompilerSymbols("capture", capture.Policy, capture.CompilerSymbolAssemblies, capture.ProducerId,
+                    importing: capture.ImportDirectory is not null);
                 if (capture.ImportDirectory is not null)
                 {
                     if (!HasText(capture.OriginalSourceRoot) || capture.CoveragePath is not null
-                        || capture.TimingsPath is not null || capture.RawCoveragePath is not null || capture.RawCoveragePaths is not null
-                        || capture.CompilerSymbolAssemblies is not null)
+                        || capture.TimingsPath is not null || capture.RawCoveragePath is not null || capture.RawCoveragePaths is not null)
                         throw new CoverageFanInCliInputException();
                 }
                 else if (capture.OriginalSourceRoot is not null
@@ -954,7 +953,8 @@ internal static class CoverageFanInRequestReader
                 break;
             case CoverageCollectRequest collect:
                 RequireProducer(collect.Policy, collect.ProducerId);
-                ValidateCompilerSymbols(collect.Policy, collect.CompilerSymbolAssemblies, required: false);
+                ValidateCompilerSymbols("collect", collect.Policy, collect.CompilerSymbolAssemblies, collect.ProducerId,
+                    importing: false);
                 if (!HasText(collect.CollectionDirectory) || collect.DeadlineSeconds is < 1 or > 86400
                     || collect.Parallelism < 1)
                     throw new CoverageFanInCliInputException();
@@ -981,16 +981,15 @@ internal static class CoverageFanInRequestReader
                 throw new CoverageFanInCliInputException();
         }
 
-        static void ValidateCompilerSymbols(CoverageFanInPolicy policy, IReadOnlyList<string>? assemblies, bool required)
+        static void ValidateCompilerSymbols(string operation, CoverageFanInPolicy policy, IReadOnlyList<string>? assemblies,
+            string producerId, bool importing)
         {
-            if (policy.ReportProfileId != CoverageFanInReportProfiles.CoverletCoberturaAsync)
-            {
-                if (assemblies is not null) throw new CoverageFanInCliInputException();
-                return;
-            }
-            if ((required && assemblies is null) || assemblies is { Count: 0 or > 8 }
-                || (assemblies is not null && assemblies.Any(path => !Path.IsPathFullyQualified(path)
-                    || !path.EndsWith(".dll", StringComparison.Ordinal))))
+            var rejection = CoverageFanInCompilerSymbols.CheckRequest(operation, policy.ReportProfileId,
+                producerId, assemblies, importing, StringComparison.Ordinal);
+            if (rejection == CoverageFanInCompilerSymbols.RequestRejection.MissingPrimaryInventory)
+                throw new CoverageFanInCliInputException("compilerSymbolAssemblies",
+                    recovery: "Supply at least one absolute .dll path for a primary async capture or collection.");
+            if (rejection != CoverageFanInCompilerSymbols.RequestRejection.None)
                 throw new CoverageFanInCliInputException();
         }
 
@@ -1085,7 +1084,7 @@ internal static class CoverageFanInRequestReader
                 throw new CoverageFanInCliInputException("policy", "unsupported-version",
                     "Use contractVersion=3 when schemaVersion=3.");
             var profile = ReadString(fields["reportProfileId"]);
-            if (profile is not (CoverageFanInReportProfiles.CoverletCobertura or CoverageFanInReportProfiles.CoverletCoberturaAsync))
+            if (!CoverageFanInReportProfileContract.IsSupported(profile))
                 throw new CoverageFanInCliInputException("policy", "unsupported-profile",
                     "Select the supported original Coverlet profile or the compiler-qualified async profile.");
         }

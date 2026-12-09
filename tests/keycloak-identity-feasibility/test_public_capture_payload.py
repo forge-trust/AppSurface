@@ -16,7 +16,7 @@ import warnings
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from worker_payload import WORKER_PREFIX
+from worker_payload import PURE_LIBRARY, WORKER_DEPS_FILE, WORKER_PREFIX, WORKER_RUNTIME_CONFIG
 
 
 class PublicCapturePayloadTests(unittest.TestCase):
@@ -51,8 +51,8 @@ class PublicCapturePayloadTests(unittest.TestCase):
 
     def write_candidate_package(self):
         with ZipFile(self.package, "w") as archive:
-            for member in (self.driver.PURE + ".dll", "BouncyCastle.Cryptography.dll", "ZstdSharp.dll",
-                           self.driver.WORKER + ".deps.json", self.driver.WORKER + ".runtimeconfig.json"):
+            for member in (PURE_LIBRARY, "BouncyCastle.Cryptography.dll", "ZstdSharp.dll",
+                           WORKER_DEPS_FILE, WORKER_RUNTIME_CONFIG):
                 archive.writestr(WORKER_PREFIX + member, b"fixture file")
 
     def container_inspection(self, arguments, container_id, state):
@@ -86,14 +86,14 @@ class PublicCapturePayloadTests(unittest.TestCase):
         self.assertFalse((self.root / "lib").exists())
 
     def test_driver_rejects_duplicate_worker_entry_before_build_or_launch(self):
-        name = WORKER_PREFIX + self.driver.PURE + ".dll"
+        name = WORKER_PREFIX + PURE_LIBRARY
         with ZipFile(self.package, "w") as archive:
             archive.writestr(name, b"first entry")
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 archive.writestr(name, b"second entry")
             for member in ("BouncyCastle.Cryptography.dll", "ZstdSharp.dll",
-                           self.driver.WORKER + ".deps.json", self.driver.WORKER + ".runtimeconfig.json"):
+                           WORKER_DEPS_FILE, WORKER_RUNTIME_CONFIG):
                 archive.writestr(WORKER_PREFIX + member, b"fixture file")
 
         def fixture_command(arguments, **kwargs):

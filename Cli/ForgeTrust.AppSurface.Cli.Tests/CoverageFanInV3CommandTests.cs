@@ -73,11 +73,127 @@ public sealed class CoverageFanInV3CommandTests
 
         request["compilerSymbolAssemblies"] = new JsonArray(JsonValue.Create("relative.dll"));
         Assert.Throws<CoverageFanInCliInputException>(() => CoverageFanInRequestReader.ValidateOperationRequest(Parse()));
+        request["compilerSymbolAssemblies"] = new JsonArray(JsonValue.Create(TestPathUtils.PathUnder(root.Path, "Fixture.DLL")));
+        Assert.Throws<CoverageFanInCliInputException>(() => CoverageFanInRequestReader.ValidateOperationRequest(Parse()));
         ((JsonObject)request).Remove("compilerSymbolAssemblies");
-        if (operation == "capture")
-            Assert.Throws<CoverageFanInCliInputException>(() => CoverageFanInRequestReader.ValidateOperationRequest(Parse()));
+        Assert.Throws<CoverageFanInCliInputException>(() => CoverageFanInRequestReader.ValidateOperationRequest(Parse()));
+    }
+
+    [Theory]
+    [InlineData("capture", false)]
+    [InlineData("capture", true)]
+    [InlineData("collect", false)]
+    [InlineData("collect", true)]
+    public async Task Async_primary_operations_require_symbols_before_preparing_a_result(string operation, bool explicitlyEmpty)
+    {
+        using var root = TestDirectory.Create();
+        var envelope = JsonNode.Parse(Envelope(operation, RequestFor(operation, root.Path, 3), 3))!;
+        envelope["request"]!["policy"]!["reportProfileId"] = CoverageFanInReportProfiles.CoverletCoberturaAsync;
+        if (explicitlyEmpty)
+            envelope["request"]!["compilerSymbolAssemblies"] = new JsonArray();
+        var request = root.WriteFile("request.json", envelope.ToJsonString(WireOptions));
+        var resultPath = TestPathUtils.PathUnder(root.Path, "terminal.json");
+        using var console = new FakeInMemoryConsole();
+        var command = new CoverageFanInCaptureCommand
+        {
+            Collect = operation == "collect",
+            Request = request,
+            Result = resultPath,
+            Json = true,
+        };
+
+        var error = await Assert.ThrowsAsync<CommandException>(() =>
+            command.ExecuteAsync(console, CancellationToken.None).AsTask());
+
+        Assert.Equal(2, error.ExitCode);
+        Assert.False(File.Exists(resultPath));
+        using var terminal = JsonDocument.Parse(console.ReadOutputString());
+        Assert.Equal("invalidInput", terminal.RootElement.GetProperty("status").GetString());
+        var diagnostic = Assert.Single(terminal.RootElement.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("ASCOVF001", diagnostic.GetProperty("code").GetString());
+        Assert.Equal(explicitlyEmpty ? "request" : "compilerSymbolAssemblies", diagnostic.GetProperty("field").GetString());
+    }
+
+    [Fact]
+    public async Task Async_import_rejects_explicit_symbols_before_preparing_a_result()
+    {
+        using var root = TestDirectory.Create();
+        var envelope = JsonNode.Parse(Envelope("capture", CaptureRequest(root.Path, 3), 3))!;
+        var request = envelope["request"]!.AsObject();
+        request["importDirectory"] = TestPathUtils.PathUnder(root.Path, "import");
+        request["originalSourceRoot"] = TestPathUtils.PathUnder(root.Path, "source");
+        request.Remove("coveragePath");
+        request.Remove("timingsPath");
+        request["policy"]!["reportProfileId"] = CoverageFanInReportProfiles.CoverletCoberturaAsync;
+        request["compilerSymbolAssemblies"] = new JsonArray(JsonValue.Create(
+            TestPathUtils.PathUnder(root.Path, "Fixture.dll")));
+        var requestPath = root.WriteFile("request.json", envelope.ToJsonString(WireOptions));
+        var resultPath = TestPathUtils.PathUnder(root.Path, "terminal.json");
+        using var console = new FakeInMemoryConsole();
+        var command = new CoverageFanInCaptureCommand
+        {
+            Request = requestPath,
+            Result = resultPath,
+            Json = true,
+        };
+
+        var error = await Assert.ThrowsAsync<CommandException>(() =>
+            command.ExecuteAsync(console, CancellationToken.None).AsTask());
+
+        Assert.Equal(2, error.ExitCode);
+        Assert.False(File.Exists(resultPath));
+        using var terminal = JsonDocument.Parse(console.ReadOutputString());
+        var diagnostic = Assert.Single(terminal.RootElement.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("ASCOVF001", diagnostic.GetProperty("code").GetString());
+        Assert.Equal("request", diagnostic.GetProperty("field").GetString());
+    }
+
+    [Theory]
+    [InlineData(CoverageFanInReportProfiles.CoverletCobertura, true)]
+    [InlineData(CoverageFanInReportProfiles.CoverletCoberturaAsync, true)]
+    [InlineData("coverlet-collector-cobertura-ASYNC-v1", false)]
+    public void V3_request_and_diagnostics_agree_on_supported_profile_ids(string profileId, bool supported)
+    {
+        using var root = TestDirectory.Create();
+        var envelope = JsonNode.Parse(Envelope("capture", CaptureRequest(root.Path, 3), 3))!;
+        envelope["request"]!["policy"]!["reportProfileId"] = profileId;
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(envelope, WireOptions);
+        var diagnostic = CoverageFanInCliCodec.Diagnostic(3, "ASCOVF001", "input", "policy", "Fix input.",
+            "invalid-policy", new Dictionary<string, string> { ["reportProfileId"] = profileId });
+
+        if (supported)
+        {
+            CoverageFanInRequestReader.ValidateCanonicalPolicy(CoverageFanInRequestReader.Parse(bytes));
+            Assert.Equal(profileId, Assert.Single(diagnostic.Context!).Value);
+        }
         else
-            CoverageFanInRequestReader.ValidateOperationRequest(Parse());
+        {
+            var error = Assert.Throws<CoverageFanInCliInputException>(() => CoverageFanInRequestReader.Parse(bytes));
+            Assert.Equal("unsupported-profile", error.Cause);
+            Assert.Null(diagnostic.Context);
+        }
+    }
+
+    [Theory]
+    [InlineData("capture", 8, true)]
+    [InlineData("capture", 9, false)]
+    [InlineData("collect", 8, true)]
+    [InlineData("collect", 9, false)]
+    public void Compiler_symbol_requests_enforce_the_assembly_limit(string operation, int count, bool accepted)
+    {
+        using var root = TestDirectory.Create();
+        var envelope = JsonNode.Parse(Envelope(operation, RequestFor(operation, root.Path, 3), 3))!;
+        var request = envelope["request"]!;
+        request["policy"]!["reportProfileId"] = CoverageFanInReportProfiles.CoverletCoberturaAsync;
+        var assemblies = Enumerable.Range(0, count)
+            .Select(index => JsonValue.Create(TestPathUtils.PathUnder(root.Path, $"Fixture{index}.dll")));
+        request["compilerSymbolAssemblies"] = new JsonArray(assemblies.ToArray());
+        var parsed = CoverageFanInRequestReader.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope));
+
+        if (accepted)
+            CoverageFanInRequestReader.ValidateOperationRequest(parsed);
+        else
+            Assert.Throws<CoverageFanInCliInputException>(() => CoverageFanInRequestReader.ValidateOperationRequest(parsed));
     }
 
     [Fact]

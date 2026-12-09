@@ -1,7 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Net;
-using System.Text;
 using System.Text.Json;
 using static ForgeTrust.AppSurface.Auth.Keycloak.KeycloakBaselineDiagnosticCodes;
 
@@ -74,7 +73,6 @@ internal sealed class RealmBaselineException : InvalidOperationException
 /// </remarks>
 internal static class RealmBaselineVerifier
 {
-    private const int MaximumAuthorizationResponseBytes = 16 * 1024;
     private const string SeededUserLastName = "Local User";
     private const string SeededUserEmailDomain = "appsurface.local";
 
@@ -288,7 +286,8 @@ internal static class RealmBaselineVerifier
         using var response = await httpClient
             .GetAsync(authorizationUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
-        var body = await ReadBoundedBodyAsync(response.Content, cancellationToken).ConfigureAwait(false);
+        var body = await KeycloakResponseBody.ReadAsync(response.Content, KeycloakResponseBody.AuthorizationChallengeLimit,
+            requireComplete: false, cancellationToken).ConfigureAwait(false) ?? string.Empty;
 
         if (response.StatusCode == HttpStatusCode.BadRequest
             || body.Contains("invalid_client", StringComparison.OrdinalIgnoreCase)
@@ -318,33 +317,6 @@ internal static class RealmBaselineVerifier
             or HttpStatusCode.RedirectMethod
             or HttpStatusCode.TemporaryRedirect
             or HttpStatusCode.PermanentRedirect;
-
-    private static async Task<string> ReadBoundedBodyAsync(HttpContent content, CancellationToken cancellationToken)
-    {
-        if (content.Headers.ContentLength is > MaximumAuthorizationResponseBytes)
-        {
-            return string.Empty;
-        }
-
-        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var buffer = new MemoryStream();
-        var readBuffer = new byte[4096];
-        while (buffer.Length < MaximumAuthorizationResponseBytes)
-        {
-            var remaining = MaximumAuthorizationResponseBytes - (int)buffer.Length;
-            var read = await stream
-                .ReadAsync(readBuffer.AsMemory(0, Math.Min(readBuffer.Length, remaining)), cancellationToken)
-                .ConfigureAwait(false);
-            if (read == 0)
-            {
-                break;
-            }
-
-            buffer.Write(readBuffer, 0, read);
-        }
-
-        return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
-    }
 
     private static string? GetOptionalString(JsonElement element, string propertyName) =>
         element.ValueKind == JsonValueKind.Object

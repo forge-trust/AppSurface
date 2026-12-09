@@ -9,7 +9,8 @@ import subprocess
 import time
 
 from replay_environment import FIXTURE_SDK_IMAGE as RUNTIME_IMAGE
-from replay_environment import is_stopped_container_state, is_stopped_process_census, keycloak_fixture_image
+from replay_environment import (commit_active_marker_clear, is_stopped_container_state,
+                                is_stopped_process_census, keycloak_fixture_image, parse_single_inspect)
 from worker_payload import WORKER_OUTPUT_DIRECTORY
 
 KEYCLOAK_IMAGE = keycloak_fixture_image(tagged=False)
@@ -30,6 +31,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
     private.mkdir()
     marker = run / 'active.json'
     deadline = None
+    marker_bytes_snapshot = None
 
     def cli(*args, expected=0, seconds=8):
         if deadline is not None:
@@ -44,7 +46,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
         return process.stdout.strip()
 
     def attest(container, name, image):
-        item, = json.loads(cli('inspect', container))
+        item = parse_single_inspect(cli('inspect', container))
         if item['Id'] != container or item['Name'] != '/' + name or item['Config']['Image'] != image:
             raise IOError('legacy bootstrap container identity changed')
         if item['Config']['Labels'].get('appsurface.issue888.legacy') != volume_label:
@@ -56,13 +58,19 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
 
     containers = []
 
+    def marker_record():
+        return {'volume': volume, 'fixture': volume_label, 'containers': containers}
+
     def save():
+        nonlocal marker_bytes_snapshot
         temporary = marker.with_suffix('.tmp')
-        with temporary.open('w') as file:
-            json.dump({'volume': volume, 'fixture': volume_label, 'containers': containers}, file)
+        marker_bytes = json.dumps(marker_record()).encode('utf-8')
+        with temporary.open('wb') as file:
+            file.write(marker_bytes)
             file.flush()
             os.fsync(file.fileno())
         temporary.replace(marker)
+        marker_bytes_snapshot = marker_bytes
 
     def create(role, image, arguments, command):
         name = 'appsurface-legacy-' + volume_label + '-' + role
@@ -84,7 +92,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
             raise ValueError('refusing a preexisting legacy fixture volume')
         save()
         cli('volume', 'create', '--label', 'appsurface.issue888.legacy=' + volume_label, volume)
-        initial_volume, = json.loads(cli('volume', 'inspect', volume))
+        initial_volume = parse_single_inspect(cli('volume', 'inspect', volume))
         if initial_volume['Name'] != volume or initial_volume['Driver'] != 'local' or initial_volume['Scope'] != 'local' \
                 or initial_volume['Labels'].get('appsurface.issue888.legacy') != volume_label:
             raise IOError('legacy bootstrap volume label changed')
@@ -161,6 +169,12 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
                 stopped.append({'id': identifier, 'state': state['Status'], 'pid': 0})
             if not marker.is_file() or not import_path.is_file() or not private.is_dir():
                 raise IOError('legacy inputs or active marker changed before stopped observation')
+            expected_marker = marker_record()
+            expected_marker_bytes = marker_bytes_snapshot
+            if (expected_marker_bytes is None
+                    or json.loads(expected_marker_bytes) != expected_marker
+                    or marker.read_bytes() != expected_marker_bytes):
+                raise IOError('legacy active marker no longer matches its owner and resources')
             for item in stopped:
                 cli('rm', item['id'])
             if historical_uid:
@@ -170,25 +184,13 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
                 path.unlink()
             private.rmdir()
             import_path.unlink()
-            if time.monotonic() >= deadline:
-                raise TimeoutError('legacy bootstrap cleanup exceeded 30 seconds')
-            marker_bytes = marker.read_bytes()
-            marker.unlink()
-            if time.monotonic() >= deadline:
-                with marker.open('xb') as retained:
-                    retained.write(marker_bytes)
-                    retained.flush()
-                    os.fsync(retained.fileno())
-                descriptor = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
-                raise TimeoutError('legacy bootstrap cleanup exceeded 30 seconds')
+            completed = commit_active_marker_clear(
+                marker, expected_marker, deadline, expected_bytes=expected_marker_bytes)
+            stop_seconds = completed - stop_started
     return {
         'volume': volume, 'label': volume_label, 'createdAt': initial_volume['CreatedAt'],
         'observedBeforeMigration': readback, 'stoppedBeforeClean': stopped,
-        'stopSeconds': time.monotonic() - stop_started, 'activeCleared': True, 'ownership': ownership,
+        'stopSeconds': stop_seconds, 'activeCleared': True, 'ownership': ownership,
     }
 
 

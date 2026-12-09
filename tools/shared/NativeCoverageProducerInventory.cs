@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Coverage.NativeInventory;
 
@@ -17,13 +18,19 @@ internal sealed record NativeCoverageProducer(
 internal static class NativeCoverageProducerInventory
 {
     /// <summary>The collector package qualified for hosted v3 coverage proofs.</summary>
-    internal const string V3CollectorPackageId = "coverlet.collector";
+    internal const string V3CollectorPackageId = QualifiedCoverageCollectorPolicy.PackageId;
 
     /// <summary>The exact evaluated collector package version required for the hosted v3 profile.</summary>
-    internal const string V3CollectorPackageVersion = "10.0.1";
+    internal const string V3CollectorPackageVersion = QualifiedCoverageCollectorPolicy.Version;
 
     /// <summary>Identifies the logical operation budget recorded in native and fan-in v3 proofs.</summary>
     internal const string V3AccountingScopeId = "logical-operation-budget-v1";
+
+    /// <summary>Maximum admitted line and branch records per hosted v3 operation.</summary>
+    internal const int V3MaximumAdmittedRecords = 4_000_000;
+
+    /// <summary>Maximum staged files per hosted v3 operation.</summary>
+    internal const int V3MaximumStagedFiles = 10_000;
 
     /// <summary>The repository-relative directory for the Aspire Keycloak adapter tests.</summary>
     internal const string KeycloakAdapterTestDirectory = "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests";
@@ -94,6 +101,7 @@ internal static class NativeCoverageProducerInventory
             reportProfileId = SelectV3ReportProfile(includeKeycloak),
             collector = new { packageId = V3CollectorPackageId, version = V3CollectorPackageVersion },
             accountingScopeId = V3AccountingScopeId,
+            accountingLimits = new { maximumAdmittedRecords = V3MaximumAdmittedRecords, maximumStagedFiles = V3MaximumStagedFiles },
             keycloakFailureSummaryNamespaces = includeKeycloak ? KeycloakFailureSummaryNamespaces : null,
             producers,
             matrix = new { include = matrix }

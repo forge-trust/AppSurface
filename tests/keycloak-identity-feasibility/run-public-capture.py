@@ -15,13 +15,14 @@ import uuid
 import zipfile
 
 from replay_environment import (docker_endpoint, is_stopped_container_state, is_stopped_process_census,
-                                prepared_file_manifest, verify_empty_cache, verify_offline_restore_assets,
-                                verify_prepared_closure, write_offline_nuget_config)
+                                parse_single_inspect, prepared_file_manifest, verify_empty_cache,
+                                verify_offline_restore_assets, verify_prepared_closure,
+                                write_offline_nuget_config)
 from replay_environment import FIXTURE_SDK_IMAGE as SDK
-from worker_payload import WORKER_PREFIX, read_worker_payload_entries, write_worker_payload
+from worker_payload import (PURE_LIBRARY, WORKER_DEPS_FILE, WORKER_PREFIX, WORKER_RUNTIME_CONFIG,
+                            read_worker_payload_entries, worker_payload_manifest, write_worker_payload)
 
-WORKER = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker'
-PURE = 'ForgeTrust.AppSurface.Auth.Keycloak'
+PURE_ASSEMBLY = Path(PURE_LIBRARY).stem
 PROBE = 'Issue888.PublicCaptureConsumer'
 PROBE_SOURCE = 'tests/keycloak-identity-feasibility/public-capture/PublicCaptureProbe.cs'
 NUGET_MOUNT = '/nuget'
@@ -38,7 +39,7 @@ def stage_worker_payload(package_copy, target, check):
                                         for name in archive.namelist()))
         payload = read_worker_payload_entries(archive)
     write_worker_payload(target, payload)
-    manifest = {name: hashlib.sha256(contents).hexdigest() for name, contents in payload.items()}
+    manifest = worker_payload_manifest(payload)
     verify_prepared_closure(target, manifest)
     return manifest
 
@@ -142,7 +143,7 @@ def main():
         launch = ['-c', 'mkdir -p "$HOME" "$DOTNET_CLI_HOME"; exec dotnet "$@"', 'public-capture', *arguments]
         record['id'] = command(arguments_create + ['--entrypoint', '/bin/sh', SDK, *launch])
         marker()
-        inspected = json.loads(command(docker + ['inspect', record['id']]))[0]
+        inspected = parse_single_inspect(command(docker + ['inspect', record['id']]))
         check(role + ':exact-owner', inspected['Id'] == record['id'] and inspected['Name'] == '/' + record['name']
               and inspected['Config']['Labels']['appsurface.run'] == run_id)
         check(role + ':no-volumes', not inspected['Config'].get('Volumes') and not any(m['Type'] == 'volume' for m in inspected['Mounts']))
@@ -161,7 +162,8 @@ def main():
         started, code = record['started'], None
         while time.monotonic() - started < limit:
             remaining = limit - (time.monotonic() - started)
-            state = json.loads(command(docker + ['inspect', record['id']], timeout=max(.01, remaining)))[0]['State']
+            state = parse_single_inspect(
+                command(docker + ['inspect', record['id']], timeout=max(.01, remaining)))['State']
             if not state['Running']:
                 code = state['ExitCode']
                 break
@@ -192,8 +194,8 @@ def main():
             del expected_manifest[removed_file]
         check(role + ':only-expected-payload-change', prepared_file_manifest(payload) == expected_manifest)
         check(role + ':fresh-output', not (work / 'result.json').exists())
-        entry = ['exec', '--runtimeconfig', '/proof/payload/' + WORKER + '.runtimeconfig.json',
-                 '--depsfile', '/proof/payload/' + WORKER + '.deps.json', '/proof/payload/' + PROBE + '.dll',
+        entry = ['exec', '--runtimeconfig', '/proof/payload/' + WORKER_RUNTIME_CONFIG,
+                 '--depsfile', '/proof/payload/' + WORKER_DEPS_FILE, '/proof/payload/' + PROBE + '.dll',
                  '/proof/fixture', '/proof/work', scenario]
         record = create(role, entry, [(payload, '/proof/payload', False),
                                      (fixtures / variant, '/proof/fixture', False), (work, '/proof/work', True)],
@@ -207,13 +209,14 @@ def main():
             check(role + ':marker-before-signal', active.exists())
             command(docker + ['kill', '--signal', 'TERM', record['id']])
         logs = wait(record, expected)
-        if removed == PURE:
+        if removed == PURE_ASSEMBLY:
             if (work / 'result.json').exists():
                 missing = json.loads((work / 'result.json').read_text())
-                check(role + ':missing-pure-cause', missing['status'] == 'probe-error' and missing['type'] == 'FileNotFoundException' and missing['missingDependency'] == PURE)
+                check(role + ':missing-pure-cause', missing['status'] == 'probe-error'
+                      and missing['type'] == 'FileNotFoundException' and missing['missingDependency'] == PURE_ASSEMBLY)
                 shutil.copyfile(work / 'result.json', evidence / (role + '-result.json'))
             else:
-                check(role + ':missing-pure-cause', 'FileNotFoundException' in logs and PURE + ', Version=' in logs)
+                check(role + ':missing-pure-cause', 'FileNotFoundException' in logs and PURE_ASSEMBLY + ', Version=' in logs)
             return
         trace = (work / 'host.trace').read_bytes()
         check(role + ':trace-no-checkout', str(repository).encode() not in trace
@@ -222,7 +225,7 @@ def main():
         outcome = json.loads((work / 'result.json').read_text())
         (evidence / (role + '-result.json')).write_text(json.dumps(outcome, indent=2) + '\n')
         references = outcome['directReferences']
-        check(role + ':ordinary-reference-boundary', PURE in references and not any(name in references for name in ['BouncyCastle.Cryptography', 'ZstdSharp'])
+        check(role + ':ordinary-reference-boundary', PURE_ASSEMBLY in references and not any(name in references for name in ['BouncyCastle.Cryptography', 'ZstdSharp'])
               and not any('Aspire' in name for name in references))
         for assembly in outcome['assemblies']:
             check(role + ':assembly-origin:' + assembly['name'], assembly['location'].startswith(('/proof/payload/', '/usr/share/dotnet/shared/')))
@@ -230,7 +233,8 @@ def main():
             check(role + ':public-captured', outcome['status'] == 'captured' and outcome['platform'] == 'linux/amd64' and outcome['mode'] == 'Security')
             expected_identity = json.loads((fixtures / variant / 'expectation.json').read_text())
             check(role + ':canonical-identities', outcome['recipeDigest'] == expected_identity['recipeDigest'] and outcome['policyDigest'] == expected_identity['policyDigest'])
-            check(role + ':dependencies-loaded', all(name in [a['name'] for a in outcome['assemblies']] for name in [PURE, 'BouncyCastle.Cryptography', 'ZstdSharp']))
+            check(role + ':dependencies-loaded', all(name in [a['name'] for a in outcome['assemblies']]
+                                                    for name in [PURE_ASSEMBLY, 'BouncyCastle.Cryptography', 'ZstdSharp']))
             check(role + ':snapshot-after-dispose', outcome['snapshotRetainedAfterDispose'] and (work / 'snapshot' / 'snapshot.json').exists())
             if scenario == 'valid':
                 check(role + ':independent-copy', outcome['independentCopy'])
@@ -263,7 +267,9 @@ def main():
         package_hash = digest(package_copy)
         tool = isolated / 'package' / WORKER_PREFIX
         manifest = stage_worker_payload(package_copy, tool, check)
-        check('required-payload', all(name in manifest for name in [PURE + '.dll', 'BouncyCastle.Cryptography.dll', 'ZstdSharp.dll', WORKER + '.deps.json', WORKER + '.runtimeconfig.json']))
+        required_payload = (PURE_LIBRARY, 'BouncyCastle.Cryptography.dll', 'ZstdSharp.dll',
+                            WORKER_DEPS_FILE, WORKER_RUNTIME_CONFIG)
+        check('required-payload', all(name in manifest for name in required_payload))
         (evidence / 'payload-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         fixtures = isolated / 'fixtures'
         frozen_files = list(fixture_source.rglob('*'))
@@ -292,7 +298,16 @@ def main():
         source.mkdir()
         (source / 'Program.cs').write_bytes(probe_source)
         nuget_config = write_offline_nuget_config(source)
-        (source / 'Probe.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType><AssemblyName>' + PROBE + '</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems><OutputPath>/proof/build/out/</OutputPath><AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath></PropertyGroup><ItemGroup><Compile Include="/proof/source/Program.cs"/><Reference Include="' + PURE + '"><HintPath>/proof/payload/' + PURE + '.dll</HintPath><Private>false</Private></Reference></ItemGroup></Project>')
+        (source / 'Probe.csproj').write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+            f'<OutputType>Exe</OutputType><AssemblyName>{PROBE}</AssemblyName>'
+            '<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>'
+            '<EnableDefaultCompileItems>false</EnableDefaultCompileItems><OutputPath>/proof/build/out/</OutputPath>'
+            '<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath></PropertyGroup>'
+            '<ItemGroup><Compile Include="/proof/source/Program.cs"/>'
+            f'<Reference Include="{PURE_ASSEMBLY}"><HintPath>/proof/payload/{PURE_LIBRARY}</HintPath>'
+            '<Private>false</Private></Reference></ItemGroup></Project>'
+        )
         build = isolated / 'build'
         build.mkdir()
         mounts = [(source, '/proof/source', False), (tool, '/proof/payload', False), (build, '/proof/build', True)]
@@ -316,7 +331,7 @@ def main():
             capture('signal-cancel', 'signal-cancel', code='Cancelled')
             for name in ['BouncyCastle.Cryptography', 'ZstdSharp']:
                 capture('missing-' + name.split('.')[0], 'fixture-rejection', removed=name, code='CaptureInvalid')
-            capture('missing-pure', 'fixture-rejection', removed=PURE, expected=None)
+            capture('missing-pure', 'fixture-rejection', removed=PURE_ASSEMBLY, expected=None)
         check('empty-cache-after', not list(nuget.iterdir()))
         check('package-unchanged', digest(package_copy) == package_hash)
         check('fixtures-unchanged', all(digest(fixtures / path) == value for path, value in fixture_hashes.items()))
@@ -339,14 +354,14 @@ def main():
                     identifier = record['id'] or command(docker + ['ps', '-aq', '--no-trunc', '--filter', 'name=^/' + record['name'] + '$'], remaining())
                     if not identifier:
                         continue
-                    inspected = json.loads(command(docker + ['inspect', identifier], remaining()))[0]
+                    inspected = parse_single_inspect(command(docker + ['inspect', identifier], remaining()))
                     check(record['role'] + ':cleanup-owner', inspected['Id'] == identifier and inspected['Name'] == '/' + record['name'] and inspected['Config']['Labels']['appsurface.run'] == run_id)
                     if record['id'] is None:
                         record['id'] = identifier
                         marker()
                     if inspected['State']['Running']:
                         command(docker + ['stop', '--time', '3', identifier], remaining())
-                    state = json.loads(command(docker + ['inspect', identifier], remaining()))[0]['State']
+                    state = parse_single_inspect(command(docker + ['inspect', identifier], remaining()))['State']
                     check(record['role'] + ':stopped-before-clean', is_stopped_container_state(state))
                     census = run_command(docker + ['top', identifier], remaining())
                     check(record['role'] + ':stopped-process-census', is_stopped_process_census(census))

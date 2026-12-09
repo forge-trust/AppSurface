@@ -21,8 +21,10 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
         .Select(static field => (OpCode)field.GetValue(null)!)
         .ToDictionary(static code => unchecked((ushort)code.Value), static code => code.OperandType);
 
-    /// <summary>Reads the meaning of the method body's tokens, locals and exception catch types in IL order.</summary>
-    internal string? Read(MethodDefinition kickoff, MethodDefinition moveNext, MethodBodyBlock body, ReadOnlySpan<byte> il)
+    /// <summary>Encodes resolved operands and exception regions for the method fingerprint.</summary>
+    /// <returns>The two fingerprint components, or null when the method body cannot be decoded.</returns>
+    internal (string Operands, string ExceptionRegions)? Read(MethodDefinition kickoff, MethodDefinition moveNext,
+        MethodBodyBlock body, ReadOnlySpan<byte> il)
     {
         try
         {
@@ -35,9 +37,17 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
             Append(shape, body.LocalVariablesInitialized ? "init" : "no-init");
             if (!body.LocalSignature.IsNil)
                 Append(shape, Shape("locals", metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(this, 0)));
+            // Collect both components in clause order while preserving their positions in the fingerprint.
+            var exceptionRegions = new StringBuilder();
             foreach (var region in body.ExceptionRegions)
+            {
                 if (!region.CatchType.IsNil)
                     Append(shape, Type(region.CatchType, 0));
+                if (exceptionRegions.Length > 0)
+                    exceptionRegions.Append(';');
+                exceptionRegions.Append(CultureInfo.InvariantCulture,
+                    $"{(int)region.Kind}:{region.TryOffset}:{region.TryLength}:{region.HandlerOffset}:{region.HandlerLength}:{region.FilterOffset}");
+            }
 
             while (!il.IsEmpty)
             {
@@ -63,7 +73,7 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
                     Append(shape, Convert.ToHexString(il[..length]));
                 il = il[length..];
             }
-            return shape.ToString();
+            return (shape.ToString(), exceptionRegions.ToString());
         }
         catch (Exception error) when (error is BadImageFormatException or ArgumentException or InvalidOperationException)
         {

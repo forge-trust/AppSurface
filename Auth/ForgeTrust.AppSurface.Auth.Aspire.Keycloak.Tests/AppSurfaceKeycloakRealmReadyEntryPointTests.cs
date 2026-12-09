@@ -189,7 +189,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var result = AppSurfaceKeycloakRealmReadyEntryPoint.RunVolumeMetadataCommand(
+        var result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
             [KeycloakWorkerProtocol.VolumeIncarnation], volumeRoot, output, error,
             path => { Assert.Equal(volumeRoot, path); return expected; },
             _ => throw new InvalidOperationException("ownership reader must not run"),
@@ -201,7 +201,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 
         using var failedOutput = new StringWriter();
         using var failedError = new StringWriter();
-        result = AppSurfaceKeycloakRealmReadyEntryPoint.RunVolumeMetadataCommand(
+        result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
             [KeycloakWorkerProtocol.VolumeIncarnation], volumeRoot, failedOutput, failedError,
             _ => throw new IOException("fixture-only failure"),
             _ => throw new InvalidOperationException("ownership reader must not run"),
@@ -224,7 +224,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var result = AppSurfaceKeycloakRealmReadyEntryPoint.RunVolumeMetadataCommand(
+        var result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
             [KeycloakWorkerProtocol.VolumeOwnership], volumeRoot, output, error,
             _ => throw new InvalidOperationException("identity reader must not run"),
             path =>
@@ -262,7 +262,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var result = AppSurfaceKeycloakRealmReadyEntryPoint.RunVolumeMetadataCommand(
+        var result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
             [KeycloakWorkerProtocol.VolumeOwnership], files.FilePath("volume"), output, error,
             _ => throw new InvalidOperationException("identity reader must not run"),
             _ => (expected, 1001u, 0u),
@@ -282,7 +282,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var events = new List<string>();
         var reads = 0;
 
-        var result = AppSurfaceKeycloakRealmReadyEntryPoint.InitializeVolumeCore(
+        var result = AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
             files.Root, 1001,
             root => { events.Add("empty-check"); return Directory.EnumerateFileSystemEntries(root).Any(); },
             root =>
@@ -318,7 +318,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var marker = files.Write("preserve.txt", "fixture data");
         var events = new List<string>();
 
-        var refused = AppSurfaceKeycloakRealmReadyEntryPoint.InitializeVolumeCore(
+        var refused = AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
             files.Root, 1001,
             root => { events.Add("empty-check"); return Directory.EnumerateFileSystemEntries(root).Any(); },
             _ => { events.Add("identity"); throw new InvalidOperationException("must not read a populated root"); },
@@ -332,7 +332,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Directory.Delete(files.Root, recursive: true);
         Directory.CreateDirectory(files.Root);
         events.Clear();
-        Assert.Throws<InvalidDataException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.InitializeVolumeCore(
+        Assert.Throws<InvalidDataException>(() => AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
             files.Root, 1001,
             root => { events.Add("empty-check"); return Directory.EnumerateFileSystemEntries(root).Any(); },
             _ => { events.Add("identity"); throw new InvalidDataException("fixture-only invalid metadata"); },
@@ -353,7 +353,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var events = new List<string>();
         var reads = 0;
 
-        var changedResult = AppSurfaceKeycloakRealmReadyEntryPoint.InitializeVolumeCore(
+        var changedResult = AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
             files.Root, 1001, _ => { events.Add("empty-check"); return false; },
             _ => { events.Add(reads++ == 0 ? "identity-before" : "identity-after"); return reads == 1 ? original : changed; },
             (_, _, _) => { events.Add("chown"); return 0; },
@@ -364,7 +364,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(files.Root));
 
         events.Clear();
-        var chownResult = AppSurfaceKeycloakRealmReadyEntryPoint.InitializeVolumeCore(
+        var chownResult = AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
             files.Root, 1001, _ => { events.Add("empty-check"); return false; },
             _ => { events.Add("identity"); return original; },
             (_, _, _) => { events.Add("chown"); return -1; },
@@ -385,7 +385,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Directory.CreateDirectory(files.Root);
         var events = new List<string>();
 
-        Assert.Throws<PlatformNotSupportedException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.InitializeVolumeCore(
+        Assert.Throws<PlatformNotSupportedException>(() => AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
             files.Root, 1001,
             _ => { events.Add("empty-check"); return false; },
             root => { events.Add("identity"); return KeycloakVolumeIncarnation.Read(root); },
@@ -424,7 +424,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var error = new StringWriter();
         var calls = 0;
 
-        var result = AppSurfaceKeycloakRealmReadyEntryPoint.RunInitializeVolumeCommand(
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
             "/fixture-volume", requestedUid, error, (_, _) => { calls++; return 0; });
 
         Assert.Equal(1, result);
@@ -441,7 +441,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var error = new StringWriter();
         (string Root, uint Uid)? observed = null;
 
-        var result = AppSurfaceKeycloakRealmReadyEntryPoint.RunInitializeVolumeCommand(files.Root, "1001", error, (root, uid) =>
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(files.Root, "1001", error, (root, uid) =>
         {
             observed = (root, uid);
             if (fail) throw new IOException("fixture-only native detail");
@@ -470,8 +470,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         }));
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
-        var declaration = AppSurfaceKeycloakRealmReadyEntryPoint.ReadAnchorDeclaration(path, runId);
-        var unfencedDeclaration = AppSurfaceKeycloakRealmReadyEntryPoint.ReadAnchorDeclaration(path, expectedOwner: null);
+        var declaration = AppSurfaceKeycloakAnchorCommand.ReadAnchorDeclaration(path, runId);
+        var unfencedDeclaration = AppSurfaceKeycloakAnchorCommand.ReadAnchorDeclaration(path, expectedOwner: null);
 
         Assert.Equal(runId, declaration.RunId);
         Assert.Equal("https://localhost:8443/realms/demo", declaration.Authority);
@@ -481,7 +481,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     }
 
     [Fact]
-    public void AnchorDeclarationParserAcceptsEscapedSecretWithinDecodedCredentialLimit()
+    public void AnchorDeclarationParserAcceptsEscapedSecretAtTheFileByteLimit()
     {
         if (OperatingSystem.IsWindows()) return;
 
@@ -492,18 +492,20 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var host = string.Join('.', new string('a', 63), new string('b', 63), new string('c', 63), new string('d', 61));
         var authority = $"https://{host}:65535/realms/{realm}";
         var clientId = new string('c', 128);
-        var path = files.Write("large-anchor-input.json", JsonSerializer.Serialize(new
+        var json = JsonSerializer.Serialize(new
         {
             RunId = runId,
             Authority = authority,
             ClientId = clientId,
             ClientSecret = fixtureSecret
-        }));
+        });
+        var maximumBytes = AppSurfaceKeycloakAnchorCommand.MaximumAnchorDeclarationBytes;
+        Assert.InRange(json.Length, 16 * 1024 + 1, maximumBytes);
+        var path = files.Write("large-anchor-input.json", json.PadRight(maximumBytes));
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
-        Assert.True(new FileInfo(path).Length > 16 * 1024);
-        Assert.True(new FileInfo(path).Length <= AppSurfaceKeycloakRealmReadyEntryPoint.MaximumAnchorDeclarationBytes);
-        var declaration = AppSurfaceKeycloakRealmReadyEntryPoint.ReadAnchorDeclaration(path, runId);
+        Assert.Equal((long)maximumBytes, new FileInfo(path).Length);
+        var declaration = AppSurfaceKeycloakAnchorCommand.ReadAnchorDeclaration(path, runId);
         Assert.Equal(authority, declaration.Authority);
         Assert.Equal(clientId, declaration.ClientId);
         Assert.Equal(fixtureSecret, declaration.ClientSecret);
@@ -540,8 +542,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 path = files.Write("empty.json", string.Empty);
                 break;
             case "oversized":
-                path = files.Write("oversized.json", validJson.PadRight(AppSurfaceKeycloakRealmReadyEntryPoint.MaximumAnchorDeclarationBytes + 1));
-                Assert.Equal((long)AppSurfaceKeycloakRealmReadyEntryPoint.MaximumAnchorDeclarationBytes + 1, new FileInfo(path).Length);
+                path = files.Write("oversized.json", validJson.PadRight(AppSurfaceKeycloakAnchorCommand.MaximumAnchorDeclarationBytes + 1));
+                Assert.Equal((long)AppSurfaceKeycloakAnchorCommand.MaximumAnchorDeclarationBytes + 1, new FileInfo(path).Length);
                 break;
             case "malformed":
                 path = files.Write("malformed.json", "{");
@@ -570,9 +572,9 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 
         var expectedOwner = scenario == "wrong-owner" ? Guid.Empty.ToString("N") : runId;
         if (scenario == "malformed")
-            Assert.Throws<JsonException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.ReadAnchorDeclaration(path, expectedOwner));
+            Assert.Throws<JsonException>(() => AppSurfaceKeycloakAnchorCommand.ReadAnchorDeclaration(path, expectedOwner));
         else
-            Assert.Throws<InvalidDataException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.ReadAnchorDeclaration(path, expectedOwner));
+            Assert.Throws<InvalidDataException>(() => AppSurfaceKeycloakAnchorCommand.ReadAnchorDeclaration(path, expectedOwner));
     }
 
     [Fact]
@@ -589,7 +591,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var diagnostic = new StringWriter();
         var referencePath = files.FilePath("anchor-reference.json");
 
-        await AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(
+        await AppSurfaceKeycloakAnchorCommand.WriteAnchorReferenceAsync(
             referencePath, reference, CancellationToken.None, diagnostic);
 
         var json = File.ReadAllText(referencePath);
@@ -610,7 +612,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var existingMode = File.GetUnixFileMode(collisionPath);
         using var collisionDiagnostic = new StringWriter();
 
-        await Assert.ThrowsAsync<IOException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(
+        await Assert.ThrowsAsync<IOException>(() => AppSurfaceKeycloakAnchorCommand.WriteAnchorReferenceAsync(
             collisionPath, reference, CancellationToken.None, collisionDiagnostic));
 
         Assert.Equal("existing-fixture-data", File.ReadAllText(collisionPath));
@@ -632,7 +634,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var referencePath = files.FilePath("anchor-reference.json");
         using var diagnostic = new StringWriter();
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(
+        await Assert.ThrowsAsync<InvalidDataException>(() => AppSurfaceKeycloakAnchorCommand.WriteAnchorReferenceAsync(
             referencePath, reference, CancellationToken.None, diagnostic));
 
         Assert.False(File.Exists(referencePath));
@@ -679,7 +681,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var publicationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.HoldAnchorCoreAsync(
             inputPath, readyPath, CancellationToken.None, (port, owner),
             declaration =>
             {
@@ -694,7 +696,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
             {
                 publicationStarted.TrySetResult();
                 await releasePublication.Task.WaitAsync(token);
-                await AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(path, value, token, writer);
+                await AppSurfaceKeycloakAnchorCommand.WriteAnchorReferenceAsync(path, value, token, writer);
             },
             ownerListener: ownerListener);
 
@@ -750,7 +752,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var inputPath = WriteTestAnchorDeclaration(files, reference);
         var custody = new TestCustody();
         using var ownerListener = CreateBoundOwnerListener(out var port);
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.HoldAnchorCoreAsync(
             inputPath, readyPath, CancellationToken.None, (port, owner),
             _ => (custody, reference), TextWriter.Null,
             exitProcess: _ => { }, ownerListener: ownerListener);
@@ -781,7 +783,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var ownerListener = CreateBoundOwnerListener(out var port);
         var calls = 0;
 
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.HoldAnchorCoreAsync(
             inputPath, readyPath, CancellationToken.None, (port, owner),
             _ =>
             {
@@ -815,7 +817,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var cancellation = new CancellationTokenSource();
         using var diagnostic = new CancelOnWriteLineTextWriter(cancellation);
 
-        var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
+        var exit = await AppSurfaceKeycloakAnchorCommand.HoldAnchorCoreAsync(
             inputPath, readyPath, cancellation.Token, ownerFence: null,
             createCapture: _ => (custody, reference), standardError: diagnostic).WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -837,7 +839,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var ownerListener = CreateBoundOwnerListener(out var port);
         var processExitCode = 0;
 
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.HoldAnchorCoreAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.HoldAnchorCoreAsync(
             null, readyPath, CancellationToken.None, (port, owner),
             createCapture: _ => throw new InvalidOperationException("A fence without credentials cannot create custody."),
             standardError: TextWriter.Null,
@@ -868,7 +870,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var processExitCode = 0;
         using var cancellation = new CancellationTokenSource();
 
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.RunOwnerFenceAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.RunOwnerFenceAsync(
             files.FilePath("cancelled-owner-fence.json"), port, owner, cancellation.Token, TextWriter.Null,
             exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); },
             ownerListener: ownerListener);
@@ -895,7 +897,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var ownerListener = CreateBoundOwnerListener(out var port);
         var processExitCode = 0;
 
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.RunOwnerFenceAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.RunOwnerFenceAsync(
             files.FilePath("wrong-steady-owner-fence.json"), port, owner, CancellationToken.None, TextWriter.Null,
             exitProcess: code => { Interlocked.Exchange(ref processExitCode, code); },
             ownerListener: ownerListener);
@@ -923,8 +925,9 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var preparationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var expiry = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
         var processExitCode = 0;
+        var processExitRequests = 0;
 
-        var running = AppSurfaceKeycloakRealmReadyEntryPoint.RunOwnerFenceAsync(
+        var running = AppSurfaceKeycloakAnchorCommand.RunOwnerFenceAsync(
             files.FilePath("expired-owner-fence.json"), port, owner, CancellationToken.None, TextWriter.Null,
             async token =>
             {
@@ -936,7 +939,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 expiry.TrySetResult(onExpired);
                 return new CancellationTokenSource();
             },
-            code => { Interlocked.Exchange(ref processExitCode, code); },
+            code =>
+            {
+                Interlocked.Exchange(ref processExitCode, code);
+                Interlocked.Increment(ref processExitRequests);
+            },
             ownerListener: ownerListener);
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
@@ -946,9 +953,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 
         var expireInitialFence = await expiry.Task.WaitAsync(TimeSpan.FromSeconds(5));
         expireInitialFence();
+        expireInitialFence();
 
         Assert.Equal(71, await running.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(71, Volatile.Read(ref processExitCode));
+        Assert.Equal(1, Volatile.Read(ref processExitRequests));
         var response = new byte[1];
         Assert.Equal(0, await stream.ReadAsync(response.AsMemory()).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
     }
@@ -1000,8 +1009,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.DoesNotContain(files.Root, error.ToString());
     }
 
-    [Fact]
-    public async Task ConfiguredFailureKeepsSafeStatusWhenReceiptParentIsMissing()
+    [Theory]
+    [InlineData("missing-parent")]
+    [InlineData("directory")]
+    [InlineData("directory-syntax")]
+    public async Task ConfiguredFailureKeepsSafeStatusForAnInvalidReceiptDestination(string destination)
     {
         if (OperatingSystem.IsWindows()) return;
 
@@ -1010,13 +1022,22 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var bindings = files.Write("bindings.json", BindingsJson);
         File.SetUnixFileMode(bindings, UnixFileMode.UserRead);
         var missingParent = TestPathUtils.PathUnder(files.Root, "missing-parent");
-        var result = TestPathUtils.PathUnder(missingParent, "result.json");
+        var result = destination == "missing-parent"
+            ? TestPathUtils.PathUnder(missingParent, "result.json")
+            : files.FilePath("result.json");
+        if (destination == "directory") Directory.CreateDirectory(result);
+        if (destination == "directory-syntax") result += Path.DirectorySeparatorChar;
         using var error = new StringWriter();
+        var readTransportConfiguration = false;
         var reconciled = false;
 
         var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
             ["--appsurface-keycloak-reconcile", desired, bindings, result],
-            _ => null, TextWriter.Null, error, CancellationToken.None,
+            _ =>
+            {
+                readTransportConfiguration = true;
+                return null;
+            }, TextWriter.Null, error, CancellationToken.None,
             reconcile: (_, _, _, _) =>
             {
                 reconciled = true;
@@ -1024,9 +1045,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
             });
 
         Assert.Equal(70, exitCode);
+        Assert.False(readTransportConfiguration);
         Assert.False(reconciled);
         Assert.False(Directory.Exists(missingParent));
         Assert.False(File.Exists(result));
+        Assert.Equal(destination == "directory", Directory.Exists(result));
         Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: WorkerBoundaryFailure.", error.ToString().Trim());
         Assert.DoesNotContain(files.Root, error.ToString());
     }
@@ -1111,7 +1134,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         });
         var bindings = files.Write("bindings.json", scenario switch
         {
-            "large-bindings" => new string(' ', AppSurfaceKeycloakRealmReadyEntryPoint.MaximumPrivateBindingsBytes + 1),
+            "large-bindings" => new string(' ', KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes + 1),
             "null-bindings" => "null",
             _ => BindingsJson
         });
@@ -1135,8 +1158,10 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal("InvalidDataException", receipt.RootElement.GetProperty("type").GetString());
     }
 
-    [Fact]
-    public async Task ConfiguredModeWritesSafeResultEnvelopeForControlledSuccess()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfiguredModeWritesSafeResultEnvelopeForControlledSuccess(bool existingReceipt)
     {
         if (OperatingSystem.IsWindows()) return;
 
@@ -1145,13 +1170,20 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var bindings = files.Write("bindings.json", BindingsJson);
         File.SetUnixFileMode(bindings, UnixFileMode.UserRead);
         var output = files.FilePath("result.json");
+        const string previousReceipt = """{"result":{"Ready":false}}""";
+        if (existingReceipt) File.WriteAllText(output, previousReceipt);
         using var error = new StringWriter();
 
         var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
             ["--appsurface-keycloak-reconcile", desired, bindings, output], _ => null, TextWriter.Null, error,
             CancellationToken.None,
-            reconcile: (_, _, _, _) => Task.FromResult(new RealmReconcileResult(
-                true, "Ready", "Observed", 0, 0, 0, 1, "digest", "realm-id", "client-id", "NoChange", "None")));
+            reconcile: (_, _, _, _) =>
+            {
+                Assert.Equal(existingReceipt, File.Exists(output));
+                if (existingReceipt) Assert.Equal(previousReceipt, File.ReadAllText(output));
+                return Task.FromResult(new RealmReconcileResult(
+                    true, "Ready", "Observed", 0, 0, 0, 1, "digest", "realm-id", "client-id", "NoChange", "None"));
+            });
 
         Assert.Equal(0, exitCode);
         using var envelope = JsonDocument.Parse(File.ReadAllText(output));
@@ -1188,6 +1220,37 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal(nameof(InvalidOperationException), envelope.RootElement.GetProperty("type").GetString());
         Assert.DoesNotContain(detail, receipt);
         Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: WorkerBoundaryFailure.", error.ToString().Trim());
+    }
+
+    [Fact]
+    public async Task ConfiguredModeReportsReceiptPublicationFailureAfterSuccessfulReconciliation()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        var desired = files.Write("desired.json", DesiredJson);
+        var bindings = files.Write("bindings.json", BindingsJson);
+        File.SetUnixFileMode(bindings, UnixFileMode.UserRead);
+        var output = files.FilePath("result.json");
+        using var error = new StringWriter();
+        var reconciled = false;
+
+        var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            [KeycloakWorkerProtocol.Reconcile, desired, bindings, output], _ => null, TextWriter.Null, error,
+            CancellationToken.None, reconcile: (_, _, _, _) =>
+            {
+                reconciled = true;
+                Directory.CreateDirectory(output);
+                return Task.FromResult(new RealmReconcileResult(
+                    true, "Ready", "Observed", 0, 0, 0, 1, "digest", "realm-id", "client-id", "NoChange", "None"));
+            });
+
+        Assert.True(reconciled);
+        Assert.Equal(70, exitCode);
+        Assert.True(Directory.Exists(output));
+        Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: WorkerBoundaryFailure. Stage: receipt-publication.",
+            error.ToString().Trim());
+        Assert.DoesNotContain(files.Root, error.ToString());
     }
 
     [Fact]
@@ -1347,7 +1410,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         bindings["expectedCaptureRunId"] = runId;
         Directory.CreateDirectory(files.Root);
         var referencePath = files.FilePath("reference.json");
-        await AppSurfaceKeycloakRealmReadyEntryPoint.WriteAnchorReferenceAsync(
+        await AppSurfaceKeycloakAnchorCommand.WriteAnchorReferenceAsync(
             referencePath, reference, CancellationToken.None, TextWriter.Null);
         bindings["clientCredentialReferenceFile"] = referencePath;
         var desiredPath = files.Write("desired.json", desired.ToJsonString());
@@ -1404,7 +1467,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var bindingPath = files.Write("bindings.json", serializedBindings);
         File.SetUnixFileMode(bindingPath, UnixFileMode.UserRead);
         Assert.True(new FileInfo(bindingPath).Length > 256 * 1024);
-        Assert.True(new FileInfo(bindingPath).Length <= AppSurfaceKeycloakRealmReadyEntryPoint.MaximumPrivateBindingsBytes);
+        Assert.True(new FileInfo(bindingPath).Length <= KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes);
         var desired = JsonNode.Parse(DesiredJson)!.AsObject();
         desired["confidential"] = true;
         var brokers = new JsonArray();

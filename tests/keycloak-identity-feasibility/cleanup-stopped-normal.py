@@ -11,7 +11,9 @@ import subprocess
 import sys
 import time
 
-from replay_environment import docker_endpoint, is_stopped_container_state, read_json_receipt, supervised_lease_directory
+from replay_environment import (CleanupProgress, docker_endpoint, is_full_container_id, is_stopped_container_state,
+                                parse_owned_container_inspect, parse_single_inspect, read_json_receipt,
+                                supervised_lease_directory)
 
 FIXTURE_ROOT_PARENT = Path('/private/tmp')
 VOLUME_METADATA_FIELDS = ('Name', 'CreatedAt', 'Mountpoint')
@@ -53,15 +55,17 @@ def inspect_stopped_containers(command, records, volume):
     for owner, data in records:
         container_ids = command('ps', '-aq', '--no-trunc', '--filter', f'label=appsurface.run={owner}').split()
         for container_id in container_ids:
-            details = json.loads(command('inspect', container_id))[0]
-            state = details['State']
-            profile = details['HostConfig']
-            if (details['Id'] != container_id
-                    or details['Config']['Labels']['appsurface.run'] != owner
-                    or not details['Name'].startswith(f'/appsurface-owned-{owner}-')):
+            if not is_full_container_id(container_id):
+                raise ValueError('fixture cleanup requires a full container ID')
+            details = parse_owned_container_inspect(command('inspect', container_id),
+                                                   container_id=container_id, owner_id=owner)
+            name = details.get('Name')
+            if not isinstance(name, str) or not name.startswith(f'/appsurface-owned-{owner}-'):
                 raise ValueError('container identity changed')
+            state = details['State']
             if not is_stopped_container_state(state):
                 raise ValueError('container is not definitely stopped')
+            profile = details['HostConfig']
             if profile['Privileged'] or profile['RestartPolicy']['Name'] != 'no':
                 raise ValueError('container profile changed')
             for mount in details['Mounts']:
@@ -76,6 +80,89 @@ def inspect_stopped_containers(command, records, volume):
                     raise ValueError('unexpected mount')
             observations.append({'id': container_id, 'owner': owner, 'state': state['Status'], 'pid': 0})
     return observations
+
+
+def cleanup_receipt_fields(progress):
+    """Project acknowledged operations into the schema-1 removal fields."""
+    return {
+        'containersRemoved': progress.acknowledged.get('remove-container', []),
+        'volumeRemoved': bool(progress.acknowledged.get('remove-volume')),
+        'privateInputsRemoved': progress.acknowledged.get('remove-private-input', []),
+    }
+
+
+def cleanup_locked_fixture(receipt, marker, command, require_lease, progress):
+    """Verify the fixture inventory and remove stopped containers, the volume, and private inputs in order."""
+    root = Path(receipt['root'])
+    volume = receipt['volume']
+    legacy = receipt.get('legacyBootstrap')
+
+    def remove_private(path, action, **kwargs):
+        progress.remove('remove-private-input', path.relative_to(root).as_posix(), action, path, **kwargs)
+
+    records = []
+    cases = []
+    for case in root.iterdir():
+        if case.is_symlink():
+            raise ValueError('fixture case link')
+        if not case.is_dir():
+            continue
+        if (case / 'input.json').exists():
+            cases.append(case)
+        registration_path = case / 'registration.json'
+        if registration_path.exists():
+            require_lease()
+            registration = json.loads(registration_path.read_text())
+            owner = registration['OwnerId']
+            data = resolve_run_directory(root, owner, registration['RunDirectory'])
+            records.append((owner, data))
+
+    if legacy and command('ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.issue888.legacy=' + legacy['label']):
+        raise ValueError('legacy bootstrap still has a container')
+    observations = inspect_stopped_containers(command, records, volume)
+    for item in observations:
+        progress.remove('remove-container', item['id'], command, 'rm', item['id'], receipt_entry=item)
+
+    progress.step = {'operation': 'verify-volume', 'target': volume}
+    if command('ps', '-aq', '--no-trunc', '--filter', 'volume=' + volume):
+        raise ValueError('volume still attached')
+    if volume in command('volume', 'ls', '--format', '{{.Name}}').splitlines():
+        observed = parse_single_inspect(command('volume', 'inspect', volume))
+        if (observed['Name'] != volume or observed['Driver'] != 'local' or observed['Scope'] != 'local'
+                or observed.get('Options') not in [None, {}]):
+            raise ValueError('volume profile changed')
+        if legacy and (observed['CreatedAt'] != legacy['createdAt']
+                       or observed['Labels'].get('appsurface.issue888.legacy') != legacy['label']):
+            raise ValueError('legacy fixture volume identity changed')
+        expected = recorded_volume_identity(receipt, marker)
+        if expected is None and not legacy:
+            raise ValueError('fixture volume identity was not recorded')
+        if expected is not None and any(observed.get(field) != expected[field] for field in VOLUME_METADATA_FIELDS):
+            raise ValueError('volume metadata changed')
+        progress.remove('remove-volume', volume, command, 'volume', 'rm', volume)
+
+    for _, data in records:
+        if data.exists():
+            for private in data.glob('private-*'):
+                progress.step = {'operation': 'verify-private-input', 'target': private.relative_to(root).as_posix()}
+                if private.is_symlink() or not private.is_dir():
+                    raise ValueError('private directory changed')
+                remove_private(private, shutil.rmtree)
+    for case in cases:
+        progress.step = {'operation': 'verify-private-input', 'target': case.relative_to(root).as_posix()}
+        if case.is_symlink():
+            raise ValueError('fixture case link')
+        if not (case / 'input.json').exists():
+            continue
+        private = case / 'private'
+        if private.exists():
+            progress.step = {'operation': 'verify-private-input', 'target': private.relative_to(root).as_posix()}
+            if private.is_symlink():
+                raise ValueError('fixture input link')
+            remove_private(private, shutil.rmtree)
+        browser_private = case / 'browser-private.json'
+        if browser_private.exists() or browser_private.is_symlink():
+            remove_private(browser_private, Path.unlink, missing_ok=True)
 
 
 def main():
@@ -119,36 +206,43 @@ def main():
         except FileNotFoundError:
             return None
 
-    result = {
-        'schema': 1, 'passed': False, 'kind': 'stopped-normal-fixture-cleanup',
-        'workloadsStarted': False, 'workloadsStopped': False,
-        'containersRemoved': [], 'volumeRemoved': False, 'privateInputsRemoved': [],
-        'retainedMarkerUnchanged': None, 'activeMarkerRetained': None,
-        'originalReceiptSha256': receipt.sha256,
-        'originalReceiptUnchanged': receipt.sha256,  # Schema 1 compatibility alias.
-    }
-    removal_attempted = False
-    step = None
-    unconfirmed_removal = None
-
-    def write_receipt():
-        result['seconds'] = time.monotonic() - started
-        pending = a.evidence / 'receipt.json.pending'
-        pending.write_text(json.dumps(result, indent=2) + '\n')
-        pending.replace(a.evidence / 'receipt.json')
-
     # No stop/kill is issued. Failure of any stopped observation leaves the fixture for inspection.
     try:
         held = lock.open('r+b')
     except FileNotFoundError:
         held = None
-    try:
-        def require_lease():
-            if held is None:
-                raise ValueError('fixture cleanup requires the owner lock')
-            if not os.path.samestat(os.fstat(held.fileno()), lock.lstat()):
-                raise ValueError('fixture owner lock changed')
 
+    def require_lease():
+        if held is None:
+            raise ValueError('fixture cleanup requires the owner lock')
+        if not os.path.samestat(os.fstat(held.fileno()), lock.lstat()):
+            raise ValueError('fixture owner lock changed')
+
+    def require_unchanged_owner():
+        require_lease()
+        if read_marker() != before:
+            raise ValueError('retained marker changed')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('fixture cleanup deadline')
+
+    progress = CleanupProgress(require_unchanged_owner)
+    result = {
+        'schema': 1, 'passed': False, 'kind': 'stopped-normal-fixture-cleanup',
+        'workloadsStarted': False, 'workloadsStopped': False,
+        **cleanup_receipt_fields(progress),
+        'retainedMarkerUnchanged': None, 'activeMarkerRetained': None,
+        'originalReceiptSha256': receipt.sha256,
+        'originalReceiptUnchanged': receipt.sha256,  # Schema 1 compatibility alias.
+    }
+
+    def write_receipt():
+        result.update(cleanup_receipt_fields(progress))
+        result['seconds'] = time.monotonic() - started
+        pending = a.evidence / 'receipt.json.pending'
+        pending.write_text(json.dumps(result, indent=2) + '\n')
+        pending.replace(a.evidence / 'receipt.json')
+
+    try:
         if held is not None:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             require_lease()
@@ -166,97 +260,18 @@ def main():
             else:
                 raise ValueError('owner PID live or reused')
 
-        def require_unchanged_owner():
-            require_lease()
-            if read_marker() != before:
-                raise ValueError('retained marker changed')
-            if time.monotonic() >= deadline:
-                raise TimeoutError('fixture cleanup deadline')
-
-        def remove(operation, target, action, *args, **kwargs):
-            nonlocal step, removal_attempted, unconfirmed_removal
-            step = {'operation': operation, 'target': target}
-            require_unchanged_owner()
-            removal_attempted = True
-            unconfirmed_removal = step
-            action(*args, **kwargs)
-            unconfirmed_removal = None
-
-        def remove_private(path, action, **kwargs):
-            relative = path.relative_to(root).as_posix()
-            remove('remove-private-input', relative, action, path, **kwargs)
-            result['privateInputsRemoved'].append(relative)
-
-        records = []
-        cases = []
-        for case in root.iterdir():
-            if case.is_symlink():
-                raise ValueError('fixture case link')
-            if not case.is_dir():
-                continue
-            if (case / 'input.json').exists():
-                cases.append(case)
-            registration_path = case / 'registration.json'
-            if registration_path.exists():
-                require_lease()
-                registration = json.loads(registration_path.read_text())
-                owner = registration['OwnerId']
-                data = resolve_run_directory(root, owner, registration['RunDirectory'])
-                records.append((owner, data))
-
-        if legacy and command('ps','-aq','--no-trunc','--filter','label=appsurface.issue888.legacy='+legacy['label']):
-            raise ValueError('legacy bootstrap still has a container')
-        observations = inspect_stopped_containers(command, records, volume)
-        for item in observations:
-            remove('remove-container', item['id'], command, 'rm', item['id'])
-            result['containersRemoved'].append(item)
-        step = {'operation': 'verify-volume', 'target': volume}
-        if command('ps','-aq','--no-trunc','--filter','volume='+volume):raise ValueError('volume still attached')
-        volumes=command('volume','ls','--format','{{.Name}}').splitlines()
-        if volume in volumes:
-            v=json.loads(command('volume','inspect',volume))[0]
-            if v['Name']!=volume or v['Driver']!='local' or v['Scope']!='local' or v.get('Options') not in [None,{}]:raise ValueError('volume profile changed')
-            if legacy and (v['CreatedAt'] != legacy['createdAt']
-                    or v['Labels'].get('appsurface.issue888.legacy') != legacy['label']):
-                raise ValueError('legacy fixture volume identity changed')
-            expected = recorded_volume_identity(r, marker)
-            if expected is None and not legacy:
-                raise ValueError('fixture volume identity was not recorded')
-            if expected is not None and any(v.get(field) != expected[field] for field in VOLUME_METADATA_FIELDS):
-                raise ValueError('volume metadata changed')
-            remove('remove-volume', volume, command, 'volume', 'rm', volume)
-            result['volumeRemoved'] = True
-        for owner,data in records:
-            if data.exists():
-                for private in data.glob('private-*'):
-                    step = {'operation': 'verify-private-input', 'target': private.relative_to(root).as_posix()}
-                    if private.is_symlink() or not private.is_dir():raise ValueError('private directory changed')
-                    remove_private(private, shutil.rmtree)
-        for case in cases:
-            step = {'operation': 'verify-private-input', 'target': case.relative_to(root).as_posix()}
-            if case.is_symlink():
-                raise ValueError('fixture case link')
-            if not (case / 'input.json').exists():
-                continue
-            private=case/'private'
-            if private.exists():
-                step = {'operation': 'verify-private-input', 'target': private.relative_to(root).as_posix()}
-                if private.is_symlink():raise ValueError('fixture input link')
-                remove_private(private, shutil.rmtree)
-            browser_private = case / 'browser-private.json'
-            if browser_private.exists() or browser_private.is_symlink():
-                remove_private(browser_private, Path.unlink, missing_ok=True)
-        step = {'operation': 'verify-cleanup-completion'}
+        cleanup_locked_fixture(r, marker, command, require_lease, progress)
+        progress.step = {'operation': 'verify-cleanup-completion'}
         if held is not None:
             require_unchanged_owner()
         elif active.exists():
             require_lease()
         if time.monotonic()>=deadline:raise TimeoutError('fixture cleanup deadline')
     except Exception as error:
-        if removal_attempted:
+        if progress.removal_attempted:
             result['failure'] = {
-                'step': step, 'type': type(error).__name__, 'message': str(error)[:240],
-                'unconfirmedRemoval': unconfirmed_removal,
+                'step': progress.step, 'type': type(error).__name__, 'message': str(error)[:240],
+                'unconfirmedRemoval': progress.unconfirmed_removal,
             }
             try:
                 require_lease()

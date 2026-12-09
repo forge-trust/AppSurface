@@ -71,8 +71,15 @@ internal static class RepositoryEvidenceWorkflow
         var policy = Read<EvidencePolicy>(Required(options, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(Required(options, "--changed-paths"), cancellationToken);
         var rootPlan = new EvidencePlanner().Resolve(policy, paths);
-        var requiresKeycloakNativeCoverage = rootPlan.Profile.Producers.Any(producer => producer.Id == "solution-coverage")
+        var rootRequiresCoverage = rootPlan.Profile.Producers.Any(producer => producer.Id == "solution-coverage");
+        var requiresKeycloakNativeCoverage = rootRequiresCoverage
             && rootPlan.ChangedPaths.Any(path => IsKeycloakCoveragePath(path.Path) || IsKeycloakCoveragePath(path.PreviousPath));
+        var requiresNativeCoverage = requiresKeycloakNativeCoverage
+            || (rootRequiresCoverage && rootPlan.Profile.Producers.Any(producer => producer.Id != "solution-coverage")
+                && !IsToolManifestOnlyChange(rootPlan.ChangedPaths));
+        var isPullRequest = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request";
+        var useV3FanIn = isPullRequest && requiresNativeCoverage;
+        var includeKeycloakNativeCoverage = useV3FanIn && requiresKeycloakNativeCoverage;
         foreach (var profile in policy.Profiles) ValidateProfile(profile);
         var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
         ValidationProof.Require(new[] { "packed-storage", "installed-consumer", "solution-coverage", "package-checks" }.All(id =>
@@ -111,9 +118,8 @@ internal static class RepositoryEvidenceWorkflow
                 throw new ArgumentException("Select native coverage contract 2 or 3 only for a selected solution coverage producer with native captures.");
             nativeCoverageContractVersion = nativeContract == "3" ? 3 : 2;
         }
-        if (operation == "run" && requiresKeycloakNativeCoverage
+        if (operation == "run" && includeKeycloakNativeCoverage
             && plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage")
-            && Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request"
             && localExecution?.VerifySourceAsync is null && nativeCoverageContractVersion != 3)
             throw new ArgumentException("Selected Keycloak pull-request coverage requires native v3 captures.");
         ValidationSettings? settings = null;
@@ -158,10 +164,9 @@ internal static class RepositoryEvidenceWorkflow
             hasProducers = plan.Profile.Producers.Count > 0,
             requiresCoverage = plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"),
             requiresKeycloakNativeCoverage,
-            requiresNativeCoverage = requiresKeycloakNativeCoverage
-                || (rootPlan.Profile.Producers.Any(producer => producer.Id == "solution-coverage")
-                    && rootPlan.Profile.Producers.Any(producer => producer.Id != "solution-coverage")
-                    && !IsToolManifestOnlyChange(rootPlan.ChangedPaths)),
+            requiresNativeCoverage,
+            useV3FanIn,
+            includeKeycloakNativeCoverage,
             requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == "package-checks"),
             producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
         }, Program.JsonOptions), cancellationToken);

@@ -201,6 +201,11 @@ cleanup. Its `nativeFanInProofSha256` result field hashes the retained acceptanc
 the two gate reports and composition receipt to the checked source and workflow attempt. This adapter
 checks delivery and bindings; the installed verifier owns semantic composition, custody and measurable
 denominator validation. Missing results or altered bound reports cannot close the coverage assertion.
+
+Pass the download root as `--native-coverage-directory`. The [coverage adapter](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md)
+searches that directory tree and requires exactly one manifest per selected producer. The captures can
+share an enclosing download folder.
+
 CI coverage pins source identity and requires a clean, unchanged checkout before collection, after
 collection and after gate verification, including direct runs without native fan-in. Supply a pinned
 Git base for native fan-in; a local patch override cannot be combined with native CI captures. Dirty
@@ -215,13 +220,17 @@ The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github
 starts full-solution collection after changed-path planning, alongside the native security matrix and
 packed Durable consumers. Docs export starts independently. The existing `build` job waits for collection,
 packed consumers and every selected native lane before producing and verifying the final coverage manifest.
-The planning job publishes `use_v3_fanin` for pull requests whose coverage plan requires native captures.
-Capture version, artifact download, final qualification, and report upload use that decision. The receiving job
-recollects the event's changed paths from its checkout and rejects a decision that disagrees with its own plan.
+The planning job publishes four routing decisions from `selection.json`. The `requires_coverage` and
+`requires_native_coverage` outputs select solution coverage and the native matrix. The `use_v3_fanin` output
+governs capture version, artifact download, final qualification, and report upload. The
+`include_keycloak_native_coverage` output selects the two Keycloak ARM64 producers and compiler-symbol
+collection. The receiving job recollects the event's changed paths from its checkout and compares all four
+decisions before importing coverage.
 The workflow's `COVERAGE_COLLECTION_DIRECTORY_NAME` sets the collection directory beneath each runner's
 temporary directory. The receiving job resolves its native capture input path on the runner before download.
 The stable `Coverage evidence gate` names the first dependency whose result blocks the gate.
-It requires successful planning, collection, packed consumers, and build. A selected native matrix must
+It requires successful planning, collection, packed consumers, and build. It checks the CLI candidate before
+collection and expects success when coverage is selected and a skip otherwise. A selected native matrix must
 succeed, and an unselected native matrix may succeed or be skipped. Pages deployment waits for docs export, `build` and
 that coverage gate. Existing job IDs and required check names remain available. Collection also owns the bounded slow-test
 summary and Codecov JUnit upload, so failed tests still publish diagnostics when final acceptance is skipped.
@@ -242,7 +251,8 @@ acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `G
 Selected Keycloak pull-request lanes pass `--include-keycloak-native true` during collection. After the
 complete Release suite succeeds and the checkout is rechecked, collection copies the three fixed Keycloak
 assemblies and matching PDBs from the `Auth.Aspire.Keycloak.Tests` output into
-`coverage/compiler-symbols`. The schema-v2 collection receipt binds the six file hashes directly to
+`coverage/compiler-symbols`. Before publication, the receipt writer verifies the exact staged files
+against the six source digests recorded during copying. The schema-v2 receipt binds those digests to
 the successful same-run collection. Import requires the exact files and hashes in an unlinked directory
 when the Keycloak profile is selected. The final fan-in receives that imported directory through
 `--primary-compiler-symbols` and validates the `coverlet-collector-cobertura-async-v1` proof profile.
@@ -438,11 +448,15 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 ```
 
 `plan` writes `evidence-plan.json`, `selection.json` (`profileId`, `requiresPackage`, `hasProducers`,
-`requiresCoverage`, `requiresNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
+`requiresCoverage`, `requiresNativeCoverage`, `requiresKeycloakNativeCoverage`, `useV3FanIn`,
+`includeKeycloakNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
 `evidence-summary.md` into a fresh directory. `requiresNativeCoverage` reflects the root policy selection:
 it is true when `solution-coverage` and at least one other producer are selected, except for the
 [tool-manifest-only inventory](#tool-manifest-coverage-selection). CI uses it to select the
-native matrix and PR fan-in; non-Keycloak test-only coverage and qualifying tool updates use the direct patch gate, while Keycloak test-only coverage selects the ARM64 native path. `run` requires
+native matrix; non-Keycloak test-only coverage and qualifying tool updates use the direct patch gate,
+while Keycloak test-only coverage selects the ARM64 native path. `useV3FanIn` is true when native
+coverage is required and `GITHUB_EVENT_NAME` is `pull_request`. `includeKeycloakNativeCoverage` is true
+when that v3 route requires the Keycloak lanes. `run` requires
 that exact plan and independently resolves
 the policy and paths again before executing only its selected registrations through EvidenceHost. It
 writes the same plan/selection/summary plus `evidence-manifest.json` and declared artifacts. For an explicit

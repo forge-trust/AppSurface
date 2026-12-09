@@ -105,14 +105,34 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
     }
 
     [Fact]
-    public void WorkerResolver_UsesTheProjectReferencePayloadWhenThePackageToolPayloadIsNotInstalled()
+    public void WorkerResolver_FindsTheDedicatedProjectReferenceOutput()
     {
         var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve();
+        var dedicatedOutput = TestPathUtils.PathUnder(AppContext.BaseDirectory, "appsurface-keycloak-realm-ready");
 
         var assemblyName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
+        Assert.Equal(dedicatedOutput, worker.Directory);
+        Assert.Equal(dedicatedOutput, AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory());
         Assert.Equal(TestPathUtils.PathUnder(worker.Directory, $"{assemblyName}.dll"), worker.AssemblyPath);
         Assert.Equal(TestPathUtils.PathUnder(worker.Directory, $"{assemblyName}.runtimeconfig.json"), worker.RuntimeConfigPath);
         Assert.Equal(TestPathUtils.PathUnder(worker.Directory, $"{assemblyName}.deps.json"), worker.DependencyManifestPath);
+    }
+
+    [Fact]
+    public void WorkerResolver_AcceptsFlatOutputOnlyForLegacyReadiness()
+    {
+        using var directory = new TempDirectory();
+        var output = TestPathUtils.PathUnder(directory.Path, "bin");
+        Directory.CreateDirectory(output);
+        var adapterPath = TestPathUtils.PathUnder(output, "Adapter.dll");
+        File.WriteAllText(adapterPath, string.Empty);
+        var workerName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
+        foreach (var extension in new[] { "dll", "deps.json", "runtimeconfig.json" })
+            File.WriteAllText(TestPathUtils.PathUnder(output, $"{workerName}.{extension}"), string.Empty);
+
+        Assert.Equal(output, AppSurfaceKeycloakRealmReadyWorker.Resolve(adapterPath).Directory);
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(adapterPath));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable, error.Code);
     }
 
     [Theory]
@@ -140,6 +160,7 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
         var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve(assemblyPath);
 
         Assert.Equal(workerDirectory, worker.Directory);
+        Assert.Equal(workerDirectory, AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(assemblyPath));
         Assert.Equal(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.dll"), worker.AssemblyPath);
     }
 

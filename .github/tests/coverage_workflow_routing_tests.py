@@ -15,6 +15,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "build.yml"
 PR_BASE = "a" * 40
 DIRECT_BASE = "b" * 40
 ROUTE_MISMATCH = "The v3 fan-in decision does not match the coverage plan for this checkout."
+KEYCLOAK_MISMATCH = "The Keycloak native coverage decision does not match the coverage plan for this checkout."
 FIXTURE_COLLECTION_NAME = "fixture collection"
 
 DOTNET_STUB = """#!/usr/bin/env python3
@@ -41,7 +42,9 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
         self.initialize_native_input = workflow_step_script(workflow, "Resolve native coverage input directory")
         self.script = workflow_step_script(workflow, "Run solution coverage and gate")
 
-    def run_gate(self, event: str, published: str, selection: dict) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    def run_gate(self, event: str, published: str, selection: dict, *,
+                 published_required: str = "true", published_native: str = "false",
+                 published_keycloak: str = "false") -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         with tempfile.TemporaryDirectory(prefix="coverage routing ") as temporary:
             root = Path(temporary).resolve()
             dotnet = root / "dotnet"
@@ -61,7 +64,10 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 GITHUB_RUN_ATTEMPT="2",
                 GITHUB_ENV=str(github_env),
                 COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME,
+                COVERAGE_REQUIRED=published_required,
+                COVERAGE_NATIVE_REQUIRED=published_native,
                 COVERAGE_USE_V3_FANIN=published,
+                COVERAGE_INCLUDE_KEYCLOAK=published_keycloak,
                 COVERAGE_DIFF_BASE=DIRECT_BASE if event == "pull_request" else "",
                 COVERAGE_V3_DIFF_BASE=PR_BASE if event == "pull_request" else "",
                 COVERAGE_CLI_PATH=str(root / "appsurface"),
@@ -79,17 +85,22 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
 
     def test_gate_uses_the_published_route_and_verifies_the_result(self) -> None:
         cases = (
-            ("PR fan-in", "pull_request", True, True, "true", PR_BASE),
-            ("direct PR", "pull_request", True, False, "false", DIRECT_BASE),
-            ("push with native matrix", "push", True, True, "false", None),
-            ("manual with native matrix", "workflow_dispatch", True, True, "false", None),
-            ("unselected PR", "pull_request", False, False, "false", None),
+            ("PR baseline fan-in", "pull_request", True, True, "true", "false", PR_BASE),
+            ("PR Keycloak fan-in", "pull_request", True, True, "true", "true", PR_BASE),
+            ("direct PR", "pull_request", True, False, "false", "false", DIRECT_BASE),
+            ("push with native matrix", "push", True, True, "false", "false", None),
+            ("manual with native matrix", "workflow_dispatch", True, True, "false", "false", None),
+            ("unselected PR", "pull_request", False, False, "false", "false", None),
         )
-        for name, event, coverage_required, native_required, published, expected_base in cases:
+        for name, event, coverage_required, native_required, published, published_keycloak, expected_base in cases:
             with self.subTest(route=name):
                 result, calls = self.run_gate(event, published, {
-                    "requiresCoverage": coverage_required, "requiresNativeCoverage": native_required,
-                })
+                    "requiresCoverage": coverage_required,
+                    "requiresNativeCoverage": native_required,
+                    "useV3FanIn": published == "true",
+                    "includeKeycloakNativeCoverage": published_keycloak == "true",
+                }, published_required=str(coverage_required).lower(), published_native=str(native_required).lower(),
+                    published_keycloak=published_keycloak)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([args[:2] for args in calls], [
                     ["--operation", "collect"], ["--operation", "plan"],
@@ -108,30 +119,77 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 self.assertEqual(options.get("--coverage-collection"), collection_directory)
 
     def test_gate_refuses_a_published_route_that_disagrees_with_the_replan(self) -> None:
-        for event, native_required, published in (
+        for event, planned_v3_fanin, published in (
             ("pull_request", True, "false"),
             ("pull_request", False, "true"),
-            ("push", True, "true"),
+            ("push", False, "true"),
             ("pull_request", True, ""),
         ):
-            with self.subTest(event=event, native_required=native_required, published=published):
+            with self.subTest(event=event, planned_v3_fanin=planned_v3_fanin, published=published):
+                native_required = planned_v3_fanin or event == "push"
                 result, calls = self.run_gate(event, published, {
-                    "requiresCoverage": True, "requiresNativeCoverage": native_required,
-                })
+                    "requiresCoverage": True,
+                    "requiresNativeCoverage": native_required,
+                    "useV3FanIn": planned_v3_fanin,
+                    "includeKeycloakNativeCoverage": False,
+                }, published_native=str(native_required).lower())
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(ROUTE_MISMATCH, result.stderr)
                 self.assertEqual([args[:2] for args in calls], [
                     ["--operation", "collect"], ["--operation", "plan"],
                 ])
 
-    def test_gate_requires_a_boolean_replan_decision(self) -> None:
-        result, calls = self.run_gate("pull_request", "false", {
-            "requiresCoverage": True, "requiresNativeCoverage": "false",
-        })
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual([args[:2] for args in calls], [
-            ["--operation", "collect"], ["--operation", "plan"],
-        ])
+    def test_gate_refuses_keycloak_mismatch_even_when_v3_agrees(self) -> None:
+        for selected, published_keycloak in ((True, "false"), (False, "true"), (False, "")):
+            with self.subTest(selected=selected, published_keycloak=published_keycloak):
+                result, calls = self.run_gate("pull_request", "true", {
+                    "requiresCoverage": True,
+                    "requiresNativeCoverage": True,
+                    "useV3FanIn": True,
+                    "includeKeycloakNativeCoverage": selected,
+                }, published_native="true", published_keycloak=published_keycloak)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(KEYCLOAK_MISMATCH, result.stderr)
+                self.assertEqual([args[:2] for args in calls], [
+                    ["--operation", "collect"], ["--operation", "plan"],
+                ])
+
+    def test_gate_refuses_mismatched_published_coverage_requirements(self) -> None:
+        for field, label in (("requiresCoverage", "solution coverage"), ("requiresNativeCoverage", "native coverage")):
+            for selected, published in ((True, "false"), (False, "true"), (False, "")):
+                with self.subTest(field=field, selected=selected, published=published):
+                    selection = {
+                        "requiresCoverage": True, "requiresNativeCoverage": False,
+                        "useV3FanIn": False, "includeKeycloakNativeCoverage": False,
+                    }
+                    selection[field] = selected
+                    result, calls = self.run_gate("push", "false", selection,
+                        published_required=published if field == "requiresCoverage" else "true",
+                        published_native=published if field == "requiresNativeCoverage" else "false")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"The {label} decision does not match the coverage plan for this checkout.", result.stderr)
+                    self.assertEqual([args[:2] for args in calls], [
+                        ["--operation", "collect"], ["--operation", "plan"],
+                    ])
+
+    def test_gate_requires_boolean_replan_decisions(self) -> None:
+        valid = {
+            "requiresCoverage": True, "requiresNativeCoverage": False,
+            "useV3FanIn": False, "includeKeycloakNativeCoverage": False,
+        }
+        for field, selected in valid.items():
+            for value in (str(selected).lower(), None):
+                with self.subTest(field=field, value=value):
+                    selection = valid.copy()
+                    if value is None:
+                        del selection[field]
+                    else:
+                        selection[field] = value
+                    result, calls = self.run_gate("pull_request", "false", selection)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual([args[:2] for args in calls], [
+                        ["--operation", "collect"], ["--operation", "plan"],
+                    ])
 
 
 class CoverageGateVerdictTests(unittest.TestCase):
@@ -144,6 +202,8 @@ class CoverageGateVerdictTests(unittest.TestCase):
         env = dict(
             os.environ,
             COVERAGE_PLAN_RESULT="success",
+            COVERAGE_REQUIRED="true",
+            COVERAGE_CLI_CANDIDATE_RESULT="success",
             PACKED_DURABLE_CONSUMERS_RESULT="success",
             COVERAGE_COLLECTION_RESULT="success",
             COVERAGE_NATIVE_REQUIRED="true",
@@ -185,6 +245,31 @@ class CoverageGateVerdictTests(unittest.TestCase):
             with self.subTest(native_required=required, native_result=status):
                 result = self.run_verdict(COVERAGE_NATIVE_REQUIRED=required, COVERAGE_NATIVE_RESULT=status)
                 self.assert_blocked_by(result, "coverage-security-platform", status)
+
+    def test_cli_candidate_result_must_match_coverage_selection(self) -> None:
+        for required, status in (("true", "success"), ("false", "skipped")):
+            with self.subTest(coverage_required=required, candidate_result=status):
+                result = self.run_verdict(
+                    COVERAGE_REQUIRED=required, COVERAGE_CLI_CANDIDATE_RESULT=status,
+                    COVERAGE_NATIVE_REQUIRED=required, COVERAGE_NATIVE_RESULT=status,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "The selected coverage evidence gate passed.")
+
+        for required, status in (
+            ("true", "skipped"), ("true", "failure"), ("true", "cancelled"), ("true", ""),
+            ("false", "success"), ("false", "failure"), ("false", "cancelled"), ("false", ""),
+        ):
+            with self.subTest(coverage_required=required, candidate_result=status):
+                result = self.run_verdict(COVERAGE_REQUIRED=required, COVERAGE_CLI_CANDIDATE_RESULT=status)
+                self.assert_blocked_by(result, "coverage-cli-candidate", status)
+
+    def test_reports_failed_candidate_before_skipped_collection_or_build(self) -> None:
+        result = self.run_verdict(
+            COVERAGE_CLI_CANDIDATE_RESULT="failure",
+            COVERAGE_COLLECTION_RESULT="skipped", COVERAGE_NATIVE_RESULT="skipped", COVERAGE_BUILD_RESULT="skipped",
+        )
+        self.assert_blocked_by(result, "coverage-cli-candidate", "failure")
 
     def test_reports_the_upstream_failure_before_a_dependent_build_skip(self) -> None:
         result = self.run_verdict(COVERAGE_NATIVE_RESULT="failure", COVERAGE_BUILD_RESULT="skipped")

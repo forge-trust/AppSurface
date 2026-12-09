@@ -97,8 +97,14 @@ public sealed class AppSurfaceKeycloakThemeOptions
         new(name, sourceDirectory, baseImage);
 
     /// <summary>
-    /// Validates the theme source and declared resource/property requirements using the AppHost process base directory.
+    /// Validates a <c>linux/amd64</c> theme for exact-image qualification using the AppHost process base directory.
     /// </summary>
+    /// <remarks>
+    /// For a supervised <c>linux/arm64</c> theme, set <see cref="AppSurfaceKeycloakOptions.LoginTheme"/> and
+    /// <see cref="AppSurfaceKeycloakOptions.SupervisedExecution"/> on the enclosing options and call
+    /// <see cref="AppSurfaceKeycloakOptions.Validate()"/>. That method checks the theme against the supervised
+    /// Keycloak image pin and validates the source and its declared requirements.
+    /// </remarks>
     public void Validate() => _ = CreateRegistration(AppContext.BaseDirectory);
 
     internal AppSurfaceKeycloakThemeRegistrationState CreateRegistration(string sourceBaseDirectory) =>

@@ -72,12 +72,17 @@ keycloak.Configuration.ApplyTo(web)
 
 `AddAppSurfaceKeycloak(...)` generates a deterministic realm import, calls the official Aspire `AddKeycloak(...)` API, mounts the realm import directory with `WithRealmImport(...)`, and returns an `AppSurfaceKeycloakResource` wrapper whose `Resource` property exposes the underlying `IResourceBuilder<KeycloakResource>` for normal Aspire APIs.
 
+The [direct realm generator](AppSurfaceKeycloakRealmGenerator.cs) produces this legacy import format for public clients.
+Mapper and provider declarations, including removal lists, require [supervised reconciliation](../../docs/supervised-keycloak-execution.md).
+The direct generator raises `ASKEYC001` for these declarations before producing JSON or writing a file.
+
 ## Supervised identity-readiness candidate
 
 The local #888 candidate adds public PKCE and typed confidential-client modes with `SupervisedExecution` to the normal
 `AddAppSurfaceKeycloak` entry point. Its [registration and recovery guide](../../docs/supervised-keycloak-execution.md)
 explains copied container seed/web payloads, the explicit `SupervisedRun.RunAsync` lifetime, stable persistent ownership
-and verification-only recovery. Aspire exposes completion/diagnostic handles while the package supervises Docker
+and verification-only recovery. Recovery uses the shared ownership settings and the pinned observer runtime.
+Aspire exposes completion/diagnostic handles while the package supervises Docker
 execution. This candidate is qualified only by its recorded local proofs; the [AppHost-loss checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
 records the heartbeat fence and launch uncertainty controls. Complete acceptance, API commitment, publication and
 downstream Skoolit adoption remain separate gates. The legacy host-project seed API
@@ -135,8 +140,8 @@ complete publish directory under `tools/net10.0/any/realm-ready/`, including dep
 resources and runtime-specific subdirectories. The worker host must provide a compatible `Microsoft.NETCore.App` 10 runtime; see [.NET framework-dependent deployment](https://learn.microsoft.com/en-us/dotnet/core/deploying/).
 The `any` directory describes the portable payload layout, and does not establish support on every platform.
 The [shipped build properties](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props) define the worker assembly
-name, the package-relative payload path, and the consumer output directory. The package build, shipped targets, and runtime
-resolver use these layout values.
+name, the package-relative payload path, the consumer output directory, and the required entry-point suffixes.
+The package build, shipped targets, and runtime resolver use these layout values.
 
 The [build-transitive target](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets) copies that tree
 to `$(OutDir)appsurface-keycloak-realm-ready/`, preserving relative paths. It runs after `CopyFilesToOutputDirectory`
@@ -172,6 +177,11 @@ uses the worker assets from an earlier restore and does not initiate another res
 the pure-library output first; the nested worker publish disables project-reference builds to reuse that matching
 output. The worker no longer has a reference back to its adapter. Use a normal build-enabled pack after source changes.
 A `--no-build` pack requires matching, previously built project-reference outputs.
+
+AppHosts that reference the adapter project get the same worker publish payload under
+`appsurface-keycloak-realm-ready/` through the SDK's project-reference output and publish copy steps.
+Supervised startup requires a dedicated worker directory so container staging copies only that payload.
+The flat worker-file lookup remains available for the legacy readiness command.
 
 The [#888 closure history](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the earlier
 adapter-referencing payload. The [Approach B integration checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
@@ -450,8 +460,11 @@ Release evidence publication uses the same internal create-if-absent filesystem 
 
 The [adversarial feasibility continuation](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the later
 main-based dependency refresh, actual post-seed generic drift detection, and captured-file rejection at both
-configured worker and real web startup readers. Internal `WorkerBoundaryFailure` results report a safe boundary
-stage, exception type and elapsed seconds, with exit `70`; raw exception messages and captured bytes are excluded.
+configured worker and real web startup readers. The worker qualifies the receipt destination before loading configuration.
+Both receipt shapes use that absolute path. A destination rejected at qualification produces a safe stderr diagnostic.
+Internal `WorkerBoundaryFailure` receipts contain only the safe code, boundary stage, exception type, and elapsed seconds.
+The worker returns exit `70` in either case.
+The worker also reports the `receipt-publication` stage on stderr when publishing the result fails.
 This diagnostic protocol remains internal. No new public seed sandbox or runtime reconciliation controller is added.
 
 The later [neutral and pinned Skoolit configuration proof](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)

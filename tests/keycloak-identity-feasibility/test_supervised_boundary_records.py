@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import memory_fixture
+import replay_environment
 from memory_fixture import Docker, STOP_LIMIT, commit_active_marker_clear, durable_new, held_lock
 
 
@@ -23,6 +24,10 @@ class DurableRecordTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("run_supervised_boundary", cls.driver_source)
         cls.driver = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.driver)
+        cls.legacy_source = Path(__file__).with_name("prime-legacy-volume.py")
+        legacy_spec = importlib.util.spec_from_file_location("prime_legacy_volume", cls.legacy_source)
+        cls.legacy = importlib.util.module_from_spec(legacy_spec)
+        legacy_spec.loader.exec_module(cls.legacy)
 
     def test_stop_limit_remains_thirty_seconds(self):
         self.assertEqual(30.0, STOP_LIMIT)
@@ -47,14 +52,14 @@ class DurableRecordTests(unittest.TestCase):
             marker = root / "active.json"
             expected = {"ownerId": "fixture-owner"}
             durable_new(marker, expected)
-            sync_directory = memory_fixture.sync_directory
+            sync_directory = replay_environment.sync_directory
 
             def sync_cleared_marker(path):
                 self.assertFalse(marker.exists())
                 sync_directory(path)
 
             with held_lock(root), \
-                    patch.object(memory_fixture, "sync_directory", side_effect=sync_cleared_marker), \
+                    patch.object(replay_environment, "sync_directory", side_effect=sync_cleared_marker), \
                     patch.object(memory_fixture.time, "monotonic", side_effect=[100.0, 105.0]):
                 self.assertEqual(105.0, commit_active_marker_clear(marker, expected, 130.0))
 
@@ -68,7 +73,7 @@ class DurableRecordTests(unittest.TestCase):
             durable_new(marker, recorded)
             original = marker.read_bytes()
 
-            with held_lock(root), patch.object(memory_fixture, "sync_directory") as sync, \
+            with held_lock(root), patch.object(replay_environment, "sync_directory") as sync, \
                     patch.object(memory_fixture.time, "monotonic", return_value=130.0):
                 with self.assertRaisesRegex(RuntimeError, "active record changed"):
                     commit_active_marker_clear(marker, {"ownerId": "wrong-owner"}, 130.0)
@@ -86,7 +91,7 @@ class DurableRecordTests(unittest.TestCase):
                 expected = {"ownerId": "fixture-owner"}
                 durable_new(marker, expected)
                 original = marker.read_bytes()
-                sync_directory = memory_fixture.sync_directory
+                sync_directory = replay_environment.sync_directory
                 sync_calls = []
 
                 def observe_sync(path):
@@ -95,7 +100,7 @@ class DurableRecordTests(unittest.TestCase):
                         raise error
                     sync_directory(path)
 
-                with held_lock(root), patch.object(memory_fixture, "sync_directory", side_effect=observe_sync), \
+                with held_lock(root), patch.object(replay_environment, "sync_directory", side_effect=observe_sync), \
                         patch.object(memory_fixture.time, "monotonic", side_effect=[100.0, 130.0]):
                     injected_failure = error if isinstance(error, TimeoutError) else None
                     with self.assertRaisesRegex(type(error) if error is not None else TimeoutError,
@@ -104,6 +109,167 @@ class DurableRecordTests(unittest.TestCase):
 
                 self.assertEqual([False, True], sync_calls)
                 self.assertEqual(original, marker.read_bytes())
+
+    def test_marker_clear_restores_noncanonical_bytes_when_directory_sync_expires_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "active.json"
+            original = b'{ "ownerId" : "fixture-owner" }\n'
+            marker.write_bytes(original)
+            sync_directory = replay_environment.sync_directory
+            sync_calls = []
+
+            def observe_sync(path):
+                sync_calls.append(marker.exists())
+                sync_directory(path)
+
+            with held_lock(root), \
+                    patch.object(replay_environment, "sync_directory", side_effect=observe_sync), \
+                    patch.object(replay_environment.time, "monotonic", side_effect=[100.0, 130.0]):
+                with self.assertRaisesRegex(TimeoutError, "shared stop deadline exhausted"):
+                    commit_active_marker_clear(
+                        marker, {"ownerId": "fixture-owner"}, 130.0, expected_bytes=original)
+
+            self.assertEqual([False, True], sync_calls)
+            self.assertEqual(original, marker.read_bytes())
+
+    def test_marker_clear_never_replaces_a_new_marker_during_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "active.json"
+            expected = {"ownerId": "fixture-owner"}
+            replacement = b'{"ownerId":"replacement"}\n'
+            durable_new(marker, expected)
+
+            def publish_replacement(path):
+                self.assertFalse(marker.exists())
+                marker.write_bytes(replacement)
+                raise OSError("injected directory sync failure")
+
+            with held_lock(root), \
+                    patch.object(replay_environment, "sync_directory", side_effect=publish_replacement), \
+                    patch.object(replay_environment.time, "monotonic", return_value=100.0):
+                with self.assertRaises(FileExistsError):
+                    commit_active_marker_clear(marker, expected, 130.0)
+
+            self.assertEqual(replacement, marker.read_bytes())
+
+    def test_legacy_prime_uses_qualified_marker_commit_and_preserves_record_shape(self):
+        for replace_marker in (False, True):
+            with self.subTest(replace_marker=replace_marker), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                import_directory = root / "import"
+                import_directory.mkdir()
+                import_path = import_directory / "realm.json"
+                import_path.write_text("{}")
+                volume = "legacy-fixture-volume"
+                volume_label = "legacy-fixture-label"
+                container_id = "a" * 64
+                docker_prefix = ["docker", "--host", "unix:///var/run/docker.sock"]
+                running = False
+                created = []
+                stopped_before_remove = []
+                replacement_bytes = b'{"ownerId":"foreign-replacement"}\n'
+                marker_path = root / "legacy-bootstrap" / "active.json"
+
+                def container_record():
+                    name = created[0]["name"]
+                    image = created[0]["image"]
+                    return {
+                        "Id": container_id,
+                        "Name": "/" + name,
+                        "Config": {
+                            "Image": image,
+                            "Labels": {"appsurface.issue888.legacy": volume_label},
+                        },
+                        "Mounts": [{"Type": "volume", "Name": volume}],
+                        "State": {
+                            "Running": running,
+                            "Paused": False,
+                            "Restarting": False,
+                            "Status": "running" if running else "exited",
+                            "Pid": 123 if running else 0,
+                        },
+                    }
+
+                def fake_run(command, **_kwargs):
+                    nonlocal running
+                    arguments = list(command)
+                    if arguments[0] == "/usr/bin/openssl":
+                        (root / "legacy-bootstrap" / "private" / "server.key").write_bytes(b"key")
+                        (root / "legacy-bootstrap" / "private" / "server.crt").write_bytes(b"cert")
+                        return subprocess.CompletedProcess(arguments, 0, "", "")
+
+                    docker_arguments = arguments[len(docker_prefix):]
+                    operation = docker_arguments[0]
+                    if docker_arguments[:2] == ["volume", "ls"]:
+                        return subprocess.CompletedProcess(arguments, 0, "", "")
+                    if docker_arguments[:2] == ["volume", "create"]:
+                        return subprocess.CompletedProcess(arguments, 0, volume + "\n", "")
+                    if docker_arguments[:2] == ["volume", "inspect"]:
+                        inspected = {
+                            "Name": volume,
+                            "Driver": "local",
+                            "Scope": "local",
+                            "Labels": {"appsurface.issue888.legacy": volume_label},
+                            "CreatedAt": "2026-12-06T12:00:00Z",
+                        }
+                        return subprocess.CompletedProcess(arguments, 0, json.dumps([inspected]), "")
+                    if docker_arguments[:2] == ["image", "inspect"]:
+                        return subprocess.CompletedProcess(arguments, 0, "1000\n", "")
+                    if operation == "create":
+                        name = docker_arguments[docker_arguments.index("--name") + 1]
+                        image = docker_arguments[docker_arguments.index("--entrypoint") + 2]
+                        created.append({"name": name, "image": image, "arguments": docker_arguments})
+                        return subprocess.CompletedProcess(arguments, 0, container_id + "\n", "")
+                    if operation == "inspect":
+                        inspected = container_record() if docker_arguments[1] == container_id else None
+                        return subprocess.CompletedProcess(arguments, 0, json.dumps([inspected]), "")
+                    if operation == "start":
+                        running = True
+                    elif operation == "stop":
+                        running = False
+                    elif operation == "top":
+                        return subprocess.CompletedProcess(arguments, 1, "", "Error: container is not running")
+                    elif operation == "exec" and docker_arguments[2:] == ["id", "-u"]:
+                        return subprocess.CompletedProcess(arguments, 0, "1000\n", "")
+                    elif operation == "exec" and docker_arguments[2:4] == ["stat", "-c"]:
+                        return subprocess.CompletedProcess(
+                            arguments, 0, "1000 0 755 1\n1000 0 600 2\n", "")
+                    elif operation == "rm":
+                        stopped_before_remove.append(not running)
+                        if replace_marker:
+                            marker_path.write_bytes(replacement_bytes)
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+
+                observe = lambda *_args: {"realm": "ready"}
+                with patch.object(self.legacy.subprocess, "run", side_effect=fake_run):
+                    if replace_marker:
+                        with self.assertRaisesRegex(RuntimeError, "active record changed"):
+                            self.legacy.prime(
+                                docker_prefix, root, root, volume, volume_label, import_path, 8443, "secret", observe,
+                                historical_uid=True)
+                        self.assertEqual(replacement_bytes, marker_path.read_bytes())
+                    else:
+                        result = self.legacy.prime(
+                            docker_prefix, root, root, volume, volume_label, import_path, 8443, "secret", observe,
+                            historical_uid=True)
+
+                if not replace_marker:
+                    self.assertEqual({
+                        "volume", "label", "createdAt", "observedBeforeMigration", "stoppedBeforeClean",
+                        "stopSeconds", "activeCleared", "ownership",
+                    }, set(result))
+                    self.assertEqual({"id", "state", "pid"}, set(result["stoppedBeforeClean"][0]))
+                    self.assertEqual([True], stopped_before_remove)
+                    self.assertLess(result["stopSeconds"], 30.0)
+                    self.assertTrue(result["activeCleared"])
+                    self.assertFalse(marker_path.exists())
+                    self.assertNotIn("--user", created[0]["arguments"])
+                    self.assertIn(
+                        f"type=bind,source={import_directory},target=/opt/keycloak/data/import,readonly",
+                        created[0]["arguments"],
+                    )
 
     def test_staged_controller_starts_with_its_own_support_modules(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -128,6 +294,16 @@ class DurableRecordTests(unittest.TestCase):
                 self.assertEqual(["docker", "--host", endpoint], Docker(endpoint).prefix)
         with self.assertRaisesRegex(ValueError, "unqualified Docker endpoint"):
             Docker("unix:///unqualified.sock")
+
+    def test_exact_name_lookup_keeps_full_ids_and_forwards_the_stop_deadline(self):
+        identifiers = "\n".join(("a" * 64, "b" * 64))
+        docker = Docker("unix:///var/run/docker.sock")
+        result = subprocess.CompletedProcess([], 0, identifiers + "\n", "")
+        with patch.object(docker, "run", return_value=result) as run:
+            found = memory_fixture.container_ids_by_exact_name(docker, "fixture-worker", deadline=130.0)
+
+        self.assertEqual(identifiers, found)
+        run.assert_called_once_with("ps", "-aq", "--no-trunc", "--filter", "name=^/fixture-worker$", deadline=130.0)
 
     def test_controller_config_records_the_socket_used_by_the_parent(self):
         desktop = "unix://" + str(Path.home() / ".docker/run/docker.sock")

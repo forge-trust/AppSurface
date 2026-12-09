@@ -176,6 +176,30 @@ public sealed class KeycloakDesiredConfigurationTests
         Assert.Equal("configuration", failure.ParamName);
     }
 
+    [Theory]
+    [InlineData(nameof(KeycloakDesiredConfiguration.Authority))]
+    [InlineData(nameof(KeycloakDesiredConfiguration.RedirectUris))]
+    [InlineData(nameof(KeycloakDesiredConfiguration.PostLogoutRedirectUris))]
+    [InlineData(nameof(KeycloakDesiredConfiguration.WebOrigins))]
+    public void RelativeUrisFailAsSafeArgumentErrors(string member)
+    {
+        var valid = Valid();
+        var relative = new Uri("fixture-relative-path", UriKind.Relative);
+        var configuration = member switch
+        {
+            nameof(KeycloakDesiredConfiguration.Authority) => valid with { Authority = relative },
+            nameof(KeycloakDesiredConfiguration.RedirectUris) => valid with { RedirectUris = [relative] },
+            nameof(KeycloakDesiredConfiguration.PostLogoutRedirectUris) => valid with { PostLogoutRedirectUris = [relative] },
+            nameof(KeycloakDesiredConfiguration.WebOrigins) => valid with { WebOrigins = [relative] },
+            _ => throw new ArgumentOutOfRangeException(nameof(member)),
+        };
+
+        var failure = Assert.Throws<ArgumentException>(configuration.Validate);
+
+        Assert.Equal("configuration", failure.ParamName);
+        Assert.DoesNotContain(relative.OriginalString, failure.Message, StringComparison.Ordinal);
+    }
+
     // protects: all field-level semantics continue through the shared finite validator.
     // fails_when: invalid issuer paths, unapproved origins, conflicting mapper sources, duplicate aliases, or simultaneous upsert/removal pass.
     // seam: public Validate -> internal ToReconcileDesired -> RealmReconciler.ValidateDesired; validation performs no HTTP request.

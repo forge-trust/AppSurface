@@ -79,7 +79,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         });
 
         var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => docker.ContainerAsync("keycloak", Id, "run-1", cancellation.Token));
+            () => docker.ContainerInventoryAsync("keycloak", Id, "run-1", cancellation.Token));
 
         Assert.Equal(cancellation.Token, failure.CancellationToken);
         Assert.Equal(2, calls.Count);
@@ -111,7 +111,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
                 case "image": await docker.ImageIdAsync("registry.example.test/runtime:fixture", cancellation.Token); break;
                 case "volume": await docker.VolumeAsync("wanted", cancellation.Token); break;
                 case "attachments": await docker.AttachmentsAsync("wanted", cancellation.Token); break;
-                case "container": await docker.ContainerAsync("keycloak", Id, "run-1", cancellation.Token); break;
+                case "container": await docker.ContainerStateAsync("keycloak", Id, "run-1", cancellation.Token); break;
             }
         });
 
@@ -200,7 +200,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         });
         var invalidId = Id[..10] + "A" + Id[11..];
 
-        var error = await Assert.ThrowsAsync<IOException>(() => docker.ContainerAsync("keycloak", invalidId, "run-1", default));
+        var error = await Assert.ThrowsAsync<IOException>(() => docker.ContainerStateAsync("keycloak", invalidId, "run-1", default));
 
         Assert.Equal("Docker inventory could not be verified.", error.Message);
         Assert.Equal(0, calls);
@@ -290,25 +290,35 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         Assert.Equal(["ps", "-aq", "--no-trunc", "--filter", "volume=" + name], arguments);
     }
 
-    [Fact]
-    public async Task ContainerVerifiesNameIdRunLabelAndReturnsTypedObservation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ContainerVerifiesNameIdRunLabelAndReturnsTypedObservation(bool includeProfile)
     {
         var calls = new List<string[]>();
         var docker = Docker((_, args) =>
         {
             calls.Add(args);
             if (args[0] == "ps") return Task.FromResult(Id);
-            return Task.FromResult(ContainerJson(Id, "keycloak", "run-1"));
+            return Task.FromResult(includeProfile ? ContainerJsonWithProfile("null") : ContainerJson(Id, "keycloak", "run-1"));
         });
-        var result = await docker.ContainerAsync("keycloak", null, "run-1", default);
+        SupervisedContainerState? result;
+        if (includeProfile)
+        {
+            var inventory = await docker.ContainerInventoryAsync("keycloak", null, "run-1", default);
+            Assert.NotNull(inventory);
+            Assert.Equal(new SupervisedContainerExecutionSettings(
+                "quay.io/keycloak/keycloak:latest", "sha256:image", "", "bridge",
+                Init: false, RestartPolicy: "no", Privileged: false, ReadonlyRoot: true, User: "1000"),
+                inventory.Profile.Execution);
+            result = inventory.State;
+        }
+        else result = await docker.ContainerStateAsync("keycloak", null, "run-1", default);
         Assert.NotNull(result);
         Assert.Equal(Id, result.Id);
         Assert.Equal("keycloak", result.Name);
-        Assert.Equal("quay.io/keycloak/keycloak:latest", result.Image);
-        Assert.Equal("", result.PidMode);
-        Assert.Equal("bridge", result.NetworkMode);
         Assert.Null(result.ExitCode);
-        Assert.Null(result.Profile);
+        Assert.Equal("exited", result.Status);
         Assert.Equal(2, calls.Count);
         Assert.Equal(new[] { "ps", "-aq", "--no-trunc", "--filter", "name=^/keycloak$" }, calls[0]);
         Assert.Equal(["inspect", Id], calls[1]);
@@ -320,14 +330,14 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
             if (args[0] == "ps") return Task.FromResult(args[^1].StartsWith("id=", StringComparison.Ordinal) ? Id : "");
             return Task.FromResult(ContainerJson(Id, "keycloak", "run-1"));
         });
-        await Assert.ThrowsAsync<IOException>(() => byIdDocker.ContainerAsync("keycloak", Id, "run-1", default));
+        await Assert.ThrowsAsync<IOException>(() => byIdDocker.ContainerStateAsync("keycloak", Id, "run-1", default));
         Assert.Equal(2, byIdCalls.Count);
         Assert.Equal(["ps", "-aq", "--no-trunc", "--filter", "id=" + Id], byIdCalls[1]);
-        Assert.Null(await Docker((_, _) => Task.FromResult("")).ContainerAsync("keycloak", Id, "run-1", default));
-        Assert.Null(await Docker((_, _) => Task.FromResult("")).ContainerAsync("keycloak", null, "run-1", default));
-        await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(Id + "\n" + OtherId)).ContainerAsync("keycloak", null, "run-1", default));
-        await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult("")).ContainerAsync("bad name", null, "run-1", default));
-        await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult("short")).ContainerAsync("keycloak", null, "run-1", default));
+        Assert.Null(await Docker((_, _) => Task.FromResult("")).ContainerStateAsync("keycloak", Id, "run-1", default));
+        Assert.Null(await Docker((_, _) => Task.FromResult("")).ContainerStateAsync("keycloak", null, "run-1", default));
+        await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(Id + "\n" + OtherId)).ContainerStateAsync("keycloak", null, "run-1", default));
+        await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult("")).ContainerStateAsync("bad name", null, "run-1", default));
+        await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult("short")).ContainerStateAsync("keycloak", null, "run-1", default));
     }
 
     [Fact]
@@ -337,7 +347,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
             .Replace("\"Status\":\"exited\"", "\"Status\":\"exited\",\"ExitCode\":19", StringComparison.Ordinal);
         var calls = 0;
         var observed = await Docker((_, _) => Task.FromResult(++calls == 1 ? Id : exitJson))
-            .ContainerAsync("keycloak", null, "run-1", default);
+            .ContainerStateAsync("keycloak", null, "run-1", default);
         Assert.NotNull(observed);
         Assert.Equal(19, observed.ExitCode);
 
@@ -350,19 +360,19 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         {
             calls = 0;
             var liveness = await Docker((_, _) => Task.FromResult(++calls == 1 ? Id : json))
-                .ContainerAsync("keycloak", null, "run-1", default);
+                .ContainerStateAsync("keycloak", null, "run-1", default);
             Assert.NotNull(liveness);
             Assert.Null(liveness.ExitCode);
 
             calls = 0;
             await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(++calls == 1 ? Id : json))
-                .ContainerAsync("keycloak", null, "run-1", default, requireProfile: true));
+                .ContainerInventoryAsync("keycloak", null, "run-1", default));
         }
 
         var repeatedExit = exitJson.Replace("\"ExitCode\":19", "\"ExitCode\":19,\"ExitCode\":0", StringComparison.Ordinal);
         calls = 0;
         var failure = await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(++calls == 1 ? Id : repeatedExit))
-            .ContainerAsync("keycloak", null, "run-1", default));
+            .ContainerStateAsync("keycloak", null, "run-1", default));
         Assert.Equal("Docker inventory could not be verified.", failure.Message);
     }
 
@@ -377,18 +387,18 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
     {
         var inspect = ContainerJsonWithProfile("null");
         var observed = await Docker((_, args) => Task.FromResult(args[0] == "ps" ? Id : inspect))
-            .ContainerAsync("keycloak", Id, "run-1", default, requireProfile: true);
+            .ContainerInventoryAsync("keycloak", Id, "run-1", default);
         Assert.NotNull(observed);
-        var proof = Assert.IsType<SupervisedContainerProfileProof>(observed.Profile);
+        var proof = observed.Profile;
         Assert.Null(proof.CapAdd);
         Assert.Empty(proof.PortBindings);
 
         Assert.Contains(property, inspect, StringComparison.Ordinal);
         var duplicate = inspect.Replace(property, $"{property},{property}", StringComparison.Ordinal);
         var docker = Docker((_, args) => Task.FromResult(args[0] == "ps" ? Id : duplicate));
-        Assert.NotNull(await docker.ContainerAsync("keycloak", Id, "run-1", default));
+        Assert.NotNull(await docker.ContainerStateAsync("keycloak", Id, "run-1", default));
         var error = await Assert.ThrowsAsync<IOException>(() =>
-            docker.ContainerAsync("keycloak", Id, "run-1", default, requireProfile: true));
+            docker.ContainerInventoryAsync("keycloak", Id, "run-1", default));
         Assert.Equal("Docker inventory could not be verified.", error.Message);
     }
 
@@ -403,16 +413,71 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         var inspect = ContainerJsonWithProfile(capAddJson);
         var docker = Docker((_, args) => Task.FromResult(args[0] == "ps" ? Id : inspect));
 
-        Assert.NotNull(await docker.ContainerAsync("keycloak", Id, "run-1", default));
+        Assert.NotNull(await docker.ContainerStateAsync("keycloak", Id, "run-1", default));
         var error = await Assert.ThrowsAsync<IOException>(() =>
-            docker.ContainerAsync("keycloak", Id, "run-1", default, requireProfile: true));
+            docker.ContainerInventoryAsync("keycloak", Id, "run-1", default));
         Assert.Equal("Docker inventory could not be verified.", error.Message);
     }
 
-    private static string ContainerJsonWithProfile(string capAddJson)
+    [Fact]
+    public async Task ContainerOwnershipParsesObjectPortBindingsAndMappings()
+    {
+        const string portBindings = "{\"8080/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"8080\"}]}";
+        var inspect = ContainerJsonWithProfile("null", portBindings);
+        var docker = Docker((_, args) => Task.FromResult(args[0] == "ps" ? Id : inspect));
+
+        var observed = await docker.ContainerInventoryAsync("keycloak", Id, "run-1", default);
+
+        Assert.NotNull(observed);
+        var proof = observed.Profile;
+        var binding = Assert.Single(proof.PortBindings);
+        Assert.Equal("8080/tcp", binding.Name);
+        var mapping = Assert.Single(binding.Mappings!);
+        Assert.Equal("127.0.0.1", mapping.HostIp);
+        Assert.Equal("8080", mapping.HostPort);
+    }
+
+    [Fact]
+    public async Task ContainerOwnershipPreservesNonArrayPortBindingsAsIncompleteProof()
+    {
+        var inspect = ContainerJsonWithProfile("null", "{\"8080/tcp\":\"invalid\"}");
+        var docker = Docker((_, args) => Task.FromResult(args[0] == "ps" ? Id : inspect));
+
+        var observed = await docker.ContainerInventoryAsync("keycloak", Id, "run-1", default);
+
+        Assert.NotNull(observed);
+        var proof = observed.Profile;
+        var binding = Assert.Single(proof.PortBindings);
+        Assert.Equal("8080/tcp", binding.Name);
+        Assert.Null(binding.Mappings);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("false")]
+    [InlineData("\"invalid\"")]
+    public async Task ContainerOwnershipRejectsNonObjectPortBindings(string portBindingsJson)
+    {
+        var inspect = ContainerJsonWithProfile("null", portBindingsJson);
+        var calls = new List<string[]>();
+        var docker = Docker((_, args) =>
+        {
+            calls.Add(args);
+            return Task.FromResult(args[0] == "ps" ? Id : inspect);
+        });
+
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            docker.ContainerInventoryAsync("keycloak", Id, "run-1", default));
+
+        Assert.Equal("Docker inventory could not be verified.", error.Message);
+        Assert.Equal(2, calls.Count);
+        Assert.Equal(["inspect", Id], calls[1]);
+    }
+
+    private static string ContainerJsonWithProfile(string capAddJson, string portBindingsJson = "null")
     {
         var profile = $$"""
-            "CapAdd":{{capAddJson}},"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges"],"PidsLimit":256,"Memory":536870912,"Devices":[],"PortBindings":null
+            "CapAdd":{{capAddJson}},"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges"],"PidsLimit":256,"Memory":536870912,"Devices":[],"PortBindings":{{portBindingsJson}}
             """;
         const string mounts = """
             "Mounts":[{"Type":"bind","Source":"/fixture/code","Destination":"/proof/code","RW":false}]
@@ -432,7 +497,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
             return Task.FromResult(OtherId);
         });
 
-        var failure = await Assert.ThrowsAsync<IOException>(() => docker.ContainerAsync("keycloak", Id, "run-1", default));
+        var failure = await Assert.ThrowsAsync<IOException>(() => docker.ContainerStateAsync("keycloak", Id, "run-1", default));
 
         Assert.Equal("Docker inventory could not be verified.", failure.Message);
         Assert.Equal(["ps", "-aq", "--no-trunc", "--filter", "name=^/keycloak$"], Assert.Single(arguments));
@@ -463,7 +528,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         })
         {
             var calls = 0;
-            await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(++calls == 1 ? Id : json)).ContainerAsync("keycloak", null, "run-1", default));
+            await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(++calls == 1 ? Id : json)).ContainerStateAsync("keycloak", null, "run-1", default));
             Assert.Equal(2, calls);
         }
     }
@@ -473,15 +538,15 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
     {
         foreach (var json in new[]
         {
-            ContainerJson(Id, "keycloak", "run-1").Replace(",\"Init\":null", "", StringComparison.Ordinal),
-            ContainerJson(Id, "keycloak", "run-1")
+            ContainerJsonWithProfile("null").Replace(",\"Init\":null", "", StringComparison.Ordinal),
+            ContainerJsonWithProfile("null")
         })
         {
             var calls = 0;
             var observed = await Docker((_, _) => Task.FromResult(++calls == 1 ? Id : json))
-                .ContainerAsync("keycloak", null, "run-1", default);
+                .ContainerInventoryAsync("keycloak", null, "run-1", default);
             Assert.NotNull(observed);
-            Assert.False(observed.Init);
+            Assert.False(observed.Profile.Execution.Init);
         }
 
         var missingLabels = JsonNode.Parse(ContainerJson(Id, "keycloak", "run-1"))!.AsArray();
@@ -499,7 +564,7 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         {
             var calls = 0;
             await Assert.ThrowsAsync<IOException>(() => Docker((_, _) => Task.FromResult(++calls == 1 ? Id : json))
-                .ContainerAsync("keycloak", null, "run-1", default));
+                .ContainerStateAsync("keycloak", null, "run-1", default));
         }
     }
 
@@ -541,8 +606,8 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
         await Assert.ThrowsAsync<IOException>(() => docker.VolumeAsync("", default));
         await Assert.ThrowsAsync<IOException>(() => docker.VolumeAsync("-bad", default));
         await Assert.ThrowsAsync<IOException>(() => docker.AttachmentsAsync("bad name", default));
-        await Assert.ThrowsAsync<IOException>(() => docker.ContainerAsync("keycloak", null, "bad\nrun", default));
-        await Assert.ThrowsAsync<IOException>(() => docker.ContainerAsync("keycloak", "short", "run-1", default));
+        await Assert.ThrowsAsync<IOException>(() => docker.ContainerStateAsync("keycloak", null, "bad\nrun", default));
+        await Assert.ThrowsAsync<IOException>(() => docker.ContainerStateAsync("keycloak", "short", "run-1", default));
 
         Assert.Equal(0, calls);
     }
@@ -575,6 +640,22 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
             """);
 
         Assert.Equal("argument with spaces; $literal", await command.RunAsync(default, "argument with spaces; $literal"));
+    }
+
+    [Fact]
+    public async Task ProcessSupervisionAllowsEachPipeItsOwnByteLimit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var folder = new TempDirectory();
+        var command = CreateClient(folder, """
+            head -c 1048576 /dev/zero
+            head -c 1048576 /dev/zero >&2
+            """);
+
+        var output = await command.RunAsync(default, "inspect");
+
+        Assert.Equal(1_048_576, output.Length);
     }
 
     [Theory]

@@ -8,6 +8,7 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// <remarks>Candidate profile: registration is effect-free. Use the returned supervised run helper for owned stop and a process exit result.</remarks>
 public sealed class AppSurfaceKeycloakSupervisedOptions
 {
+    private const string ImagePinFix = "Use an image name followed by @sha256: and 64 lowercase hexadecimal characters.";
     private const string QualifiedKeycloakRepository = "quay.io/keycloak/keycloak";
     private const string QualifiedKeycloakTag = "26.7.2";
     private const string QualifiedKeycloakDigest = "sha256:831330513f55695572286e521f94fcd3c7e285250ed5b848090265a33192f669";
@@ -33,28 +34,46 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
     /// <summary>Gets or sets the deadline for each required consumer seed; defaults to 120 seconds.</summary>
     public TimeSpan LocalSeedTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
+    /// <summary>Validates and captures the ownership and startup settings for a normal supervised run.</summary>
     internal AppSurfaceKeycloakSupervisedOptions Snapshot()
     {
-        const string pathFix = "Use a fully qualified path without commas or control characters.";
-        const string imageFix = "Use an image name followed by @sha256: and 64 lowercase hexadecimal characters.";
+        var ownership = SnapshotOwnership();
         const string timeoutFix = "Use a duration greater than zero and at most 10 minutes.";
-        RequireOption(ValidRoot(LeaseRoot), nameof(LeaseRoot), pathFix);
-        RequireOption(ValidRoot(RunRoot), nameof(RunRoot), pathFix);
-        RequireOption(Pinned(RuntimeImage), nameof(RuntimeImage), imageFix);
-        RequireOption(Pinned(KeycloakImage), nameof(KeycloakImage), imageFix);
+        RequireOption(AppSurfaceKeycloakImageReference.HasPinnedDigest(KeycloakImage), nameof(KeycloakImage), ImagePinFix);
         RequireOption(ValidTimeout(TransportReadyTimeout), nameof(TransportReadyTimeout), timeoutFix);
         RequireOption(ValidTimeout(LocalSeedTimeout), nameof(LocalSeedTimeout), timeoutFix);
         return new()
         {
-            LeaseRoot = Path.GetFullPath(LeaseRoot),
-            RunRoot = Path.GetFullPath(RunRoot),
-            DockerEndpoint = DockerEndpoint,
-            RuntimeImage = RuntimeImage,
+            LeaseRoot = ownership.LeaseRoot,
+            RunRoot = ownership.RunRoot,
+            DockerEndpoint = ownership.DockerEndpoint,
+            RuntimeImage = ownership.RuntimeImage,
             KeycloakImage = KeycloakImage,
             TransportReadyTimeout = TransportReadyTimeout,
             LocalSeedTimeout = LocalSeedTimeout
         };
     }
+
+    /// <summary>Validates and captures the ownership settings needed by both normal startup and guarded recovery.</summary>
+    /// <remarks>The Docker inventory client checks the endpoint before running a Docker command.</remarks>
+    internal OwnershipSettings SnapshotOwnership()
+    {
+        const string pathFix = "Use a fully qualified path without commas or control characters.";
+        var leaseRoot = LeaseRoot;
+        var runRoot = RunRoot;
+        var runtimeImage = RuntimeImage;
+        RequireOption(ValidRoot(leaseRoot), nameof(LeaseRoot), pathFix);
+        RequireOption(ValidRoot(runRoot), nameof(RunRoot), pathFix);
+        RequireOption(AppSurfaceKeycloakImageReference.HasPinnedDigest(runtimeImage), nameof(RuntimeImage), ImagePinFix);
+        return new(Path.GetFullPath(leaseRoot), Path.GetFullPath(runRoot), DockerEndpoint, runtimeImage);
+    }
+
+    /// <summary>The filesystem and Docker inputs shared by launch and guarded recovery.</summary>
+    /// <param name="LeaseRoot">The absolute root for the shared ownership lease.</param>
+    /// <param name="RunRoot">The absolute parent of the owner-specific run directory.</param>
+    /// <param name="DockerEndpoint">The configured local Docker socket endpoint.</param>
+    /// <param name="RuntimeImage">The digest-pinned runtime reference for the worker and metadata observer.</param>
+    internal readonly record struct OwnershipSettings(string LeaseRoot, string RunRoot, string DockerEndpoint, string RuntimeImage);
 
     private static bool ValidRoot(string value) =>
         Path.IsPathFullyQualified(value) && !value.Any(char.IsControl) && !value.Contains(',');
@@ -93,13 +112,6 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
         }
 
         return Path.GetFullPath(current);
-    }
-
-    private static bool Pinned(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsWhiteSpace) || value.Any(char.IsControl)) return false;
-        var split = value.Split("@sha256:", StringSplitOptions.None);
-        return split.Length == 2 && split[0].Length > 0 && split[1].Length == 64 && split[1].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
     }
 }
 

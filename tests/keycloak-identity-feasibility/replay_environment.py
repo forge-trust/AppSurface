@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -9,10 +10,15 @@ import os
 from pathlib import Path
 import subprocess
 import time
+import uuid
+from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
 
 SDK_VERSION = '10.0.402'
+NORMAL_REPLAY_APPHOST_ASSEMBLY = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests'
+NORMAL_REPLAY_APPHOST_DLL = f'{NORMAL_REPLAY_APPHOST_ASSEMBLY}.dll'
+NORMAL_REPLAY_CLOSURE_DIRECTORIES = ('host', 'payload', 'browser', 'dcp', 'dashboard')
 FIXTURE_SDK_IMAGE = 'mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b'
 KEYCLOAK_FIXTURE_REPOSITORY = 'quay.io/keycloak/keycloak'
 KEYCLOAK_FIXTURE_RELEASE = '26.7.2'
@@ -31,6 +37,102 @@ def read_json_receipt(path: Path) -> JsonReceiptSnapshot:
     """Read a receipt once so its parsed value and digest share one byte snapshot."""
     raw = path.read_bytes()
     return JsonReceiptSnapshot(json.loads(raw), hashlib.sha256(raw).hexdigest())
+
+
+class CleanupProgress:
+    """Track the current step and acknowledge removals only after their actions succeed."""
+
+    def __init__(self, require_unchanged_owner):
+        self.require_unchanged_owner = require_unchanged_owner
+        self.step = None
+        self.unconfirmed_removal = None
+        self.acknowledged = {}
+
+    @property
+    def removal_attempted(self):
+        return self.unconfirmed_removal is not None or bool(self.acknowledged)
+
+    def remove(self, operation, target, action, *args, receipt_entry=None, **kwargs):
+        """Recheck ownership before dispatch and retain the acknowledged receipt entry."""
+        self.step = {'operation': operation, 'target': target}
+        self.require_unchanged_owner()
+        self.unconfirmed_removal = self.step
+        action(*args, **kwargs)
+        self.acknowledged.setdefault(operation, []).append(target if receipt_entry is None else receipt_entry)
+        self.unconfirmed_removal = None
+
+
+def is_successful_preparation(value: object) -> bool:
+    """Recognize the shared schema-1 success envelope before checking fixture-specific fields."""
+    if not isinstance(value, dict):
+        return False
+    schema = value.get('schema')
+    return type(schema) is int and schema == 1 and value.get('passed') is True
+
+
+def stage_source_file(source: Path, destination: Path) -> str:
+    """Stage one source snapshot and return the digest of the exact bytes written."""
+    contents = source.read_bytes()
+    destination.write_bytes(contents)
+    return hashlib.sha256(contents).hexdigest()
+
+
+def sync_directory(path: Path) -> None:
+    """Flush directory-entry changes before reporting a durable filesystem transition."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def publish_bytes_exclusive(path: Path, contents: bytes) -> None:
+    """Publish exact bytes once and sync the directory without replacing an existing path."""
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with temporary.open('xb') as stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+        temporary.unlink()
+        sync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def commit_active_marker_clear(path: Path, expected: dict, deadline: float, *,
+                               expected_bytes: bytes | None = None,
+                               injected_failure: BaseException | None = None) -> float:
+    """Clear a qualified active marker and return its post-sync monotonic completion time.
+
+    The caller holds the owner lease and supplies the expected owner/resource record. An optional
+    byte snapshot further binds the check to the exact marker published by that caller. If the
+    unlink cannot be committed within the deadline, restore the original bytes only when the path
+    is still absent.
+    """
+    original = path.read_bytes()
+    try:
+        actual = json.loads(original)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise RuntimeError('active record changed') from error
+    if actual != expected or expected_bytes is not None and original != expected_bytes:
+        raise RuntimeError('active record changed')
+    if time.monotonic() >= deadline:
+        raise TimeoutError('shared stop deadline exhausted')
+
+    path.unlink()
+    try:
+        sync_directory(path.parent)
+        if injected_failure is not None:
+            raise injected_failure
+        completed = time.monotonic()
+        if completed >= deadline:
+            raise TimeoutError('shared stop deadline exhausted')
+        return completed
+    except BaseException:
+        publish_bytes_exclusive(path, original)
+        raise
 
 
 def supervised_lease_directory(lease_root: Path, daemon_id: str, volume_name: str) -> Path:
@@ -58,12 +160,48 @@ def docker_endpoint(requested: str | None = None, recorded: str | None = None) -
     return endpoint
 
 
-def is_stopped_container_state(state: dict) -> bool:
-    """Check that Docker reports a created or exited container with no live process."""
+def parse_single_inspect(output: str) -> dict:
+    """Return the one object from a Docker inspect command for a single target."""
+    try:
+        items = json.loads(output)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise ValueError('Docker inspect returned invalid JSON') from error
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        raise ValueError('Docker inspect must return exactly one object')
+    return items[0]
+
+
+def is_full_container_id(value: object) -> bool:
+    """Identify a full native Docker ID before using it for an exact lookup."""
+    return (isinstance(value, str) and len(value) == 64
+            and all(character in '0123456789abcdef' for character in value))
+
+
+def parse_owned_container_inspect(output: str, *, container_id: str, owner_id: str) -> dict:
+    """Qualify an exact inspect result before the caller applies its lifecycle checks.
+
+    Validate the full container ID before making the inspect request.
+    """
+    item = parse_single_inspect(output)
+    config = item.get('Config')
+    labels = config.get('Labels') if isinstance(config, dict) else None
+    if (item.get('Id') != container_id or not isinstance(labels, dict)
+            or labels.get('appsurface.run') != owner_id or not isinstance(item.get('State'), dict)):
+        raise ValueError('container inspect lacks the exact ID, recorded owner, or state')
+    return item
+
+
+def is_stopped_container_state(state: object) -> bool:
+    """Require a typed Docker state that confirms a created or exited container has no live process."""
+    if not isinstance(state, dict):
+        return False
+    pid = state.get('Pid')
     return (
-        not (state['Running'] or state['Paused'] or state['Restarting'])
-        and state['Pid'] == 0
-        and state['Status'] in ('created', 'exited')
+        state.get('Running') is False
+        and state.get('Paused') is False
+        and state.get('Restarting') is False
+        and type(pid) is int and pid == 0
+        and state.get('Status') in ('created', 'exited')
     )
 
 
@@ -98,6 +236,12 @@ def verify_sdk_version(dotnet: Path, directory: Path) -> None:
                             timeout=15, check=True)
     if result.stdout.strip() != SDK_VERSION:
         raise ValueError(f'replay SDK must be {SDK_VERSION}')
+
+
+def stage_and_verify_sdk_pin(dotnet: Path, directory: Path, sdk_pin: bytes) -> None:
+    """Stage the checkout pin in a private consumer and verify SDK selection from there."""
+    (directory / 'global.json').write_bytes(sdk_pin)
+    verify_sdk_version(dotnet, directory)
 
 
 @dataclass(frozen=True)
@@ -168,6 +312,21 @@ def verify_offline_restore_assets(assets: Path, *, package_folder: str, feed: Pa
     folders = restored.get('packageFolders')
     if not isinstance(folders, dict) or set(folders) != {package_folder}:
         raise ValueError('offline restore recorded unexpected package folders')
+
+
+def render_msbuild_references(paths: Iterable[Path], *, copy_local: bool = True) -> str:
+    """Serialize assembly references for an MSBuild ItemGroup, preserving names and hint paths.
+
+    Set copy_local to False for fixtures that already stage those assemblies beside the output.
+    """
+    items = []
+    for path in paths:
+        reference = ElementTree.Element('Reference', Include=path.stem)
+        ElementTree.SubElement(reference, 'HintPath').text = str(path)
+        if not copy_local:
+            ElementTree.SubElement(reference, 'Private').text = 'false'
+        items.append(ElementTree.tostring(reference, encoding='unicode'))
+    return ''.join(items)
 
 
 def write_offline_nuget_config(directory: Path, *, feed: Path | None = None) -> Path:
@@ -268,7 +427,9 @@ def prepared_file_manifest(root: Path) -> dict[str, str]:
     return manifest
 
 
-def verify_prepared_closure(root: Path, manifest: dict[str, str]) -> None:
-    """Require an exact inventory and hashes before and after running a fixture."""
-    if prepared_file_manifest(root) != manifest:
+def verify_prepared_closure(root: Path, manifest: dict[str, str]) -> dict[str, str]:
+    """Return the observed file inventory after requiring an exact match with the expected hashes."""
+    observed = prepared_file_manifest(root)
+    if observed != manifest:
         raise ValueError('prepared closure changed')
+    return observed

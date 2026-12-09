@@ -90,7 +90,8 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
 
         lease.WriteNewActive("{}"u8.ToArray());
         Assert.True(lease.HasRetainedActiveMarker());
-        lease.ClearActive();
+        using var deadline = new SupervisedKeycloakStopDeadline();
+        lease.ClearActive(deadline);
         Assert.False(lease.HasRetainedActiveMarker());
 
         var markerPath = TestPathUtils.PathUnder(lease.Path, "active.json");
@@ -160,8 +161,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
             newOwner, "daemon", "volume", TestPathUtils.PathUnder(folder.Path, newOwner), 42, 1234);
         var docker = new SupervisedDocker("unix:///var/run/docker.sock",
             (_, _) => throw new InvalidOperationException("Marker writes must not call Docker."));
-        var ownership = new SupervisedKeycloakOwnership(docker, "fixture-runtime", lease, reservation,
-            () => throw new InvalidOperationException("Unexpected ownership failure."));
+        var ownership = new SupervisedKeycloakOwnership(docker, "fixture-runtime", lease, reservation);
 
         var update = Assert.Throws<QualifiedOwnershipFailure>(ownership.MarkStagingComplete);
         Assert.Equal("MarkerChanged", update.Kind);
@@ -178,7 +178,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public void MarkerOperationsRequireUnchangedIdentityAndBytesAndRestoreOnlyWhenMissing()
+    public void MarkerOperationsRequireUnchangedIdentityAndBytes()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
@@ -189,11 +189,12 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         lease.WriteNewActive(marker);
         lease.ReplaceActive(replacement);
         Assert.Equal(replacement, lease.ReadActive());
-        Assert.Throws<QualifiedOwnershipFailure>(() => lease.RestoreActive(marker));
+        Assert.Throws<QualifiedOwnershipFailure>(() => lease.WriteNewActive(marker));
 
-        lease.ClearActive();
+        using var deadline = new SupervisedKeycloakStopDeadline();
+        lease.ClearActive(deadline);
         Assert.False(lease.HasActive);
-        lease.RestoreActive(marker);
+        lease.WriteNewActive(marker);
         Assert.Equal(marker, lease.ReadActive());
 
         var activePath = TestPathUtils.PathUnder(lease.Path, "active.json");
@@ -203,7 +204,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Throws<QualifiedOwnershipFailure>(() => lease.ReadActive());
         var changed = Assert.Throws<QualifiedOwnershipFailure>(() => lease.ReplaceActive(replacement));
         Assert.Equal("MarkerChanged", changed.Kind);
-        Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive()).Kind);
+        Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive(deadline)).Kind);
         Assert.Equal(replacement, File.ReadAllBytes(activePath));
     }
 
@@ -217,7 +218,8 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
 
         Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ReadActive()).Kind);
         Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ReplaceActive(marker)).Kind);
-        Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive()).Kind);
+        using var deadline = new SupervisedKeycloakStopDeadline();
+        Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive(deadline)).Kind);
         Assert.False(lease.HasActive);
 
         lease.WriteNewActive(marker);
@@ -236,7 +238,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
 
         using var deadline = new SupervisedKeycloakStopDeadline();
         var mismatch = Assert.Throws<QualifiedOwnershipFailure>(() =>
-            SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, deadline, conflicting));
+            lease.ClearActive(deadline, conflicting));
         Assert.Equal("MarkerChanged", mismatch.Kind);
         Assert.Equal(marker, lease.ReadActive());
 
@@ -244,10 +246,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         using var cancelledDeadline = new SupervisedKeycloakStopDeadline(cancelled.Token);
         cancelled.Cancel();
         Assert.Throws<OperationCanceledException>(() =>
-            SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, cancelledDeadline, marker));
+            lease.ClearActive(cancelledDeadline, marker));
         Assert.Equal(marker, lease.ReadActive());
 
-        SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, deadline, marker);
+        lease.ClearActive(deadline, marker);
         Assert.False(lease.HasActive);
     }
 
@@ -261,10 +263,68 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         lease.WriteNewActive(marker);
 
         using var deadline = new SupervisedKeycloakStopDeadline(timeProvider: new MarkerClearClock(lease));
-        Assert.Throws<TimeoutException>(() => SupervisedKeycloakOwnership.ClearVerifiedMarker(lease, deadline, marker));
+        Assert.Throws<TimeoutException>(() => lease.ClearActive(deadline, marker));
 
         Assert.True(lease.HasActive);
         Assert.Equal(marker, lease.ReadActive());
+        Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ClearAfterUnlinkWithFailedDirectorySyncRestoresOnlyAMissingMarker(bool hasReplacement)
+    {
+        if (!Supported()) return;
+        using var folder = new PrivateFolder();
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        var marker = """{"OwnerId":"original"}"""u8.ToArray();
+        var replacement = """{"OwnerId":"replacement"}"""u8.ToArray();
+        var path = TestPathUtils.PathUnder(lease.Path, "active.json");
+        var replacementPath = TestPathUtils.PathUnder(lease.Path, "replacement.json");
+        if (hasReplacement)
+        {
+            File.WriteAllBytes(replacementPath, replacement);
+            File.SetUnixFileMode(replacementPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        lease.WriteNewActive(marker);
+        using var deadline = new SupervisedKeycloakStopDeadline();
+
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive(deadline, marker, syncDirectory: () =>
+        {
+            Assert.False(File.Exists(path));
+            if (hasReplacement) File.Move(replacementPath, path);
+            return false;
+        }));
+
+        Assert.Equal("ClearUncertain", failure.Kind);
+        Assert.Equal(hasReplacement ? replacement : marker, File.ReadAllBytes(path));
+        Assert.True(lease.HasRetainedActiveMarker());
+        if (!hasReplacement) Assert.Equal(marker, lease.ReadActive());
+    }
+
+    [Fact]
+    public void ClearAfterUnlinkWithFailedDirectorySyncDoesNotRestoreToAChangedLock()
+    {
+        if (!Supported()) return;
+        using var folder = new PrivateFolder();
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        var marker = """{"OwnerId":"original"}"""u8.ToArray();
+        var replacementLock = TestPathUtils.PathUnder(lease.Path, "replacement.lock");
+        File.WriteAllBytes(replacementLock, []);
+        File.SetUnixFileMode(replacementLock, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        lease.WriteNewActive(marker);
+        using var deadline = new SupervisedKeycloakStopDeadline();
+
+        var failure = Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive(deadline, marker, syncDirectory: () =>
+        {
+            File.Move(replacementLock, TestPathUtils.PathUnder(lease.Path, "owner.lock"), overwrite: true);
+            return false;
+        }));
+
+        Assert.Equal("LeaseAnchorChanged", failure.Kind);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(lease.Path, "active.json")));
+        Assert.True(lease.HasRetainedActiveMarker());
     }
 
     [Fact]
@@ -351,7 +411,8 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
 
         File.Move(replacementPath, activePath, overwrite: true);
 
-        Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive()).Kind);
+        using var deadline = new SupervisedKeycloakStopDeadline();
+        Assert.Equal("MarkerChanged", Assert.Throws<QualifiedOwnershipFailure>(() => lease.ClearActive(deadline)).Kind);
         Assert.Equal(marker, File.ReadAllBytes(activePath));
     }
 
@@ -374,23 +435,19 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
     }
 
     [Fact]
-    public void RecoveryNeverClobbersMarkerAndDisposedLeaseRejectsFurtherOperations()
+    public void DisposedLeaseRejectsFurtherMarkerOperations()
     {
         if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"recovered\"}"u8.ToArray();
-        var competing = "{\"Phase\":\"newer\"}"u8.ToArray();
         var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
-        lease.RestoreActive(marker);
-
-        Assert.Equal("QualifiedActiveOwner", Assert.Throws<QualifiedOwnershipFailure>(
-            () => lease.RestoreActive(competing)).Kind);
-        Assert.Equal(marker, lease.ReadActive());
+        lease.WriteNewActive(marker);
 
         lease.Dispose();
         Assert.Throws<ObjectDisposedException>(() => _ = lease.HasActive);
         Assert.Throws<ObjectDisposedException>(() => lease.ReadActive());
-        Assert.Throws<ObjectDisposedException>(() => lease.ClearActive());
+        using var deadline = new SupervisedKeycloakStopDeadline();
+        Assert.Throws<ObjectDisposedException>(() => lease.ClearActive(deadline));
         Assert.Equal(marker, File.ReadAllBytes(TestPathUtils.PathUnder(lease.Path, "active.json")));
     }
 

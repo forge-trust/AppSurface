@@ -362,14 +362,19 @@ public sealed class AppSurfaceKeycloakOptions
 
     private bool IsAllowedCallbackUri(Uri? uri, string expectedPath) =>
         uri is not null && uri.IsAbsoluteUri
-        && (IsLoopbackHttpUri(uri) || uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
-            && ApprovedHttpsOrigins.Any(origin => origin.IsAbsoluteUri && origin.GetLeftPart(UriPartial.Authority) == uri.GetLeftPart(UriPartial.Authority)))
+        && (IsLoopbackHttpUri(uri) || IsApprovedHttpsAuthority(uri.GetLeftPart(UriPartial.Authority)))
         && string.Equals(uri.AbsolutePath, expectedPath, StringComparison.Ordinal)
         && string.IsNullOrEmpty(uri.Query)
         && string.IsNullOrEmpty(uri.Fragment)
         && string.IsNullOrEmpty(uri.UserInfo)
         && !uri.OriginalString.Contains("%2f", StringComparison.OrdinalIgnoreCase)
         && !uri.OriginalString.Contains("%5c", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Matches exact authority text from an approved default-port HTTPS origin.</summary>
+    /// <remarks>Callers validate their own URI paths. Authority text has no trailing slash.</remarks>
+    internal bool IsApprovedHttpsAuthority(string authority) =>
+        ApprovedHttpsOrigins.Any(origin => origin is not null && RealmReconciler.IsDefaultPortHttpsOrigin(origin)
+            && string.Equals(origin.GetLeftPart(UriPartial.Authority), authority, StringComparison.Ordinal));
 
     private static bool IsLoopbackHttpUri(Uri uri) =>
         (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal) || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal))

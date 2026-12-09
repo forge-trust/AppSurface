@@ -141,10 +141,11 @@ public sealed class KeycloakOwnerHeartbeatTests
         var owner = Guid.NewGuid().ToString("N");
         using var listener = StartLoopbackListener(out var port);
         var clock = new ManualTimeProvider();
+        var timeout = TimeSpan.FromSeconds(30);
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var prefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var accepting = KeycloakOwnerHeartbeat.AcceptAsync(
-            listener, owner, TimeSpan.FromMilliseconds(120), CancellationToken.None,
+            listener, owner, timeout, CancellationToken.None,
             () => ready.TrySetResult(), clock, consumed => { if (consumed >= 5) prefixRead.TrySetResult(); });
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(1));
         using var client = new TcpClient();
@@ -152,7 +153,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         var frame = Frame(owner);
         await client.GetStream().WriteAsync(frame.AsMemory(0, 5));
         await prefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        clock.Advance(TimeSpan.FromMilliseconds(121));
+        clock.Advance(timeout + TimeSpan.FromSeconds(1));
         await client.GetStream().WriteAsync(frame.AsMemory(5));
 
         var completed = await Task.WhenAny(accepting, Task.Delay(TimeSpan.FromSeconds(1)));
@@ -226,6 +227,22 @@ public sealed class KeycloakOwnerHeartbeatTests
             KeycloakOwnerHeartbeat.AcceptAsync(12000, Guid.NewGuid().ToString("N"), TimeSpan.FromDays(25), CancellationToken.None));
     }
 
+    [Fact]
+    public void RejectsANonLoopbackListenerBeforeAcceptingAnOwner()
+    {
+        using var listener = new TcpListener(IPAddress.Any, 0);
+        listener.Start();
+
+        var error = Assert.Throws<ArgumentException>(() =>
+        {
+            _ = KeycloakOwnerHeartbeat.AcceptAsync(
+                listener, Guid.NewGuid().ToString("N"), TestTimeout, CancellationToken.None);
+        });
+
+        Assert.Equal("listener", error.ParamName);
+        Assert.True(listener.Server.IsBound);
+    }
+
     [Theory]
     [InlineData(1023)]
     [InlineData(1024)]
@@ -296,6 +313,26 @@ public sealed class KeycloakOwnerHeartbeatTests
     }
 
     [Fact]
+    public async Task ExpiredInitialDeadlineDisposesAnOwnerAlreadyQueuedForAcceptance()
+    {
+        var owner = Guid.NewGuid().ToString("N");
+        var timeout = TimeSpan.FromSeconds(30);
+        using var listener = StartLoopbackListener(out var port);
+        var clock = new ManualTimeProvider();
+        using var client = new TcpClient();
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(
+            listener, owner, timeout, CancellationToken.None,
+            () =>
+            {
+                client.ConnectAsync(IPAddress.Loopback, port).GetAwaiter().GetResult();
+                clock.Advance(timeout);
+            }, clock);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => accepting);
+        Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+    }
+
+    [Fact]
     public async Task PartialHeartbeatTimesOutAndEndsMonitoring()
     {
         var owner = Guid.NewGuid().ToString("N");
@@ -356,10 +393,40 @@ public sealed class KeycloakOwnerHeartbeatTests
         {
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
             Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            using var cancellation = new CancellationTokenSource();
+            var prefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var monitoring = heartbeat.WaitForLossAsync(cancellation.Token,
+                consumed => { if (consumed >= 1) prefixRead.TrySetResult(); });
+            await client.GetStream().WriteAsync(Frame(owner).AsMemory(0, 1));
+            await prefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            cancellation.Cancel();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => heartbeat.WaitForLossAsync(cancellation.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => monitoring);
+            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+        }
+    }
+
+    [Fact]
+    public async Task CancellationDuringInjectedAcknowledgementDisposesAndPropagates()
+    {
+        var (heartbeat, client, _) = await ConnectOwnerAsync(Guid.NewGuid().ToString("N"), TestTimeout);
+        await using (heartbeat)
+        using (client)
+        using (var cancellation = new CancellationTokenSource())
+        {
+            var writeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var acknowledgement = heartbeat.AcknowledgeAsync(token =>
+            {
+                Assert.Equal(cancellation.Token, token);
+                writeStarted.TrySetResult();
+                cancellation.Cancel();
+                return Task.FromCanceled(token);
+            }, cancellation.Token);
+
+            await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => acknowledgement);
+            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => heartbeat.WaitForLossAsync(CancellationToken.None));
         }
     }
 

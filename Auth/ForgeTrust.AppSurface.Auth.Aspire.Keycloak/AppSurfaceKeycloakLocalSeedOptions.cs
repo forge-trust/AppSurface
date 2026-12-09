@@ -16,7 +16,7 @@ public sealed class AppSurfaceKeycloakLocalSeedOptions
     /// The default is <c>Development</c>, <c>Test</c>, and <c>Testing</c>. Publish and every execution operation
     /// other than Aspire <c>Run</c> are always denied, even when this list contains a deployment-like environment.
     /// </remarks>
-    public IList<string> AllowedEnvironmentNames { get; } = ["Development", "Test", "Testing"];
+    public IList<string> AllowedEnvironmentNames { get; } = [.. AppSurfaceKeycloakLocalSeedPolicy.DefaultEnvironmentNames];
 
     internal AppSurfaceKeycloakLocalSeed? Predecessor { get; private set; }
 

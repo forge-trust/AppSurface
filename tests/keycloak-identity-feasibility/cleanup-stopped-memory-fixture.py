@@ -6,6 +6,7 @@ active state, and refuses other failed-run kinds. An independent stopped observe
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import time
 import uuid
 
 import memory_fixture as boundary
-from replay_environment import read_json_receipt
+from replay_environment import CleanupProgress, read_json_receipt
 
 
 def main():
@@ -36,6 +37,9 @@ def main():
             or not root.name.startswith("i888-memory-run-") or root.stat().st_uid != os.getuid()):
         raise ValueError("unqualified private fixture root")
     observation = json.loads((root / "stopped-observation.json").read_text())
+    expected_lock = failed.get("ownerLockIdentity")
+    if not isinstance(expected_lock, dict) or observation.get("ownerLockIdentity") != expected_lock:
+        raise ValueError("original fixture owner lock identity unavailable or changed")
     config = observation["config"]
     resources = observation["resources"]
     if (not observation["injectObserverFailure"] or config["root"] != str(root)
@@ -49,17 +53,19 @@ def main():
     for member, _ in resources:
         if any(member[key] != config[key] for key in ("root", "runId", "daemonId", "imageId")):
             raise ValueError("foreign fixture resource")
-    args.evidence.mkdir(parents=True, exist_ok=False)
-    docker = boundary.Docker()
     expected = {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}
     started = time.monotonic()
     deadline = started + boundary.STOP_LIMIT
     active = root / "active.json"
     private_input = Path(config["privateInput"])
-    with boundary.held_lock(root):
+    with boundary.open_existing_owner_lock(root) as owner_lock:
+        fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        boundary.require_owner_lock(root, owner_lock, expected_lock)
         marker_before = active.read_bytes()
         if json.loads(marker_before) != expected or not private_input.is_file():
             raise RuntimeError("failure did not retain active owner and private input")
+        args.evidence.mkdir(parents=True, exist_ok=False)
+        docker = boundary.Docker()
         boundary.durable_new(args.evidence / "retained-at-failure.json", {
             "activeOwner": expected, "privateInputExists": True, "originalPassed": failed["passed"],
             "originalFault": failed["fault"], "originalReceiptSha256": original_receipt.sha256})
@@ -68,9 +74,10 @@ def main():
         cleanup_observation = root / ("fixture-cleanup-observation-" + uuid.uuid4().hex + ".json")
         boundary.durable_new(cleanup_observation, observation)
         observed = boundary.run_stopped_observer(cleanup_observation, deadline)
-        preclean = boundary.read_stopped_observation(observed, (identifier for _, identifier in resources))
+        preclean = boundary.read_stopped_observation(observed, (identifier for _, identifier in resources), expected_lock)
         if preclean is None:
             raise RuntimeError("independent cleanup observation unavailable")
+        boundary.require_owner_lock(root, owner_lock, expected_lock)
         boundary.durable_new(args.evidence / "preclean.json", preclean)
 
         source_hashes = {
@@ -81,44 +88,43 @@ def main():
                   "workloadsStarted": False, "workloadsStopped": False, "activeMarkerRetained": None,
                   "retainedMarkerUnchanged": None, "originalFailurePreserved": True,
                   "originalReceiptSha256": original_receipt.sha256, "privateInputRemovedAfterObservation": False,
+                  "ownerLockIdentity": expected_lock,
                   "sourceSha256": source_hashes["cleanup-stopped-memory-fixture.py"],
                   "sourceHashes": source_hashes}
-        removed = []
-        unconfirmed_removal = None
+
+        def require_unchanged_owner():
+            boundary.require_unchanged_owner(root, owner_lock, expected_lock, marker_before, deadline)
+
+        progress = CleanupProgress(require_unchanged_owner)
+
+        def remove_container(member, identifier):
+            docker.run("rm", identifier, deadline=deadline)
+            if boundary.container_ids_by_exact_name(docker, member["name"], deadline=deadline):
+                raise RuntimeError("fixture removal unavailable")
+
+        def remove_private_input():
+            private_input.unlink()
+            boundary.sync_directory(root)
 
         def write_receipt():
-            result["resourcesRemoved"] = list(reversed(removed))
+            result["resourcesRemoved"] = list(reversed(progress.acknowledged.get("remove-container", ())))
+            result["privateInputRemovedAfterObservation"] = bool(progress.acknowledged.get("remove-private-input"))
             result["seconds"] = time.monotonic() - started
             boundary.durable_new(args.evidence / "receipt.json", result)
 
         try:
             for member, identifier in reversed(resources):
-                step = {"operation": "verify-stopped-container", "target": identifier}
+                progress.step = {"operation": "verify-stopped-container", "target": identifier}
                 boundary.verify_stopped(docker, member, identifier, deadline)
-                step = {"operation": "remove-container", "target": identifier}
-                unconfirmed_removal = step
-                docker.run("rm", identifier, deadline=deadline)
-                if docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + member["name"] + "$",
-                              deadline=deadline).stdout.strip():
-                    raise RuntimeError("fixture removal unavailable")
-                removed.append(identifier)
-                unconfirmed_removal = None
-            step = {"operation": "remove-private-input", "target": private_input.name}
-            boundary.remaining(deadline)
-            unconfirmed_removal = step
-            private_input.unlink()
-            boundary.sync_directory(root)
-            result["privateInputRemovedAfterObservation"] = True
-            unconfirmed_removal = None
-            step = {"operation": "verify-cleanup-completion"}
-            if active.read_bytes() != marker_before:
-                raise RuntimeError("failed active marker changed")
-            boundary.remaining(deadline)
+                progress.remove("remove-container", identifier, remove_container, member, identifier)
+            progress.remove("remove-private-input", private_input.name, remove_private_input)
+            progress.step = {"operation": "verify-cleanup-completion"}
+            require_unchanged_owner()
         except Exception as error:
-            if removed or unconfirmed_removal is not None:
+            if progress.removal_attempted:
                 result["failure"] = {
-                    "step": step, "type": type(error).__name__, "message": str(error)[:240],
-                    "unconfirmedRemoval": unconfirmed_removal,
+                    "step": progress.step, "type": type(error).__name__, "message": str(error)[:240],
+                    "unconfirmedRemoval": progress.unconfirmed_removal,
                 }
                 try:
                     marker_after = active.read_bytes()

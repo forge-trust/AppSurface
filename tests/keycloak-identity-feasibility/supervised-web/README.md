@@ -21,6 +21,15 @@ to the separate adversarial proof cases. `AdminAuthority` is `https://localhost:
 including when `Authority` uses the public tunnel issuer. `Authority` is the logical issuer. The web validates its host
 and port while connecting through loopback on `KeycloakPort`. The seed uses `AdminAuthority` for the local Admin API.
 Each fixture permits only its configured issuer and a synthetic `seeded-user`.
+The confidential web fixture admits 1 to 16,384 bytes of reference JSON, matching the worker's byte limit.
+It rejects a short read or trailing bytes before deserializing the reference and resolving the credential.
+Run the [Docker-free reference boundary regression](../verify-supervised-web-reference.py) with the pinned SDK
+and the prepared composition's `code` directory.
+
+```sh
+python3 -B tests/keycloak-identity-feasibility/verify-supervised-web-reference.py \
+  --dotnet /path/to/dotnet --assembly-directory /path/to/prepared/code
+```
 
 | Fixture | Realm and client | Mode | Callbacks |
 | --- | --- | --- | --- |
@@ -31,7 +40,7 @@ Each fixture permits only its configured issuer and a synthetic `seeded-user`.
 The private seed input carries `AdminUsername`, `AdminPassword`, and `UserPassword`. The synthetic username is fixed
 in the fixture. Older fixture transports may include the same username explicitly. The input is read from
 the seed-only mount and is never copied to argv, environment variables, receipts, or output. A seed requires a real
-worker receipt whose `Ready` field is true, either at the top level or under `result`. In `fail` mode it writes
+worker receipt with the JSON boolean `true` at `result.Ready`. In `fail` mode it writes
 `{"createdOrPreserved":false,"expectedSubject":null,"code":"InjectedRequiredSeedFailure"}` and exits 31 before
 requesting an Admin API token or looking up or mutating users. In `success` mode it creates the synthetic user when
 absent, preserves only the exact synthetic fixture user on a retry, sets the private password, idempotently assigns
@@ -39,8 +48,8 @@ the `viewer` realm role, verifies the resulting user and role, writes a lowercam
 arguments return 64, cancellation returns 124, and other failures return 32 with only a generic stage and exception
 type in diagnostics.
 
-The Skoolit seed also declares the admin-only `skoolit_app_user_id` profile attribute, reads its value back, and
-records the expected synthetic application subject. The web verifies the validated issuer and Keycloak subject
+The Skoolit seed also declares the single-valued, admin-only `skoolit_app_user_id` profile attribute, reads its value back,
+and records the expected synthetic application subject. The web verifies the validated issuer and Keycloak subject
 against the seed receipt and checks the projected `appsurface.subject_id` against that synthetic subject.
 
 Each web validates the seed receipt. The confidential web also validates the metadata-only

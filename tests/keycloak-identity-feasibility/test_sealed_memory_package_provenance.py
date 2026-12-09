@@ -134,6 +134,50 @@ class SealedMemoryPackageProvenanceTests(unittest.TestCase):
         self.assertFalse(self.package_path.exists())
         self.assertEqual(b"replacement adapter archive", self.adapter_path.read_bytes())
 
+    def test_receipt_reuses_probe_source_bytes_from_preflight(self):
+        self.write_adapter(self.closure)
+        self.write_preparation()
+        checkout_probe = SCRIPT_DIRECTORY / "memory-library-probe/Program.cs"
+        original_probe_source = checkout_probe.read_bytes()
+        changed_probe_source = original_probe_source + b"\n// changed after preflight\n"
+        original_read_bytes = Path.read_bytes
+        checkout_probe_reads = 0
+
+        def changing_read_bytes(path):
+            nonlocal checkout_probe_reads
+            if path == checkout_probe:
+                checkout_probe_reads += 1
+                return original_probe_source if checkout_probe_reads == 1 else changed_probe_source
+            return original_read_bytes(path)
+
+        with patch.object(Path, "read_bytes", changing_read_bytes):
+            result, receipt = self.run_replay()
+
+        self.assertEqual(1, result)
+        self.assertFalse(receipt["passed"])
+        self.assertTrue(receipt["activeMarkerRetained"])
+        self.assertEqual(1, checkout_probe_reads)
+        assertions = {check["name"]: check["passed"] for check in receipt["assertions"]}
+        self.assertTrue(assertions["compiled-probe-source-current"])
+        self.assertEqual(hashlib.sha256(original_probe_source).hexdigest(),
+                         receipt["sourceHashes"]["memory-library-probe/Program.cs"])
+
+    def test_worker_anchor_receipt_hashes_entrypoint_and_volume_handler_sources(self):
+        self.write_adapter(self.closure)
+        self.write_preparation()
+
+        result, receipt = self.run_replay()
+
+        self.assertEqual(1, result)
+        for relative_path in (
+                "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs",
+                "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakAnchorCommand.cs",
+                "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakWorkerInputs.cs",
+                "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakVolumeCommands.cs"):
+            source_path = (SCRIPT_DIRECTORY / relative_path).resolve()
+            self.assertEqual(hashlib.sha256(source_path.read_bytes()).hexdigest(),
+                             receipt["sourceHashes"][relative_path])
+
     def test_missing_adapter_runtimeconfig_rejects_before_launch(self):
         # The staged tree still has the runtimeconfig. It cannot supply a missing package member.
         incomplete = self.closure.copy()
@@ -148,6 +192,20 @@ class SealedMemoryPackageProvenanceTests(unittest.TestCase):
         self.assertEqual("ValueError: packed worker is missing entry-point files: " + WORKER_RUNTIME_CONFIG, receipt["fault"])
         self.assertNotIn("complete-worker-payload-is-extracted-candidate",
                          {check["name"] for check in receipt["assertions"] if check["passed"]})
+
+    def test_adapter_open_failure_records_the_pure_snapshot_digest(self):
+        self.write_adapter(self.closure)
+        self.write_preparation()
+        pure_sha256 = hashlib.sha256(self.package_path.read_bytes()).hexdigest()
+        self.adapter_path.unlink()
+
+        result, receipt = self.run_replay()
+
+        self.docker.run.assert_not_called()
+        self.assertEqual(1, result)
+        self.assertTrue(receipt["fault"].startswith("FileNotFoundError:"))
+        self.assertEqual(pure_sha256, receipt["packageSha256"])
+        self.assertIsNone(receipt["adapterPackageSha256"])
 
     def test_changed_compiled_reader_rejects_before_launch(self):
         self.write_adapter(self.closure)
@@ -231,6 +289,64 @@ class SealedMemoryPackageProvenanceTests(unittest.TestCase):
                     self.assertIn("--init", command)
                     self.assertNotIn("--pid", command)
 
+    def test_changed_marker_refuses_further_primary_replay_cleanup(self):
+        self.write_adapter(self.closure)
+        self.write_preparation()
+        self.docker.inspect.return_value["State"] = {"Pid": 0}
+        active_marker = None
+        replaced_bytes = None
+        removals = []
+        observer_deadlines = []
+
+        def join_readers(docker, config, root, value, check, evidence, resources, attachments, assembly):
+            nonlocal active_marker
+            active_marker = root / "active.json"
+            for role in ("worker", "web", "foreign"):
+                resources.append(({**config, "name": config["name"] + "-" + role}, role + "-id"))
+            return {"passed": True}
+
+        def observe_stopped(path, deadline):
+            observer_deadlines.append(deadline)
+            request = json.loads(path.read_text())
+            snapshot = {
+                "independentProcess": True, "leaseHeld": True, "activeHeld": True,
+                "ownerLockIdentity": request["ownerLockIdentity"],
+                "states": [{"containerId": identifier, "status": "exited", "pid": 0}
+                           for _, identifier in request["resources"]],
+            }
+            return CompletedProcess([], 0, json.dumps(snapshot), "")
+
+        def run_docker(*command, deadline=None):
+            nonlocal replaced_bytes
+            if command[0] == "create":
+                return CompletedProcess(command, 0, "a" * 64, "")
+            if command[0] == "rm":
+                self.assertTrue((self.evidence / "preclean.json").is_file())
+                removals.append((command[1], deadline))
+            else:
+                self.assertEqual("ps", command[0])
+                if replaced_bytes is None:
+                    replaced_bytes = active_marker.read_bytes() + b"\n"
+                    active_marker.write_bytes(replaced_bytes)
+            return CompletedProcess(command, 0, "", "")
+
+        self.docker.run.side_effect = run_docker
+        boundary = self.runner.boundary
+        with patch.object(self.runner, "joined_readers", side_effect=join_readers), \
+                patch.object(self.runner.time, "monotonic", return_value=100.0), \
+                patch.object(boundary, "inspect_profile", return_value={}), \
+                patch.object(boundary, "verify_stopped"), patch.object(boundary, "stop_owned"), \
+                patch.object(boundary, "run_stopped_observer", side_effect=observe_stopped):
+            status, receipt = self.run_replay()
+
+        self.assertEqual([130.0], observer_deadlines)
+        self.assertEqual([("foreign-id", 130.0)], removals)
+        self.assertEqual(1, status)
+        self.assertEqual("RuntimeError: failed active marker changed", receipt["fault"])
+        self.assertTrue(receipt["activeMarkerRetained"])
+        self.assertEqual(replaced_bytes, active_marker.read_bytes())
+        self.assertTrue((active_marker.parent / "private-input.json").is_file())
+
     def test_incomplete_reader_with_matching_receipt_rejects_before_launch(self):
         self.write_adapter(self.closure)
         self.reader_runtimeconfig.unlink()
@@ -244,6 +360,19 @@ class SealedMemoryPackageProvenanceTests(unittest.TestCase):
         self.assertEqual("ValueError: memory reader is missing entry-point files: " + self.reader_runtimeconfig.name,
                          receipt["fault"])
         self.assertEqual(preparation_sha256, receipt["preparationSha256"])
+
+    def test_worker_file_that_matches_receipt_but_differs_from_archive_rejects_before_launch(self):
+        self.write_adapter(self.closure)
+        (self.prepared / "code" / WORKER_RUNTIME_CONFIG).write_bytes(b"changed worker runtimeconfig")
+        self.write_preparation()
+
+        result, receipt = self.run_replay()
+
+        self.docker.run.assert_not_called()
+        self.assertEqual(1, result)
+        self.assertFalse(receipt["passed"])
+        self.assertIn({"name": "runtime-payload-matches-preparation", "passed": True}, receipt["assertions"])
+        self.assertEqual("AssertionError: complete-worker-payload-is-extracted-candidate", receipt["fault"])
 
     def test_repacked_archive_with_same_payload_rejects_before_launch(self):
         self.write_adapter(self.closure)

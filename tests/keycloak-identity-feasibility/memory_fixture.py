@@ -5,13 +5,16 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
-import uuid
+from typing import Optional
 
 from replay_environment import FIXTURE_SDK_IMAGE as SDK
-from replay_environment import docker_endpoint, is_stopped_container_state, is_stopped_process_census
+from replay_environment import (commit_active_marker_clear, docker_endpoint, is_stopped_container_state,
+                                is_stopped_process_census, parse_single_inspect, publish_bytes_exclusive,
+                                sync_directory)
 
 LABEL = "issue888-supervised"
 STOP_LIMIT = 30.0
@@ -38,26 +41,11 @@ def require_memory_reader_payload(root: Path) -> None:
         raise ValueError("memory reader is missing entry-point files: " + ", ".join(missing))
 
 
-def durable_new(path, value):
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            json.dump(value, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, path)
-        temporary.unlink()
-        sync_directory(path.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def sync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+def durable_new(path, value) -> bytes:
+    """Publish JSON exclusively and return the exact bytes written."""
+    contents = json.dumps(value, sort_keys=True).encode("utf-8")
+    publish_bytes_exclusive(path, contents)
+    return contents
 
 
 def remaining(deadline, maximum=8):
@@ -67,42 +55,22 @@ def remaining(deadline, maximum=8):
     return value
 
 
-def commit_active_marker_clear(path: Path, expected: dict, deadline: float, *, injected_failure=None) -> float:
-    """Under the held lease after stop proof, commit the clear and return its monotonic completion time."""
-    if json.loads(path.read_bytes()) != expected:
-        raise RuntimeError("active record changed")
-    remaining(deadline)
-    path.unlink()
-    try:
-        sync_directory(path.parent)
-        if injected_failure is not None:
-            raise injected_failure
-        completed = time.monotonic()
-        if completed >= deadline:
-            raise TimeoutError("shared stop deadline exhausted")
-        return completed
-    except BaseException:
-        durable_new(path, expected)
-        raise
-
-
 def run_stopped_observer(path: Path, deadline: float):
     """Run the independent stopped observer within the caller's existing deadline."""
     command = [sys.executable, "-E", "-s", "-B", str(Path(__file__).resolve()), str(path), str(deadline)]
     return subprocess.run(command, capture_output=True, text=True, timeout=remaining(deadline, 15))
 
 
-def read_stopped_observation(result, expected_ids):
-    """Return the independent stop proof when it covers each expected container exactly once."""
+def read_stopped_observation(result, expected_ids, expected_lock):
+    """Return the independent stop proof for the recorded lease and exact container set."""
     if result.returncode != 0:
         return None
     try:
         observation = json.loads(result.stdout)
     except json.JSONDecodeError:
         return None
-    if not isinstance(observation, dict) or any(
-        observation.get(key) is not True for key in ("independentProcess", "leaseHeld", "activeHeld")
-    ):
+    if (not isinstance(observation, dict) or observation.get("ownerLockIdentity") != expected_lock
+            or any(observation.get(key) is not True for key in ("independentProcess", "leaseHeld", "activeHeld"))):
         return None
 
     expected = tuple(expected_ids)
@@ -141,7 +109,12 @@ class Docker:
         return self.run("info", "--format", "{{.ID}}", deadline=deadline).stdout.strip()
 
     def inspect(self, name, deadline=None):
-        return json.loads(self.run("inspect", name, deadline=deadline).stdout)[0]
+        return parse_single_inspect(self.run("inspect", name, deadline=deadline).stdout)
+
+
+def container_ids_by_exact_name(docker, name: str, *, deadline: Optional[float] = None) -> str:
+    """Return Docker's trimmed full-ID output for the exact container name."""
+    return docker.run("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$", deadline=deadline).stdout.strip()
 
 
 def container_create_args(config: dict, *arguments: str, entrypoint: str, interactive: bool) -> list[str]:
@@ -214,10 +187,50 @@ def held_lock(root):
     return stream
 
 
+def open_existing_owner_lock(root):
+    """Open the fixture lock without creating it or following a link."""
+    try:
+        return open(root / "owner.lock", "r+b",
+                    opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+    except OSError as error:
+        raise RuntimeError("fixture owner lock unavailable") from error
+
+
+def owner_lock_identity(root, stream):
+    """Identify the one private, regular owner lock referenced by both the descriptor and path."""
+    opened = os.fstat(stream.fileno())
+    try:
+        named = (root / "owner.lock").lstat()
+    except FileNotFoundError as error:
+        raise RuntimeError("fixture owner lock changed") from error
+    if (not stat.S_ISREG(opened.st_mode) or stat.S_IMODE(opened.st_mode) != 0o600
+            or opened.st_uid != os.getuid() or opened.st_nlink != 1
+            or not os.path.samestat(opened, named) or opened.st_ctime_ns != named.st_ctime_ns):
+        raise RuntimeError("fixture owner lock changed or unsafe")
+    return {"device": opened.st_dev, "inode": opened.st_ino, "ctimeNs": opened.st_ctime_ns}
+
+
+def require_owner_lock(root, stream, expected):
+    """Reject an owner lock that differs from the replay's original incarnation."""
+    identity = owner_lock_identity(root, stream)
+    if (not isinstance(expected, dict) or any(type(value) is not int for value in expected.values())
+            or identity != expected):
+        raise RuntimeError("fixture owner lock changed")
+    return identity
+
+
+def require_unchanged_owner(root, stream, expected_lock, expected_marker_bytes, deadline):
+    """Qualify sealed-memory cleanup against the held lease, marker bytes, and stop deadline."""
+    require_owner_lock(root, stream, expected_lock)
+    if (root / "active.json").read_bytes() != expected_marker_bytes:
+        raise RuntimeError("failed active marker changed")
+    remaining(deadline)
+
+
 def verify_stopped(docker, config, identifier, deadline):
     if docker.daemon(deadline) != config["daemonId"]:
         raise RuntimeError("daemon changed")
-    by_name = docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + config["name"] + "$", deadline=deadline).stdout.strip()
+    by_name = container_ids_by_exact_name(docker, config["name"], deadline=deadline)
     if by_name != identifier:
         raise RuntimeError("container name incarnation unavailable")
     item = inspect_profile(docker.inspect(identifier, deadline), config, identifier)
@@ -246,28 +259,33 @@ def observe_stop(path: Path, deadline: float) -> int:
     if (root.parent != MEMORY_FIXTURE_ROOT_PARENT or not root.name.startswith("i888-memory-run-")
             or root.stat().st_uid != os.getuid()):
         raise ValueError("unqualified observation root")
-    docker = Docker()
-    with (root / "owner.lock").open("a+b") as contender:
+    with open_existing_owner_lock(root) as contender:
+        expected_lock = observation.get("ownerLockIdentity")
+        require_owner_lock(root, contender, expected_lock)
         try:
             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             pass
         else:
             raise RuntimeError("owner lease was released before stopped observation")
-    expected = {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}
-    if json.loads((root / "active.json").read_text()) != expected:
-        raise RuntimeError("active owner changed before stopped observation")
-    if observation.get("injectObserverFailure"):
-        print(json.dumps(INJECTED_STOP_OBSERVER_OUTPUT))
-        return INJECTED_STOP_OBSERVER_EXIT_CODE
-    states = []
-    for member, identifier in observation["resources"]:
-        item = verify_stopped(docker, member, identifier, deadline)
-        states.append({"containerId": identifier, "status": item["State"]["Status"], "pid": item["State"]["Pid"]})
-    if json.loads((root / "active.json").read_text()) != expected:
-        raise RuntimeError("active owner changed during stopped observation")
-    remaining(deadline)
-    print(json.dumps({"independentProcess": True, "leaseHeld": True, "activeHeld": True, "states": states}))
+        require_owner_lock(root, contender, expected_lock)
+        expected = {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}
+        if json.loads((root / "active.json").read_text()) != expected:
+            raise RuntimeError("active owner changed before stopped observation")
+        docker = Docker()
+        if observation.get("injectObserverFailure"):
+            print(json.dumps(INJECTED_STOP_OBSERVER_OUTPUT))
+            return INJECTED_STOP_OBSERVER_EXIT_CODE
+        states = []
+        for member, identifier in observation["resources"]:
+            item = verify_stopped(docker, member, identifier, deadline)
+            states.append({"containerId": identifier, "status": item["State"]["Status"], "pid": item["State"]["Pid"]})
+        if json.loads((root / "active.json").read_text()) != expected:
+            raise RuntimeError("active owner changed during stopped observation")
+        identity = require_owner_lock(root, contender, expected_lock)
+        remaining(deadline)
+        print(json.dumps({"independentProcess": True, "leaseHeld": True, "activeHeld": True,
+                          "ownerLockIdentity": identity, "states": states}))
     return 0
 
 

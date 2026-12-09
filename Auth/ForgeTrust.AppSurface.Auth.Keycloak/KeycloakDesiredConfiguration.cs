@@ -58,7 +58,7 @@ public sealed record KeycloakIdentityProviderConfiguration(
 /// </summary>
 /// <param name="Realm">The realm identifier: 1–128 ASCII letters, digits, hyphens, underscores, or periods.</param>
 /// <param name="ClientId">The application-client identifier: 1–128 ASCII letters, digits, hyphens, underscores, or periods.</param>
-/// <param name="Authority">The exact OIDC issuer URI, including the <c>/realms/{Realm}</c> path.</param>
+/// <param name="Authority">The exact absolute OIDC issuer URI, including the <c>/realms/{Realm}</c> path.</param>
 /// <param name="ClientMode">The required public or confidential client mode.</param>
 /// <param name="RedirectUris">Unique authorization callback URIs; at least one is required and at most 32 are accepted.</param>
 /// <param name="PostLogoutRedirectUris">Unique post-logout callback URIs; at least one is required and at most 32 are accepted.</param>
@@ -126,7 +126,8 @@ public sealed record KeycloakDesiredConfiguration(
     /// <summary>Validates this non-secret declaration without contacting Keycloak or resolving credentials.</summary>
     /// <exception cref="ArgumentException">The declaration is incomplete, unsupported, ambiguous, or exceeds a supported bound.</exception>
     /// <remarks>
-    /// Validation delegates semantic checks to the same finite validator used by the reconciliation core. Failures use
+    /// The issuer, browser callbacks, and web origins must be absolute URIs. Validation delegates semantic checks to
+    /// the same finite validator used by the reconciliation core. Failures use
     /// a generic message and do not echo declaration values. This method proves only that the declaration is locally
     /// well-formed; it does not prove provider acceptance, successful login, or that a later reconciliation will succeed.
     /// </remarks>
@@ -137,10 +138,10 @@ public sealed record KeycloakDesiredConfiguration(
     internal RealmReconcileDesired ToReconcileDesired()
     {
         if (!Enum.IsDefined(ClientMode)
-            || Authority is null
-            || !HasNoNullElements(RedirectUris)
-            || !HasNoNullElements(PostLogoutRedirectUris)
-            || !HasNoNullElements(WebOrigins)
+            || Authority is not { IsAbsoluteUri: true }
+            || !HasOnlyAbsoluteUris(RedirectUris)
+            || !HasOnlyAbsoluteUris(PostLogoutRedirectUris)
+            || !HasOnlyAbsoluteUris(WebOrigins)
             || !HasNoNullElements(Mappers)
             || !HasNoNullElements(IdentityProviders)
             || !HasNoNullElements(ApprovedHttpsOrigins)
@@ -191,6 +192,9 @@ public sealed record KeycloakDesiredConfiguration(
         }
         return desired;
     }
+
+    private static bool HasOnlyAbsoluteUris(ImmutableArray<Uri> values) =>
+        !values.IsDefault && values.All(static uri => uri is { IsAbsoluteUri: true });
 
     private static bool HasNoNullElements<T>(ImmutableArray<T> values)
         where T : class => !values.IsDefault && values.All(static value => value is not null);

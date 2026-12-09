@@ -32,20 +32,21 @@ public static class AppSurfaceKeycloakRealmGenerator
     }
 
     /// <summary>
-    /// Generates deterministic realm import JSON from validated options.
+    /// Generates deterministic legacy realm import JSON from validated options.
     /// </summary>
     /// <param name="options">The Keycloak proof options.</param>
     /// <returns>A JSON document suitable for Keycloak startup realm import.</returns>
+    /// <exception cref="AppSurfaceKeycloakException">The options are invalid or request managed identity declarations that require supervised reconciliation.</exception>
     public static string Generate(AppSurfaceKeycloakOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
+        EnsureImportSupported(options);
         return GenerateValidated(options);
     }
 
     private static string GenerateValidated(AppSurfaceKeycloakOptions options)
     {
-        EnsurePublicClient(options);
         var realm = new JsonObject
         {
             ["realm"] = options.Realm,
@@ -62,10 +63,11 @@ public static class AppSurfaceKeycloakRealmGenerator
     }
 
     /// <summary>
-    /// Writes deterministic realm import JSON into the configured import directory.
+    /// Writes deterministic legacy realm import JSON into the configured import directory.
     /// </summary>
     /// <param name="options">The Keycloak proof options.</param>
     /// <returns>The written realm import file path.</returns>
+    /// <exception cref="AppSurfaceKeycloakException">The options are invalid, request supervised reconciliation, or the import could not be written safely.</exception>
     public static string WriteRealmImport(AppSurfaceKeycloakOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -78,7 +80,7 @@ public static class AppSurfaceKeycloakRealmGenerator
 
     private static string WriteValidatedRealmImport(AppSurfaceKeycloakOptions options)
     {
-        EnsurePublicClient(options);
+        EnsureImportSupported(options);
         var path = AppSurfaceKeycloakRealmImportPaths.GetRealmImportFilePath(options.RealmImportDirectory, options.Realm);
         var temporaryPath = PathUtils.PathUnder(options.RealmImportDirectory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
         try
@@ -110,12 +112,29 @@ public static class AppSurfaceKeycloakRealmGenerator
         return path;
     }
 
-    private static void EnsurePublicClient(AppSurfaceKeycloakOptions options)
+    /// <summary>Identifies removal declarations that require reconciliation instead of a startup import.</summary>
+    internal static string? UnsupportedRemovalOption(AppSurfaceKeycloakOptions options) =>
+        options.RemovedMapperNames.Count != 0 || options.RemovedIdentityProviderAliases.Count != 0
+            ? $"{nameof(options.RemovedMapperNames)}/{nameof(options.RemovedIdentityProviderAliases)}" : null;
+
+    /// <summary>Identifies mapper or provider declarations that require supervised reconciliation.</summary>
+    internal static string? UnsupportedAdditionOption(AppSurfaceKeycloakOptions options) => options switch
+    {
+        { Mappers.Count: > 0 } => nameof(options.Mappers),
+        { IdentityProviders.Count: > 0 } => nameof(options.IdentityProviders),
+        _ => null,
+    };
+
+    private static void EnsureImportSupported(AppSurfaceKeycloakOptions options)
     {
         if (options.ClientMode != global::ForgeTrust.AppSurface.Auth.Keycloak.KeycloakClientMode.Public)
             throw new AppSurfaceKeycloakException(
                 AppSurfaceKeycloakDiagnosticCodes.InvalidOptions,
                 $"Problem: the legacy realm generator supports public clients only. Cause: confidential-client credentials are not part of a realm import. Fix: use the typed supervised registration flow. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings. Code: {AppSurfaceKeycloakDiagnosticCodes.InvalidOptions}.");
+        if ((UnsupportedRemovalOption(options) ?? UnsupportedAdditionOption(options)) is { } managedOption)
+            throw new AppSurfaceKeycloakException(
+                AppSurfaceKeycloakDiagnosticCodes.InvalidOptions,
+                $"Problem: {managedOption} requires supervised Keycloak reconciliation. Fix: use the typed supervised registration flow for managed mapper and provider declarations. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings. Code: {AppSurfaceKeycloakDiagnosticCodes.InvalidOptions}.");
     }
 
     private static JsonObject CreateClient(AppSurfaceKeycloakOptions options) =>

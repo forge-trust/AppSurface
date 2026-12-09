@@ -17,8 +17,8 @@ const args = process.argv.slice(2);
 const assertions = [];
 const safeNavigation = [];
 const localRoutes = [];
-const browserProcesses = [];
 const sockets = new Set();
+const localListeners = [];
 const contexts = [];
 const servers = [];
 const pendingLaunches = new Set();
@@ -26,6 +26,9 @@ const clients = [];
 const abort = new AbortController();
 const FLOW_BUDGET_MS = 48_000;
 const CLOSE_BUDGET_MS = 9_000;
+const TERM_EXIT_WAIT_MS = 700;
+const KILL_EXIT_WAIT_MS = 900;
+const PROXY_CLOSE_WAIT_MS = 1400;
 const TUNNEL_AUTHORITY_HOST = 'auth-dev.getskoolit.com';
 const TUNNEL_WEB_ORIGIN = 'https://app-dev.getskoolit.com';
 const fixtures = [
@@ -187,10 +190,33 @@ function loadPlaywrightClosure() {
 }
 
 function track(socket) {
+    if (sockets.has(socket)) return socket;
     sockets.add(socket);
     socket.on('error', () => socket.destroy());
     socket.once('close', () => sockets.delete(socket));
     return socket;
+}
+
+async function listenLocal(server) {
+    abort.signal.throwIfAborted();
+    const listener = { server, started: null };
+    localListeners.push(listener);
+    listener.started = new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+    });
+    await listener.started;
+    abort.signal.throwIfAborted();
+    return server.address().port;
+}
+
+async function closeLocalListener({ server, started }) {
+    // Keep closure queued even if a pending bind outlasts the cleanup deadline.
+    try { await started; } catch { return; }
+    await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+        try { server.closeAllConnections?.(); } catch { /* already closing */ }
+    });
 }
 
 function closeTrackedServer(entry) {
@@ -297,6 +323,19 @@ function readInputs() {
     chromium = loadPlaywrightClosure();
 }
 
+function forwardWebRequest(request, response, { path, headers }, onResponse) {
+    const outgoing = http.request({ hostname: '127.0.0.1', port: settings.web.port,
+        path, method: request.method, headers }, reply => {
+        onResponse?.();
+        response.writeHead(reply.statusCode, reply.headers);
+        reply.pipe(response);
+    });
+    outgoing.setTimeout(7000, () => outgoing.destroy());
+    outgoing.on('socket', track);
+    outgoing.on('error', () => response.destroy());
+    request.pipe(outgoing);
+}
+
 async function makeProxy() {
     const targets = new Map([[settings.authority.origin, {
         connectPort: settings.authority.port, workloadPort: settings.authority.port
@@ -331,22 +370,11 @@ async function makeProxy() {
             for (const name of Object.keys(headers)) {
                 if (name.startsWith('proxy-') || name === 'forwarded' || name.startsWith('x-forwarded-')) delete headers[name];
             }
-            const outgoing = http.request({ hostname: '127.0.0.1', port: settings.web.port,
-                path: request.url, method: request.method, headers }, reply => {
-                response.writeHead(reply.statusCode, reply.headers);
-                reply.pipe(response);
-            });
-            outgoing.setTimeout(7000, () => outgoing.destroy());
-            outgoing.on('socket', track);
-            outgoing.on('error', () => response.destroy());
-            request.pipe(outgoing);
+            forwardWebRequest(request, response, { path: request.url, headers });
         });
         appTls.on('connection', track);
-        await new Promise((resolve, reject) => {
-            appTls.once('error', reject);
-            appTls.listen(0, '127.0.0.1', resolve);
-        });
-        targets.set(settings.web.origin, { connectPort: appTls.address().port, workloadPort: settings.web.port });
+        const port = await listenLocal(appTls);
+        targets.set(settings.web.origin, { connectPort: port, workloadPort: settings.web.port });
     }
     const allowedOrigins = new Set([settings.web.origin, settings.authority.origin]);
     proxy = http.createServer((request, response) => {
@@ -358,17 +386,10 @@ async function makeProxy() {
             const headers = { ...request.headers };
             delete headers['proxy-authorization'];
             delete headers['proxy-connection'];
-            const outgoing = http.request({ hostname: '127.0.0.1', port: settings.web.port,
-                path: url.pathname + url.search, method: request.method, headers }, reply => {
+            forwardWebRequest(request, response, { path: url.pathname + url.search, headers }, () => {
                 localRoutes.push({ origin: url.origin, transport: 'HTTP', localAddress: '127.0.0.1',
                     localPort: settings.web.port, workloadPort: settings.web.port });
-                response.writeHead(reply.statusCode, reply.headers);
-                reply.pipe(response);
             });
-            outgoing.setTimeout(7000, () => outgoing.destroy());
-            outgoing.on('socket', track);
-            outgoing.on('error', () => response.destroy());
-            request.pipe(outgoing);
         } catch {
             deniedRequests++;
             response.writeHead(403);
@@ -401,13 +422,8 @@ async function makeProxy() {
             client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
         }
     });
-    return new Promise((resolve, reject) => {
-        proxy.once('error', reject);
-        proxy.listen(0, '127.0.0.1', () => {
-            proxyPort = proxy.address().port;
-            resolve(allowedOrigins);
-        });
-    });
+    proxyPort = await listenLocal(proxy);
+    return allowedOrigins;
 }
 
 async function launch(role, certificateException) {
@@ -425,11 +441,15 @@ async function launch(role, certificateException) {
     });
     let trackedLaunch;
     trackedLaunch = launching.then(server => {
-        const entry = { role, server, closePromise: null };
+        const entry = { role, server, child: null, pid: null, terminal: false, closePromise: null };
         servers.push(entry);
-        const child = server.process();
-        browserProcesses.push({ role, pid: child.pid ?? null, terminal: false });
-        if (cleanupStarted) void closeTrackedServer(entry);
+        try {
+            entry.child = server.process();
+            if (!entry.child) fail('ResourcesUnverified');
+            entry.pid = entry.child.pid ?? null;
+        } finally {
+            if (cleanupStarted) void closeTrackedServer(entry);
+        }
         return entry;
     }).finally(() => pendingLaunches.delete(trackedLaunch));
     pendingLaunches.add(trackedLaunch);
@@ -511,7 +531,9 @@ async function visible(locator) {
     try { return await locator.isVisible(); } catch { return false; }
 }
 
-async function keycloakChallenge(page, authorizationChecks) {
+async function visitLoginChallenge(page, authorizationChecks) {
+    const firstObservation = authorizationChecks.length;
+    await page.goto(settings.web.origin + '/login', { waitUntil: 'domcontentloaded', timeout: 8000 });
     await page.locator('#kc-form-login').waitFor({ state: 'visible', timeout: 7000 });
     const current = new URL(page.url());
     check('challenge-on-exact-authority', current.origin === settings.authority.origin);
@@ -521,7 +543,8 @@ async function keycloakChallenge(page, authorizationChecks) {
     let actionOrigin = '';
     try { actionOrigin = new URL(action, page.url()).origin; } catch { /* recorded by the assertion below */ }
     check('keycloak-form-action-on-authority', actionOrigin === settings.authority.origin);
-    check('authorize-client-callback-code-pkce-s256', authorizationChecks.length > 0
+    check('authorize-client-callback-code-pkce-s256',
+        authorizationChecks.slice(firstObservation).some(item => item.navigation)
         && authorizationChecks.every(item => item.client && item.callback && item.code && item.pkce));
 }
 
@@ -578,6 +601,7 @@ async function browserFlow(allowedOrigins) {
             if (url.origin !== settings.authority.origin) return;
             if (url.pathname === settings.authPath) {
                 authorizationChecks.push({
+                    navigation: request.isNavigationRequest(),
                     client: url.searchParams.get('client_id') === settings.clientId,
                     callback: url.searchParams.get('redirect_uri') === settings.callbackUrl,
                     code: url.searchParams.get('response_type') === 'code',
@@ -595,8 +619,7 @@ async function browserFlow(allowedOrigins) {
     });
 
     stage = 'keycloak-login-challenge';
-    await page.goto(settings.web.origin + '/login', { waitUntil: 'domcontentloaded', timeout: 8000 });
-    await keycloakChallenge(page, authorizationChecks);
+    await visitLoginChallenge(page, authorizationChecks);
 
     if (settings.themeCssPath) {
         stage = 'live-theme-edit';
@@ -670,8 +693,7 @@ async function browserFlow(allowedOrigins) {
         && (signedOut.facts.subject === null || signedOut.facts.subject === undefined || signedOut.facts.subject === ''));
 
     stage = 'post-logout-login-challenge';
-    await page.goto(settings.web.origin + '/login', { waitUntil: 'domcontentloaded', timeout: 8000 });
-    await keycloakChallenge(page, authorizationChecks);
+    await visitLoginChallenge(page, authorizationChecks);
     check('post-logout-keycloak-form-requires-login', await page.locator('#password').isVisible());
     check('no-foreign-origin-attempts', deniedRequests === 0);
     check('all-proxy-routes-target-observed-loopback-ports', localRoutes.length > 0
@@ -689,10 +711,16 @@ async function browserFlow(allowedOrigins) {
     check('no-console-errors', consoleErrors === 0);
 }
 
-async function waitForChildExit(child, milliseconds) {
-    if (child.exitCode !== null || child.signalCode !== null) return true;
+function childHasExited(child) {
+    return typeof child?.exitCode === 'number' || typeof child?.signalCode === 'string';
+}
+
+async function waitForChildExit(child, deadline) {
+    if (childHasExited(child)) return true;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
     return new Promise(resolve => {
-        const timer = setTimeout(() => finish(false), milliseconds);
+        const timer = setTimeout(() => finish(false), remaining);
         const finish = value => {
             clearTimeout(timer);
             child.removeListener('exit', onExit);
@@ -700,61 +728,51 @@ async function waitForChildExit(child, milliseconds) {
         };
         const onExit = () => finish(true);
         child.once('exit', onExit);
-        if (child.exitCode !== null || child.signalCode !== null) finish(true);
+        if (childHasExited(child)) finish(true);
     });
+}
+
+async function stopTrackedChildren(signal, deadline) {
+    const children = servers.map(entry => entry.child).filter(Boolean);
+    for (const child of children) {
+        if (!childHasExited(child)) {
+            try { child.kill(signal); } catch { /* child may already be gone */ }
+        }
+    }
+    await Promise.all(children.map(child => waitForChildExit(child, deadline)));
 }
 
 async function cleanup() {
     cleanupStarted = true;
     const deadline = performance.now() + CLOSE_BUDGET_MS;
-    const settle = async (operations, allotted) => {
-        const stopAt = Math.min(deadline, performance.now() + allotted);
-        const results = await withinBudget(Promise.allSettled(operations), stopAt);
-        return results;
-    };
+    // Reserve the final windows for escalation and closing the local network.
+    const processDeadline = deadline - PROXY_CLOSE_WAIT_MS;
+    const termDeadline = processDeadline - KILL_EXIT_WAIT_MS;
+    const gracefulDeadline = termDeadline - TERM_EXIT_WAIT_MS;
+    const settle = (operations, allotted) =>
+        withinBudget(Promise.allSettled(operations), Math.min(gracefulDeadline, performance.now() + allotted));
 
-    await settle([...pendingLaunches], CLOSE_BUDGET_MS);
+    await withinBudget(Promise.allSettled(pendingLaunches), gracefulDeadline);
     await settle(contexts.map(context => context.close()), 1700);
     await settle(clients.map(client => client.close()), 1500);
     await settle(servers.map(closeTrackedServer), 2600);
 
-    for (const entry of servers) {
-        const child = entry.server.process();
-        if (child.exitCode === null && child.signalCode === null) {
-            try { child.kill('SIGTERM'); } catch { /* child may already be gone */ }
-        }
-    }
-    await Promise.all(servers.map(entry => waitForChildExit(entry.server.process(), 700)));
-    for (const entry of servers) {
-        const child = entry.server.process();
-        if (child.exitCode === null && child.signalCode === null) {
-            try { child.kill('SIGKILL'); } catch { /* child may already be gone */ }
-        }
-    }
-    await Promise.all(servers.map(entry => waitForChildExit(entry.server.process(), 900)));
+    await stopTrackedChildren('SIGTERM', Math.min(termDeadline, performance.now() + TERM_EXIT_WAIT_MS));
+    await stopTrackedChildren('SIGKILL', Math.min(processDeadline, performance.now() + KILL_EXIT_WAIT_MS));
 
-    const proxyClose = Promise.all([proxy, appTls].filter(server => server?.listening)
-        .map(server => new Promise(resolve => server.close(resolve))));
+    const proxyClose = Promise.all(localListeners.map(closeLocalListener));
     const closingSockets = [...sockets].map(socket => new Promise(resolve => {
         socket.once('close', resolve);
         socket.destroy();
     }));
-    await withinBudget(Promise.all(closingSockets), deadline);
-    if (proxy) {
-        try { proxy.closeAllConnections?.(); } catch { /* already closing */ }
-        const remaining = Math.max(1, Math.min(1400, deadline - performance.now()));
-        proxyClosed = await withinBudget(proxyClose, performance.now() + remaining);
-    } else proxyClosed = true;
+    [proxyClosed] = await Promise.all([
+        localListeners.length === 0 || withinBudget(proxyClose, Math.min(deadline, performance.now() + PROXY_CLOSE_WAIT_MS)),
+        withinBudget(Promise.all(closingSockets), deadline),
+    ]);
 
-    for (const entry of servers) {
-        const child = entry.server.process();
-        const terminal = child.exitCode !== null || child.signalCode !== null;
-        const receiptEntry = browserProcesses.find(item => item.role === entry.role);
-        if (receiptEntry) receiptEntry.terminal = terminal;
-    }
-    resourcesClosed = pendingLaunches.size === 0 && browserProcesses.length === servers.length
-        && browserProcesses.every(item => item.terminal)
-        && sockets.size === 0 && proxyClosed && (!proxy || !proxy.listening) && (!appTls || !appTls.listening);
+    for (const entry of servers) entry.terminal = childHasExited(entry.child);
+    resourcesClosed = pendingLaunches.size === 0 && servers.every(entry => entry.terminal)
+        && sockets.size === 0 && proxyClosed && localListeners.every(({ server }) => !server.listening);
 }
 
 function writeReceipt(status, elapsedSeconds) {
@@ -771,7 +789,7 @@ function writeReceipt(status, elapsedSeconds) {
         elapsedSeconds,
         loginVerifiedSeconds,
         resourcesClosed,
-        browserProcesses,
+        browserProcesses: servers.map(({ role, pid, terminal }) => ({ role, pid, terminal })),
         safeNavigation,
         localRoutes,
         deniedRequests,

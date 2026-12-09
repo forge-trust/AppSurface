@@ -7,6 +7,9 @@
       <_AppSurfaceKeycloakWorkerAssemblyName />
       <_AppSurfaceKeycloakWorkerPackageDirectory />
     </PropertyGroup>
+    <ItemGroup>
+      <_AppSurfaceKeycloakWorkerRequiredSuffix Remove="@(_AppSurfaceKeycloakWorkerRequiredSuffix)" />
+    </ItemGroup>
     <XmlPeek
       XmlInputPath="$(MSBuildThisFileDirectory)ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props"
       Query="/Project/PropertyGroup/AppSurfaceKeycloakRealmReadyWorkerOutputDirectory/text()">
@@ -21,6 +24,11 @@
       XmlInputPath="$(MSBuildThisFileDirectory)ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props"
       Query="/Project/PropertyGroup/AppSurfaceKeycloakRealmReadyWorkerPackageDirectory/text()">
       <Output TaskParameter="Result" PropertyName="_AppSurfaceKeycloakWorkerPackageDirectory" />
+    </XmlPeek>
+    <XmlPeek
+      XmlInputPath="$(MSBuildThisFileDirectory)ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props"
+      Query="/Project/ItemGroup/AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix/@Include">
+      <Output TaskParameter="Result" ItemName="_AppSurfaceKeycloakWorkerRequiredSuffix" />
     </XmlPeek>
     <Error
       Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_AppSurfaceKeycloakWorkerOutputDirectory)', '^[a-z0-9]+(-[a-z0-9]+)*$'))"
@@ -48,17 +56,13 @@
       Code="ASKEYC022"
       Text="The installed AppSurface Keycloak package does not contain a realm-ready worker publish closure." />
     <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName).dll')"
+      Condition="'@(_AppSurfaceKeycloakWorkerRequiredSuffix)' == ''"
       Code="ASKEYC022"
-      Text="The installed AppSurface Keycloak package is missing the realm-ready worker assembly." />
+      Text="The installed AppSurface Keycloak package does not specify required worker entry-point files." />
     <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName).deps.json')"
+      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName)%(_AppSurfaceKeycloakWorkerRequiredSuffix.Identity)')"
       Code="ASKEYC022"
-      Text="The installed AppSurface Keycloak package is missing the realm-ready worker dependency manifest." />
-    <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName).runtimeconfig.json')"
-      Code="ASKEYC022"
-      Text="The installed AppSurface Keycloak package is missing the realm-ready worker runtime configuration." />
+      Text="The installed AppSurface Keycloak package is missing the realm-ready worker file $(_AppSurfaceKeycloakWorkerAssemblyName)%(_AppSurfaceKeycloakWorkerRequiredSuffix.Identity)." />
 
   </Target>
 

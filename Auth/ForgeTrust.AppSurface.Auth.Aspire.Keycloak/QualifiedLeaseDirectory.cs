@@ -191,9 +191,13 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
             if (staged) _ = unlinkat(_directory, temporary, 0);
         }
     }
-    internal void Delete(string name)
+    /// <summary>Unlinks a record and syncs its containing directory before reporting success.</summary>
+    /// <param name="name">The record name relative to the held directory.</param>
+    /// <param name="syncDirectory">An optional test substitute for the sync performed after unlink.</param>
+    internal void Delete(string name, Func<bool>? syncDirectory = null)
     {
-        if (unlinkat(_directory, name, 0) != 0 || fsync(_directory) != 0) throw new QualifiedOwnershipFailure("ClearUncertain");
+        if (unlinkat(_directory, name, 0) != 0 || !(syncDirectory?.Invoke() ?? (fsync(_directory) == 0)))
+            throw new QualifiedOwnershipFailure("ClearUncertain");
     }
     /// <summary>Releases the held native lock before closing its descriptors.</summary>
     public void Dispose()

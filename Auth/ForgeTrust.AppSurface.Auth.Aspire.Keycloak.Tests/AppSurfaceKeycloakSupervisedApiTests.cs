@@ -68,19 +68,18 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     }
 
     [Fact]
-    public void ProfileMatchRequiresProofFromItsObservation()
+    public void ProfileMatchChecksObservedExecutionSettingsAndLimits()
     {
         var expected = new SupervisedKeycloakOwnership.OwnedContainer(
             "observation", "fixture", "fixture-id", "fixture-image", "image-id", null, Init: true, Server: false, [], []);
         var profile = new SupervisedKeycloakContainerProfile(expected);
-        var proof = new SupervisedContainerProfileProof(null, ["ALL"], ["no-new-privileges"], 256, 512L * 1024 * 1024, 0, [], []);
-        var observed = new SupervisedObservedContainer(
-            "fixture-id", "fixture", "fixture-image", "image-id", "private", "none",
-            Init: true, Running: false, Paused: false, Restarting: false, HostPid: 0, Status: "exited",
-            RestartPolicy: "no", Privileged: false, ReadonlyRoot: true, User: "0:0", ExitCode: 0, Profile: proof);
-
-        Assert.True(profile.Matches(observed));
-        Assert.False(profile.Matches(observed with { Profile = null }));
+        var execution = new SupervisedContainerExecutionSettings("fixture-image", "image-id", "private", "none",
+            Init: true, RestartPolicy: "no", Privileged: false, ReadonlyRoot: true, User: "0:0");
+        var proof = new SupervisedContainerProfileProof(execution, null, ["ALL"], ["no-new-privileges"],
+            256, 512L * 1024 * 1024, 0, [], []);
+        Assert.True(profile.Matches(proof));
+        Assert.False(profile.Matches(proof with { ProcessLimit = 0 }));
+        Assert.False(profile.Matches(proof with { Execution = execution with { User = "1000" } }));
     }
 
     [Theory]
@@ -93,10 +92,26 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     [InlineData(false, false, false, 0, "dead", false)]
     public void DefiniteStoppedObservationRejectsUncertainStates(bool running, bool paused, bool restarting, int pid, string status, bool accepted)
     {
-        var snapshot = new SupervisedObservedContainer("id", "name", "image", "imageid", "", "", true,
-            running, paused, restarting, pid, status, "no", false, true, "user", null, null);
+        var snapshot = new SupervisedContainerState("id", "name", running, paused, restarting, pid, status, null);
         if (accepted) snapshot.RequireStoppedState();
-        else Assert.Throws<IOException>(snapshot.RequireStoppedState);
+        else
+        {
+            Assert.Throws<IOException>(snapshot.RequireStoppedState);
+            Assert.Throws<IOException>(() => snapshot.GetStoppedExitCode());
+        }
+    }
+
+    [Theory]
+    [InlineData("created", 0, null)]
+    [InlineData("exited", null, null)]
+    [InlineData("exited", 0, 0)]
+    [InlineData("exited", 7, 7)]
+    public void StoppedExitCodeRequiresAnExplicitExit(string status, int? recordedCode, int? expectedCode)
+    {
+        var snapshot = new SupervisedContainerState("id", "name", Running: false, Paused: false,
+            Restarting: false, HostPid: 0, Status: status, ExitCode: recordedCode);
+
+        Assert.Equal(expectedCode, snapshot.GetStoppedExitCode());
     }
 
     [Theory]
@@ -334,6 +349,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     [InlineData("image-with-control", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
     [InlineData("image-without-name", nameof(AppSurfaceKeycloakSupervisedOptions.RuntimeImage))]
     [InlineData("image-without-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
+    [InlineData("image-with-duplicate-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
     [InlineData("image-with-short-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
     [InlineData("image-with-invalid-digest", nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage))]
     [InlineData("unbounded-ready-timeout", nameof(AppSurfaceKeycloakSupervisedOptions.TransportReadyTimeout))]
@@ -359,6 +375,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
             case "image-with-control": execution.RuntimeImage += "\0"; break;
             case "image-without-name": execution.RuntimeImage = "@sha256:" + new string('a', 64); break;
             case "image-without-digest": execution.KeycloakImage = "registry.invalid/invalid-execution-value:latest"; break;
+            case "image-with-duplicate-digest": execution.KeycloakImage += "@sha256:" + new string('a', 64); break;
             case "image-with-short-digest": execution.KeycloakImage = "quay.io/keycloak/keycloak@sha256:a"; break;
             case "image-with-invalid-digest": execution.KeycloakImage = "quay.io/keycloak/keycloak@sha256:" + new string('g', 64); break;
             case "unbounded-ready-timeout": execution.TransportReadyTimeout = TimeSpan.FromMinutes(11); break;
@@ -383,6 +400,21 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         Assert.Contains(guidance, error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("invalid-execution-value", error.Message, StringComparison.Ordinal);
         Assert.Empty(Directory.EnumerateFileSystemEntries(directory.Path));
+    }
+
+    [Theory]
+    [InlineData("keycloak")]
+    [InlineData("registry.invalid/team/keycloak:custom")]
+    public void SupervisedOptionsPreserveTheSuppliedDockerReference(string name)
+    {
+        var image = name + "@sha256:" + new string('a', 64);
+        var options = new AppSurfaceKeycloakSupervisedOptions { KeycloakImage = image, RuntimeImage = image };
+
+        var snapshot = options.Snapshot();
+
+        Assert.Equal(image, snapshot.KeycloakImage);
+        Assert.Equal(image, snapshot.RuntimeImage);
+        Assert.Equal(image, options.SnapshotOwnership().RuntimeImage);
     }
 
     [Theory]
@@ -566,7 +598,9 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
 
         foreach (var inputs in invalidInputs)
         {
-            Assert.Throws<AppSurfaceKeycloakException>(() => run.WithPublicInputs(inputs));
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithPublicInputs(inputs));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
+            Assert.Contains("WithPublicInputs", error.Message, StringComparison.Ordinal);
         }
         Assert.False(Directory.Exists(run.RunDirectory));
     }
@@ -583,7 +617,8 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var ordinary = builder.AddParameter("ordinary", () => throw new InvalidOperationException());
         var localSecret = builder.AddParameter("local-secret", () => throw new InvalidOperationException(), secret: true);
         Assert.Throws<ArgumentNullException>(() => run.WithSeed(null!));
-        Assert.Throws<AppSurfaceKeycloakException>(() => run.WithWeb(Workload(folder.Path, "web")));
+        var sequenceError = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithWeb(Workload(folder.Path, "web")));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, sequenceError.Code);
 
         AppSurfaceKeycloakSupervisedWorkload[] invalidWorkloads =
         [
@@ -610,7 +645,8 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
 
         foreach (var workload in invalidWorkloads)
         {
-            Assert.Throws<AppSurfaceKeycloakException>(() => run.WithSeed(workload));
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithSeed(workload));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, error.Code);
         }
         Assert.DoesNotContain(builder.Resources, resource => resource.Name == seed.Name);
 
@@ -685,15 +721,19 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var workload = Workload(folder.Path, name);
         var resources = builder.Resources.ToArray();
 
-        Assert.Throws<AppSurfaceKeycloakException>(() => run.WithSeed(workload with
+        var seedError = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithSeed(workload with
         {
             PrivateInputs = workload.PrivateInputs.Add("SeedCredential", binding)
         }));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidCredentialBinding, seedError.Code);
+        Assert.Contains("Name", seedError.Message, StringComparison.Ordinal);
         Assert.Equal(resources, builder.Resources.ToArray());
 
         var seed = run.WithSeed(Workload(folder.Path, "observe-application-seed"));
         resources = builder.Resources.ToArray();
-        Assert.Throws<AppSurfaceKeycloakException>(() => run.WithWeb(workload));
+        var webError = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithWeb(workload));
+        Assert.Equal(seedError.Code, webError.Code);
+        Assert.Equal(seedError.Message, webError.Message);
         Assert.Equal(resources, builder.Resources.ToArray());
 
         var web = run.WithWeb(Workload(folder.Path, "real-web"));

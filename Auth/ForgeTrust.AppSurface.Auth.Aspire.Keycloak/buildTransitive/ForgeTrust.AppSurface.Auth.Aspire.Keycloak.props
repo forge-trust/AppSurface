@@ -4,4 +4,10 @@
     <AppSurfaceKeycloakRealmReadyWorkerOutputDirectory>appsurface-keycloak-realm-ready</AppSurfaceKeycloakRealmReadyWorkerOutputDirectory>
     <AppSurfaceKeycloakRealmReadyWorkerPackageDirectory>tools/net10.0/any/realm-ready</AppSurfaceKeycloakRealmReadyWorkerPackageDirectory>
   </PropertyGroup>
+  <!-- Pack validation, installed targets, and the runtime resolver use these required suffixes. -->
+  <ItemGroup>
+    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".dll" />
+    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".deps.json" />
+    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".runtimeconfig.json" />
+  </ItemGroup>
 </Project>

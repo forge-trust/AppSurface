@@ -69,19 +69,17 @@ try
     using (var workerReceipt = JsonDocument.Parse(await File.ReadAllBytesAsync(workerReceiptPath, stop.Token)))
     {
         var root = workerReceipt.RootElement;
-        var ready = root.TryGetProperty("Ready", out var topReady) && topReady.ValueKind == JsonValueKind.True;
-        if (!ready && root.TryGetProperty("result", out var result)
-            && result.ValueKind == JsonValueKind.Object
-            && result.TryGetProperty("Ready", out var nestedReady) && nestedReady.ValueKind == JsonValueKind.True)
-            ready = true;
-        if (!ready) throw new InvalidDataException();
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("result", out var result)
+            || result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("Ready", out var ready)
+            || ready.ValueKind != JsonValueKind.True)
+            throw new InvalidDataException();
     }
 
     if (seedMode == "fail")
     {
         stage = "injected-required-seed-failure";
         await WriteReceiptAsync(receiptPath, new SeedReceipt(false, null, "InjectedRequiredSeedFailure",
-            runId, username, clientId, realm, authority, [], null), stop.Token);
+            runId, username, clientId, realm, authority, null), stop.Token);
         return 31;
     }
 
@@ -243,7 +241,7 @@ try
 
     stage = "receipt";
     await WriteReceiptAsync(receiptPath, new SeedReceipt(true, subject, seedMode == "success" ? "Seeded" : "FixtureDriftWritten", runId,
-        username, clientId, realm, authority, [roleName], expectedAppSubject), stop.Token);
+        username, clientId, realm, authority, expectedAppSubject) { Roles = [roleName] }, stop.Token);
     return 0;
 }
 catch (OperationCanceledException)
@@ -295,29 +293,28 @@ static async Task<JsonDocument> GetJsonAsync(HttpClient http, string path, Cance
     return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
 }
 
+static async Task<JsonObject> GetJsonObjectAsync(HttpClient http, string path, CancellationToken cancellationToken)
+{
+    using var document = await GetJsonAsync(http, path, cancellationToken);
+    return JsonNode.Parse(document.RootElement.GetRawText()) as JsonObject ?? throw new InvalidDataException();
+}
+
 static async Task EnsureSkoolitProfileAsync(HttpClient http, string realmPath, CancellationToken cancellationToken)
 {
-    using var currentProfile = await GetJsonAsync(http, realmPath + "/users/profile", cancellationToken);
-    var profile = JsonNode.Parse(currentProfile.RootElement.GetRawText()) as JsonObject ?? throw new InvalidDataException();
+    var profilePath = realmPath + "/users/profile";
+    var profile = await GetJsonObjectAsync(http, profilePath, cancellationToken);
     var attributes = profile["attributes"] as JsonArray ?? throw new InvalidDataException();
-    var matches = attributes.Where(attribute => attribute is JsonObject item
-        && item["name"]?.GetValue<string>() == "skoolit_app_user_id").ToArray();
-    if (matches.Length > 1) throw new InvalidDataException();
+    var appAttribute = FindSkoolitProfileAttribute(attributes);
 
     var changed = false;
-    JsonObject appAttribute;
-    if (matches.Length == 0)
+    if (appAttribute is null)
     {
         appAttribute = new JsonObject { ["name"] = "skoolit_app_user_id" };
         attributes.Add(appAttribute);
         changed = true;
     }
-    else
-    {
-        appAttribute = matches[0] as JsonObject ?? throw new InvalidDataException();
-    }
 
-    if (appAttribute["multivalued"]?.GetValueKind() != JsonValueKind.False)
+    if (!IsSingleValuedProfileAttribute(appAttribute))
     {
         appAttribute["multivalued"] = false;
         changed = true;
@@ -330,50 +327,47 @@ static async Task EnsureSkoolitProfileAsync(HttpClient http, string realmPath, C
 
     if (changed)
     {
-        using var update = await http.PutAsync(realmPath + "/users/profile",
-            JsonContent(profile), cancellationToken);
+        using var update = await http.PutAsync(profilePath, JsonContent(profile), cancellationToken);
         update.EnsureSuccessStatusCode();
     }
 
-    using var observedProfile = await GetJsonAsync(http, realmPath + "/users/profile", cancellationToken);
-    var observedAttribute = observedProfile.RootElement.GetProperty("attributes").EnumerateArray()
-        .SingleOrDefault(attribute => attribute.TryGetProperty("name", out var name)
-            && name.GetString() == "skoolit_app_user_id");
-    if (observedAttribute.ValueKind == JsonValueKind.Undefined || !HasAdminOnlyProfilePermissionsElement(observedAttribute))
+    var observedProfile = await GetJsonObjectAsync(http, profilePath, cancellationToken);
+    var observedAttributes = observedProfile["attributes"] as JsonArray ?? throw new InvalidDataException();
+    var observedAttribute = FindSkoolitProfileAttribute(observedAttributes);
+    if (observedAttribute is null || !IsSingleValuedProfileAttribute(observedAttribute)
+        || !HasAdminOnlyProfilePermissions(observedAttribute))
         throw new InvalidDataException();
+}
+
+static JsonObject? FindSkoolitProfileAttribute(JsonArray attributes)
+{
+    JsonObject? match = null;
+    foreach (var attribute in attributes)
+    {
+        if (attribute is not JsonObject item) throw new InvalidDataException();
+        if (item["name"]?.GetValue<string>() != "skoolit_app_user_id") continue;
+        if (match is not null) throw new InvalidDataException();
+        match = item;
+    }
+    return match;
 }
 
 static bool HasAdminOnlyProfilePermissions(JsonObject attribute)
 {
-    if (attribute["multivalued"]?.GetValueKind() != JsonValueKind.False
-        || attribute["permissions"] is not JsonObject permissions)
+    if (attribute["permissions"] is not JsonObject permissions)
         return false;
 
-    return IsAdminOnlyRoleList(permissions["view"]) && IsAdminOnlyRoleList(permissions["edit"]);
+    return IsSingleString(permissions["view"], "admin") && IsSingleString(permissions["edit"], "admin");
 }
 
-static bool IsAdminOnlyRoleList(JsonNode? value) => value is JsonArray roles && roles.Count == 1
-    && roles[0] is JsonValue role && role.TryGetValue<string>(out var roleName) && roleName == "admin";
+static bool IsSingleValuedProfileAttribute(JsonObject attribute) =>
+    attribute["multivalued"]?.GetValueKind() == JsonValueKind.False;
 
 static JsonObject CreateAdminOnlyPermissions() => new()
 {
     ["view"] = new JsonArray("admin"),
     ["edit"] = new JsonArray("admin")
 };
-
-static bool HasAdminOnlyProfilePermissionsElement(JsonElement attribute)
-{
-    if (!attribute.TryGetProperty("multivalued", out var multivalued) || multivalued.ValueKind != JsonValueKind.False
-        || !attribute.TryGetProperty("permissions", out var permissions)
-        || !permissions.TryGetProperty("view", out var view) || !IsAdminOnlyRoleListElement(view)
-        || !permissions.TryGetProperty("edit", out var edit) || !IsAdminOnlyRoleListElement(edit))
-        return false;
-
-    return true;
-}
-
-static bool IsAdminOnlyRoleListElement(JsonElement value) => value.ValueKind == JsonValueKind.Array
-    && value.GetArrayLength() == 1 && value[0].ValueKind == JsonValueKind.String && value[0].GetString() == "admin";
 
 static async Task EnsureSkoolitApplicationIdentityAsync(HttpClient http, string realmPath, string subject,
     JsonElement user, string expectedAppSubject, CancellationToken cancellationToken)
@@ -393,7 +387,7 @@ static async Task EnsureSkoolitApplicationIdentityAsync(HttpClient http, string 
     var changed = false;
     if (attributes["skoolit_app_user_id"] is JsonNode currentValue)
     {
-        if (!IsExpectedApplicationIdentity(currentValue, expectedAppSubject)) throw new InvalidDataException();
+        if (!IsSingleString(currentValue, expectedAppSubject)) throw new InvalidDataException();
     }
     else
     {
@@ -408,17 +402,15 @@ static async Task EnsureSkoolitApplicationIdentityAsync(HttpClient http, string 
         update.EnsureSuccessStatusCode();
     }
 
-    using var observedUser = await GetJsonAsync(http, userPath, cancellationToken);
-    if (!observedUser.RootElement.TryGetProperty("attributes", out var observedAttributes)
-        || !observedAttributes.TryGetProperty("skoolit_app_user_id", out var observedValue)
-        || observedValue.ValueKind != JsonValueKind.Array || observedValue.GetArrayLength() != 1
-        || observedValue[0].ValueKind != JsonValueKind.String || observedValue[0].GetString() != expectedAppSubject)
+    var observedUser = await GetJsonObjectAsync(http, userPath, cancellationToken);
+    if (observedUser["attributes"] is not JsonObject observedAttributes
+        || !IsSingleString(observedAttributes["skoolit_app_user_id"], expectedAppSubject))
         throw new InvalidDataException();
 }
 
-static bool IsExpectedApplicationIdentity(JsonNode value, string expectedAppSubject) =>
-    value is JsonArray values && values.Count == 1 && values[0] is JsonValue appSubject
-    && appSubject.TryGetValue<string>(out var actual) && actual == expectedAppSubject;
+static bool IsSingleString(JsonNode? value, string expected) =>
+    value is JsonArray values && values.Count == 1 && values[0] is JsonValue item
+    && item.TryGetValue<string>(out var actual) && actual == expected;
 
 static StringContent JsonContent<T>(T value) =>
     new(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json");
@@ -498,6 +490,3 @@ sealed class PrivateInput
     public string? Username { get; init; }
     public string? UserPassword { get; init; }
 }
-
-sealed record SeedReceipt(bool CreatedOrPreserved, string? ExpectedSubject, string Code, string ExpectedRunId,
-    string Username, string ClientId, string Realm, string Issuer, string[] Roles, string? ExpectedAppSubject);

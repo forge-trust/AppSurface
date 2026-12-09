@@ -78,6 +78,21 @@ try {
     @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
     Assert-Summary 'darwin-arm64-keycloak' 'completed' 17 @("$testClass.RunAsync", "$testClass.RejectsInvalidInput")
 
+    $alternateJunit = 'managed-junit.result.xml'
+    $alternatePath = Join-Path $scratch $alternateJunit
+    Set-Content -LiteralPath $alternatePath -Value $testCases
+    $failed.testResults = @(@{ format = 'junit'; path = $alternateJunit; parserStatus = 'parsed' })
+    @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+    foreach ($producer in @('darwin-arm64-keycloak', 'linux-arm64-keycloak')) {
+        Assert-Summary $producer 'completed' 17 @("$testClass.RunAsync", "$testClass.RejectsInvalidInput")
+    }
+
+    $failed.testResults += $result
+    @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+    Assert-Summary 'darwin-arm64-keycloak' 'completed' 17
+    $failed.testResults = @($result)
+    @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+
     $manyCases = (1..25 | ForEach-Object {
         "<testcase classname=`"$testClass`" name=`"Case$_`"><failure /></testcase>"
     }) -join ''
@@ -85,9 +100,20 @@ try {
     $firstTwenty = 1..20 | ForEach-Object { "$testClass.Case$_" }
     Assert-Summary 'darwin-arm64-keycloak' 'completed' 17 $firstTwenty
 
-    $result.path = "./$junit"
-    @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
-    Assert-Summary 'darwin-arm64-keycloak' 'completed' 17
+    $nested = Join-Path $scratch 'nested'
+    [void][IO.Directory]::CreateDirectory($nested)
+    Copy-Item -LiteralPath $junitPath -Destination (Join-Path $nested $junit)
+    foreach ($unsafePath in @("./$junit", "nested/$junit", "nested\$junit", "nested/../$junit", $junitPath)) {
+        $result.path = $unsafePath
+        @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+        Assert-Summary 'darwin-arm64-keycloak' 'completed' 17
+    }
+    if (!$IsWindows) {
+        $result.path = 'linked-junit.xml'
+        [void][IO.File]::CreateSymbolicLink((Join-Path $scratch $result.path), $alternatePath)
+        @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
+        Assert-Summary 'darwin-arm64-keycloak' 'completed' 17
+    }
     $result.path = $junit
     @{ projects = @($failed) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $timings
     Set-Content -LiteralPath $junitPath -Value "<!DOCTYPE testsuite [<!ENTITY ignored 'data'>]><testsuite>$manyCases</testsuite>"

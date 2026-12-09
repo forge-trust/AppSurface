@@ -6,9 +6,9 @@ namespace ForgeTrust.AppSurface.Coverage;
 public static class CoverageFanInReportProfiles
 {
     /// <summary>Uses the original Coverlet Cobertura record identities without compiler-symbol pairing.</summary>
-    public const string CoverletCobertura = "coverlet-collector-cobertura-v1";
+    public const string CoverletCobertura = CoverageFanInReportProfileContract.CoverletCobertura;
 
     /// <summary>Pairs matching async observations only when the retained compiler symbols prove their identity.</summary>
     /// <remarks>The profile preserves the original primary aggregate gate and every branch denominator.</remarks>
-    public const string CoverletCoberturaAsync = CoverageFanInCompilerSymbols.ReportProfileId;
+    public const string CoverletCoberturaAsync = CoverageFanInReportProfileContract.CoverletCoberturaAsync;
 }

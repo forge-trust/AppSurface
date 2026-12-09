@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 
@@ -24,6 +25,14 @@ public sealed class NativeCoverageInventoryProgramTests
         var producers = root.GetProperty("producers").EnumerateArray().ToArray();
         Assert.Equal(expectedCount, root.GetProperty("cardinality").GetInt32());
         Assert.Equal(expectedCount, producers.Length);
+        var collector = root.GetProperty("collector");
+        Assert.Equal(QualifiedCoverageCollectorPolicy.PackageId, collector.GetProperty("packageId").GetString());
+        Assert.Equal(QualifiedCoverageCollectorPolicy.Version, collector.GetProperty("version").GetString());
+        Assert.Equal(QualifiedCoverageCollectorPolicy.Version, QualifiedCoverageCollectorPolicy.RequiredVersionForContract(3));
+        Assert.Null(QualifiedCoverageCollectorPolicy.RequiredVersionForContract(2));
+        var accountingLimits = root.GetProperty("accountingLimits");
+        Assert.Equal(4_000_000, accountingLimits.GetProperty("maximumAdmittedRecords").GetInt32());
+        Assert.Equal(10_000, accountingLimits.GetProperty("maximumStagedFiles").GetInt32());
         var matrix = root.GetProperty("matrix").GetProperty("include").EnumerateArray().ToArray();
         Assert.Equal(expectedCount, matrix.Length);
         Assert.Equal(

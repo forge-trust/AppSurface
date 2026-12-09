@@ -116,12 +116,12 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     }
 
     /// <summary>Checks one Docker observation against this recorded execution profile.</summary>
-    /// <param name="observed">The container snapshot with its own profile proof.</param>
-    /// <returns>Whether the snapshot includes proof and all recorded settings match.</returns>
-    internal bool Matches(SupervisedObservedContainer observed)
+    /// <param name="proof">The observed profile from the exact container's inspect snapshot.</param>
+    /// <returns>Whether the observed execution profile matches all recorded settings.</returns>
+    internal bool Matches(SupervisedContainerProfileProof proof)
     {
-        if (observed.Profile is not { } proof
-            || !HasValidRole || observed.Image != Container.Image || observed.ImageId != Container.ImageId || observed.Privileged
+        var observed = proof.Execution;
+        if (!HasValidRole || observed.Image != Container.Image || observed.ImageId != Container.ImageId || observed.Privileged
             || observed.Init != Container.Init || observed.RestartPolicy != RestartPolicy
             || observed.ReadonlyRoot != ReadOnlyRoot || observed.User != User
             || !MatchesNamespace(observed) || !MatchesCapabilities(proof)
@@ -134,7 +134,7 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     }
 
     /// <summary>Checks observed namespace settings against the persisted topology.</summary>
-    private bool MatchesNamespace(SupervisedObservedContainer observed)
+    private bool MatchesNamespace(SupervisedContainerExecutionSettings observed)
     {
         if (Container.AnchorId is { } anchor)
         {

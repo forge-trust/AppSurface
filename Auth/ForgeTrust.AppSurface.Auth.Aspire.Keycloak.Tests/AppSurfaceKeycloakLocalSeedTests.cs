@@ -329,6 +329,23 @@ public sealed class AppSurfaceKeycloakLocalSeedTests
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.LocalSeedNotAllowed, exception.Code);
     }
 
+    [Fact]
+    public void LocalSeedOptions_DefaultAllowedEnvironmentsAreCopiedPerInstance()
+    {
+        var first = new AppSurfaceKeycloakLocalSeedOptions();
+        var second = new AppSurfaceKeycloakLocalSeedOptions();
+        var defaultEnvironmentNames = new[] { "Development", "Test", "Testing" };
+
+        Assert.Equal(defaultEnvironmentNames, first.AllowedEnvironmentNames);
+        Assert.Equal(defaultEnvironmentNames, second.AllowedEnvironmentNames);
+
+        first.AllowedEnvironmentNames.Clear();
+        first.AllowedEnvironmentNames.Add("LocalProof");
+
+        Assert.Equal(new[] { "LocalProof" }, first.AllowedEnvironmentNames);
+        Assert.Equal(defaultEnvironmentNames, second.AllowedEnvironmentNames);
+    }
+
     [Theory]
     [InlineData("not-an-absolute-uri")]
     [InlineData("https://localhost:8080/not-realms/appsurface-dev")]

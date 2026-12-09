@@ -6,47 +6,88 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// <summary>Bounded transport rules for compiler assemblies and their adjacent portable PDBs.</summary>
 internal static class CoverageFanInCompilerSymbols
 {
-    internal const int MaximumAssemblies = 8;
-    internal const string ReportProfileId = "coverlet-collector-cobertura-async-v1";
+    private const int MaximumAssemblies = 8;
     private const string FilePrefix = "compiler-";
 
-    internal static bool IsEnabled(CoverageFanInExpected expected) =>
+    internal static bool IsEnabled(CoverageFanInExpected expected) => SupportsProfile(V3ProfileId(expected));
+
+    private static string? V3ProfileId(CoverageFanInExpected expected) =>
         expected.ContractVersion == 3
         && expected.Policy.TryGetProperty("reportProfileId", out var profile)
-        && StringComparer.Ordinal.Equals(profile.GetString(), ReportProfileId);
+            ? profile.GetString()
+            : null;
+
+    private static bool SupportsProfile(string? profileId) =>
+        StringComparer.Ordinal.Equals(profileId, CoverageFanInReportProfileContract.CoverletCoberturaAsync);
+
+    /// <summary>The shared reasons for rejecting an explicit or required compiler-symbol inventory.</summary>
+    internal enum RequestRejection
+    {
+        None,
+        EmptyInventory,
+        TooManyAssemblies,
+        UnsupportedObservation,
+        ImportedInventory,
+        InvalidAssemblyPath,
+        MissingPrimaryInventory,
+    }
+
+    private static bool IsAbsoluteDllPath(string? path, StringComparison extensionComparison) =>
+        !string.IsNullOrWhiteSpace(path)
+        && Path.IsPathFullyQualified(path)
+        && string.Equals(Path.GetExtension(path), ".dll", extensionComparison);
 
     internal static string PdbPath(string assemblyPath) => Path.ChangeExtension(assemblyPath, ".pdb");
+
+    /// <summary>Checks whether a request may supply or must declare compiler-symbol assemblies.</summary>
+    /// <param name="operation">The fan-in operation being requested.</param>
+    /// <param name="profileId">The selected v3 report profile, or null for a legacy policy.</param>
+    /// <param name="producerId">The primary or declared supplementary producer.</param>
+    /// <param name="assemblies">Explicit DLL paths, or null when no inventory was supplied.</param>
+    /// <param name="importing">Whether the request declares a retained payload.</param>
+    /// <param name="extensionComparison">The caller's comparison for the <c>.dll</c> extension.</param>
+    /// <returns>The rejection to map to the caller's diagnostics, or <see cref="RequestRejection.None"/>.</returns>
+    internal static RequestRejection CheckRequest(string operation, string? profileId, string producerId,
+        IReadOnlyList<string>? assemblies, bool importing, StringComparison extensionComparison)
+    {
+        var allowsSymbols = (operation is "capture" or "collect") && SupportsProfile(profileId);
+        if (assemblies is null)
+            return allowsSymbols && producerId == "primary" && !importing
+                ? RequestRejection.MissingPrimaryInventory : RequestRejection.None;
+        if (assemblies.Count == 0) return RequestRejection.EmptyInventory;
+        if (assemblies.Count > MaximumAssemblies) return RequestRejection.TooManyAssemblies;
+        if (!allowsSymbols) return RequestRejection.UnsupportedObservation;
+        if (operation == "capture" && importing) return RequestRejection.ImportedInventory;
+        if (assemblies.Any(path => !IsAbsoluteDllPath(path, extensionComparison)))
+            return RequestRejection.InvalidAssemblyPath;
+        return RequestRejection.None;
+    }
 
     internal static void ValidateRequest(string operation, CoverageFanInEngineRequest request)
     {
         var assemblies = request.CompilerSymbolAssemblies;
-        if (assemblies is { Count: 0 })
-            throw new ArgumentException("Compiler symbol inventory cannot be empty when supplied.");
-        var hasAssemblies = assemblies is { Count: > 0 };
-        var enabled = IsEnabled(request.Expected);
-        if (assemblies is { Count: > MaximumAssemblies })
-            throw new ArgumentException("Compiler symbol inventory exceeds its bound.");
-        if (hasAssemblies && (!enabled || operation is not ("capture" or "collect")))
-            throw new ArgumentException("Compiler symbols require the async report profile on capture or collection.");
-        if (hasAssemblies && operation == "capture" && request.ImportDirectory is not null)
-            throw new ArgumentException("Imported compiler symbols must come from the verified payload.");
-
-        if (hasAssemblies)
+        var rejection = CheckRequest(operation, V3ProfileId(request.Expected), request.ProducerId, assemblies,
+            importing: request.ImportDirectory is not null, extensionComparison: StringComparison.OrdinalIgnoreCase);
+        var message = rejection switch
         {
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var assembly in assemblies!)
-            {
-                if (string.IsNullOrWhiteSpace(assembly) || !Path.IsPathFullyQualified(assembly)
-                    || !StringComparer.OrdinalIgnoreCase.Equals(Path.GetExtension(assembly), ".dll"))
-                    throw new ArgumentException("Compiler symbol assemblies must be absolute DLL paths.");
-                var full = CoverageRunOutputLease.NormalizePlatformPath(Path.GetFullPath(assembly));
-                if (!seen.Add(full)) throw new ArgumentException("Compiler symbol assembly paths must be unique.");
-            }
-        }
+            RequestRejection.None => null,
+            RequestRejection.EmptyInventory => "Compiler symbol inventory cannot be empty when supplied.",
+            RequestRejection.TooManyAssemblies => "Compiler symbol inventory exceeds its bound.",
+            RequestRejection.UnsupportedObservation => "Compiler symbols require the async report profile on capture or collection.",
+            RequestRejection.ImportedInventory => "Imported compiler symbols must come from the verified payload.",
+            RequestRejection.InvalidAssemblyPath => "Compiler symbol assemblies must be absolute DLL paths.",
+            RequestRejection.MissingPrimaryInventory => "Async-profile primary capture and collection require compiler symbols.",
+            _ => throw new ArgumentOutOfRangeException(nameof(rejection)),
+        };
+        if (message is not null) throw new ArgumentException(message);
 
-        if (enabled && (operation is "capture" or "collect") && request.ProducerId == "primary"
-            && request.ImportDirectory is null && !hasAssemblies)
-            throw new ArgumentException("Async-profile primary capture requires compiler symbols.");
+        if (assemblies is null) return;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var assembly in assemblies)
+        {
+            var full = CoverageRunOutputLease.NormalizePlatformPath(Path.GetFullPath(assembly));
+            if (!seen.Add(full)) throw new ArgumentException("Compiler symbol assembly paths must be unique.");
+        }
     }
 
     internal static Dictionary<string, byte[]> ReadPayload(IReadOnlyList<string> assemblies, CoverageFanInIO io,

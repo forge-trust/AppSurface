@@ -79,6 +79,7 @@ public sealed class QualifiedLeaseDirectoryTests
 
         Assert.Equal("QualifiedActiveOwner", failure.Kind);
         Assert.Equal(original, lease.Read("active.json"));
+        Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
     }
 
     [Fact]

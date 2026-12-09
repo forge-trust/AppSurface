@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -81,21 +82,22 @@ internal static partial class CoverageFanInEngine
         return auxiliary;
     }
 
-    /// <summary>Finds exactly one original attachment per successful invocation without accepting linked traversal.</summary>
-    internal static IReadOnlyDictionary<string, string> FindNativeReports(string collection, string[] projects,
-        CoverageFanInExpected expected, CancellationToken token, Action<string>? observeTimingsHash = null,
-        Action<IReadOnlyDictionary<string, string>>? observeReportHashes = null, CoverageFanInBudget? budget = null)
+    /// <summary>Finds one original attachment per successful invocation and binds it to the timings and report bytes.</summary>
+    /// <remarks>Discovery rejects linked traversal. Verify the result using the retained capture IO before capture.</remarks>
+    internal static NativeReportSelection FindNativeReports(string collection, string[] projects,
+        CoverageFanInExpected expected, CancellationToken token, CoverageFanInBudget? budget = null)
     {
         using var io = new CoverageFanInIO(expected.Bounds, token, budget);
         io.Acquire([(collection, false)], requireCoordination: false);
-        var bytes = io.Read(Path.Join(collection, "timings.json"));
+        var timingsPath = Path.Join(collection, CaptureTimingsName);
+        var bytes = io.Read(timingsPath);
         var timings = Parse(bytes);
         CoverageFanInIndependentVerifier.VerifyPrimaryInventory(timings, projects, expected.Configuration,
             expected.Instrumentation.GetProperty("driver").GetString()!);
         var entries = timings.GetProperty("projects").EnumerateArray().ToDictionary(
             entry => entry.GetProperty("project").GetString()!, StringComparer.Ordinal);
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new Dictionary<string, NativeReportSelectionEntry>(StringComparer.Ordinal);
+        var selectedPaths = new HashSet<string>(StringComparer.Ordinal);
         long totalBytes = bytes.LongLength;
         var count = 0;
         foreach (var project in projects)
@@ -128,20 +130,62 @@ internal static partial class CoverageFanInEngine
             }
             if (matches.Count != 1) throw new InvalidDataException("Missing original collector attachment.");
             var selected = matches[0];
+            if (!selectedPaths.Add(selected))
+                throw new InvalidDataException("Duplicate original collector attachment path.");
             using var reportDirectory = CoverageRunOutputLease.AcquireArtifactDirectory(Path.GetDirectoryName(selected)!, false, false)
                 ?? throw new IOException("Collector attachment directory unavailable.");
             using var report = reportDirectory.OpenArtifactFile(Path.GetFileName(selected), false, false);
             var maximum = Math.Min(expected.Bounds.XmlBytes, expected.Bounds.TotalBytes - totalBytes);
             if (report.Length > maximum)
                 throw new InvalidDataException("Collector attachment selection exceeds byte budget.");
-            hashes.Add(selected, CoverageFanInIO.HashStream(report, maximum, token));
+            var hash = CoverageFanInIO.HashStream(report, maximum, token);
             totalBytes = checked(totalBytes + report.Position);
             reportDirectory.VerifyArtifactBinding();
-            result.Add(project, selected);
+            result.Add(project, new(selected, hash));
         }
         io.VerifyBindings();
-        observeTimingsHash?.Invoke(CoverageFanInIO.Hash(bytes));
-        observeReportHashes?.Invoke(hashes);
-        return result;
+        return new(result, timingsPath, CoverageFanInIO.Hash(bytes));
+    }
+
+    /// <summary>The selected original attachment path and its SHA-256.</summary>
+    internal sealed record NativeReportSelectionEntry(string Path, string Sha256);
+
+    /// <summary>Binds each declared project to the path and SHA-256 of its selected original attachment.</summary>
+    internal sealed class NativeReportSelection
+    {
+        internal NativeReportSelection(IReadOnlyDictionary<string, NativeReportSelectionEntry> nativeReports,
+            string timingsPath, string timingsHash)
+        {
+            NativeReports = new ReadOnlyDictionary<string, NativeReportSelectionEntry>(nativeReports.ToDictionary(
+                pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
+            ReportPaths = new ReadOnlyDictionary<string, string>(NativeReports.ToDictionary(
+                pair => pair.Key, pair => pair.Value.Path, StringComparer.Ordinal));
+            TimingsPath = timingsPath;
+            TimingsHash = timingsHash;
+        }
+
+        /// <summary>The path and SHA-256 selected for each project.</summary>
+        internal IReadOnlyDictionary<string, NativeReportSelectionEntry> NativeReports { get; }
+
+        /// <summary>The project-to-path projection used by native capture.</summary>
+        internal IReadOnlyDictionary<string, string> ReportPaths { get; }
+
+        /// <summary>The source timings file that bound each project to its invocation.</summary>
+        internal string TimingsPath { get; }
+
+        /// <summary>The SHA-256 of the selected timings bytes.</summary>
+        internal string TimingsHash { get; }
+
+        /// <summary>Checks the timings and report hashes using the same retained reads as capture.</summary>
+        /// <param name="io">The capture IO holding the selected inputs through publication.</param>
+        internal void Verify(CoverageFanInIO io)
+        {
+            if (CoverageFanInIO.Hash(io.Read(TimingsPath)) != TimingsHash)
+                throw new InvalidDataException("Collected project-to-attachment timing binding changed before capture.");
+
+            foreach (var report in NativeReports.Values)
+                if (CoverageFanInIO.Hash(io.Read(report.Path, xml: true)) != report.Sha256)
+                    throw new InvalidDataException("Selected collector attachment changed before capture.");
+        }
     }
 }

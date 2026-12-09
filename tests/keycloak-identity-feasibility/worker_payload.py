@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -18,12 +19,10 @@ WORKER_OUTPUT_DIRECTORY = 'appsurface-keycloak-realm-ready'
 PURE_LIBRARY = 'ForgeTrust.AppSurface.Auth.Keycloak.dll'
 PURE_LIBRARY_MEMBER = 'lib/net10.0/' + PURE_LIBRARY
 WORKER_ASSEMBLY = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker'
+WORKER_DLL = f'{WORKER_ASSEMBLY}.dll'
+WORKER_DEPS_FILE = f'{WORKER_ASSEMBLY}.deps.json'
 WORKER_RUNTIME_CONFIG = f'{WORKER_ASSEMBLY}.runtimeconfig.json'
-WORKER_ENTRYPOINT_FILES = (
-    f'{WORKER_ASSEMBLY}.dll',
-    f'{WORKER_ASSEMBLY}.deps.json',
-    WORKER_RUNTIME_CONFIG,
-)
+WORKER_ENTRYPOINT_FILES = (WORKER_DLL, WORKER_DEPS_FILE, WORKER_RUNTIME_CONFIG)
 
 
 @contextmanager
@@ -63,18 +62,38 @@ def require_worker_entrypoint(payload: dict[str, bytes]) -> None:
         raise ValueError('packed worker is missing entry-point files: ' + ', '.join(missing))
 
 
-def read_paired_worker_payload(pure_package: ZipFile, adapter_package: ZipFile) -> tuple[bytes, dict[str, bytes]]:
-    """Read the standalone DLL and worker closure from the already-open package snapshots.
+@dataclass(frozen=True)
+class WorkerPackagePair:
+    """The open pure and adapter archive snapshots and the digests of those bytes."""
 
-    The worker must contain the same pure Keycloak DLL. Callers can read other
-    adapter members and record digests from these same snapshots.
+    pure_package: ZipFile
+    pure_sha256: str
+    adapter_package: ZipFile
+    adapter_sha256: str
+
+    def read_payload(self) -> tuple[bytes, dict[str, bytes]]:
+        """Qualify the standalone DLL and matching executable worker closure."""
+        pure = self.pure_package.read(PURE_LIBRARY_MEMBER)
+        payload = read_worker_payload_entries(self.adapter_package)
+        if payload.get(PURE_LIBRARY) != pure:
+            raise ValueError('candidate pure and recursive worker closure differ')
+        require_worker_entrypoint(payload)
+        return pure, payload
+
+
+@contextmanager
+def open_worker_package_pair(pure_archive: Path, adapter_archive: Path, *,
+                             record_pure_digest: Callable[[str], None] | None = None) -> Iterator[WorkerPackagePair]:
+    """Open coordinated snapshots for payload and adapter member reads within the context.
+
+    A replay failure receipt can record the pure digest before opening the adapter.
+    Both digests are available as soon as the pair opens, even if payload qualification fails.
     """
-    pure = pure_package.read(PURE_LIBRARY_MEMBER)
-    payload = read_worker_payload_entries(adapter_package)
-    if payload.get(PURE_LIBRARY) != pure:
-        raise ValueError('candidate pure and recursive worker closure differ')
-    require_worker_entrypoint(payload)
-    return pure, payload
+    with open_package_snapshot(pure_archive) as (pure_package, pure_sha256):
+        if record_pure_digest is not None:
+            record_pure_digest(pure_sha256)
+        with open_package_snapshot(adapter_archive) as (adapter_package, adapter_sha256):
+            yield WorkerPackagePair(pure_package, pure_sha256, adapter_package, adapter_sha256)
 
 
 def worker_payload_target(root: Path, member: str | PurePosixPath) -> Path:
@@ -107,6 +126,11 @@ def write_worker_payload(root: Path, payload: dict[str, bytes], *, reject_existi
 def worker_payload_manifest(payload: dict[str, bytes]) -> dict[str, str]:
     """Hash the expected worker files by relative path from the supplied bytes."""
     return {name: hashlib.sha256(data).hexdigest() for name, data in sorted(payload.items())}
+
+
+def contains_worker_payload(runtime_manifest: dict[str, str], worker_manifest: dict[str, str]) -> bool:
+    """Require every archived worker path and hash in the observed tree with its reader overlay."""
+    return all(runtime_manifest.get(name) == digest for name, digest in worker_manifest.items())
 
 
 def verify_staged_worker_payload(root: Path, payload: dict[str, bytes]) -> None:

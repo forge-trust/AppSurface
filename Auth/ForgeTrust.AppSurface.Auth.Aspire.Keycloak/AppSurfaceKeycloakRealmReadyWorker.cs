@@ -10,8 +10,16 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
     Justification = "The worker resolver is executable-payload plumbing; graph and resolver tests exercise package, consumer-output, and project-reference invocations through the public realm-ready flow.")]
 internal static partial class AppSurfaceKeycloakRealmReadyWorker
 {
-    /// <summary>Finds the worker payload in the AppHost's installed package, output, or bundled layout.</summary>
-    internal static AppSurfaceKeycloakRealmReadyWorkerPayload Resolve(string? assemblyPath = null)
+    /// <summary>Finds the legacy readiness worker, including in flat project-reference output.</summary>
+    internal static AppSurfaceKeycloakRealmReadyWorkerPayload Resolve(string? assemblyPath = null) =>
+        Resolve(assemblyPath, allowFlatOutput: true);
+
+    /// <summary>Finds a dedicated worker payload directory suitable for recursive container staging.</summary>
+    /// <exception cref="AppSurfaceKeycloakException">No dedicated payload contains all three entry-point files.</exception>
+    internal static string ResolveSupervisedDirectory(string? assemblyPath = null) =>
+        Resolve(assemblyPath, allowFlatOutput: false).Directory;
+
+    private static AppSurfaceKeycloakRealmReadyWorkerPayload Resolve(string? assemblyPath, bool allowFlatOutput)
     {
         var useProcessPath = assemblyPath is null;
         if (useProcessPath)
@@ -44,8 +52,7 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
             return consumerOutputWorker;
         }
 
-        var projectReferenceWorker = FindPayload(assemblyDirectory);
-        if (projectReferenceWorker is not null)
+        if (allowFlatOutput && FindPayload(assemblyDirectory) is { } projectReferenceWorker)
         {
             return projectReferenceWorker;
         }
@@ -100,15 +107,16 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
 
     private static AppSurfaceKeycloakRealmReadyWorkerPayload? FindPayload(string directory)
     {
-        var workerAssemblyPath = PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.dll");
-        var workerRuntimeConfigPath = PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.runtimeconfig.json");
-        var workerDepsFilePath = PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.deps.json");
-        if (!File.Exists(workerAssemblyPath) || !File.Exists(workerRuntimeConfigPath) || !File.Exists(workerDepsFilePath))
+        if (RequiredWorkerFiles.Any(file => !File.Exists(PathUtils.PathUnder(directory, file))))
         {
             return null;
         }
 
-        return new AppSurfaceKeycloakRealmReadyWorkerPayload(directory, workerAssemblyPath, workerRuntimeConfigPath, workerDepsFilePath);
+        return new AppSurfaceKeycloakRealmReadyWorkerPayload(
+            directory,
+            PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.dll"),
+            PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.runtimeconfig.json"),
+            PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.deps.json"));
     }
 }
 

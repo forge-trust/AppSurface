@@ -21,6 +21,7 @@ from memory_fixture import (
     STOP_LIMIT,
     commit_active_marker_clear,
     container_create_args,
+    container_ids_by_exact_name,
     durable_new,
     held_lock,
     inspect_profile,
@@ -391,7 +392,7 @@ def main():
                 for member in verify_members_stopped(docker, config, identifier, time.monotonic() + 5):
                     docker.run("rm", member["Id"])
                 docker.run("rm", identifier)
-                check("exact-owned-container-removed-after-stop", not docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + config["name"] + "$").stdout.strip())
+                check("exact-owned-container-removed-after-stop", not container_ids_by_exact_name(docker, config["name"]))
         except Exception as failure:
             error = type(failure).__name__ + ": " + str(failure)[:240]
         finally:
@@ -401,14 +402,14 @@ def main():
             # On failure preserve active state and stopped container records, rather than claiming recovery.
             if identifier is None and (root / "active.json").exists():
                 try:
-                    candidate = docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + config["name"] + "$").stdout.strip()
+                    candidate = container_ids_by_exact_name(docker, config["name"])
                     if candidate:
                         identifier = inspect_profile(docker.inspect(candidate), config, candidate)["Id"]
                 except Exception:
                     pass
             if identifier is not None:
                 try:
-                    names = docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + config["name"] + "$").stdout.strip()
+                    names = container_ids_by_exact_name(docker, config["name"])
                     if names == identifier:
                         stop_owned(docker, config, identifier, time.monotonic() + STOP_LIMIT)
                 except Exception:

@@ -15,9 +15,9 @@ import time
 import uuid
 
 import memory_fixture as boundary
-from replay_environment import read_json_receipt, verify_prepared_closure
-from worker_payload import (PURE_LIBRARY, WORKER_ASSEMBLY, open_package_snapshot, read_paired_worker_payload,
-                            worker_payload_target)
+from replay_environment import is_successful_preparation, read_json_receipt, verify_prepared_closure
+from worker_payload import (PURE_LIBRARY, PURE_LIBRARY_MEMBER, WORKER_ASSEMBLY, contains_worker_payload,
+                            open_package_snapshot, open_worker_package_pair, worker_payload_manifest)
 
 
 DOTNET_ENTRYPOINT = "/usr/share/dotnet/dotnet"
@@ -121,6 +121,10 @@ def main():
     if (prepared.parent != boundary.MEMORY_FIXTURE_ROOT_PARENT or not prepared.name.startswith("i888-memory-")
             or prepared.stat().st_uid != os.getuid()):
         raise ValueError("unqualified private fixture root")
+    source_folder = "sealed-memory-probe" if args.assembly == "SealedMemoryProbe" else "memory-library-probe"
+    probe_source_path = source_folder + "/Program.cs"
+    expected_probe_source = (Path(__file__).parent / probe_source_path).read_bytes()
+    expected_probe_source_sha256 = hashlib.sha256(expected_probe_source).hexdigest()
     root = Path(tempfile.mkdtemp(prefix="i888-memory-run-", dir=boundary.MEMORY_FIXTURE_ROOT_PARENT)).resolve()
     shutil.copytree(prepared / "code", root / "code")
     for name in ("state", "empty-nuget"):
@@ -142,7 +146,6 @@ def main():
     package_sha256 = None
     adapter_package_sha256 = None
     preparation = None
-    source_folder = "sealed-memory-probe" if args.assembly == "SealedMemoryProbe" else "memory-library-probe"
     value = secrets.token_urlsafe(48)
     if args.worker_anchor:
         if not args.joined_members or args.adapter_package is None or args.assembly != boundary.MEMORY_READER_ASSEMBLY:
@@ -153,30 +156,34 @@ def main():
         config["privateInput"] = str(private)
         config["workerAnchor"] = True
 
+    def record_pure_digest(digest: str) -> None:
+        nonlocal package_sha256
+        package_sha256 = digest
+
     def check(name, condition):
         checks.append({"name": name, "passed": bool(condition)})
         if not condition:
             raise AssertionError(name)
 
-    with boundary.held_lock(root):
-        boundary.durable_new(root / "active.json", {"ownerId": run_id, "daemonId": config["daemonId"], "name": config["name"]})
+    with boundary.held_lock(root) as owner_lock:
+        owner_lock_identity = boundary.owner_lock_identity(root, owner_lock)
+        active = root / "active.json"
+        marker = {"ownerId": run_id, "daemonId": config["daemonId"], "name": config["name"]}
+        marker_bytes = boundary.durable_new(active, marker)
         try:
             check("empty-cache-before-execution", not any((root / "empty-nuget").iterdir()))
             probe_source = (prepared / "source/Program.cs").read_bytes()
-            check("compiled-probe-source-current", probe_source
-                  == Path(__file__).with_name(source_folder).joinpath("Program.cs").read_bytes())
+            check("compiled-probe-source-current", probe_source == expected_probe_source)
             code = root / "code"
             if args.worker_anchor:
                 preparation = read_json_receipt(args.preparation)
                 prepared_inputs = preparation.value
-                check("successful-preparation-for-exact-root", isinstance(prepared_inputs, dict)
-                      and prepared_inputs.get("schema") == 1
+                check("successful-preparation-for-exact-root", is_successful_preparation(prepared_inputs)
                       and prepared_inputs.get("kind") == "extracted-worker-anchor-preparation"
-                      and prepared_inputs.get("passed") is True
                       and prepared_inputs.get("preparedRoot") == str(prepared))
                 check("probe-source-matches-preparation",
                       hashlib.sha256(probe_source).hexdigest() == prepared_inputs.get("probeSourceSha256"))
-                verify_prepared_closure(code, prepared_inputs["runtimePayload"])
+                runtime_manifest = verify_prepared_closure(code, prepared_inputs["runtimePayload"])
                 boundary.require_memory_reader_payload(code)
                 check("runtime-payload-matches-preparation", True)
             dependencies = json.loads((code / (args.assembly + ".deps.json")).read_text())["libraries"]
@@ -186,20 +193,23 @@ def main():
             else:
                 if args.package is None:
                     raise ValueError("extracted-library proof requires the exact package")
-                with open_package_snapshot(args.package) as (package, package_sha256):
-                    if args.worker_anchor:
-                        with open_package_snapshot(args.adapter_package) as (adapter_package, adapter_package_sha256):
-                            expected, closure = read_paired_worker_payload(package, adapter_package)
-                    else:
-                        expected = package.read("lib/net10.0/" + PURE_LIBRARY)
-                        closure = None
-                check("reader-is-extracted-package-byte-for-byte", (code / PURE_LIBRARY).read_bytes() == expected)
-                if closure is not None:
-                    check("complete-worker-payload-is-extracted-candidate", all(
-                        worker_payload_target(code, name).read_bytes() == data for name, data in closure.items()))
+                if args.worker_anchor:
+                    with open_worker_package_pair(args.package, args.adapter_package,
+                                                  record_pure_digest=record_pure_digest) as pair:
+                        adapter_package_sha256 = pair.adapter_sha256
+                        _, closure = pair.read_payload()
+                    worker_manifest = worker_payload_manifest(closure)
+                    check("reader-is-extracted-package-byte-for-byte",
+                          runtime_manifest.get(PURE_LIBRARY) == worker_manifest[PURE_LIBRARY])
+                    check("complete-worker-payload-is-extracted-candidate",
+                          contains_worker_payload(runtime_manifest, worker_manifest))
                     check("archive-digests-match-preparation",
                           package_sha256 == prepared_inputs.get("packageSha256")
                           and adapter_package_sha256 == prepared_inputs.get("adapterPackageSha256"))
+                else:
+                    with open_package_snapshot(args.package) as (package, package_sha256):
+                        expected = package.read(PURE_LIBRARY_MEMBER)
+                    check("reader-is-extracted-package-byte-for-byte", (code / PURE_LIBRARY).read_bytes() == expected)
             arguments = ["/proof/code/" + args.assembly + ".dll"] + (["anchor"] if args.joined_members else [])
             if args.worker_anchor:
                 arguments = [f"/proof/code/{WORKER_ASSEMBLY}.dll",
@@ -227,6 +237,10 @@ def main():
             if identifier is not None:
                 start = time.monotonic()
                 deadline = start + boundary.STOP_LIMIT
+
+                def require_unchanged_owner():
+                    boundary.require_unchanged_owner(root, owner_lock, owner_lock_identity, marker_bytes, deadline)
+
                 try:
                     boundary.stop_owned(docker, config, identifier, deadline)
                     for attachment in attachments:
@@ -239,40 +253,47 @@ def main():
                         boundary.stop_owned(docker, member, member_id, deadline)
                     for member, member_id in resources[1:]:
                         boundary.verify_stopped(docker, member, member_id, deadline)
-                    check("active-remains-through-independent-stop-check", (root / "active.json").exists())
+                    check("active-remains-through-independent-stop-check", active.exists())
                     check("all-container-readers-stopped", docker.inspect(identifier, deadline)["State"]["Pid"] == 0)
                     check("empty-cache-after-execution", not any((root / "empty-nuget").iterdir()))
-                    marker = json.loads((root / "active.json").read_text())
-                    check("exact-marker-owner-before-clear", marker["ownerId"] == run_id and marker["daemonId"] == docker.daemon(deadline))
+                    check("exact-marker-owner-before-clear",
+                          active.read_bytes() == marker_bytes and marker["daemonId"] == docker.daemon(deadline))
+                    boundary.require_owner_lock(root, owner_lock, owner_lock_identity)
                     observation = root / "stopped-observation.json"
                     boundary.durable_new(observation, {"config": config, "resources": resources,
+                                                       "ownerLockIdentity": owner_lock_identity,
                                                        "injectObserverFailure": args.inject_stop_observer_failure})
                     observed = boundary.run_stopped_observer(observation, deadline)
+                    boundary.require_owner_lock(root, owner_lock, owner_lock_identity)
                     if args.inject_stop_observer_failure:
                         observer_result = {**json.loads(observed.stdout), "exitCode": observed.returncode}
                         check("exact-injected-observer-failure",
                               observer_result == boundary.INJECTED_STOP_OBSERVER_RESULT)
                         retained_at_observer_failure = {
-                            "active": json.loads((root / "active.json").read_text()) == marker,
+                            "active": active.read_bytes() == marker_bytes,
                             "privateInput": Path(config["privateInput"]).is_file()}
                         check("active-and-private-input-retained-at-observer-failure", all(retained_at_observer_failure.values()))
                         boundary.durable_new(args.evidence / "observer-failure.json", {
                             "observer": observer_result, "retained": retained_at_observer_failure})
                     check("independent-stop-before-clean", observed.returncode == 0)
-                    preclean = boundary.read_stopped_observation(observed, (identifier for _, identifier in resources))
+                    preclean = boundary.read_stopped_observation(
+                        observed, (identifier for _, identifier in resources), owner_lock_identity)
                     check("lease-and-active-held-in-independent-observer", preclean is not None)
                     boundary.durable_new(args.evidence / "preclean.json", preclean)
                     for member, member_id in reversed(resources):
+                        require_unchanged_owner()
                         docker.run("rm", member_id, deadline=deadline)
-                        remaining_ids = docker.run("ps", "-aq", "--no-trunc", "--filter", "name=^/" + member["name"] + "$", deadline=deadline).stdout.strip()
+                        remaining_ids = boundary.container_ids_by_exact_name(docker, member["name"], deadline=deadline)
                         check("exact-container-removed-before-clear:" + member["name"].removeprefix(config["name"]), not remaining_ids)
                     if config.get("privateInput"):
+                        require_unchanged_owner()
                         Path(config["privateInput"]).unlink()
                         boundary.sync_directory(root)
                         check("private-input-removed-after-stopped-observation", not Path(config["privateInput"]).exists())
                     injected_failure = TimeoutError("injected clear commit expiry") if args.inject_clear_commit_failure else None
+                    boundary.require_owner_lock(root, owner_lock, owner_lock_identity)
                     completed = boundary.commit_active_marker_clear(
-                        root / "active.json", marker, deadline, injected_failure=injected_failure)
+                        active, marker, deadline, expected_bytes=marker_bytes, injected_failure=injected_failure)
                     stop_seconds = completed - start
                     check("whole-stop-clean-bound", completed < deadline)
                 except Exception as error:
@@ -296,19 +317,24 @@ def main():
                     if fault is not None:
                         stop_seconds = time.monotonic() - start
     source_paths = ["run-sealed-memory.py", "memory_fixture.py", "replay_environment.py",
-                    "worker_payload.py", source_folder + "/Program.cs"]
+                    "worker_payload.py"]
     if args.assembly != "SealedMemoryProbe":
         source_paths += ["../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakClientCredentialMemoryCapture.cs",
                          "../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakClientCredentialReference.cs"]
     if args.worker_anchor:
         source_paths += ["../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs",
+                         "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakAnchorCommand.cs",
+                         "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakWorkerInputs.cs",
+                         "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakVolumeCommands.cs",
                          "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker.csproj"]
     sources = {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest() for name in source_paths}
+    sources[probe_source_path] = expected_probe_source_sha256
     receipt = {"schema": 1, "kind": "private-linux-sealed-memory-primitive", "joinedMembers": args.joined_members,
                "workerAnchor": args.worker_anchor, "passed": fault is None, "fault": fault,
                "injectedStopObserverFailure": args.inject_stop_observer_failure, "runtimeRoot": str(root),
                "injectedClearCommitFailure": args.inject_clear_commit_failure,
                "observerResult": observer_result, "retainedAtObserverFailure": retained_at_observer_failure,
+               "ownerLockIdentity": owner_lock_identity,
                "activeMarkerRetained": (root / "active.json").exists(),
                "assertions": checks, "probe": summary, "image": boundary.SDK, "imageId": config["imageId"],
                "daemonId": config["daemonId"], "stopSeconds": stop_seconds, "containerId": identifier,

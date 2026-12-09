@@ -31,11 +31,10 @@ if(scenario.StartsWith("recover-",StringComparison.Ordinal))
             : await AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(execution, input.VolumeName, input.ExpectedOwner!);
         File.WriteAllText(Path.Join(root,"recovery.json"),JsonSerializer.Serialize(recovery));return 0;
     }
-    catch (Exception error)
+    catch (AppSurfaceKeycloakException error) when (error.Code == AppSurfaceKeycloakDiagnosticCodes.RecoveryRejected)
     {
-        var code = error is QualifiedOwnershipFailure failure ? failure.Kind : "ASKEYC033";
-        File.WriteAllText(Path.Join(root, "recovery-rejection.json"), JsonSerializer.Serialize(new { Code = code }));
-        System.Console.Error.WriteLine("Recovery rejected. Code: ASKEYC033. workloads_started=false");
+        File.WriteAllText(Path.Join(root, "recovery-rejection.json"), JsonSerializer.Serialize(new { error.Code, error.Message }));
+        System.Console.Error.WriteLine($"Recovery rejected. Code: {error.Code}. {error.Message}");
         return 33;
     }
 }
@@ -71,7 +70,8 @@ var neutral = scenario.StartsWith("neutral-", StringComparison.Ordinal) || legac
 var skoolit = scenario.StartsWith("skoolit-", StringComparison.Ordinal);
 var acceptance = neutral || skoolit;
 var google = scenario is "skoolit-google" or "skoolit-google-id-only";
-var postSeedProof = acceptance || scenario == "post-seed-clean" || scenario.StartsWith("drift-", StringComparison.Ordinal);
+var samplePostSeedScenario = scenario == "post-seed-clean" || scenario.StartsWith("drift-", StringComparison.Ordinal);
+var holdForManagedReadback = input.HoldForManagedReadback ?? (acceptance || samplePostSeedScenario);
 var builder=DistributedApplication.CreateBuilder(new DistributedApplicationOptions{Args=[],DisableDashboard=true,ProjectDirectory=projectDirectory});
 builder.Services.AddSingleton<IHostLifetime,ControlledLifetime>();
 var user=builder.AddParameter("local-admin-user",()=>"proof-admin");
@@ -79,7 +79,7 @@ var pass=builder.AddParameter("local-admin-password",()=>File.ReadAllText(Path.J
 var client = neutral ? null : builder.AddParameter("local-client", () => File.ReadAllText(Path.Join(root, "private/client")), secret: true);
 var seedPassword=builder.AddParameter("seed-password",()=>File.ReadAllText(Path.Join(root,"private/user")),secret:true);
 var credentials = new AppSurfaceKeycloakCredentialBindings { ClientSecret = client };
-if ((postSeedProof && !acceptance) || scenario is "skoolit-google" or "skoolit-google-secret-only")
+if (samplePostSeedScenario || scenario is "skoolit-google" or "skoolit-google-secret-only")
     credentials.IdentityProviderSecrets.Add("google", builder.AddParameter("proof-broker", () => File.ReadAllText(Path.Join(root, "private/broker")), secret: true));
 AppSurfaceKeycloakResource wrapper;
 try
@@ -131,7 +131,7 @@ try
             if (scenario == "skoolit-google-removed") options.RemovedIdentityProviderAliases.Add("google");
         }
         else if (!neutral) options.Mappers.Add(new("managed-role", "fixture_role", "viewer"));
-        if (google || (postSeedProof && !acceptance)) options.IdentityProviders.Add(new("google", "synthetic-proof-client"));
+        if (google || samplePostSeedScenario) options.IdentityProviders.Add(new("google", "synthetic-proof-client"));
     });
 }
 catch (AppSurfaceKeycloakException error) when (
@@ -145,7 +145,7 @@ var run=wrapper.SupervisedRun!;
 run.LifecycleObservation=async(phase,ct)=>
 {
     File.WriteAllText(Path.Join(root,"lifecycle-"+phase+".json"),run.RunDirectory);
-    if (postSeedProof && phase is "worker-completed" or "seeds-completed")
+    if (holdForManagedReadback && phase is ("worker-completed" or "seeds-completed"))
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(25));
@@ -205,7 +205,8 @@ File.WriteAllText(Path.Join(root,"host-result.json"),JsonSerializer.Serialize(re
 return result.ExitCode;
 
 sealed record Input(string LeaseRoot,string VolumeName,int KeycloakPort,int WebPort,string Payload,string? ExpectedOwner,
-    string? ProjectDirectory = null,string? ThemeDirectory = null,string? ThemeImageReference = null);
+    string? ProjectDirectory = null,string? ThemeDirectory = null,string? ThemeImageReference = null,
+    bool? HoldForManagedReadback = null);
 sealed class ControlledLifetime:IHostLifetime
 {
     public Task WaitForStartAsync(CancellationToken cancellationToken)=>Task.CompletedTask;

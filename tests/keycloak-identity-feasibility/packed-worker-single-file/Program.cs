@@ -43,7 +43,8 @@ if (args is [_, "--expect-missing-runtimeconfig"])
 }
 
 var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve();
-if (worker.Directory != executableWorkerDirectory)
+if (worker.Directory != executableWorkerDirectory
+    || AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory() != executableWorkerDirectory)
     throw new InvalidOperationException("The AppHost selected the wrong external worker directory.");
 
 foreach (var (extension, resolvedPath) in new[]
@@ -62,9 +63,15 @@ Console.WriteLine($"{layout}: the native AppHost resolved the packed worker besi
 
 static void AssertWorkerResolutionRejected(string failureMessage)
 {
+    AssertResolutionRejected(() => AppSurfaceKeycloakRealmReadyWorker.Resolve().Directory, failureMessage);
+    AssertResolutionRejected(() => AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(), failureMessage);
+}
+
+static void AssertResolutionRejected(Func<string> resolve, string failureMessage)
+{
     try
     {
-        AppSurfaceKeycloakRealmReadyWorker.Resolve();
+        resolve();
     }
     catch (AppSurfaceKeycloakException error) when (error.Code == AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable)
     {

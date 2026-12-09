@@ -539,6 +539,63 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
         Assert.Equal(new[] { owner + 1, owner + 2 }, native.ClosedDescriptors.Order());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ClearsTheFrameAfterDecodingOrRejectingExpiry(bool expired)
+    {
+        const string value = "opaque-π";
+        var native = new FakeNative();
+        var clock = new MutableClock(Now);
+        using var capture = Create(native, clock, value);
+        byte[]? frame = null;
+        native.BeforeRead = (buffer, _) =>
+        {
+            if (buffer.Length == native.GetOwnerFileLength()) frame = buffer;
+        };
+
+        if (expired)
+        {
+            clock.Now = Now.AddMinutes(5);
+            Assert.Throws<InvalidDataException>(() =>
+                KeycloakClientCredentialMemoryCapture.Read(capture.Reference, native, clock));
+        }
+        else
+        {
+            Assert.Equal(value, KeycloakClientCredentialMemoryCapture.Read(capture.Reference, native, clock));
+        }
+
+        Assert.DoesNotContain(Assert.IsType<byte[]>(frame), octet => octet != 0);
+    }
+
+    [Fact]
+    public void ClearsThePartiallyFilledFrameWhenTheNextNativeReadThrows()
+    {
+        var native = new FakeNative();
+        var clock = new MutableClock(Now);
+        using var capture = Create(native, clock, "opaque-secret");
+        native.MaximumRead = native.GetOwnerFileLength() - 1;
+        var injectedFailure = new IOException("Synthetic native read failure.");
+        byte[]? partialFrame = null;
+        native.BeforeRead = (buffer, offset) =>
+        {
+            if (offset == 0) return;
+            Assert.InRange(offset, 1, buffer.Length - 1);
+            Assert.Contains(buffer.Take(offset), value => value != 0);
+            partialFrame = buffer;
+            throw injectedFailure;
+        };
+
+        var actualFailure = Assert.Throws<IOException>(() =>
+            KeycloakClientCredentialMemoryCapture.Read(capture.Reference, native, clock));
+
+        Assert.Same(injectedFailure, actualFailure);
+        var holder = capture.Reference.MemoryIdentity!.FileDescriptor;
+        Assert.Equal(new[] { holder }, native.ActiveDescriptors);
+        Assert.Equal(new[] { holder + 1, holder + 2 }, native.ClosedDescriptors.Order());
+        Assert.DoesNotContain(Assert.IsType<byte[]>(partialFrame), value => value != 0);
+    }
+
     [Fact]
     public void RejectsTruncatedNativeCopyAndClosesReaderDescriptor()
     {
@@ -854,6 +911,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
         internal int FileStatusReadCount { get; private set; }
         internal int MaximumWrite { get; set; } = int.MaxValue;
         internal int MaximumRead { get; set; } = int.MaxValue;
+        internal Action<byte[], int>? BeforeRead { get; set; }
         internal int InterruptedWrites { get; set; }
         internal int InterruptedReads { get; set; }
         internal int InterruptedTrailingReads { get; set; }
@@ -912,6 +970,7 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
 
         public int Read(int descriptor, byte[] buffer, int offset, int count)
         {
+            BeforeRead?.Invoke(buffer, offset);
             if (InterruptedReads > 0)
             {
                 InterruptedReads--;

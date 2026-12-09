@@ -10,6 +10,8 @@ using Aspire.Hosting.ApplicationModel;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using ForgeTrust.AppSurface.Core;
 using Microsoft.Win32.SafeHandles;
+using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.AppSurfaceKeycloakDiagnosticCodes;
+using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.AppSurfaceKeycloakException;
 using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakRunLayout;
 using static ForgeTrust.AppSurface.Auth.Keycloak.DarwinArm64FileInterop;
 
@@ -19,8 +21,7 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// <remarks>Public configuration can be built before acquiring the lease. The coordinator checks volume ownership
 /// before staging and credential resolution and removes inputs only after verifying stopped workloads.</remarks>
 internal sealed class SupervisedKeycloakRunStager(
-    string runRoot, string ownerId, AppSurfaceKeycloakRegistrationSnapshot registration,
-    Func<AppSurfaceKeycloakException> failure)
+    string runRoot, string ownerId, AppSurfaceKeycloakRegistrationSnapshot registration)
 {
     private QualifiedLeaseDirectory.FileId? _runDirectoryId;
     private bool _runDirectoryCollision;
@@ -37,7 +38,7 @@ internal sealed class SupervisedKeycloakRunStager(
         if (_runDirectoryId is null)
         {
             _runDirectoryCollision = true;
-            throw failure();
+            throw StagingFailure();
         }
         foreach (var directory in new[] { Worker, State, Public, EmptyNuGet, AnchorPrivate, ServerPrivate, WorkerPrivate })
         {
@@ -49,21 +50,21 @@ internal sealed class SupervisedKeycloakRunStager(
 
     /// <summary>Verifies the exact run directory before cleanup.</summary>
     /// <returns>False when exclusive creation definitively found a pre-existing path and wrote no inputs.</returns>
-    /// <exception cref="AppSurfaceKeycloakException">Acquisition is unresolved, or the acquired directory changed identity.</exception>
+    /// <exception cref="AppSurfaceKeycloakException">Acquisition is unresolved or the acquired directory changed identity, so owned shutdown is unverified.</exception>
     internal bool HasVerifiedRunDirectoryForCleanup()
     {
         if (_runDirectoryCollision) return false;
         if (_runDirectoryId is not { } expected || QualifiedLeaseDirectory.ReadPrivateDirectoryId(RunDirectory) != expected)
-            throw failure();
+            throw ForSupervisedExecution(OwnedShutdownUnverified);
         return true;
     }
 
     /// <summary>Resolves each typed parameter once, then stages worker, server, and workload inputs under ownership.</summary>
-    /// <remarks>Seed inputs are resolved before public configuration is screened. Every workload gets a payload directory,
-    /// and each seed gets a private input file even when it declares no bindings.</remarks>
+    /// <remarks>All bindings are resolved and validated before public inputs are screened and credential files are written.
+    /// Every workload gets a payload directory, and each seed gets a private input file even when it declares no bindings.</remarks>
     /// <param name="bindings">The registered administrator, client, and provider parameter references.</param>
     /// <param name="workloadDefinitions">The run's registered workloads and their validated layouts.</param>
-    /// <param name="publicConfiguration">The preflighted document and consumer metadata to screen before publishing it.</param>
+    /// <param name="publicConfiguration">The generated fields and immutable consumer inputs already checked for name collisions.</param>
     /// <param name="historicalServerUser">Whether to stage the qualified historical server mount.</param>
     /// <param name="observePublicInputRejection">Optional test observation invoked only when public input screening rejects.</param>
     /// <param name="ct">The caller's staging cancellation token.</param>
@@ -81,19 +82,19 @@ internal sealed class SupervisedKeycloakRunStager(
         {
             if (!values.TryGetValue(parameter.Resource, out var value))
             {
-                value = await parameter.Resource.GetValueAsync(ct) ?? throw failure();
+                value = await parameter.Resource.GetValueAsync(ct) ?? throw StagingFailure();
                 values.Add(parameter.Resource, value);
             }
-            if (value.Length > KeycloakWorkerProtocol.MaximumCharacters(role)) throw failure();
+            if (value.Length > KeycloakWorkerProtocol.MaximumCharacters(role)) throw StagingFailure();
             if (role == KeycloakWorkerInputRole.ClientSecret)
             {
                 try
                 {
-                    if (!KeycloakClientCredentialText.IsValidForCapture(value)) throw failure();
+                    if (!KeycloakClientCredentialText.IsValidForCapture(value)) throw StagingFailure();
                 }
-                catch (EncoderFallbackException) { throw failure(); }
+                catch (EncoderFallbackException) { throw StagingFailure(); }
             }
-            else if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsControl)) throw failure();
+            else if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsControl)) throw StagingFailure();
             return value;
         }
         var user = await Value(bindings.AdminUsername, KeycloakWorkerInputRole.AdministratorUsername);
@@ -103,16 +104,6 @@ internal sealed class SupervisedKeycloakRunStager(
             : null;
         AppSurfaceKeycloakPortPreflight.ThrowIfOccupied(options.KeycloakPort, nameof(options.KeycloakPort));
         AppSurfaceKeycloakPortPreflight.ThrowIfOccupied(options.WebProofPort, nameof(options.WebProofPort));
-        var desired = registration.Desired.ToReconcileDesired();
-        WritePrivate(Desired, desired, KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes);
-        CreateCertificate();
-        if (client is not null)
-            WritePrivate(AnchorInput, new KeycloakMemoryAnchorInput(ownerId, desired.Authority, desired.ClientId, client),
-                KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes);
-        var serverConfig = $"bootstrap-admin-username={EscapeKeycloakConfigValue(user)}\nbootstrap-admin-password={EscapeKeycloakConfigValue(password)}\n";
-        WritePrivateBytes(Bootstrap, Encoding.UTF8.GetBytes(serverConfig));
-        if (historicalServerUser)
-            PrepareHistoricalServerMount();
         var providers = ImmutableDictionary.CreateBuilder<string, string>();
         foreach (var (alias, binding) in bindings.IdentityProviderSecrets)
             providers.Add(alias, await Value(binding, KeycloakWorkerInputRole.BrokerSecret));
@@ -129,13 +120,6 @@ internal sealed class SupervisedKeycloakRunStager(
             }
             workloads.Add((workload, layout, inputs));
         }
-        WritePrivate(WorkerBindings, new KeycloakWorkerBindings(
-            registration.TransportOrigin.OriginalString + "/", user, password,
-            ClientSecret: null, CaptureRoot: null, CaptureRunId: null, BrokerSecrets: providers.ToImmutable())
-        {
-            ClientCredentialReferenceFile = client is null ? null : ClientReference.ContainerPath,
-            ExpectedCaptureRunId = client is null ? null : ownerId
-        }, KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes);
         var secrets = values.Where(binding => binding.Key.Secret).Select(binding => binding.Value).ToArray();
         try
         {
@@ -146,23 +130,46 @@ internal sealed class SupervisedKeycloakRunStager(
             if (observePublicInputRejection is not null) await observePublicInputRejection(ct);
             throw;
         }
-        WritePrivate(PublicConfig, publicConfiguration.Fields);
+
+        var desired = registration.Desired.ToReconcileDesired();
+        var desiredBytes = SerializeBoundedJson(desired, KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes);
+        var anchorBytes = client is null ? null : SerializeBoundedJson(
+            new KeycloakMemoryAnchorInput(ownerId, desired.Authority, desired.ClientId, client),
+            KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes);
+        var workerBindingsBytes = SerializeBoundedJson(new KeycloakWorkerBindings(
+            registration.TransportOrigin.OriginalString + "/", user, password,
+            ClientSecret: null, CaptureRoot: null, CaptureRunId: null, BrokerSecrets: providers.ToImmutable())
+        {
+            ClientCredentialReferenceFile = client is null ? null : ClientReference.ContainerPath,
+            ExpectedCaptureRunId = client is null ? null : ownerId
+        }, KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes);
+        var publicDocument = publicConfiguration.ToDocument();
+
+        WriteOwnerFile(Desired, desiredBytes);
+        CreateCertificate();
+        if (anchorBytes is not null) WriteOwnerFile(AnchorInput, anchorBytes);
+        var serverConfig = $"bootstrap-admin-username={EscapeKeycloakConfigValue(user)}\nbootstrap-admin-password={EscapeKeycloakConfigValue(password)}\n";
+        WriteOwnerFile(Bootstrap, Encoding.UTF8.GetBytes(serverConfig));
+        if (historicalServerUser)
+            PrepareHistoricalServerMount();
+        WriteOwnerFile(WorkerBindings, workerBindingsBytes);
+        WriteOwnerJson(PublicConfig, publicDocument);
         foreach (var (workload, layout, inputs) in workloads)
         {
             var target = layout.Payload.HostPath(RunDirectory);
             Directory.CreateDirectory(target);
             CopyPayload(workload.PayloadDirectory, target);
-            if (!File.Exists(PayloadPathUnder(target, workload.AssemblyName))) throw failure();
+            if (!File.Exists(PayloadPathUnder(target, workload.AssemblyName))) throw StagingFailure();
             var pure = PathUtils.PathUnder(target, WorkerCoreAssembly.Name);
             if (File.Exists(pure) && !File.ReadAllBytes(pure).AsSpan().SequenceEqual(
                     File.ReadAllBytes(WorkerCoreAssembly.HostPath(RunDirectory))))
-                throw failure();
+                throw StagingFailure();
 
             if (layout.PrivateInput is { } privateInput)
             {
                 Directory.CreateDirectory(privateInput.Mount.HostPath(RunDirectory),
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-                WritePrivate(privateInput, inputs);
+                WriteOwnerJson(privateInput, inputs);
             }
         }
 
@@ -178,11 +185,11 @@ internal sealed class SupervisedKeycloakRunStager(
         return escaped.StartsWith(' ') ? "\\" + escaped : escaped;
     }
 
-    /// <summary>Builds the public document from the validated declaration and checks for case-insensitive key collisions.</summary>
+    /// <summary>Prepares generated public fields and checks for case-insensitive key collisions before acquiring ownership.</summary>
     /// <param name="publicInputs">The immutable snapshot of registered consumer fields.</param>
-    /// <returns>The assembled document and the same consumer fields for credential screening during staging.</returns>
-    /// <exception cref="AppSurfaceKeycloakException">A consumer field uses a package-reserved name.</exception>
-    internal PublicConfiguration BuildPublicConfiguration(ImmutableDictionary<string, string> publicInputs)
+    /// <returns>The immutable inputs needed to assemble the document after credential screening.</returns>
+    /// <exception cref="AppSurfaceKeycloakException">A consumer name is duplicated or reserved.</exception>
+    internal PublicConfiguration PreflightPublicConfiguration(ImmutableDictionary<string, string> publicInputs)
     {
         var options = registration.Options;
         var desired = registration.Desired;
@@ -206,18 +213,26 @@ internal sealed class SupervisedKeycloakRunStager(
             ["CallbackPath"] = options.CallbackPath,
             ["SignedOutCallbackPath"] = options.SignedOutCallbackPath,
         };
-        foreach (var (name, value) in publicInputs)
-        {
-            if (!config.TryAdd(name, value)) throw failure();
-        }
-        return new(publicInputs, config);
+        var names = config.Keys.ToHashSet(config.Comparer);
+        if (publicInputs.Keys.Any(name => !names.Add(name))) throw StagingFailure();
+        return new(publicInputs, config.ToImmutableArray());
     }
 
-    /// <summary>Pairs a preflighted public document with the inputs that still need credential screening.</summary>
-    /// <param name="ConsumerInputs">Consumer fields to screen once credentials have been resolved.</param>
-    /// <param name="Fields">The full document to write after screening succeeds.</param>
+    /// <summary>Holds generated fields and the single consumer snapshot used for screening and serialization.</summary>
+    /// <param name="ConsumerInputs">The immutable consumer fields to screen and publish.</param>
+    /// <param name="GeneratedFields">The package-owned fields in document order.</param>
     internal sealed record PublicConfiguration(
-        IReadOnlyDictionary<string, string> ConsumerInputs, IReadOnlyDictionary<string, object?> Fields);
+        ImmutableDictionary<string, string> ConsumerInputs, ImmutableArray<KeyValuePair<string, object?>> GeneratedFields)
+    {
+        /// <summary>Assembles the document from the preflighted fields after successful credential screening.</summary>
+        internal IReadOnlyDictionary<string, object?> ToDocument()
+        {
+            var document = new Dictionary<string, object?>(GeneratedFields, StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, value) in ConsumerInputs)
+                document.Add(name, value);
+            return document;
+        }
+    }
 
     /// <summary>Stages a read-only, Keycloak-only input mount behind the private host run directory.</summary>
     /// <remarks>UID 1000 uses the mount directly, without acquiring access to the worker, seed, or host directories.
@@ -226,7 +241,7 @@ internal sealed class SupervisedKeycloakRunStager(
     {
         if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
         QualifiedLeaseDirectory.ValidatePrivateDirectory(RunDirectory);
-        WritePrivateBytes(HistoricalCertificate, File.ReadAllBytes(PublicCertificate.HostPath(RunDirectory)));
+        WriteOwnerFile(HistoricalCertificate, File.ReadAllBytes(PublicCertificate.HostPath(RunDirectory)));
         foreach (var file in new[] { Bootstrap, ServerKey, HistoricalCertificate })
             File.SetUnixFileMode(file.HostPath(RunDirectory), UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
         File.SetUnixFileMode(ServerPrivate.HostPath(RunDirectory), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
@@ -243,19 +258,21 @@ internal sealed class SupervisedKeycloakRunStager(
         if (registration.Options.Authority is { IsLoopback: false } issuer) san.AddDnsName(issuer.IdnHost);
         request.CertificateExtensions.Add(san.Build());
         using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
-        WritePrivateBytes(PublicCertificate, Encoding.UTF8.GetBytes(cert.ExportCertificatePem()));
-        WritePrivateBytes(ServerKey, Encoding.UTF8.GetBytes(key.ExportPkcs8PrivateKeyPem()));
+        WriteOwnerFile(PublicCertificate, Encoding.UTF8.GetBytes(cert.ExportCertificatePem()));
+        WriteOwnerFile(ServerKey, Encoding.UTF8.GetBytes(key.ExportPkcs8PrivateKeyPem()));
     }
 
-    private void WritePrivate(MountedFile file, object value) => WritePrivateBytes(file, JsonSerializer.SerializeToUtf8Bytes(value));
-    private void WritePrivate(MountedFile file, object value, int maximumUtf8Bytes)
+    private void WriteOwnerJson(MountedFile file, object value) => WriteOwnerFile(file, JsonSerializer.SerializeToUtf8Bytes(value));
+    private static byte[] SerializeBoundedJson(object value, int maximumUtf8Bytes)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(value);
-        if (bytes.Length > maximumUtf8Bytes) throw failure();
-        WritePrivateBytes(file, bytes);
+        if (bytes.Length > maximumUtf8Bytes) throw StagingFailure();
+        return bytes;
     }
 
-    private void WritePrivateBytes(MountedFile file, byte[] bytes)
+    /// <summary>Creates a host file as owner read/write, flushes it, then makes it owner read-only.</summary>
+    /// <remarks>The historical server mount explicitly widens selected files for its distinct container UID.</remarks>
+    private void WriteOwnerFile(MountedFile file, byte[] bytes)
     {
         if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
         var path = file.HostPath(RunDirectory);
@@ -326,6 +343,8 @@ internal sealed class SupervisedKeycloakRunStager(
         input.CopyTo(output);
         output.Flush(flushToDisk: true);
     }
+
+    private static AppSurfaceKeycloakException StagingFailure() => ForSupervisedExecution(OwnershipUnavailable);
 
     private static string PayloadPathUnder(string directory, string relativeName)
     {

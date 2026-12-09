@@ -28,11 +28,11 @@ The internal `IMemoryNative` and `TimeProvider` overloads exist as test seams. T
 
 The [realm-ready worker](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs) has a private
 `--appsurface-keycloak-memory-anchor <input-path> <reference-path>` entry point for the supervised-boundary proof.
-It requires Linux ARM64. The input is a bounded 1–16 KiB private file with only owner read/write mode bits,
+It requires Linux ARM64. The input is a private file of at most 32 KiB with only owner read/write mode bits,
 no leaf symbolic link, and JSON fields `RunId`, `Authority`, `ClientId` and `ClientSecret`. Declaration and credential
 validation are the same as `Create`. The input is separate from ordinary desired configuration and is mounted
-read-only into only the anchor. This is a fixture delivery mechanism; production host-to-anchor staging still needs
-its complete ownership and custody proof.
+read-only for the anchor alone. This command exercises custody in the packaged-worker fixture. The
+[supervised adapter](supervised-keycloak-execution.md#register-and-run) stages input for its owner-fenced launch.
 
 The worker creates one sealed capture and writes only its serializable reference to a new output file. Existing
 output files fail rather than being replaced. It flushes that file to disk and changes its mode to owner-read-only,
@@ -44,9 +44,10 @@ deadline. The input must stay private even after capture. Never give its mount t
 The private reconciliation binding accepts either an inline `ClientCredentialReference` or a
 `ClientCredentialReferenceFile`, plus `ExpectedCaptureRunId`. It rejects both reference sources together, multiple
 confidential-client credential sources, any credential source for a public client, non-memory references and
-run/authority/client mismatches before reading the sealed value. A metadata file is bounded to 1–16 KiB and may not
-be a leaf symbolic link. It is metadata, not a second credential store. These bindings do not yet wire the public
-adapter graph or qualify real Keycloak reconciliation with the new anchor.
+run/authority/client mismatches before reading the sealed value. The reference file contains capture metadata, has
+a 16 KiB limit, and requires a nonlinked leaf. The confidential adapter writes the reference file path and
+expected run ID into the worker bindings and passes the same read-only reference to the web workload.
+See [supervised execution defaults and constraints](supervised-keycloak-execution.md#defaults-and-constraints).
 
 The [preparation tool](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/prepare-worker-anchor.py) generates a project outside
 the checkout with one reference to the extracted pure DLL, cleared package feeds and fresh private caches. It
@@ -111,10 +112,10 @@ The mechanism and native layout were exercised by the Linux ARM64 [sealed-memory
 
 Use this profile only when a supervised Linux ARM64 deployment can keep the capture owner alive for the complete worker/web use interval and give authorized readers the same effective OS user and qualified PID namespace. The reference can cross that boundary as metadata; possession of it does not grant a different user or PID namespace access. The design trusts the same effective user, root, and host services with equivalent authority, and it is not protected from a hostile or compromised host. A reader-open handle cannot keep the reference usable after the owner descriptor closes. Keep secret resolution inside the existing callback that needs it. The ordinary file-backed reference remains the appropriate choice for its separately qualified macOS ARM64 workflow.
 
-The expiring `Create` profile still rejects reads after five minutes even with a live holder. The explicit
-`CreateForOwnerLifetime` profile instead requires the same holder/file identity without a clock cutoff. The private
-worker anchor selects this profile so delayed web startup can read the original once-per-run bytes. Qualification
-of the full channel is recorded in the [owner-lifetime composition proof](plans/issue-888-keycloak-identity-readiness.md#feasibility-results);
-it remains separate from normal supported adapter registration and public platform acceptance.
+The expiring `Create` profile still rejects reads after five minutes even with a live holder.
+`CreateForOwnerLifetime` requires the same holder and file identity for the lifetime of the capture. The packaged
+worker fixture and the confidential adapter both use this profile so delayed web startup can read the original
+credential for that run. The [owner-lifetime composition proof](plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
+records the fixture evidence and the remaining package and platform qualification gates.
 
 Kernel seals prevent ordinary modification of the anonymous file, and inode plus process-incarnation checks bind a read to the captured holder and file. This is bounded local-development custody, not a production credential manager. Closing a descriptor is not secure erasure, and managed strings or prior memory copies are not claimed to be erased. Do not place the credential in logs, command arguments, environment variables, serialized metadata, events, diagnostics, reports, or a credential-derived acknowledgment.

@@ -7,16 +7,14 @@ This prepares a private fixture; it neither publishes packages nor starts a runt
 """
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 
 from memory_fixture import MEMORY_READER_ASSEMBLY, require_memory_reader_payload
-from replay_environment import dotnet_host, prepared_file_manifest, run_offline_build, verify_sdk_version
-from worker_payload import (PURE_LIBRARY, open_package_snapshot, read_paired_worker_payload,
+from replay_environment import dotnet_host, prepared_file_manifest, run_offline_build, stage_source_file, verify_sdk_version
+from worker_payload import (PURE_LIBRARY, contains_worker_payload, open_worker_package_pair,
                             stage_payload_file, verify_staged_worker_payload, worker_payload_manifest,
                             write_worker_payload)
 
@@ -34,14 +32,9 @@ def main():
     for name in ("source", "extracted", "code", "fixture-publish"):
         (root / name).mkdir(mode=0o700)
     source = Path(__file__).with_name("memory-library-probe") / "Program.cs"
-    staged_source = root / "source/Program.cs"
-    shutil.copyfile(source, staged_source)
-    probe_source_sha256 = hashlib.sha256(staged_source.read_bytes()).hexdigest()
-    with (
-        open_package_snapshot(args.package) as (pure_package, pure_sha256),
-        open_package_snapshot(args.adapter_package) as (adapter_package, adapter_sha256),
-    ):
-        pure, closure = read_paired_worker_payload(pure_package, adapter_package)
+    probe_source_sha256 = stage_source_file(source, root / "source/Program.cs")
+    with open_worker_package_pair(args.package, args.adapter_package) as pair:
+        pure, closure = pair.read_payload()
     (root / "extracted" / PURE_LIBRARY).write_bytes(pure)
     write_worker_payload(root / "code", closure)
     verify_staged_worker_payload(root / "code", closure)
@@ -81,14 +74,15 @@ def main():
             if path.is_file():
                 stage_payload_file(root / "code", path.relative_to(publish).as_posix(), path.read_bytes(),
                                    conflict_message="fixture output would replace candidate bytes")
-        success = all((root / "code" / name).read_bytes() == data for name, data in closure.items())
+    worker_manifest = worker_payload_manifest(closure)
+    runtime_manifest = prepared_file_manifest(root / "code")
+    success = success and contains_worker_payload(runtime_manifest, worker_manifest)
     receipt = {"schema": 1, "kind": "extracted-worker-anchor-preparation", "passed": success,
                "preparedRoot": str(root), "sdk": str(args.sdk.resolve()), "commands": outcomes,
                "emptyPackageCache": not any((root / "nuget").iterdir()),
                "clearedPackageFeeds": project.with_name("NuGet.Config").read_text(), "probeSourceSha256": probe_source_sha256,
-               "packageSha256": pure_sha256, "adapterPackageSha256": adapter_sha256,
-               "workerClosure": worker_payload_manifest(closure),
-               "runtimePayload": prepared_file_manifest(root / "code")}
+               "packageSha256": pair.pure_sha256, "adapterPackageSha256": pair.adapter_sha256,
+               "workerClosure": worker_manifest, "runtimePayload": runtime_manifest}
     if verification_failure is not None:
         receipt["verificationFailure"] = verification_failure
     (args.evidence / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

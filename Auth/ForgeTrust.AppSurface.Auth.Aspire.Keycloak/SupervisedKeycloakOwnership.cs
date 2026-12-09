@@ -9,7 +9,7 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// volume observations independently of Aspire graph resources or credentials.</remarks>
 internal sealed class SupervisedKeycloakOwnership(
     SupervisedDocker docker, string runtimeImage, SupervisedVolumeLease lease,
-    SupervisedKeycloakOwnership.ActiveRecord active, Func<AppSurfaceKeycloakException> failure,
+    SupervisedKeycloakOwnership.ActiveRecord active,
     Func<string, CancellationToken, Task>? observe = null)
 {
     // Persisted schema-3 role values. Helper name suffixes differ from their logical roles.
@@ -20,7 +20,8 @@ internal sealed class SupervisedKeycloakOwnership(
     internal const string VolumeInitializationRole = "initialization";
     private const string InitializationNameSuffix = "initialize";
     private const string ObservationNamePrefix = "observe-";
-    private readonly List<OwnedContainer> _containers = [.. active.Containers];
+    // Fencing can use the acknowledged anchor identity before its marker write completes.
+    private OwnedContainer? _pendingAnchor;
 
     /// <summary>Returns whether a workload name would overlap an infrastructure role or its Docker name suffix.</summary>
     internal static bool IsReservedWorkloadName(string name) =>
@@ -46,35 +47,8 @@ internal sealed class SupervisedKeycloakOwnership(
 
     private void ReplaceMarker(ActiveRecord owner)
     {
-        var snapshot = owner with { Containers = _containers.ToArray() };
-        lease.ReplaceActive(JsonSerializer.SerializeToUtf8Bytes(snapshot));
-        Active = snapshot;
-    }
-
-    /// <summary>Clears a verified marker within the original stop deadline and restores it on deadline failure.</summary>
-    /// <remarks>Stopped-state verification must precede this operation. Recovery also supplies the exact original
-    /// marker bytes, which must still match while the lease is held.</remarks>
-    /// <param name="heldLease">The lease for the stopped workloads.</param>
-    /// <param name="deadline">The original deadline for both verification and marker removal.</param>
-    /// <param name="expected">The original marker bytes for guarded recovery, when supplied.</param>
-    internal static void ClearVerifiedMarker(
-        SupervisedVolumeLease heldLease, SupervisedKeycloakStopDeadline deadline, byte[]? expected = null)
-    {
-        var saved = heldLease.ReadActive();
-        if (expected is not null && !saved.AsSpan().SequenceEqual(expected))
-            throw new QualifiedOwnershipFailure("MarkerChanged");
-
-        deadline.ThrowIfExpired();
-        heldLease.ClearActive();
-        try
-        {
-            deadline.ThrowIfExpired();
-        }
-        catch
-        {
-            heldLease.RestoreActive(saved);
-            throw;
-        }
+        lease.ReplaceActive(JsonSerializer.SerializeToUtf8Bytes(owner));
+        Active = owner;
     }
 
     /// <summary>Creates and starts a container only after persisting the intent and verifying its created profile.</summary>
@@ -86,6 +60,7 @@ internal sealed class SupervisedKeycloakOwnership(
         IReadOnlyDictionary<string, string>? environment = null, IReadOnlyList<string>? privateValues = null)
     {
         var imageId = await docker.ImageIdAsync(image, ct);
+        var isAnchor = role == AnchorRole;
         var suffix = role switch
         {
             VolumeInitializationRole => InitializationNameSuffix,
@@ -99,24 +74,28 @@ internal sealed class SupervisedKeycloakOwnership(
             HistoricalServerUser = server && historicalServerUser
         };
         var profile = new SupervisedKeycloakContainerProfile(intent);
-        if (!profile.HasValidRole) throw failure();
-        _containers.Add(intent);
-        ReplaceMarker(Active);
+        if (!profile.HasValidRole) throw UnverifiedInventory();
+        var owner = Active;
+        ReplaceMarker(owner with { Containers = [.. owner.Containers, intent] });
         await ObserveWorkloadAsync(profile, role + "-intent", ct);
         if (privateValues is not null
             && SupervisedKeycloakCredentialGuard.ContainsResolvedSecret(privateValues, arguments, environment))
-            throw failure();
+            throw UnverifiedInventory();
 
         var command = profile.CreateArguments(Active.OwnerId, Active.VolumeName is null, arguments, environment);
-        var id = await LaunchMutationAsync(role == AnchorRole ? "anchor-create-ack" : null, ct, command);
+        var id = await LaunchMutationAsync(isAnchor ? "anchor-create-ack" : null, ct, command,
+            anchorIntent: isAnchor ? intent : null);
         await ObserveWorkloadAsync(profile, role + "-created-unrecorded", ct);
         var container = intent with { Id = id };
-        _containers[^1] = container;
-        ReplaceMarker(Active);
+        owner = Active;
+        var containers = owner.Containers.ToArray();
+        containers[^1] = container;
+        ReplaceMarker(owner with { Containers = containers });
+        if (isAnchor) Volatile.Write(ref _pendingAnchor, null);
         await ObserveWorkloadAsync(profile, role + "-created", ct);
-        if (await VerifyContainerAsync(Active, container, ct) is null) throw failure();
+        if (await VerifyContainerAsync(Active, container, ct) is null) throw UnverifiedInventory();
         await ObserveWorkloadAsync(profile, role + "-before-start", ct);
-        await LaunchMutationAsync(role == AnchorRole ? "anchor-start-ack" : null, ct, "start", id);
+        await LaunchMutationAsync(isAnchor ? "anchor-start-ack" : null, ct, ["start", id]);
         await ObserveWorkloadAsync(profile, role + "-started", ct);
         return container;
     }
@@ -124,12 +103,15 @@ internal sealed class SupervisedKeycloakOwnership(
     private Task ObserveWorkloadAsync(SupervisedKeycloakContainerProfile profile, string phase, CancellationToken ct) =>
         profile.VolumeHelper ? Task.CompletedTask : observe?.Invoke(phase, ct) ?? Task.CompletedTask;
 
-    // A lost response can precede a daemon-side commit. Only an acknowledged result clears that uncertainty.
-    private async Task<string> LaunchMutationAsync(string? acknowledgement, CancellationToken ct, params string[] arguments)
+    // Qualify locally first. After dispatch becomes possible, only an acknowledgement clears the uncertainty.
+    private async Task<string> LaunchMutationAsync(
+        string? acknowledgement, CancellationToken ct, string[] arguments, OwnedContainer? anchorIntent = null)
     {
         ct.ThrowIfCancellationRequested();
+        docker.ValidateCommandArguments(arguments);
         ReplaceMarker(Active with { LaunchUncertain = true });
         var result = await docker.RunAsync(ct, arguments);
+        if (anchorIntent is not null) Volatile.Write(ref _pendingAnchor, anchorIntent with { Id = result });
         if (acknowledgement is not null && observe is not null)
             await observe(acknowledgement, ct);
         ReplaceMarker(Active with { LaunchUncertain = false });
@@ -139,9 +121,12 @@ internal sealed class SupervisedKeycloakOwnership(
     /// <summary>Requests a bounded stop only on the verified anchor for this owner.</summary>
     internal async Task FenceAsync(CancellationToken ct)
     {
-        var anchor = _containers.FirstOrDefault(container => container.Role == AnchorRole);
+        // Read the pending acknowledgement first. Clearing it publishes the committed snapshot.
+        var anchor = Volatile.Read(ref _pendingAnchor);
+        var owner = Active;
+        anchor ??= owner.Containers.FirstOrDefault(container => container.Role == AnchorRole);
         if (anchor is null) return;
-        var actual = await VerifyContainerAsync(Active, anchor, ct);
+        var actual = await VerifyContainerAsync(owner, anchor, ct);
         if (actual?.Running == true) await docker.RunAsync(ct, "stop", "--time", "1", actual.Id);
     }
 
@@ -153,26 +138,32 @@ internal sealed class SupervisedKeycloakOwnership(
             [], null, historicalServerUser: false,
             [WorkerAssembly.ContainerPath, KeycloakWorkerProtocol.InitializeVolume, SupervisedKeycloakContainerProfile.UserId()], ct);
         var id = container.Id!;
-        if (await docker.RunAsync(ct, "wait", id) != "0") throw failure();
-        if (!await RemoveVerifiedStoppedContainerAsync(Active, container, ct)) throw failure();
+        if (await docker.RunAsync(ct, "wait", id) != "0") throw UnverifiedInventory();
+        if (!await RemoveVerifiedStoppedContainerAsync(Active, container, ct, requireSuccessfulExit: true))
+            throw UnverifiedInventory();
+        RetireVolumeHelper(container, ct);
     }
 
     /// <summary>Checks the exact daemon, owner, and recorded container profile.</summary>
     /// <returns>The verified snapshot, or null when the owned container is conclusively absent.</returns>
-    /// <remarks>The required typed profile proof is obtained here before matching. The profile contains all recorded
-    /// execution settings. Callers that require a stopped workload use
-    /// <see cref="SupervisedObservedContainer.RequireStoppedState"/> on the result.</remarks>
-    private async Task<SupervisedObservedContainer?> VerifyContainerAsync(ActiveRecord owner, OwnedContainer expected, CancellationToken ct)
+    /// <remarks>Callers that require a stopped workload use
+    /// <see cref="SupervisedContainerState.RequireStoppedState"/> on the returned state after profile verification.</remarks>
+    private async Task<SupervisedContainerState?> VerifyContainerAsync(ActiveRecord owner, OwnedContainer expected, CancellationToken ct)
     {
-        if (await docker.DaemonAsync(ct) != owner.DaemonId) throw failure();
-        var observed = await docker.ContainerAsync(expected.Name, expected.Id, owner.OwnerId, ct, requireProfile: true);
+        if (await docker.DaemonAsync(ct) != owner.DaemonId) throw UnverifiedInventory();
+        var observed = await docker.ContainerInventoryAsync(expected.Name, expected.Id, owner.OwnerId, ct);
         if (observed is null) return null;
-        if (!new SupervisedKeycloakContainerProfile(expected).Matches(observed)) throw failure();
-        return observed;
+        if (!new SupervisedKeycloakContainerProfile(expected).Matches(observed.Profile)) throw UnverifiedInventory();
+        return observed.State;
     }
 
     /// <summary>Verifies all recorded workloads are stopped and any persistent volume still has its original identity.</summary>
-    internal Task VerifyStoppedAsync(CancellationToken ct) => VerifyStoppedCoreAsync(ObserveVolumeIdentityAsync, ct);
+    /// <remarks>An anchor acknowledgement awaiting persistence can be used for fencing only.</remarks>
+    internal Task VerifyStoppedAsync(CancellationToken ct)
+    {
+        if (Volatile.Read(ref _pendingAnchor) is not null) throw UnverifiedInventory();
+        return VerifyStoppedCoreAsync(ct);
+    }
 
     /// <summary>Verifies stopped ownership for guarded recovery, restoring the exact original marker after observer removal.</summary>
     /// <remarks>The observer's intent remains recorded if its stop or removal cannot be confirmed.</remarks>
@@ -181,21 +172,10 @@ internal sealed class SupervisedKeycloakOwnership(
     internal Task VerifyStoppedForRecoveryAsync(byte[] originalMarker, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(originalMarker);
-        return VerifyStoppedCoreAsync(ObserveAndRestoreAsync, ct);
-
-        async Task<VolumeIdentity> ObserveAndRestoreAsync(SupervisedVolume volume, CancellationToken token)
-        {
-            var original = Active;
-            var (identity, _, observer) = await RunIncarnationObserverAsync(volume, token);
-            lease.ReplaceActive(originalMarker);
-            _containers.Remove(observer);
-            Active = original;
-            return identity;
-        }
+        return VerifyStoppedCoreAsync(ct, originalMarker);
     }
 
-    private async Task VerifyStoppedCoreAsync(
-        Func<SupervisedVolume, CancellationToken, Task<VolumeIdentity>> observeVolume, CancellationToken ct)
+    private async Task VerifyStoppedCoreAsync(CancellationToken ct, byte[]? recoveryMarker = null)
     {
         var owner = Active;
         foreach (var container in owner.Containers)
@@ -211,11 +191,11 @@ internal sealed class SupervisedKeycloakOwnership(
         if (owner.VolumeName is not null)
         {
             var current = await docker.VolumeAsync(owner.VolumeName, ct) ?? throw new QualifiedOwnershipFailure("VolumeMissing");
-            if (owner.Volume is null || await observeVolume(current, ct) != owner.Volume)
+            if (owner.Volume is null || await ObserveVolumeIdentityAsync(current, ct, recoveryMarker) != owner.Volume)
                 throw new QualifiedOwnershipFailure("VolumeChanged");
             var allowed = owner.Containers.Where(c => SupervisedKeycloakContainerProfile.GetRoleSettings(c.Role).Server)
                 .Select(c => c.Id).ToHashSet();
-            if ((await docker.AttachmentsAsync(owner.VolumeName, ct)).Any(id => !allowed.Contains(id))) throw failure();
+            if ((await docker.AttachmentsAsync(owner.VolumeName, ct)).Any(id => !allowed.Contains(id))) throw UnverifiedInventory();
         }
     }
 
@@ -228,54 +208,79 @@ internal sealed class SupervisedKeycloakOwnership(
     }
 
     /// <summary>Removes a verified stopped container by its observed identifier.</summary>
+    /// <remarks>Completed volume helpers require a confirmed zero exit. General cleanup also admits created containers.</remarks>
     /// <returns>True after acknowledged removal, or false when the container is conclusively absent.</returns>
-    private async Task<bool> RemoveVerifiedStoppedContainerAsync(ActiveRecord owner, OwnedContainer container, CancellationToken ct)
+    private async Task<bool> RemoveVerifiedStoppedContainerAsync(
+        ActiveRecord owner, OwnedContainer container, CancellationToken ct, bool requireSuccessfulExit = false)
     {
         var observed = await VerifyContainerAsync(owner, container, ct);
         if (observed is null) return false;
-        observed.RequireStoppedState();
+        if (requireSuccessfulExit)
+        {
+            if (observed.GetStoppedExitCode() != 0) throw UnverifiedInventory();
+        }
+        else observed.RequireStoppedState();
         await docker.RunAsync(ct, "rm", observed.Id);
         return true;
     }
 
     /// <summary>Reads the physical volume identity with a read-only observer.</summary>
-    internal async Task<VolumeIdentity> ObserveVolumeIdentityAsync(SupervisedVolume volume, CancellationToken ct) =>
-        (await RunIncarnationObserverAsync(volume, ct)).Identity;
+    /// <param name="volume">The qualified Docker volume to observe.</param>
+    /// <param name="ct">Cancellation token for the observation and helper removal.</param>
+    /// <param name="recoveryMarker">The exact pre-observer bytes to restore in guarded recovery, or null for a normal run.</param>
+    internal async Task<VolumeIdentity> ObserveVolumeIdentityAsync(
+        SupervisedVolume volume, CancellationToken ct, byte[]? recoveryMarker = null) =>
+        (await RunVolumeObserverAsync<KeycloakVolumeIncarnation>(
+            volume, KeycloakWorkerProtocol.VolumeIncarnation, static incarnation => incarnation, ct, recoveryMarker)).Identity;
 
     /// <summary>Reads the physical volume identity and root and pinned H2 database owners with a read-only observer.</summary>
-    internal async Task<(VolumeIdentity Identity, KeycloakWorkerVolumeOwnership Owner)> ObserveVolumeOwnershipAsync(
-        SupervisedVolume volume, CancellationToken ct)
-    {
-        var (identity, owner, _) = await RunVolumeObserverAsync<KeycloakWorkerVolumeOwnership>(
-            volume, KeycloakWorkerProtocol.VolumeOwnership, static ownership => ownership.Incarnation, ct);
-        return (identity, owner);
-    }
-
-    private Task<(VolumeIdentity Identity, KeycloakVolumeIncarnation Observation, OwnedContainer Observer)> RunIncarnationObserverAsync(
+    internal Task<(VolumeIdentity Identity, KeycloakWorkerVolumeOwnership Owner)> ObserveVolumeOwnershipAsync(
         SupervisedVolume volume, CancellationToken ct) =>
-        RunVolumeObserverAsync<KeycloakVolumeIncarnation>(
-            volume, KeycloakWorkerProtocol.VolumeIncarnation, static incarnation => incarnation, ct);
+        RunVolumeObserverAsync<KeycloakWorkerVolumeOwnership>(
+            volume, KeycloakWorkerProtocol.VolumeOwnership, static ownership => ownership.Incarnation, ct);
 
-    private async Task<(VolumeIdentity Identity, T Observation, OwnedContainer Observer)> RunVolumeObserverAsync<T>(
+    private async Task<(VolumeIdentity Identity, T Observation)> RunVolumeObserverAsync<T>(
         SupervisedVolume volume, string command, Func<T, KeycloakVolumeIncarnation?> getIncarnation,
-        CancellationToken ct) where T : class
+        CancellationToken ct, byte[]? recoveryMarker = null) where T : class
     {
+        var original = Active;
         var observer = await StartContainerAsync(VolumeObservationRole, runtimeImage,
             [WorkerMount(), new OwnedMount(volume.Mountpoint, KeycloakVolumeIncarnation.VolumeRoot, false, false)],
             [], null, historicalServerUser: false,
             [WorkerAssembly.ContainerPath, command], ct);
         var id = observer.Id!;
-        if (await docker.RunAsync(ct, "wait", id) != "0") throw failure();
+        if (await docker.RunAsync(ct, "wait", id) != "0") throw UnverifiedInventory();
         var text = await docker.RunAsync(ct, "logs", id);
-        var observation = JsonSerializer.Deserialize<T>(text) ?? throw failure();
-        var stamp = getIncarnation(observation) ?? throw failure();
-        if (await docker.VolumeAsync(volume.Name, ct) != volume) throw failure();
-        if (!await RemoveVerifiedStoppedContainerAsync(Active, observer, ct)) throw failure();
+        var observation = JsonSerializer.Deserialize<T>(text) ?? throw UnverifiedInventory();
+        var stamp = getIncarnation(observation) ?? throw UnverifiedInventory();
+        if (await docker.VolumeAsync(volume.Name, ct) != volume) throw UnverifiedInventory();
+        if (!await RemoveVerifiedStoppedContainerAsync(Active, observer, ct, requireSuccessfulExit: true))
+            throw UnverifiedInventory();
 
-        return (new(volume.Name, volume.CreatedAt, volume.Mountpoint, stamp), observation, observer);
+        if (recoveryMarker is null)
+            RetireVolumeHelper(observer, ct);
+        else
+        {
+            lease.ReplaceActive(recoveryMarker);
+            Active = original;
+        }
+        return (new(volume.Name, volume.CreatedAt, volume.Mountpoint, stamp), observation);
+    }
+
+    /// <summary>Removes exactly one acknowledged volume helper from the durable cleanup inventory.</summary>
+    private void RetireVolumeHelper(OwnedContainer helper, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var owner = Active;
+        ReplaceMarker(owner with
+        {
+            Containers = owner.Containers.Where(container => container.Id != helper.Id || container.Name != helper.Name).ToArray()
+        });
     }
 
     private OwnedMount WorkerMount() => new(Worker.HostPath(Active.RunRoot), Worker.ContainerDirectory, false, false);
+
+    private static QualifiedOwnershipFailure UnverifiedInventory() => new("StoppedInventoryUnverified");
 
     // These record members and their JSON names are the durable schema-3 contract.
     internal sealed record OwnedMount(string Source, string Target, bool Writable, bool Volume);
@@ -305,6 +310,16 @@ internal sealed class SupervisedKeycloakOwnership(
         /// <exception cref="JsonException">The marker JSON is malformed, omits a required field, or repeats a property.</exception>
         internal static ActiveRecord? ReadForRecovery(ReadOnlySpan<byte> marker) =>
             JsonSerializer.Deserialize<ActiveRecord>(marker, RecoveryMarkerJson);
+
+        /// <summary>Checks the persisted prerequisites for attempting guarded recovery.</summary>
+        /// <remarks>The caller binds the record to the recovery request and verifies the live owner inventory.</remarks>
+        internal bool IsEligibleForRecovery() =>
+            Schema == SchemaVersion && !LaunchUncertain && Volume is not null && StagingComplete
+            && OwnerProcess is { Role: AppHostRole, Pid: > 1, StartTimeUtcTicks: > 0 }
+            && Containers is not null
+            && Containers.All(container => container is not null
+                && new SupervisedKeycloakContainerProfile(container).HasValidRole
+                && (container.Role != AnchorRole || OwnerFenceEstablished));
 
         /// <summary>Creates the initial marker before the run stages files or launches workloads.</summary>
         internal static ActiveRecord CreateReservation(
