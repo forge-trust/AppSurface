@@ -38,9 +38,8 @@ jobs:
             10.0.402
 
       - name: Build repository validation tool
-        run: |
-          dotnet restore tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --locked-mode
-          dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj --configuration Release --no-restore
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
 
       - name: Collect and plan package checks
         id: plan
@@ -50,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/package-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          validation="$GITHUB_WORKSPACE/tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
+          validation="$VALIDATOR_DLL"
           dotnet "$validation" --operation collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$root/changes"
           dotnet "$validation" --operation plan --scope packages --policy .github/evidence.policy.json --changed-paths "$root/changes/changed-paths.json" --output "$root/plan"
           selection="$root/plan/selection.json"
@@ -90,7 +89,7 @@ jobs:
           EVIDENCE_ROOT: ${{ steps.plan.outputs.evidence_root }}
         run: |
           set -euo pipefail
-          validation="tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll"
+          validation="$VALIDATOR_DLL"
           proof="$RUNNER_TEMP/package-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           dotnet "$validation" --operation run --scope packages --policy .github/evidence.policy.json --changed-paths "$EVIDENCE_ROOT/changes/changed-paths.json" --plan "$EVIDENCE_ROOT/plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$proof"
           dotnet "$validation" --operation verify --scope packages --policy .github/evidence.policy.json --changed-paths "$EVIDENCE_ROOT/changes/changed-paths.json" --plan "$EVIDENCE_ROOT/plan/evidence-plan.json" --manifest "$proof/evidence-manifest.json" --artifact-root "$proof/artifacts"

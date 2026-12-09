@@ -63,6 +63,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 GITHUB_RUN_ID="12345",
                 GITHUB_RUN_ATTEMPT="2",
                 GITHUB_ENV=str(github_env),
+                VALIDATOR_DLL=str(root / "validator.dll"),
                 COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME,
                 COVERAGE_REQUIRED=published_required,
                 COVERAGE_NATIVE_REQUIRED=published_native,
@@ -81,7 +82,8 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             result = subprocess.run(
                 ["bash", "-c", self.script], cwd=root, env=env, text=True, capture_output=True, timeout=30,
             )
-            return result, [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+            recorded_calls = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+            return result, [json.loads(line) for line in recorded_calls]
 
     def test_gate_uses_the_published_route_and_verifies_the_result(self) -> None:
         cases = (
@@ -209,6 +211,8 @@ class CoverageGateVerdictTests(unittest.TestCase):
             COVERAGE_NATIVE_REQUIRED="true",
             COVERAGE_NATIVE_RESULT="success",
             COVERAGE_BUILD_RESULT="success",
+            COVERAGE_EVENT_NAME="pull_request",
+            COVERAGE_PATH_POLICY_RESULT="success",
         )
         env.update(overrides)
         return subprocess.run(["bash", "-c", self.script], env=env, text=True, capture_output=True, timeout=30)
@@ -228,6 +232,7 @@ class CoverageGateVerdictTests(unittest.TestCase):
     def test_each_required_job_must_succeed(self) -> None:
         required_jobs = {
             "COVERAGE_PLAN_RESULT": "coverage-evidence-plan",
+            "COVERAGE_PATH_POLICY_RESULT": "path-policy",
             "PACKED_DURABLE_CONSUMERS_RESULT": "packed-durable-consumers",
             "COVERAGE_COLLECTION_RESULT": "coverage-collection",
             "COVERAGE_BUILD_RESULT": "build",
@@ -236,6 +241,10 @@ class CoverageGateVerdictTests(unittest.TestCase):
             for status in ("failure", "cancelled", "skipped", ""):
                 with self.subTest(job=job, status=status):
                     self.assert_blocked_by(self.run_verdict(**{variable: status}), job, status)
+
+    def test_non_pull_request_allows_skipped_path_policy(self) -> None:
+        result = self.run_verdict(COVERAGE_EVENT_NAME="push", COVERAGE_PATH_POLICY_RESULT="skipped")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_native_skip_requires_unselected_coverage(self) -> None:
         for required, status in (

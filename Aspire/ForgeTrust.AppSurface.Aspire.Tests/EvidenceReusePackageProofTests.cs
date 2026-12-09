@@ -453,6 +453,7 @@ public sealed class EvidenceReusePackageProofTests
             probe?.Dispose();
             if (joined)
             {
+                if (probe is not null) CoverageLeaseProbeStager.DeleteAfterExit(probe.ExecutablePath);
                 feed.Dispose();
                 outputRoot.Delete(recursive: true);
             }
@@ -907,8 +908,8 @@ public sealed class EvidenceReusePackageProofTests
     [InlineData(false)]
     public async Task PackedProofWaitsForHeldOutputPipesAfterRootExit(bool recordProgress)
     {
-        using var fixture = ProofScratch.ForProbe();
-        using var probe = new SdkCancellationProbeFixture(fixture.Root, "root-exits-with-pipe-child");
+        using var fixture = new ProofScratch();
+        using var probe = fixture.StageSdkProbe("root-exits-with-pipe-child");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var journal = TestPathUtils.PathUnder(fixture.Root, "packed-progress.jsonl");
         using var progress = recordProgress ? PackedProofProgress.TryCreate(journal) : null;
@@ -1000,8 +1001,8 @@ public sealed class EvidenceReusePackageProofTests
     [InlineData(true, true)]
     public async Task ProgressRecordsProcessAndStreamOutcomesDuringCancellationCleanup(bool rejectTreeKill, bool rejectRootKill)
     {
-        using var fixture = ProofScratch.ForProbe();
-        using var probe = new SdkCancellationProbeFixture(fixture.Root);
+        using var fixture = new ProofScratch();
+        using var probe = fixture.StageSdkProbe();
         using var caller = new CancellationTokenSource();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var journal = TestPathUtils.PathUnder(fixture.Root, "packed-progress.jsonl");
@@ -1076,10 +1077,41 @@ public sealed class EvidenceReusePackageProofTests
             }
 
             if (rejectTreeKill && !rejectRootKill)
-                await fixture.DeleteSettledWindowsProbeExecutableAsync(probe.ExecutablePath);
+                fixture.DeleteSettledWindowsProbeExecutable(probe.ExecutablePath);
         }
 
         Assert.False(fixture.Retain, "The proof task and its owned SDK probe must both be joined.");
+    }
+
+    [Fact]
+    public async Task ProbeCleanupRetainsStagedExecutableAndJournalUntilSettlement()
+    {
+        var fixture = new ProofScratch();
+        try
+        {
+            string executablePath;
+            using (var probe = fixture.StageSdkProbe())
+            {
+                executablePath = probe.ExecutablePath;
+            }
+
+            var journal = TestPathUtils.PathUnder(fixture.Root, "packed-progress.jsonl");
+            await File.WriteAllTextAsync(journal, "progress");
+
+            fixture.Dispose();
+
+            Assert.True(File.Exists(executablePath));
+            Assert.Equal("progress", await File.ReadAllTextAsync(journal));
+
+            await fixture.WaitForSettlementAsync(Task.CompletedTask, Task.CompletedTask, TimeSpan.Zero);
+            fixture.Dispose();
+
+            Assert.False(Directory.Exists(fixture.Root));
+        }
+        finally
+        {
+            if (Directory.Exists(fixture.Root)) NativeEvidenceTestDirectory.Delete(fixture.Root);
+        }
     }
 
     [Theory]
@@ -1444,8 +1476,7 @@ public sealed class EvidenceReusePackageProofTests
 
     private sealed class ProofScratch : IDisposable
     {
-        private static readonly TimeSpan ProbeExecutableDeleteRetryWindow = TimeSpan.FromSeconds(2);
-        private static readonly TimeSpan ProbeExecutableDeleteRetryInterval = TimeSpan.FromMilliseconds(20);
+        private string? _stagedAppHostPath;
 
         internal string Root { get; } = Directory.CreateTempSubdirectory("evidence-proof-output-").FullName;
 
@@ -1453,6 +1484,17 @@ public sealed class EvidenceReusePackageProofTests
 
         /// <summary>Creates scratch that retains diagnostics until the probe settles.</summary>
         internal static ProofScratch ForProbe() => new() { Retain = true };
+
+        /// <summary>Stages the SDK probe and retains scratch until settlement is confirmed.</summary>
+        /// <param name="mode">The scenario the SDK probe runs.</param>
+        /// <returns>The probe fixture that owns the environment changes.</returns>
+        internal SdkCancellationProbeFixture StageSdkProbe(string mode = "cancel")
+        {
+            Retain = true;
+            var probe = new SdkCancellationProbeFixture(Root, mode);
+            _stagedAppHostPath = probe.ExecutablePath;
+            return probe;
+        }
 
         /// <summary>Allows deletion after the proof task settles and the observed owned process exits.</summary>
         /// <param name="run">The proof task whose outcome the test checks separately.</param>
@@ -1479,49 +1521,29 @@ public sealed class EvidenceReusePackageProofTests
                 => await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
-        /// <summary>Deletes the staged executable after a forced Windows probe exit.</summary>
+        /// <summary>Clears read-only state and deletes the staged executable after a forced Windows probe exit.</summary>
         /// <param name="executablePath">The path to the executable staged for this probe.</param>
         /// <remarks>Call after settlement and disposal of the process handle. A failed deletion retains scratch and propagates the original error.</remarks>
-        internal async Task DeleteSettledWindowsProbeExecutableAsync(string executablePath)
+        internal void DeleteSettledWindowsProbeExecutable(string executablePath)
         {
             if (Retain || !OperatingSystem.IsWindows()) return;
 
-            // Windows can still deny deletion of the mapped image after the forced process has exited.
             Retain = true;
-            var retryWindow = Stopwatch.StartNew();
-            while (true)
-            {
-                try
-                {
-                    var attributes = File.GetAttributes(executablePath);
-                    if (attributes.HasFlag(FileAttributes.ReadOnly))
-                        File.SetAttributes(executablePath, attributes & ~FileAttributes.ReadOnly);
-                    File.Delete(executablePath);
-                    break;
-                }
-                catch (FileNotFoundException) { break; }
-                catch (Exception exception) when (retryWindow.Elapsed < ProbeExecutableDeleteRetryWindow
-                    && IsRetryableWindowsExecutableDeleteFailure(exception))
-                {
-                    await Task.Delay(ProbeExecutableDeleteRetryInterval);
-                }
-            }
-
+            CoverageLeaseProbeStager.DeleteAfterExit(executablePath);
+            if (_stagedAppHostPath == executablePath) _stagedAppHostPath = null;
             Retain = false;
-        }
-
-        private static bool IsRetryableWindowsExecutableDeleteFailure(Exception exception)
-        {
-            var nativeErrorCode = exception.HResult & 0xFFFF;
-            return exception is UnauthorizedAccessException && nativeErrorCode == 5
-                || exception is IOException && nativeErrorCode is 32 or 33;
         }
 
         public void Dispose()
         {
             if (Retain)
+            {
                 global::System.Console.Error.WriteLine($"Retained probe diagnostics in {Root} because cleanup did not complete.");
-            else NativeEvidenceTestDirectory.Delete(Root);
+                return;
+            }
+
+            if (_stagedAppHostPath is { } executablePath) CoverageLeaseProbeStager.DeleteAfterExit(executablePath);
+            NativeEvidenceTestDirectory.Delete(Root);
         }
     }
 
