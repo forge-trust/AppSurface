@@ -102,15 +102,15 @@ internal static class Program
         {
             var options = Parse(args);
             var operation = options.GetValueOrDefault("--operation");
+            if (operation is "schema-generate" or "schema-verify")
+                return RunEvidenceContractSchemaOperation(operation, options,
+                    standardOutput ?? Console.Out, standardError ?? Console.Error);
             if (options.ContainsKey("--feed") && operation != "reuse-package-proof")
                 throw new ArgumentException("--feed requires --operation reuse-package-proof.");
             if (options.ContainsKey("--no-restore") && operation != "pack-candidate-feed")
                 throw new ArgumentException("--no-restore requires --operation pack-candidate-feed.");
             if (operation is not null)
             {
-                if (operation is "schema-generate" or "schema-verify")
-                    return RunEvidenceContractSchemaOperation(operation, options,
-                        standardOutput ?? Console.Out, standardError ?? Console.Error);
                 if (operation == "pack-candidate-feed")
                     return await PackCandidateFeedAsync(options, cancellationToken);
                 if (operation == "reuse-package-proof")
@@ -232,11 +232,25 @@ internal static class Program
     private static int RunEvidenceContractSchemaOperation(string operation, IReadOnlyDictionary<string, string> options,
         TextWriter standardOutput, TextWriter standardError)
     {
+        var failure = $"Evidence Contracts {operation} failed.";
         string[] allowed = ["--operation", "--repository"];
         if (options.Keys.Except(allowed, StringComparer.Ordinal).Any())
-            throw new ArgumentException("Unsupported Evidence Contracts schema option.");
+        {
+            standardError.WriteLine($"{failure} Use only --operation and --repository for schema maintenance.");
+            return 1;
+        }
 
-        var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
+        string repository;
+        try
+        {
+            repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            standardError.WriteLine($"{failure} Supply a valid --repository path.");
+            return 1;
+        }
+
         try
         {
             if (operation == "schema-generate")
@@ -257,7 +271,7 @@ internal static class Program
         }
         catch (EvidenceContractSchemaException exception)
         {
-            standardError.WriteLine($"Evidence Contracts {operation} failed. {exception.Message}");
+            standardError.WriteLine($"{failure} {exception.Message}");
             return 1;
         }
     }
