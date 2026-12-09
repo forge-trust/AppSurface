@@ -155,12 +155,20 @@ public sealed class RealmReconciliationTests
         Assert.Empty(handler.Requests);
     }
 
-    [Fact]
-    public async Task InvalidDeclarationPrecedesInvalidCredentialsWithoutSendingRequests()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidDeclarationPrecedesInvalidCredentialsWithoutSendingRequests(bool invalidIdn)
     {
         var handler = new ScriptedHandler((_, _) => Json(HttpStatusCode.OK, "{}"));
         using var client = Client(handler);
-        var desired = Desired() with { Realm = "invalid/realm" };
+        var desired = invalidIdn
+            ? Desired() with
+            {
+                Authority = "https://login.example.test/realms/sample",
+                ApprovedHttpsOrigins = ["https://\u200d.example.test/"],
+            }
+            : Desired() with { Realm = "invalid/realm" };
         var credentials = Credentials() with { AdminPassword = "" };
 
         var result = await RealmReconciler.ReconcileAsync(client, desired, credentials, CancellationToken.None);
@@ -231,7 +239,7 @@ public sealed class RealmReconciliationTests
             PostLogoutRedirectUris = ["https://app.example/signed-out"]
         };
 
-        RealmReconciler.ValidateDesired(desired);
+        Assert.True(RealmReconciler.IsValidDeclaration(desired));
     }
 
     [Fact]
@@ -283,7 +291,7 @@ public sealed class RealmReconciliationTests
             Mappers = [new RealmReconcileMapper("friendly name", "department", "unused", "department", "department")]
         };
 
-        Assert.Throws<ArgumentException>(() => RealmReconciler.ValidateDesired(desired));
+        Assert.False(RealmReconciler.IsValidDeclaration(desired));
     }
 
     [Theory]
@@ -296,7 +304,7 @@ public sealed class RealmReconciliationTests
             ? Desired() with { WebOrigins = [origin] }
             : Desired() with { ApprovedHttpsOrigins = [origin] };
 
-        Assert.Throws<ArgumentException>(() => RealmReconciler.ValidateDesired(desired));
+        Assert.False(RealmReconciler.IsValidDeclaration(desired));
     }
 
     [Theory]
@@ -2879,7 +2887,7 @@ public sealed class RealmReconciliationTests
     {
         var desired = Desired() with { Mappers = [new RealmReconcileMapper(name, "department", "sales")] };
 
-        Assert.Throws<ArgumentException>(() => RealmReconciler.ValidateDesired(desired));
+        Assert.False(RealmReconciler.IsValidDeclaration(desired));
     }
 
     [Fact]

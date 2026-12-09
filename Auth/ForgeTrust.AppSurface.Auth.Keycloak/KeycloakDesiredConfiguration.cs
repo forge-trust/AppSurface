@@ -127,8 +127,8 @@ public sealed record KeycloakDesiredConfiguration(
     /// <exception cref="ArgumentException">The declaration is incomplete, unsupported, ambiguous, or exceeds a supported bound.</exception>
     /// <remarks>
     /// The issuer, browser callbacks, and web origins must be absolute URIs. Validation delegates semantic checks to
-    /// the same finite validator used by the reconciliation core. Failures use
-    /// a generic message and do not echo declaration values. This method proves only that the declaration is locally
+    /// the same finite validator used by the reconciliation core. Rejected declarations use a generic message
+    /// that omits declaration values. This method proves only that the declaration is locally
     /// well-formed; it does not prove provider acceptance, successful login, or that a later reconciliation will succeed.
     /// </remarks>
     public void Validate() => _ = ToReconcileDesired();
@@ -182,14 +182,8 @@ public sealed record KeycloakDesiredConfiguration(
             LoginThemeName = LoginThemeName,
         };
 
-        try
-        {
-            RealmReconciler.ValidateDesired(desired);
-        }
-        catch (ArgumentException)
-        {
+        if (!RealmReconciler.IsValidDeclaration(desired))
             throw InvalidConfiguration();
-        }
         return desired;
     }
 

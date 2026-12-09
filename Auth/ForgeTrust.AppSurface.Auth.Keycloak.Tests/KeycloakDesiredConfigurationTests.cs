@@ -202,7 +202,7 @@ public sealed class KeycloakDesiredConfigurationTests
 
     // protects: all field-level semantics continue through the shared finite validator.
     // fails_when: invalid issuer paths, unapproved origins, conflicting mapper sources, duplicate aliases, or simultaneous upsert/removal pass.
-    // seam: public Validate -> internal ToReconcileDesired -> RealmReconciler.ValidateDesired; validation performs no HTTP request.
+    // seam: public Validate -> internal ToReconcileDesired -> RealmReconciler.IsValidDeclaration; validation performs no HTTP request.
     // no_claim: these cases do not certify provider semantics on a pinned Keycloak image.
     [Theory]
     [InlineData("realm")]
@@ -284,17 +284,23 @@ public sealed class KeycloakDesiredConfigurationTests
     // fails_when: a rejected URI or identifier appears in the public validation error.
     // seam: the public Validate exception from the canonical validator.
     // no_claim: this does not audit process logs, dashboards, or worker exceptions.
-    [Fact]
-    public void InvalidDeclarationDiagnosticDoesNotEchoInput()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvalidDeclarationDiagnosticDoesNotEchoInput(bool invalidIdn)
     {
         const string marker = "credential-marker";
-        var configuration = Valid() with
-        {
-            Authority = new Uri("https://localhost:8443/realms/sample?value=" + marker),
-        };
+        var configuration = invalidIdn
+            ? Valid() with
+            {
+                Authority = new Uri("https://login.example.test/realms/sample"),
+                ApprovedHttpsOrigins = [new Uri("https://\u200d." + marker + ".example.test/")],
+            }
+            : Valid() with { Authority = new Uri("https://localhost:8443/realms/sample?value=" + marker) };
 
         var failure = Assert.Throws<ArgumentException>(configuration.Validate);
 
+        Assert.Equal("configuration", failure.ParamName);
         Assert.DoesNotContain(marker, failure.Message, StringComparison.Ordinal);
     }
 

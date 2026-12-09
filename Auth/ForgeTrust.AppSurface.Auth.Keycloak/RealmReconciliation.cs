@@ -41,14 +41,19 @@ internal sealed record RealmReconcileResult(bool Ready, string Code, string Stag
 /// <remarks>Owns declared generic fields, never application users, volume ownership or downstream readiness.</remarks>
 internal static class RealmReconciler
 {
-    /// <summary>Validates the immutable nonsecret declaration without transport or resolving credentials.</summary>
-    internal static void ValidateDesired(RealmReconcileDesired desired)
+    /// <summary>Checks the immutable nonsecret declaration without transport or resolving credentials.</summary>
+    /// <returns><see langword="false"/> for a rejected declaration and <see langword="true"/> for a valid one.</returns>
+    internal static bool IsValidDeclaration(RealmReconcileDesired desired)
     {
         try
         {
             _ = ValidateDeclaration(desired);
+            return true;
         }
-        catch (Exception) { throw new ArgumentException("Invalid generic realm declaration."); }
+        catch (Failure)
+        {
+            return false;
+        }
     }
 
     /// <summary>Validates declaration-only semantics and returns the permitted HTTPS loopback transport origin.</summary>
@@ -121,7 +126,21 @@ internal static class RealmReconciler
     internal static bool IsDefaultPortHttpsOrigin(Uri uri) =>
         uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && HasOriginShape(uri);
 
-    private static bool SameOrigin(Uri left, Uri right) => left.Scheme == right.Scheme && left.IdnHost.Equals(right.IdnHost, StringComparison.OrdinalIgnoreCase) && left.Port == right.Port;
+    private static bool SameOrigin(Uri left, Uri right)
+    {
+        try
+        {
+            return left.Scheme == right.Scheme
+                && left.IdnHost.Equals(right.IdnHost, StringComparison.OrdinalIgnoreCase)
+                && left.Port == right.Port;
+        }
+        catch (UriFormatException)
+        {
+            // URI parsing can succeed before IDN host normalization rejects the hostname.
+            throw new Failure("InvalidConfiguration");
+        }
+    }
+
     private static bool IsApprovedOrigin(Uri uri, Uri[] approvedOrigins) =>
         approvedOrigins.Any(origin => SameOrigin(uri, origin));
 
