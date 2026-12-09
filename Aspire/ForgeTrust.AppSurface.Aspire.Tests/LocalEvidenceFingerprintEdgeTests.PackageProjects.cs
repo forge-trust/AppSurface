@@ -241,7 +241,8 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
                         cancellation.Cancel();
                         return alternate;
                     },
-                    budget: (_ => { }, (_, _) => { }), cancellation.Token).ToArray());
+                    budget: (_ => { }, (_, _) => { }
+            ), cancellation.Token).ToArray());
 
             Assert.Equal(cancellation.Token, failure.CancellationToken);
         }
