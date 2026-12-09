@@ -4,6 +4,7 @@ using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecutionException;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -195,21 +196,32 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
+        var clock = new ManualTimestampProvider();
+        var stallTimeout = TimeSpan.FromMilliseconds(50);
+        const string warning = "Coverage watchdog warning";
         await using var supervisor = new CoverageRunWatchdogSupervisor(
             CoverageRunWatchdogMode.Warn,
             TimeSpan.Zero,
-            TimeSpan.FromMilliseconds(50),
+            stallTimeout,
             CoverageTextWriters.Create(console.Output, console.Error),
-            TimeProvider.System,
+            clock,
             CancellationToken.None);
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Rearmed.Tests/Rearmed.Tests.csproj");
-        var artifact = Path.Join(output.Path, "coverage-watchdog.json");
+        var artifact = TestPathUtils.PathUnder(output.Path, "coverage-watchdog.json");
 
+        clock.Advance(stallTimeout);
         await WaitForIncidentOrdinalAsync(artifact, 1);
+        await WaitForErrorOccurrencesAsync(console, warning, 1);
         operation.ObserveBytes(1);
+        clock.Advance(stallTimeout);
         await WaitForIncidentOrdinalAsync(artifact, 2);
+        await WaitForErrorOccurrencesAsync(console, warning, 2);
 
+        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
+        Assert.Equal(2, document.RootElement.GetProperty("incidentOrdinal").GetInt32());
+        Assert.Equal(1L, document.RootElement.GetProperty("primary").GetProperty("outputBytes").GetInt64());
+        Assert.Equal(2, CountOccurrences(console.ReadErrorString(), warning));
         Assert.False(supervisor.CancellationToken.IsCancellationRequested);
     }
 

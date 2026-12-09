@@ -355,20 +355,32 @@ public sealed class DurableDoctorConcurrencyTests
             await using var hold = new NpgsqlCommand("LOCK TABLE appsurface_durable.schema_migration IN ACCESS EXCLUSIVE MODE", blocker, transaction);
             await hold.ExecuteNonQueryAsync();
         }
-        var started = Signal();
-        var service = new DurableDoctorService(TimeProvider.System, (stage, _) =>
+        const string applicationName = "doctor-real-blocked";
+        var clock = new DoctorManualClock();
+        var blockedStage = fenceBlocked ? DurableDoctorStage.Fence : DurableDoctorStage.Schema;
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new DurableDoctorService(clock, (stage, token) =>
         {
-            if (stage == (fenceBlocked ? DurableDoctorStage.Fence : DurableDoctorStage.Schema)) started.TrySetResult();
+            if (stage == blockedStage) started.TrySetResult(token);
             return ValueTask.CompletedTask;
         });
-        var timer = Stopwatch.StartNew();
-        var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-real-blocked"),
-            fixture.CreateRequest(timeout: TimeSpan.FromSeconds(1)), CancellationToken.None).AsTask();
-        await started.Task.WaitAsync(TestLimit);
-        var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call);
+        using var testDeadline = new CancellationTokenSource(TestLimit);
+        var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, applicationName),
+            fixture.CreateRequest(timeout: TimeSpan.FromSeconds(30)), testDeadline.Token).AsTask();
+        var onlineToken = await started.Task.WaitAsync(testDeadline.Token);
+        await WaitForBlockedSessionAsync(fixture, applicationName, blocker.ProcessID, testDeadline.Token);
+
+        // The real server wait must be in flight before the virtual deadline expires.
+        var tick = TimeSpan.FromTicks(1);
+        clock.Advance(TimeSpan.FromSeconds(28) - tick);
+        Assert.False(onlineToken.IsCancellationRequested);
+        Assert.False(call.IsCompleted);
+        clock.Advance(tick);
+        Assert.True(onlineToken.IsCancellationRequested);
+
+        var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call.WaitAsync(testDeadline.Token));
         Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
         Assert.Contains("deadline", failure.Categories);
-        Assert.InRange(timer.Elapsed, TimeSpan.FromMilliseconds(600), TimeSpan.FromSeconds(3));
         if (fenceBlocked)
         {
             await using var release = FenceCommand(blocker, shared: false, unlock: true);
@@ -379,7 +391,7 @@ public sealed class DurableDoctorConcurrencyTests
             await transaction!.RollbackAsync();
             await transaction.DisposeAsync();
         }
-        await AssertReleasedAsync(fixture, "doctor-real-blocked");
+        await AssertReleasedAsync(fixture, applicationName);
         Assert.True((await fixture.InspectAsync()).Schema!.IsCompatible);
     }
 
@@ -447,6 +459,24 @@ public sealed class DurableDoctorConcurrencyTests
             await using var command = CreateReleaseCheckCommand(connection, applicationName, DurableDoctorService.MigrationAdvisoryLock);
             if (await command.ExecuteScalarAsync(deadline.Token) is true) return;
             await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token);
+        }
+    }
+
+    private static async Task WaitForBlockedSessionAsync(
+        DurableDoctorFixture fixture, string applicationName, int blockerPid, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(fixture.AdministrativeConnectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity
+                          WHERE application_name=@name AND wait_event_type='Lock'
+                            AND @blocker=ANY(pg_catalog.pg_blocking_pids(pid)))
+            """, connection);
+        command.Parameters.AddWithValue("name", applicationName);
+        command.Parameters.AddWithValue("blocker", blockerPid);
+        while (await command.ExecuteScalarAsync(token) is not true)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(10), token);
         }
     }
 
