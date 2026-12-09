@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -2776,26 +2775,14 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactValidator_ReadPackageEntryBytesRejectsStreamThatExceedsTheSizeLimitDespiteArchiveMetadata()
+    public void PackageArtifactValidator_ReadRequiredPackageEntryStreamRejectsBytesBeyondTheSizeLimit()
     {
-        var packagePath = CombineSafeChildPath(_repositoryRoot, "artifacts/malformed-size-entry.nupkg");
-        Directory.CreateDirectory(Path.GetDirectoryName(packagePath)!);
-        using (var archive = ZipFile.Open(packagePath, ZipArchiveMode.Create))
-        {
-            var entry = archive.CreateEntry("build/tailwind.release.json", CompressionLevel.NoCompression);
-            using var stream = entry.Open();
-            stream.Write(new byte[(1024 * 1024) + 1]);
-        }
-
-        var archiveBytes = File.ReadAllBytes(packagePath);
-        var centralDirectoryOffset = archiveBytes.AsSpan().IndexOf("PK\u0001\u0002"u8);
-        Assert.True(centralDirectoryOffset >= 0, "The test package must contain a central-directory entry.");
-        BinaryPrimitives.WriteUInt32LittleEndian(archiveBytes.AsSpan(centralDirectoryOffset + 24), 0);
-        File.WriteAllBytes(packagePath, archiveBytes);
+        // Test the actual read limit independently of how the runtime reads an archive entry.
+        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1], writable: false);
 
         var error = Assert.Throws<PackageIndexException>(
-            () => PackageArtifactValidator.ReadPackageEntryBytes(
-                packagePath,
+            () => PackageArtifactValidator.ReadRequiredPackageEntryStream(
+                stream,
                 "build/tailwind.release.json",
                 "ForgeTrust.AppSurface.Web.Tailwind"));
 
