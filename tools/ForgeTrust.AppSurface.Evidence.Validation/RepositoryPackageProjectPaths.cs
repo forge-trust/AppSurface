@@ -36,7 +36,10 @@ internal static class RepositoryPackageProjectPaths
     /// <summary>Identifies a project candidate by its logical path and the path used to read it.</summary>
     internal readonly record struct Project(string LogicalPath, string ReadPath);
 
-    /// <summary>Enumerates the project files and templates used by the package proof.</summary>
+    private sealed record PendingDirectory(string LogicalPath, DirectoryInfo Directory, PendingDirectory? Parent, int Depth);
+
+    /// <summary>Enumerates projects and templates reachable inside the worktree under their logical paths.</summary>
+    /// <remarks>The default proof scan skips links it cannot resolve within the worktree, including directory cycles.</remarks>
     /// <param name="repository">The full worktree path.</param>
     /// <param name="ignoredBuildDirectories">Additional build directories that Git confirmed as ignored.</param>
     /// <param name="token">Cancels project discovery.</param>
@@ -46,10 +49,11 @@ internal static class RepositoryPackageProjectPaths
         Func<string, FileSystemInfo, string>? resolvePath = null,
         (Action<string> CountEntry, Action<string, int> CheckDepth)? budget = null)
     {
+        repository = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repository));
         var ignoredPaths = new GeneratedDirectoryPaths(
             ignoredBuildDirectories?.Select(path => Path.GetFullPath(JoinNativeRelativePath(repository, path))) ?? [], token);
-        var pending = new Stack<(string LogicalPath, DirectoryInfo Directory, string? PhysicalPath, int Depth)>();
-        pending.Push((repository, new DirectoryInfo(repository), repository, 0));
+        var pending = new Stack<PendingDirectory>();
+        pending.Push(new(repository, new DirectoryInfo(repository), null, 0));
         while (pending.TryPop(out var parent))
         {
             token.ThrowIfCancellationRequested();
@@ -63,22 +67,26 @@ internal static class RepositoryPackageProjectPaths
                     if (ShouldSkipDirectory(Path.GetRelativePath(repository, logicalPath)) || ignoredPaths.Contains(logicalPath))
                         continue;
 
-                    var verifiedPath = resolvePath?.Invoke(logicalPath, directory);
-                    var physicalPath = verifiedPath ?? ResolveDirectoryPath(repository, directory, parent.PhysicalPath);
-                    if (physicalPath is not null && physicalPath != logicalPath && ignoredPaths.ContainsDirectoryOrAncestor(physicalPath))
+                    var physicalPath = resolvePath is null
+                        ? ResolveProofPath(repository, directory)
+                        : resolvePath(logicalPath, directory);
+                    if (physicalPath is null || (physicalPath != logicalPath && ignoredPaths.ContainsDirectoryOrAncestor(physicalPath)))
+                        continue;
+                    if (resolvePath is null && physicalPath != directory.FullName && IsAncestor(parent, physicalPath))
                         continue;
 
                     var depth = parent.Depth + 1;
                     budget?.CheckDepth(logicalPath, depth);
-                    // Keep OS link traversal limits for the proof's scan.
-                    var next = verifiedPath is null ? directory : new DirectoryInfo(verifiedPath);
-                    pending.Push((logicalPath, next, physicalPath, depth));
+                    var next = physicalPath == directory.FullName ? directory : new DirectoryInfo(physicalPath);
+                    pending.Push(new(logicalPath, next, parent, depth));
                     continue;
                 }
 
                 if (entry.Name.EndsWith(".csproj", PathComparison) || entry.Name.EndsWith(".csproj.template", PathComparison))
                 {
-                    yield return new(logicalPath, resolvePath?.Invoke(logicalPath, entry) ?? entry.FullName);
+                    var readPath = resolvePath is null ? ResolveProofPath(repository, entry) : resolvePath(logicalPath, entry);
+                    if (readPath is not null)
+                        yield return new(logicalPath, readPath);
                 }
             }
         }
@@ -88,23 +96,92 @@ internal static class RepositoryPackageProjectPaths
     // components. Preserve native filenames, including whitespace-only Unix names, without rebasing.
     private static string JoinNativeRelativePath(string parent, string relativePath) => Path.Join(parent, relativePath);
 
-    private static string? ResolveDirectoryPath(string repository, DirectoryInfo directory, string? parentPath)
+    private static bool IsAncestor(PendingDirectory parent, string physicalPath)
     {
-        if (parentPath is null)
-            return null;
+        for (PendingDirectory? ancestor = parent; ancestor is not null; ancestor = ancestor.Parent)
+        {
+            if (string.Equals(ancestor.Directory.FullName, physicalPath, PathComparison))
+                return true;
+        }
 
-        var path = JoinNativeRelativePath(parentPath, directory.Name);
-        if (!directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
-            return path;
+        return false;
+    }
+
+    private static string? ResolveProofPath(string repository, FileSystemInfo entry)
+    {
+        if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            return entry.FullName;
 
         try
         {
-            return ResolveWorktreeLink(repository, new DirectoryInfo(path));
+            return OperatingSystem.IsWindows() ? ResolveWorktreeLink(repository, entry) : ResolveUnixProofLink(repository, entry);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return null;
         }
+    }
+
+    private static string? ResolveUnixProofLink(string repository, FileSystemInfo entry)
+    {
+        var current = Path.GetDirectoryName(entry.FullName)!;
+        var pending = new Stack<string>();
+        pending.Push(entry.Name);
+        var hops = 0;
+        while (pending.TryPop(out var component))
+        {
+            if (component == ".")
+                continue;
+            if (component == "..")
+            {
+                if (current == repository)
+                    return null;
+                current = Path.GetDirectoryName(current)!;
+                continue;
+            }
+
+            var candidate = JoinNativeRelativePath(current, component);
+            var attributes = File.GetAttributes(candidate);
+            var isDirectory = attributes.HasFlag(FileAttributes.Directory);
+            if (!attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                if (!isDirectory && pending.Count != 0)
+                    return null;
+                current = candidate;
+                continue;
+            }
+
+            FileSystemInfo link = isDirectory ? new DirectoryInfo(candidate) : new FileInfo(candidate);
+            if (++hops > MaximumLinkHops || link.LinkTarget is not { } target)
+                return null;
+
+            if (Path.IsPathRooted(target))
+            {
+                if (WorktreeRelativePath(repository, target) is not { } relative)
+                    return null;
+                current = repository;
+                target = relative;
+            }
+
+            // Follow each link before applying a later "..", as Unix does. A trailing separator
+            // still requires the resolved object to be a directory.
+            if (Path.EndsInDirectorySeparator(target))
+                pending.Push(".");
+            foreach (var part in target.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Reverse())
+                pending.Push(part);
+        }
+
+        return current;
+    }
+
+    private static string? WorktreeRelativePath(string repository, string path)
+    {
+        repository = Path.TrimEndingDirectorySeparator(repository);
+        if (path == repository)
+            return string.Empty;
+
+        var prefix = Path.EndsInDirectorySeparator(repository) ? repository : repository + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, StringComparison.Ordinal) ? path[prefix.Length..] : null;
     }
 
     /// <summary>Resolves in-worktree link chains whose targets can be verified without lexical aliasing.</summary>
@@ -159,9 +236,8 @@ internal static class RepositoryPackageProjectPaths
 
     private static bool HasPlainWorktreeParents(string repository, string path)
     {
-        var relative = Path.GetRelativePath(repository, path);
-        if (Path.IsPathRooted(relative) || relative == ".."
-            || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        var relative = WorktreeRelativePath(repository, path);
+        if (relative is null)
             return false;
 
         var parent = repository;

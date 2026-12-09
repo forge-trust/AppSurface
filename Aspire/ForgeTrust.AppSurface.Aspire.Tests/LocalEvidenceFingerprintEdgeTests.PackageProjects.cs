@@ -41,7 +41,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
 
             var aliasedInput = TestPathUtils.PathUnder(root.FullName, "workspace", "Input.csproj");
             Assert.Equal(new[] { input, aliasedInput }, projects.Select(project => project.LogicalPath).Order(StringComparer.Ordinal));
-            Assert.Equal(verifyPaths ? input : aliasedInput, Assert.Single(projects, project => project.LogicalPath == aliasedInput).ReadPath);
+            Assert.Equal(input, Assert.Single(projects, project => project.LogicalPath == aliasedInput).ReadPath);
             if (verifyPaths)
             {
                 var pruned = TestPathUtils.PathUnder(root.FullName, "workspace", "Bin");
@@ -261,11 +261,18 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         try
         {
             var target = TestPathUtils.PathUnder(root.FullName, "Project.csproj");
+            var alias = TestPathUtils.PathUnder(root.FullName, "First.csproj");
             File.WriteAllText(target, "<Project />");
-            var first = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "first"), "second");
-            File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "second"), cycle ? "first" : "Project.csproj");
+            var first = File.CreateSymbolicLink(alias, "second");
+            File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "second"), cycle ? "First.csproj" : "Project.csproj");
 
             Assert.Equal(cycle ? null : target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, first));
+            var projects = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, null).ToArray();
+            Assert.Contains(new RepositoryPackageProjectPaths.Project(target, target), projects);
+            if (cycle)
+                Assert.DoesNotContain(projects, project => project.LogicalPath == alias);
+            else
+                Assert.Contains(new RepositoryPackageProjectPaths.Project(alias, target), projects);
         }
         finally
         {
@@ -292,6 +299,31 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             var link = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "alias.csproj"), rawTarget);
 
             Assert.Equal(target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, link));
+            Assert.Contains(new RepositoryPackageProjectPaths.Project(link.FullName, target),
+                RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, null));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EnumerateProjects_SkipsDirectoryLinksBackToAnAncestor()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-directory-cycle-");
+        try
+        {
+            var source = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "src")).FullName;
+            var project = TestPathUtils.PathUnder(source, "Project.csproj");
+            File.WriteAllText(project, "<Project />");
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(source, "back-to-root"), "../");
+
+            Assert.Equal(new[] { new RepositoryPackageProjectPaths.Project(project, project) },
+                RepositoryPackageProjectPaths.EnumerateProjects(root.FullName + Path.DirectorySeparatorChar, null));
         }
         finally
         {

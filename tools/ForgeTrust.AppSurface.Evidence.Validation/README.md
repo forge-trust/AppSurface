@@ -108,8 +108,10 @@ validator reports the repository-relative path when available and runs the selec
 When the plan selects package checks, a separate inventory fingerprints project files and templates
 throughout the worktree, including ignored
 `.gstack/`, `node_modules/` and unpacked projects under `TestResults/repository-evidence/local/`.
-This bounded scan shares its path rules with the package check. It skips `bin/`, `obj/`, Git metadata, and
-the validator's own `TestResults/repository-evidence/local/.scratch/` directory. Fresh package checks still execute
+This bounded scan shares the [package check's project discovery](../ForgeTrust.AppSurface.PackageIndex/README.md#cloud-tasks-packed-isolation-proof-892).
+Both skip `bin/`, `obj/`, Git metadata, and the validator's own `TestResults/repository-evidence/local/.scratch/` directory.
+The fresh scan skips links it cannot resolve inside the worktree. The fingerprint reports an unavailable
+inventory when it cannot establish the identity of a linked input. Fresh package checks still execute
 if the initial project inventory is unavailable. Publishing a passing package claim requires a matching initial and
 final inventory. If either inventory is unavailable or the inputs change, the candidate remains `ObservationOnly`
 and validation must run again after the input issue is resolved. Unreadable reuse inputs, a missing receipt,

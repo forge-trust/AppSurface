@@ -367,6 +367,53 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             }
         }
 
+        // protects=neutral project discovery cannot follow directory or project-file links outside the worktree; fails_when=an external linked project enters the proof scan or the in-worktree control is missed; seam=temporary worktree with a sibling target and a chained directory alias; no_claim=does not test link cycles.
+        [DirectorySymlinkFact]
+        public void FindNeutralProjectReferenceViolations_SkipsLinksOutsideTheWorktree()
+        {
+            var root = Directory.CreateTempSubdirectory("cloudtasks-external-project-links-");
+            var externalRoot = TestPathUtils.PathUnder(Path.GetDirectoryName(root.FullName)!, root.Name + "-external");
+            var cli = TestPathUtils.PathUnder(root.FullName, "Cli");
+            var directLink = TestPathUtils.PathUnder(cli, "external-directory");
+            var firstAlias = TestPathUtils.PathUnder(cli, "first-alias");
+            var secondAlias = TestPathUtils.PathUnder(cli, "second-alias");
+            var projectFileLink = TestPathUtils.PathUnder(cli, "ExternalProject.csproj");
+            var controlProject = TestPathUtils.PathUnder(cli, "Control.csproj");
+            try
+            {
+                var directExternalProject = TestPathUtils.PathUnder(externalRoot, "direct", "DirectExternal.csproj");
+                var chainedExternalProject = TestPathUtils.PathUnder(externalRoot, "chained", "ChainedExternal.csproj");
+                var externalProject = TestPathUtils.PathUnder(externalRoot, "ExternalProject.csproj");
+                foreach (var project in new[] { controlProject, directExternalProject, chainedExternalProject, externalProject })
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(project)!);
+                    File.WriteAllText(project, "<Project><ItemGroup><PackageReference Include=\"Google.Cloud.Tasks.V2\" /></ItemGroup></Project>");
+                }
+
+                Directory.CreateSymbolicLink(directLink,
+                    Path.GetRelativePath(Path.GetDirectoryName(directLink)!, Path.GetDirectoryName(directExternalProject)!));
+                Directory.CreateSymbolicLink(firstAlias,
+                    Path.GetRelativePath(Path.GetDirectoryName(firstAlias)!, secondAlias));
+                Directory.CreateSymbolicLink(secondAlias,
+                    Path.GetRelativePath(Path.GetDirectoryName(secondAlias)!, Path.GetDirectoryName(chainedExternalProject)!));
+                File.CreateSymbolicLink(projectFileLink, externalProject);
+
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(root.FullName);
+
+                Assert.Equal(
+                    new[] { TestPathUtils.RelativePath("Cli", "Control.csproj") + ":Google.Cloud.Tasks.V2" },
+                    violations);
+            }
+            finally
+            {
+                if (File.Exists(projectFileLink)) File.Delete(projectFileLink);
+                foreach (var link in new[] { directLink, firstAlias, secondAlias })
+                    if (Directory.Exists(link)) Directory.Delete(link);
+                root.Delete(recursive: true);
+                if (Directory.Exists(externalRoot)) Directory.Delete(externalRoot, recursive: true);
+            }
+        }
+
         // protects=consumer-accessible API leak scanning inspects Google SDK types in signatures and generic constraints; fails_when=externally callable or subclass-visible SDK types are missed, or hidden members are reported; no_claim=does not validate XML docs or execute SDK methods.
         [Fact]
         public void ScanPublicApiForGoogleTypes_DetectsProviderTypesInPublicMemberSignatures()

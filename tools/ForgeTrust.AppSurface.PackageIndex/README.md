@@ -98,6 +98,8 @@ It builds and runs the public GCP consumer from exact validated local archives, 
 and compares independent packed baseline and candidate neutral consumers in isolated caches. Invalid-token rejection
 before provider I/O, direct/transitive dependency isolation, public SDK-type leak scans and artifact hash bindings remain required.
 The API scan includes generic type and method constraints and protected members exposed to external subclasses.
+Project-reference discovery scans the candidate worktree. It reports in-worktree links under their checkout
+paths and skips directory cycles and links whose targets cannot be resolved within the worktree.
 Each new verification attempt removes the previous Cloud Tasks success report before restoring or packing artifacts,
 so a failed rerun cannot leave that earlier success beside new artifacts.
 Baseline restore and pack commands resolve project paths relative to their extracted source working directory;
