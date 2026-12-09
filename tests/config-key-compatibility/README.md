@@ -10,6 +10,16 @@ Run the reproducible baseline verifier from the repository root:
 bash scripts/verify-config-compatibility.sh
 ```
 
+Set `DOTNET_HOST_PATH` to select one .NET executable for packing, restoring, building, and running the fixtures. The verifier otherwise resolves `dotnet` through `PATH`.
+
+To replay a packed candidate family with Config listed first and an explicit SDK host, run the standalone regression from the repository root. It uses an isolated checkout of the pinned historical commit and puts a failing `dotnet` command first on `PATH` to detect any accidental fallback.
+
+```bash
+APPSURFACE_CONFIG_COMPATIBILITY_CANDIDATE_FEED=/absolute/path/to/candidate-packages \
+  DOTNET_HOST_PATH=/absolute/path/to/dotnet \
+  python3 -B -m unittest discover -s scripts/tests -p test_config_compatibility.py
+```
+
 The verifier creates or reuses the detached checkout at `/tmp/appsurface-config-compatibility/archive`, rebuilds these packages into `/tmp/appsurface-config-compatibility/previous-packages`, and builds each run into a fresh `run.*` directory below `/tmp/appsurface-config-compatibility/previous-fixtures`:
 
 - `ForgeTrust.AppSurface.Core.0.1.0-previous.540b59f7.nupkg`

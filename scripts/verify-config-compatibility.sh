@@ -196,20 +196,20 @@ fixture_obj="$run_root/obj"
 fixture_bin="$run_root/bin"
 mkdir -p "$fixture_obj" "$fixture_bin"
 
-dotnet restore "$fixture_source" --disable-build-servers -m:1 \
+"$dotnet_host" restore "$fixture_source" --disable-build-servers -m:1 \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
   -p:AppSurfacePackageVersion="$old_package_version" \
   -p:BaseIntermediateOutputPath="$fixture_obj/" \
   -p:MSBuildProjectExtensionsPath="$fixture_obj/"
-dotnet build "$fixture_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
+"$dotnet_host" build "$fixture_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
   -p:AppSurfacePackageVersion="$old_package_version" \
   -p:BaseIntermediateOutputPath="$fixture_obj/" \
   -p:MSBuildProjectExtensionsPath="$fixture_obj/" \
   -p:OutputPath="$fixture_bin/"
 
 baseline_output="$fixture_root/baseline-result.txt"
-dotnet "$fixture_bin/PreviousConsumer.dll" | tee "$baseline_output"
+"$dotnet_host" "$fixture_bin/PreviousConsumer.dll" | tee "$baseline_output"
 if ! grep -Eq '^BASELINE PASS:' "$baseline_output"; then
   echo "Previous consumer fixture did not report BASELINE PASS." >&2
   exit 1
@@ -219,7 +219,7 @@ plugin_source="$repo_root/tests/config-key-compatibility/previous-provider-plugi
 plugin_obj="$run_root/plugin-obj"
 plugin_bin="$run_root/plugin-bin"
 mkdir -p "$plugin_obj" "$plugin_bin"
-dotnet restore "$plugin_source" --disable-build-servers -m:1 \
+"$dotnet_host" restore "$plugin_source" --disable-build-servers -m:1 \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
   -p:AppSurfacePackageVersion="$old_package_version" \
@@ -227,7 +227,7 @@ dotnet restore "$plugin_source" --disable-build-servers -m:1 \
   -p:RestoreLockedMode=false \
   -p:BaseIntermediateOutputPath="$plugin_obj/" \
   -p:MSBuildProjectExtensionsPath="$plugin_obj/"
-dotnet build "$plugin_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
+"$dotnet_host" build "$plugin_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
   -p:AppSurfacePackageVersion="$old_package_version" \
   -p:NuGetLockFilePath="$plugin_obj/packages.lock.json" \
   -p:BaseIntermediateOutputPath="$plugin_obj/" \
@@ -261,6 +261,12 @@ if [[ ! -e "${candidate_package_files[0]}" || ${#candidate_package_files[@]} -ne
 fi
 
 reference_package_id=${package_ids[0]}
+# No other declared ID can extend the longest ID's prefix.
+for id in "${package_ids[@]}"; do
+  if ((${#id} > ${#reference_package_id})); then
+    reference_package_id=$id
+  fi
+done
 reference_matches=("$candidate_root/$reference_package_id."*.nupkg)
 if [[ ! -e "${reference_matches[0]}" || ${#reference_matches[@]} -ne 1 ]]; then
   echo "CANDIDATE FOUNDATION INCOMPLETE: expected one $reference_package_id package in $candidate_root" >&2
@@ -287,7 +293,7 @@ candidate_version_args=()
 for property in "${candidate_version_properties[@]}"; do
   candidate_version_args+=("-p:$property=$candidate_version")
 done
-dotnet restore "$candidate_source" --disable-build-servers -m:1 \
+"$dotnet_host" restore "$candidate_source" --disable-build-servers -m:1 \
   --source "$candidate_root" \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
@@ -296,7 +302,7 @@ dotnet restore "$candidate_source" --disable-build-servers -m:1 \
   -p:RestoreLockedMode=false \
   -p:BaseIntermediateOutputPath="$candidate_obj/" \
   -p:MSBuildProjectExtensionsPath="$candidate_obj/" 2>&1 | tee "$candidate_restore_log"
-dotnet build "$candidate_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
+"$dotnet_host" build "$candidate_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
   "${candidate_version_args[@]}" \
   -p:NuGetLockFilePath="$candidate_obj/packages.lock.json" \
   -p:BaseIntermediateOutputPath="$candidate_obj/" \
@@ -325,7 +331,7 @@ candidate_bootstrap="$candidate_bin/CandidateBootstrap.dll"
 run_bootstrap() {
   local label=$1 mode=$2 assembly_path=$3
   local output="$fixture_root/$label.txt"
-  dotnet "$candidate_bootstrap" "$mode" "$assembly_path" | tee "$output"
+  "$dotnet_host" "$candidate_bootstrap" "$mode" "$assembly_path" | tee "$output"
 }
 
 guarded_output=$(run_bootstrap guarded guarded "$plugin_path" 2>&1)
