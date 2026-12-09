@@ -334,6 +334,62 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Theory]
+    [InlineData("Source", "SOURCE")]
+    [InlineData("caf\u00e9", "cafe\u0301")]
+    public void EnumerateProofProjects_VerifiesAncestorIdentityBeforePruning(string ancestorName, string alternateName)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-directory-case-cycle-");
+        try
+        {
+            var checkout = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "Checkout")).FullName;
+            var alternateCheckout = TestPathUtils.PathUnder(root.FullName, "checkout");
+            Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, ancestorName));
+            var source = Assert.Single(Directory.EnumerateDirectories(checkout));
+            var cli = Directory.CreateDirectory(TestPathUtils.PathUnder(source, "Cli")).FullName;
+            var sourceProject = TestPathUtils.PathUnder(source, "Project.csproj");
+            File.WriteAllText(sourceProject, "<Project />");
+
+            var backTarget = TestPathUtils.PathUnder(Directory.Exists(alternateCheckout) ? alternateCheckout : checkout, alternateName);
+            var targetIsAncestor = Directory.Exists(backTarget);
+            if (!targetIsAncestor)
+            {
+                backTarget = Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, alternateName)).FullName;
+                File.WriteAllText(TestPathUtils.PathUnder(backTarget, "Project.csproj"), "<Project />");
+            }
+
+            var backAlias = TestPathUtils.PathUnder(cli, "back");
+            Directory.CreateSymbolicLink(backAlias, backTarget);
+
+            var other = Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, "Other")).FullName;
+            var otherProject = TestPathUtils.PathUnder(other, "OtherProject.csproj");
+            File.WriteAllText(otherProject, "<Project />");
+            var otherAlias = TestPathUtils.PathUnder(cli, "other");
+            Directory.CreateSymbolicLink(otherAlias, other);
+
+            var projects = RepositoryPackageProjectPaths.EnumerateProofProjects(checkout, null).ToArray();
+            var otherAliasProject = TestPathUtils.PathUnder(otherAlias, "OtherProject.csproj");
+
+            Assert.Contains(projects, project => project.LogicalPath == sourceProject);
+            Assert.Contains(projects, project => project.LogicalPath == otherAliasProject && project.ReadPath == otherProject);
+            var backProjects = projects.Where(project =>
+                project.LogicalPath.StartsWith(backAlias + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+            if (targetIsAncestor)
+                Assert.Empty(backProjects);
+            else
+                Assert.Equal(new RepositoryPackageProjectPaths.Project(
+                    TestPathUtils.PathUnder(backAlias, "Project.csproj"), TestPathUtils.PathUnder(backTarget, "Project.csproj")),
+                    Assert.Single(backProjects));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
     [InlineData("levels/jump/../Project.csproj")]
     [InlineData("levels/jump/child/../Project.csproj")]
     [InlineData("levels/jump/Project.csproj")]

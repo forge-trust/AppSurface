@@ -90,7 +90,7 @@ internal static class RepositoryPackageProjectPaths
                     var physicalPath = resolvePath(logicalPath, directory);
                     if (physicalPath is null || (physicalPath != logicalPath && ignoredPaths.ContainsDirectoryOrAncestor(physicalPath)))
                         continue;
-                    if (pruneDirectoryCycles && physicalPath != directory.FullName && IsAncestor(parent, physicalPath))
+                    if (pruneDirectoryCycles && physicalPath != directory.FullName && IsAncestor(parent, physicalPath, token))
                         continue;
 
                     var depth = parent.Depth + 1;
@@ -114,11 +114,12 @@ internal static class RepositoryPackageProjectPaths
     // components. Preserve native filenames, including whitespace-only Unix names, without rebasing.
     private static string JoinNativeRelativePath(string parent, string relativePath) => Path.Join(parent, relativePath);
 
-    private static bool IsAncestor(PendingDirectory parent, string physicalPath)
+    private static bool IsAncestor(PendingDirectory parent, string physicalPath, CancellationToken token)
     {
         for (PendingDirectory? ancestor = parent; ancestor is not null; ancestor = ancestor.Parent)
         {
-            if (string.Equals(ancestor.Directory.FullName, physicalPath, PathComparison))
+            var ancestorPath = ancestor.Directory.FullName;
+            if (physicalPath == ancestorPath || VerifySameDirectory(physicalPath, ancestorPath, token))
                 return true;
         }
 
@@ -206,7 +207,7 @@ internal static class RepositoryPackageProjectPaths
             return null;
 
         // Case folding only identifies a candidate. A case-sensitive volume can contain both directories.
-        if (!VerifySameDirectory(path[..repository.Length], repository, Directory.Exists, Directory.EnumerateDirectories, token))
+        if (!VerifySameDirectory(path[..repository.Length], repository, token))
             return null;
 
         return path.Length == repository.Length ? string.Empty : path[prefix.Length..];
@@ -282,12 +283,19 @@ internal static class RepositoryPackageProjectPaths
         return relative;
     }
 
-    private static bool VerifySameDirectory(string path, string reportedPath, Func<string, bool> directoryExists,
-        Func<string, IEnumerable<string>> enumerateDirectories, CancellationToken token)
+    private static bool VerifySameDirectory(string path, string reportedPath, CancellationToken token,
+        Func<string, bool>? directoryExists = null, Func<string, IEnumerable<string>>? enumerateDirectories = null)
     {
+        if (!string.Equals(path, reportedPath, StringComparison.OrdinalIgnoreCase) &&
+            (GetSpellingKey(path) is not { } key ||
+                !string.Equals(key, GetSpellingKey(reportedPath), StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        directoryExists ??= Directory.Exists;
         if (!directoryExists(path) || !directoryExists(reportedPath))
             return false;
 
+        enumerateDirectories ??= Directory.EnumerateDirectories;
         // Check differing names against the reported ancestry so there is no need to enumerate an unverified directory.
         while (path != reportedPath)
         {
@@ -353,8 +361,6 @@ internal static class RepositoryPackageProjectPaths
             return GetSpellingKey(path);
         }, StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<(string Path, string ReportedPath), bool> _verifiedSpellings = [];
-        private readonly Func<string, bool> _directoryExists = directoryExists ?? Directory.Exists;
-        private readonly Func<string, IEnumerable<string>> _enumerateDirectories = enumerateDirectories ?? Directory.EnumerateDirectories;
 
         /// <summary>Checks whether the path identifies a generated directory on disk.</summary>
         internal bool Contains(string path)
@@ -390,7 +396,7 @@ internal static class RepositoryPackageProjectPaths
             var spellings = (path, reportedPath);
             if (!_verifiedSpellings.TryGetValue(spellings, out var sameDirectory))
             {
-                sameDirectory = VerifySameDirectory(path, reportedPath, _directoryExists, _enumerateDirectories, token);
+                sameDirectory = VerifySameDirectory(path, reportedPath, token, directoryExists, enumerateDirectories);
                 _verifiedSpellings.Add(spellings, sameDirectory);
             }
 
