@@ -20,4 +20,8 @@ public sealed class AppSurfaceKeycloakException : InvalidOperationException
     /// Gets the stable AppSurface Keycloak diagnostic code.
     /// </summary>
     public string Code { get; }
+
+    /// <summary>Creates a supervised-execution diagnostic from a fixed code without exposing runtime input.</summary>
+    internal static AppSurfaceKeycloakException ForSupervisedExecution(string code) => new(code,
+        "Local supervised Keycloak execution could not establish its required ownership/readiness proof. Inspect the safe code and expected-owner record; use guarded recovery only after stopped verification. Docs: docs/supervised-keycloak-execution.md.");
 }

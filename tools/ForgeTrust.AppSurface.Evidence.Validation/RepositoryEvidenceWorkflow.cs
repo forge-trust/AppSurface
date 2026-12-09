@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -70,6 +71,15 @@ internal static class RepositoryEvidenceWorkflow
         var policy = Read<EvidencePolicy>(Required(options, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(Required(options, "--changed-paths"), cancellationToken);
         var rootPlan = new EvidencePlanner().Resolve(policy, paths);
+        var rootRequiresCoverage = rootPlan.Profile.Producers.Any(producer => producer.Id == "solution-coverage");
+        var requiresKeycloakNativeCoverage = rootRequiresCoverage
+            && rootPlan.ChangedPaths.Any(path => IsKeycloakCoveragePath(path.Path) || IsKeycloakCoveragePath(path.PreviousPath));
+        var requiresNativeCoverage = requiresKeycloakNativeCoverage
+            || (rootRequiresCoverage && rootPlan.Profile.Producers.Any(producer => producer.Id != "solution-coverage")
+                && !IsToolManifestOnlyChange(rootPlan.ChangedPaths));
+        var isPullRequest = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request";
+        var useV3FanIn = isPullRequest && requiresNativeCoverage;
+        var includeKeycloakNativeCoverage = useV3FanIn && requiresKeycloakNativeCoverage;
         foreach (var profile in policy.Profiles) ValidateProfile(profile);
         var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
         ValidationProof.Require(new[] { "packed-storage", "installed-consumer", "solution-coverage", "package-checks" }.All(id =>
@@ -108,6 +118,10 @@ internal static class RepositoryEvidenceWorkflow
                 throw new ArgumentException("Select native coverage contract 2 or 3 only for a selected solution coverage producer with native captures.");
             nativeCoverageContractVersion = nativeContract == "3" ? 3 : 2;
         }
+        if (operation == "run" && includeKeycloakNativeCoverage
+            && plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage")
+            && localExecution?.VerifySourceAsync is null && nativeCoverageContractVersion != 3)
+            throw new ArgumentException("Selected Keycloak pull-request coverage requires native v3 captures.");
         ValidationSettings? settings = null;
         RepositoryCheckSettings? checks = null;
         if (operation == "run" && plan.Profile.Producers.Count > 0)
@@ -132,6 +146,7 @@ internal static class RepositoryEvidenceWorkflow
                 options.GetValueOrDefault("--diff-base"), nativeCoverageDirectory, options.GetValueOrDefault("--diff-file"), coverageCli)
             {
                 NativeCoverageContractVersion = nativeCoverageContractVersion,
+                IncludeKeycloakNativeCoverage = nativeCoverageContractVersion == 3 && requiresKeycloakNativeCoverage,
                 VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
                 PackageRestoreCache = managedRun?.PackageRestoreCache,
                 CoverageCollectionDirectory = options.GetValueOrDefault("--coverage-collection"),
@@ -148,9 +163,10 @@ internal static class RepositoryEvidenceWorkflow
             requiresPackage = RequiresPackage(plan.Profile),
             hasProducers = plan.Profile.Producers.Count > 0,
             requiresCoverage = plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"),
-            requiresNativeCoverage = rootPlan.Profile.Producers.Any(producer => producer.Id == "solution-coverage")
-                && rootPlan.Profile.Producers.Any(producer => producer.Id != "solution-coverage")
-                && !IsToolManifestOnlyChange(rootPlan.ChangedPaths),
+            requiresKeycloakNativeCoverage,
+            requiresNativeCoverage,
+            useV3FanIn,
+            includeKeycloakNativeCoverage,
             requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == "package-checks"),
             producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
         }, Program.JsonOptions), cancellationToken);
@@ -346,6 +362,13 @@ internal static class RepositoryEvidenceWorkflow
     /// <summary>Whether the selected profile needs the separately packed CLI used by native acceptance journeys.</summary>
     internal static bool RequiresPackage(EvidenceProfile profile) =>
         profile.Producers.Any(producer => producer.Id is "packed-storage" or "installed-consumer");
+
+    private static bool IsKeycloakCoveragePath(string? path) => path is not null
+        && (path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(NativeCoverageProducerInventory.KeycloakAdapterTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Keycloak/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(NativeCoverageProducerInventory.KeycloakCoreTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("examples/auth-aspire-keycloak-", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Identifies an existing local tool manifest update with optional new, direct Markdown release entries.

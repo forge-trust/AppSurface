@@ -2,7 +2,7 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
 internal static partial class CoverageFanInEngine
 {
-    private static async Task<CoverageFanInEngineResult> CollectAsync(CoverageFanInEngineRequest r,
+    private static async Task<CoverageFanInEngineResult> CollectAsync(CoverageFanInEngineRequest r, string[] projects,
         CoverageTextWriters writers, InvocationState state, CancellationToken token)
     {
         var producer = Producer(r);
@@ -18,9 +18,6 @@ internal static partial class CoverageFanInEngine
             : new CliWrapCoverageRunProcessRunner();
         var workflow = new CoverageRunWorkflow(runner,
             new CoverageFanInNormalization(new CoverageRunReportGenerator(runner, locator), r.Expected.Bounds, r.Budget), TimeProvider.System);
-        var projects = producer is { } native && native.TryGetProperty("testProjects", out var inventory)
-            && inventory.ValueKind == System.Text.Json.JsonValueKind.Array
-            ? inventory.EnumerateArray().Select(x => x.GetString()!).ToArray() : r.Expected.TestProjects;
         var filter = producer?.GetProperty("filter").GetString();
         var request = new CoverageRunRequest(r.SolutionPath, projects, [], collection, r.Expected.Configuration,
             r.Parallelism, CoverageRunScheduleMode.InputOrder, null, [], r.NoRestore, Build: true, NoBuild: false,
@@ -33,7 +30,7 @@ internal static partial class CoverageFanInEngine
             ArtifactRetention = "full",
             WorkingDirectory = Full(r.RepositoryRoot),
             RequireRebuild = true,
-            RequiredCollectorVersion = r.Expected.ContractVersion == 3 ? "10.0.1" : null
+            RequiredCollectorVersion = QualifiedCoverageCollectorPolicy.RequiredVersionForContract(r.Expected.ContractVersion)
         };
         CoverageRunResult result;
         await writers.Output.WriteLineAsync("Coverage collection started for the declared inventory.").ConfigureAwait(false);
@@ -48,29 +45,19 @@ internal static partial class CoverageFanInEngine
         if (!result.Success) throw new InvalidDataException("Required collection did not complete.");
         await writers.Output.WriteLineAsync("Coverage collection completed; validating retained producer evidence.").ConfigureAwait(false);
         await VerifySourceAsync(r, token, collecting: true).ConfigureAwait(false);
-        string? timingsHash = null;
-        IReadOnlyDictionary<string, string>? reportHashes = null;
-        IReadOnlyDictionary<string, string>? rawSet = null;
-        if (producer is not null)
-        {
-            var reports = FindNativeReports(collection, projects, r.Expected, token, hash => timingsHash = hash,
-                hashes => reportHashes = hashes, budget: r.Budget);
-            rawSet = reports;
-        }
+        var selection = producer is not null ? FindNativeReports(collection, projects, r.Expected, token, r.Budget) : null;
         var captureRequest = r with
         {
-            CoveragePath = rawSet is null ? result.CoveragePath : null,
-            TimingsPath = producer is null || rawSet is not null ? Path.Join(collection, "timings.json") : null,
+            CoveragePath = selection is null ? result.CoveragePath : null,
+            TimingsPath = selection?.TimingsPath ?? Path.Join(collection, CaptureTimingsName),
             RawCoveragePath = null,
-            RawCoveragePaths = rawSet
+            RawCoveragePaths = selection?.ReportPaths
         };
         using var io = new CoverageFanInIO(r.Expected.Bounds, token, r.Budget);
         io.Acquire(InputDirectories("capture", captureRequest).Select(x => (x, false)), requireCoordination: false);
-        if (timingsHash is not null && CoverageFanInIO.Hash(io.Read(Path.Join(collection, "timings.json"))) != timingsHash)
-            throw new InvalidDataException("Collected project-to-attachment timing binding changed before capture.");
-        if (reportHashes is not null) VerifySelectedNativeReports(io, reportHashes);
+        selection?.Verify(io);
         state.Observation = "CollectedExecution";
-        var files = Capture(captureRequest, io, state);
+        var files = Capture(captureRequest, projects, io, state);
         io.VerifyBindings();
         io.AdmitOutput(files.Values);
         await PublishAsync(r, "capture", files, state, token, io).ConfigureAwait(false);
@@ -82,13 +69,5 @@ internal static partial class CoverageFanInEngine
     {
         public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken) =>
             inner.RunAsync(request with { BudgetCharge = budget.Charge }, cancellationToken);
-    }
-
-    /// <summary>Binds selection-time original report bytes to the retained capture IO through publication.</summary>
-    internal static void VerifySelectedNativeReports(CoverageFanInIO io, IReadOnlyDictionary<string, string> hashes)
-    {
-        foreach (var (path, hash) in hashes)
-            if (CoverageFanInIO.Hash(io.Read(path, xml: true)) != hash)
-                throw new InvalidDataException("Selected collector attachment changed before capture.");
     }
 }

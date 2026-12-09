@@ -1,5 +1,8 @@
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -26,7 +29,12 @@ internal sealed record SolutionCoverageIdentity(string Commit, string Tree, stri
 internal static class SolutionCoverageHandoff
 {
     private const string ReceiptName = "collection-receipt.json";
+    private const string CompilerSymbolsDirectoryName = "compiler-symbols";
     private static readonly string[] RunKeys = ["GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"];
+
+    /// <summary>Resolves the fixed compiler-symbol handoff directory beneath a coverage directory.</summary>
+    internal static string ResolveCompilerSymbolsDirectory(string coverage) =>
+        PathUtils.PathUnder(coverage, CompilerSymbolsDirectoryName);
 
     /// <summary>Requires repository, workflow run and attempt identity for both sides of the handoff.</summary>
     internal static void RequireRun(IReadOnlyDictionary<string, string?> run)
@@ -36,17 +44,45 @@ internal static class SolutionCoverageHandoff
     }
 
     /// <summary>Publishes a receipt only after successful complete collection and an unchanged-source check.</summary>
-    /// <exception cref="InvalidDataException">Required collection inputs are missing, empty or linked.</exception>
+    /// <param name="coverage">Directory containing the successful collection.</param>
+    /// <param name="identity">The verified source and SDK identity.</param>
+    /// <param name="run">The repository, workflow run, and attempt.</param>
+    /// <param name="cancellationToken">Cancels validation or receipt writing.</param>
+    /// <param name="stagedCompilerSymbols">The digests verified during Keycloak symbol staging, or null for baseline collection.</param>
+    /// <exception cref="InvalidDataException">Required collection inputs are missing, empty, linked, or changed since staging.</exception>
     internal static async Task WriteAsync(string coverage, SolutionCoverageIdentity identity,
-        IReadOnlyDictionary<string, string?> run, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, string?> run, CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? stagedCompilerSymbols = null)
     {
         identity.Validate();
         RequireRun(run);
-        var receipt = new Receipt(1, identity, "Release", run,
+        var compilerSymbols = stagedCompilerSymbols is null ? null
+            : new Dictionary<string, string>(stagedCompilerSymbols, StringComparer.Ordinal);
+        if (compilerSymbols is not null)
+            await VerifyCompilerSymbolsAsync(coverage, compilerSymbols, cancellationToken, "verified staging").ConfigureAwait(false);
+        else if (Path.Exists(ResolveCompilerSymbolsDirectory(coverage)))
+            throw new InvalidDataException("Coverage collection has unbound primary compiler-symbol inputs.");
+
+        var receipt = new Receipt(compilerSymbols is null ? 1 : 2, identity, "Release", run,
             await DigestAsync(Path.Join(coverage, "coverage.cobertura.xml"), cancellationToken).ConfigureAwait(false),
-            await DigestAsync(Path.Join(coverage, "timings.json"), cancellationToken).ConfigureAwait(false));
+            await DigestAsync(Path.Join(coverage, "timings.json"), cancellationToken).ConfigureAwait(false), compilerSymbols);
         await using var output = new FileStream(Path.Join(coverage, ReceiptName), FileMode.CreateNew, FileAccess.Write);
         await JsonSerializer.SerializeAsync(output, receipt, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Copies the three fixed PE/PDB pairs from the completed Keycloak adapter test run.</summary>
+    /// <returns>The source digests of all staged files after verifying the copied bytes.</returns>
+    internal static async Task<IReadOnlyDictionary<string, string>> StageCompilerSymbolsAsync(string root, string coverage, string configuration,
+        CancellationToken cancellationToken)
+    {
+        var sourceDirectory = KeycloakCoverageCompilerInputs.TestOutput(root, configuration);
+        // The adapter output also contains assemblies and assets outside the fixed handoff inventory.
+        var snapshots = await ReadCompilerSymbolsAsync(sourceDirectory, cancellationToken, requireExactInventory: false)
+            .ConfigureAwait(false);
+        var hashes = snapshots.ToDictionary(item => item.Key, item => item.Value.Digest, StringComparer.Ordinal);
+        await WriteCompilerSymbolsAsync(coverage, snapshots, cancellationToken).ConfigureAwait(false);
+        await VerifyCompilerSymbolsAsync(coverage, hashes, cancellationToken, "verified staging").ConfigureAwait(false);
+        return new ReadOnlyDictionary<string, string>(hashes);
     }
 
     /// <summary>
@@ -55,7 +91,8 @@ internal static class SolutionCoverageHandoff
     /// </summary>
     /// <exception cref="InvalidDataException">Collection inputs are missing, malformed, linked or inconsistent.</exception>
     internal static async Task ImportAsync(string collection, string coverage, SolutionCoverageIdentity identity,
-        IReadOnlyDictionary<string, string?> run, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, string?> run, CancellationToken cancellationToken,
+        bool requireKeycloakNativeCoverage = false)
     {
         identity.Validate();
         RequireRun(run);
@@ -77,10 +114,21 @@ internal static class SolutionCoverageHandoff
         {
             throw new InvalidDataException("Coverage collection receipt is invalid.", exception);
         }
-        if (receipt.SchemaVersion != 1 || receipt.Identity != identity || receipt.Configuration != "Release"
+        if (receipt.SchemaVersion != (requireKeycloakNativeCoverage ? 2 : 1)
+            || receipt.Identity != identity || receipt.Configuration != "Release"
             || receipt.Run is null || receipt.Run.Count != RunKeys.Length
             || RunKeys.Any(key => !receipt.Run.TryGetValue(key, out var value) || value != run[key]))
             throw new InvalidDataException("Coverage collection does not match this source, SDK or workflow attempt.");
+        if (requireKeycloakNativeCoverage != (receipt.CompilerSymbols is not null))
+            throw new InvalidDataException("Coverage receipt compiler symbols do not match the selected profile.");
+        Dictionary<string, CompilerSymbolSnapshot>? symbols = null;
+        if (receipt.CompilerSymbols is { } compilerSymbols)
+        {
+            symbols = await ReadCompilerSymbolsAsync(ResolveCompilerSymbolsDirectory(input), cancellationToken).ConfigureAwait(false);
+            VerifyCompilerSymbolDigests(symbols, compilerSymbols, "the collection receipt");
+        }
+        else if (Path.Exists(ResolveCompilerSymbolsDirectory(input)))
+            throw new InvalidDataException("Coverage collection has unbound primary compiler-symbol inputs.");
         var destination = Path.GetFullPath(coverage);
         // Reject case aliases conservatively even on case-sensitive hosts; artifact output never needs them.
         if (destination.Equals(input, StringComparison.OrdinalIgnoreCase)
@@ -88,13 +136,19 @@ internal static class SolutionCoverageHandoff
             || input.StartsWith(destination + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
             || (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any()))
             throw new InvalidDataException("Coverage collection requires disjoint fresh output.");
-        CopyDirectory(input, destination, cancellationToken);
+        CopyDirectory(input, destination, cancellationToken, skipCompilerSymbols: symbols is not null);
         if (await DigestAsync(Path.Join(destination, "coverage.cobertura.xml"), cancellationToken).ConfigureAwait(false) != receipt.ReportSha256
             || await DigestAsync(Path.Join(destination, "timings.json"), cancellationToken).ConfigureAwait(false) != receipt.TimingsSha256)
             throw new InvalidDataException("Coverage collection report or timings were altered.");
+        if (symbols is not null)
+        {
+            await WriteCompilerSymbolsAsync(destination, symbols, cancellationToken).ConfigureAwait(false);
+            await VerifyCompilerSymbolsAsync(destination, receipt.CompilerSymbols!, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    private static void CopyDirectory(string source, string destination, CancellationToken cancellationToken)
+    private static void CopyDirectory(string source, string destination, CancellationToken cancellationToken,
+        bool skipCompilerSymbols = false)
     {
         RejectLinks(source);
         Directory.CreateDirectory(destination);
@@ -103,6 +157,8 @@ internal static class SolutionCoverageHandoff
         {
             cancellationToken.ThrowIfCancellationRequested();
             RejectLinks(entry);
+            if (skipCompilerSymbols && Path.GetFileName(entry).Equals(CompilerSymbolsDirectoryName, StringComparison.OrdinalIgnoreCase))
+                continue;
             var target = Path.Join(destination, Path.GetFileName(entry));
             if (Directory.Exists(entry)) CopyDirectory(entry, target, cancellationToken);
             else File.Copy(entry, target, overwrite: false);
@@ -133,6 +189,93 @@ internal static class SolutionCoverageHandoff
         return Convert.ToHexStringLower(await SHA256.HashDataAsync(input, cancellationToken).ConfigureAwait(false));
     }
 
+    private static async Task<Dictionary<string, CompilerSymbolSnapshot>> ReadCompilerSymbolsAsync(
+        string directory, CancellationToken token, bool requireExactInventory = true)
+    {
+        RejectLinks(directory);
+        if (requireExactInventory)
+        {
+            var entries = Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).ToArray();
+            if (entries.Length != KeycloakCoverageCompilerInputs.CompilerSymbolFileNames.Count
+                || !entries.ToHashSet(StringComparer.Ordinal).SetEquals(KeycloakCoverageCompilerInputs.CompilerSymbolFileNames))
+                throw new InvalidDataException("Primary compiler-symbol directory does not contain the exact required file set.");
+        }
+
+        var snapshots = new Dictionary<string, CompilerSymbolSnapshot>(StringComparer.Ordinal);
+        foreach (var name in KeycloakCoverageCompilerInputs.CompilerSymbolFileNames)
+        {
+            token.ThrowIfCancellationRequested();
+            var path = PathUtils.PathUnder(directory, name);
+            RejectLinks(path);
+            if (Directory.Exists(path))
+                throw new InvalidDataException("Coverage collection input must be a file.");
+            await using var input = File.OpenRead(path);
+            var bytes = await ReadBoundedCompilerSymbolAsync(input, token).ConfigureAwait(false);
+            snapshots.Add(name, new CompilerSymbolSnapshot(bytes, Convert.ToHexStringLower(SHA256.HashData(bytes))));
+        }
+        return snapshots;
+    }
+
+    /// <summary>Reads exactly the admitted symbol length and checks for growth with one byte of lookahead.</summary>
+    /// <param name="input">The open compiler-symbol stream, positioned at its start.</param>
+    /// <param name="token">Cancels the snapshot read.</param>
+    /// <returns>The bounded bytes used for both hashing and writing.</returns>
+    /// <exception cref="InvalidDataException">The symbol is empty, oversized, or changes length during the read.</exception>
+    internal static async Task<byte[]> ReadBoundedCompilerSymbolAsync(Stream input, CancellationToken token)
+    {
+        var length = input.Length;
+        if (length <= 0) throw new InvalidDataException("Coverage collection input is empty.");
+        if (length > KeycloakCoverageCompilerInputs.MaximumFileBytes)
+            throw new InvalidDataException("Primary compiler-symbol file exceeds the per-file byte budget.");
+
+        var bytes = new byte[(int)length];
+        try
+        {
+            await input.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
+        }
+        catch (EndOfStreamException exception)
+        {
+            throw new InvalidDataException("Primary compiler-symbol file changed length while reading.", exception);
+        }
+        if (await input.ReadAsync(new byte[1], token).ConfigureAwait(false) != 0)
+            throw new InvalidDataException("Primary compiler-symbol file changed length while reading.");
+        return bytes;
+    }
+
+    private static async Task WriteCompilerSymbolsAsync(string coverage,
+        IReadOnlyDictionary<string, CompilerSymbolSnapshot> snapshots, CancellationToken token)
+    {
+        var directory = ResolveCompilerSymbolsDirectory(coverage);
+        if (Path.Exists(directory))
+            throw new InvalidDataException("Primary compiler-symbol output must be fresh.");
+        Directory.CreateDirectory(directory);
+        RejectLinks(directory);
+        foreach (var (name, snapshot) in snapshots)
+        {
+            token.ThrowIfCancellationRequested();
+            var target = PathUtils.PathUnder(directory, name);
+            await using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
+            await output.WriteAsync(snapshot.Bytes, token).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task VerifyCompilerSymbolsAsync(string coverage, IReadOnlyDictionary<string, string> expected,
+        CancellationToken token, string digestSource = "the collection receipt")
+    {
+        var actual = await ReadCompilerSymbolsAsync(ResolveCompilerSymbolsDirectory(coverage), token).ConfigureAwait(false);
+        VerifyCompilerSymbolDigests(actual, expected, digestSource);
+    }
+
+    private static void VerifyCompilerSymbolDigests(IReadOnlyDictionary<string, CompilerSymbolSnapshot> actual,
+        IReadOnlyDictionary<string, string> expected, string digestSource)
+    {
+        if (expected.Count != actual.Count || actual.Any(entry => expected.GetValueOrDefault(entry.Key) != entry.Value.Digest))
+            throw new InvalidDataException($"Primary compiler-symbol hashes differ from {digestSource}.");
+    }
+
+    private sealed record CompilerSymbolSnapshot(byte[] Bytes, string Digest);
+
     private sealed record Receipt(int SchemaVersion, SolutionCoverageIdentity Identity, string Configuration,
-        IReadOnlyDictionary<string, string?> Run, string ReportSha256, string TimingsSha256);
+        IReadOnlyDictionary<string, string?> Run, string ReportSha256, string TimingsSha256,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, string>? CompilerSymbols = null);
 }

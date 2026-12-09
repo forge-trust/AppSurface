@@ -5,12 +5,24 @@ using Aspire.Hosting.ApplicationModel;
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
 /// <summary>
-/// Validates local seed registration before a consumer project can be launched.
+/// Enforces local execution for Keycloak resources and validates consumer seed registration.
 /// </summary>
 internal static partial class AppSurfaceKeycloakLocalSeedPolicy
 {
     private static readonly Regex EnvironmentVariableNamePattern = CreateEnvironmentVariableNamePattern();
     private static readonly Regex NamePattern = CreateNamePattern();
+
+    /// <summary>The environments permitted by default for local Keycloak resources and seeds.</summary>
+    internal static IReadOnlyList<string> DefaultEnvironmentNames { get; } =
+        Array.AsReadOnly(new[] { "Development", "Test", "Testing" });
+
+    /// <summary>Requires Aspire Run with a default or additional local environment for a Keycloak resource.</summary>
+    internal static void EnsureLocalKeycloakRegistration(IDistributedApplicationBuilder builder,
+        IEnumerable<string> additionalEnvironmentNames)
+    {
+        EnsureRunOperation(builder);
+        EnsureAllowedEnvironment(builder, DefaultEnvironmentNames.Concat(additionalEnvironmentNames));
+    }
 
     internal static void EnsureRunOperation(IDistributedApplicationBuilder builder)
     {

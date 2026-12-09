@@ -1,3 +1,5 @@
+extern alias DogfoodAssembly;
+
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,6 +9,7 @@ using System.Xml.Linq;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using NativeCoverageCaptureInputs = DogfoodAssembly::NativeCoverageCaptureInputs;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -152,7 +155,7 @@ public sealed class CoverageFanInNativeCollectionTests
         using var cancellation = new CancellationTokenSource();
         if (fault == "cancelled") cancellation.Cancel();
         var discover = () => CoverageFanInEngine.FindNativeReports(collection, [Fixture.Projects[0]], expected, cancellation.Token);
-        if (fault == "valid") Assert.Equal(attachment, Assert.Single(discover()).Value);
+        if (fault == "valid") Assert.Equal(attachment, Assert.Single(discover().ReportPaths).Value);
         else if (fault == "cancelled") Assert.ThrowsAny<OperationCanceledException>(discover);
         else if (fault == "missing-directory") Assert.ThrowsAny<IOException>(discover);
         else Assert.Throws<InvalidDataException>(discover);
@@ -210,23 +213,73 @@ public sealed class CoverageFanInNativeCollectionTests
             });
         WriteDiscoveryTimings(collection, projects, 2);
         var expected = DiscoveryExpected();
-        var timingsBytes = File.ReadAllBytes(Path.Join(collection, "timings.json"));
-        var observedHashes = new List<string>();
+        var timingsPath = TestPathUtils.PathUnder(collection, "timings.json");
+        var timingsBytes = File.ReadAllBytes(timingsPath);
+        var selection = CoverageFanInEngine.FindNativeReports(collection, Fixture.Projects, expected, CancellationToken.None);
 
-        var found = CoverageFanInEngine.FindNativeReports(collection, Fixture.Projects, expected, CancellationToken.None,
-            observedHashes.Add);
+        Assert.Equal(first, selection.NativeReports[Fixture.Projects[0]].Path);
+        Assert.Equal(second, selection.NativeReports[Fixture.Projects[1]].Path);
+        Assert.Equal(first, selection.ReportPaths[Fixture.Projects[0]]);
+        Assert.Equal(second, selection.ReportPaths[Fixture.Projects[1]]);
+        Assert.Equal(timingsPath, selection.TimingsPath);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(timingsBytes)), selection.TimingsHash);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(first))),
+            selection.NativeReports[Fixture.Projects[0]].Sha256);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(second))),
+            selection.NativeReports[Fixture.Projects[1]].Sha256);
+        Assert.Equal(timingsBytes, File.ReadAllBytes(timingsPath));
+    }
 
-        Assert.Equal(first, found[Fixture.Projects[0]]);
-        Assert.Equal(second, found[Fixture.Projects[1]]);
-        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(timingsBytes)), Assert.Single(observedHashes));
-        Assert.Equal(timingsBytes, File.ReadAllBytes(Path.Join(collection, "timings.json")));
+    [Fact]
+    public void NativeReportSelectionSnapshotsProjectPathAndHashTogether()
+    {
+        const string project = "project";
+        var mutableReports = new Dictionary<string, CoverageFanInEngine.NativeReportSelectionEntry>(StringComparer.Ordinal)
+        {
+            [project] = new("original-path", "original-sha256")
+        };
+        var selection = new CoverageFanInEngine.NativeReportSelection(mutableReports, "timings-path", "timings-sha256");
+
+        mutableReports[project] = new("replacement-path", "replacement-sha256");
+
+        Assert.Equal("original-path", selection.NativeReports[project].Path);
+        Assert.Equal("original-sha256", selection.NativeReports[project].Sha256);
+        Assert.Equal("original-path", selection.ReportPaths[project]);
+    }
+
+    [Fact]
+    public void AttachmentDiscoveryRejectsTheSameSelectedPathForMultipleProjects()
+    {
+        using var temp = TestDirectory.Create();
+        var collection = temp.CreateDirectory("collection");
+        var attachmentDirectory = TestPathUtils.PathUnder(collection,
+            "projects", "a", "collector-results", "invocation", "attachment");
+        Directory.CreateDirectory(attachmentDirectory);
+        File.WriteAllText(TestPathUtils.PathUnder(attachmentDirectory, "coverage.cobertura.xml"), Fixture.Report);
+        const string invocation = "projects/a/collector-results/invocation";
+        var projects = new JsonArray();
+        foreach (var project in Fixture.Projects)
+            projects.Add(new JsonObject
+            {
+                ["project"] = project,
+                ["exitCode"] = 0,
+                ["executionStatus"] = "completed",
+                ["coverageArtifactStatus"] = "produced",
+                ["invocationDirectory"] = invocation
+            });
+        WriteDiscoveryTimings(collection, projects, Fixture.Projects.Length);
+
+        var error = Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.FindNativeReports(
+            collection, Fixture.Projects, DiscoveryExpected(), CancellationToken.None));
+        Assert.Equal("Duplicate original collector attachment path.", error.Message);
     }
 
     [Theory]
     [InlineData("unchanged")]
     [InlineData("same-length-mutation")]
     [InlineData("missing-selected")]
-    public void SelectedOriginalHashesBindDiscoveryToTheRetainedCaptureRead(string change)
+    [InlineData("same-length-timings-mutation")]
+    public void NativeSelectionBindsTimingsAndReportsToTheRetainedCaptureRead(string change)
     {
         using var temp = TestDirectory.Create();
         var collection = temp.CreateDirectory("collection");
@@ -240,16 +293,20 @@ public sealed class CoverageFanInNativeCollectionTests
             ["coverageArtifactStatus"] = "produced",
             ["invocationDirectory"] = "projects/a/collector-results/invocation"
         }));
+        var timingsPath = TestPathUtils.PathUnder(collection, "timings.json");
+        if (change == "same-length-timings-mutation") File.AppendAllText(timingsPath, "\n");
         var expected = DiscoveryExpected();
-        var observations = new List<IReadOnlyDictionary<string, string>>();
         var original = File.ReadAllBytes(selected);
-        var found = CoverageFanInEngine.FindNativeReports(collection, [Fixture.Projects[0]], expected,
-            CancellationToken.None, observeReportHashes: observations.Add);
-        Assert.Equal(selected, found[Fixture.Projects[0]]);
-        var hashes = Assert.Single(observations);
-        var fact = Assert.Single(hashes);
-        Assert.Equal(selected, fact.Key);
-        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(original)), fact.Value);
+        var originalTimings = File.ReadAllBytes(timingsPath);
+        var budget = new CoverageFanInBudget(expected.Bounds.TotalBytes, expected.Bounds.TotalRecords);
+        var selection = CoverageFanInEngine.FindNativeReports(collection, [Fixture.Projects[0]], expected,
+            CancellationToken.None, budget);
+        Assert.Equal(selected, selection.NativeReports[Fixture.Projects[0]].Path);
+        Assert.Equal(selected, selection.ReportPaths[Fixture.Projects[0]]);
+        Assert.Equal(timingsPath, selection.TimingsPath);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(originalTimings)), selection.TimingsHash);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(original)),
+            selection.NativeReports[Fixture.Projects[0]].Sha256);
 
         if (change == "same-length-mutation")
         {
@@ -259,17 +316,31 @@ public sealed class CoverageFanInNativeCollectionTests
             File.WriteAllBytes(selected, modified);
         }
         else if (change == "missing-selected") File.Delete(selected);
+        else if (change == "same-length-timings-mutation")
+        {
+            var modified = originalTimings.ToArray();
+            Assert.Equal((byte)'\n', modified[^1]);
+            modified[^1] = (byte)' ';
+            Assert.NotEqual(originalTimings, modified);
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(originalTimings), JsonNode.Parse(modified)));
+            File.WriteAllBytes(timingsPath, modified);
+        }
 
-        using var io = new CoverageFanInIO(expected.Bounds, CancellationToken.None);
-        io.Acquire([(Path.GetDirectoryName(selected)!, false)], requireCoordination: false);
+        using var io = new CoverageFanInIO(expected.Bounds, CancellationToken.None, budget);
+        io.Acquire([(collection, false), (Path.GetDirectoryName(selected)!, false)], requireCoordination: false);
         if (change == "same-length-mutation")
-            Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.VerifySelectedNativeReports(io, hashes));
+            Assert.Equal("Selected collector attachment changed before capture.",
+                Assert.Throws<InvalidDataException>(() => selection.Verify(io)).Message);
         else if (change == "missing-selected")
-            Assert.ThrowsAny<IOException>(() => CoverageFanInEngine.VerifySelectedNativeReports(io, hashes));
+            Assert.ThrowsAny<IOException>(() => selection.Verify(io));
+        else if (change == "same-length-timings-mutation")
+            Assert.Equal("Collected project-to-attachment timing binding changed before capture.",
+                Assert.Throws<InvalidDataException>(() => selection.Verify(io)).Message);
         else
         {
-            CoverageFanInEngine.VerifySelectedNativeReports(io, hashes);
+            selection.Verify(io);
             Assert.Equal(original, io.Read(selected, xml: true));
+            Assert.Equal(originalTimings, io.Read(timingsPath));
             io.VerifyBindings();
         }
     }
@@ -277,7 +348,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void AttachmentDiscoveryCannotReturnSelectedHashesOutsideXmlOrTotalByteBudget(bool xmlLimit)
+    public void AttachmentDiscoveryRejectsSelectionsOutsideXmlOrTotalByteBudget(bool xmlLimit)
     {
         using var temp = TestDirectory.Create();
         var collection = temp.CreateDirectory("collection");
@@ -296,11 +367,8 @@ public sealed class CoverageFanInNativeCollectionTests
         var expected = xmlLimit
             ? DiscoveryExpected(xmlBytes: reportBytes.LongLength - 1)
             : DiscoveryExpected(totalBytes: reportBytes.LongLength + timingsBytes.LongLength - 1);
-        var observations = new List<IReadOnlyDictionary<string, string>>();
-
         Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.FindNativeReports(
-            collection, [Fixture.Projects[0]], expected, CancellationToken.None, observeReportHashes: observations.Add));
-        Assert.Empty(observations);
+            collection, [Fixture.Projects[0]], expected, CancellationToken.None));
         Assert.Equal(reportBytes, File.ReadAllBytes(selected));
     }
 
@@ -332,7 +400,7 @@ public sealed class CoverageFanInNativeCollectionTests
     }
 
     [Fact]
-    public void AttachmentDiscoverySharesTheEntryBudgetAcrossProjectsBeforeReportingSelectedHashes()
+    public void AttachmentDiscoveryEnforcesTheEntryBudgetAcrossProjectsBeforeReturningSelection()
     {
         using var temp = TestDirectory.Create();
         var collection = temp.CreateDirectory("collection");
@@ -354,13 +422,8 @@ public sealed class CoverageFanInNativeCollectionTests
             });
         }
         WriteDiscoveryTimings(collection, projects, 2);
-        var observations = new List<IReadOnlyDictionary<string, string>>();
-
         Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.FindNativeReports(
-            collection, Fixture.Projects, DiscoveryExpected(), CancellationToken.None,
-            observeReportHashes: observations.Add));
-
-        Assert.Empty(observations);
+            collection, Fixture.Projects, DiscoveryExpected(), CancellationToken.None));
     }
 
     private static void WriteDiscoveryTimings(string collection, JsonArray projects, int count = 1) =>
@@ -437,6 +500,81 @@ public sealed class CoverageFanInNativeCollectionTests
         Assert.True(File.Exists(Path.Join(fixture.Accepted, "acceptance.json")));
         File.WriteAllBytes(Path.Join(fixture.Receiving, Fixture.Collector(1)), original);
         AssertSuccess(await CoverageFanIn.VerifyAsync(fixture.Verify()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IndexedPayloadOverflowIsRejectedBeforeCaptureOrCollectionStarts(bool collect)
+    {
+        using var fixture = await Fixture.Create();
+        var projectCount = CoverageFanInPublication.MaximumPayloadFiles - 4 - 2 + 1;
+        var projects = Enumerable.Range(0, projectCount)
+            .Select(index => $"checks/limit-{index:D4}.csproj").ToArray();
+        var policy = fixture.Policy with
+        {
+            Supplements = fixture.Policy.Supplements.Select(supplement => supplement with { TestProjects = projects }).ToArray(),
+            ContractVersion = 3,
+            ReportProfileId = CoverageFanInReportProfiles.CoverletCoberturaAsync
+        };
+        var assembly = TestPathUtils.PathUnder(fixture.Repository, "compiler-input/TestFixture.dll");
+        var collection = TestPathUtils.PathUnder(Path.GetDirectoryName(fixture.Native)!, "collection");
+        using var progress = new StringWriter();
+        CoverageFanInResult result;
+        if (collect)
+        {
+            var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.Native, collection, "native", 180)
+            {
+                CompilerSymbolAssemblies = [assembly]
+            };
+            result = await CoverageFanIn.CollectAndCaptureAsync(request, progress: progress);
+        }
+        else
+        {
+            var rawPaths = projects.Select((project, index) => new KeyValuePair<string, string>(project,
+                TestPathUtils.PathUnder(fixture.Repository, $"producer/limit-{index:D4}.xml")))
+                .ToDictionary(item => item.Key, item => item.Value, StringComparer.Ordinal);
+            result = await CoverageFanIn.CaptureAsync(fixture.NativeRequest() with
+            {
+                Policy = policy,
+                RawCoveragePaths = rawPaths,
+                CompilerSymbolAssemblies = [assembly]
+            });
+        }
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("limit-exceeded", diagnostic.Cause);
+        Assert.Equal("payload", diagnostic.Field);
+        Assert.Empty(progress.ToString());
+        Assert.False(Directory.Exists(collection));
+        Assert.False(Directory.Exists(fixture.Native));
+    }
+
+    [Fact]
+    public async Task Async_profile_retains_compiler_symbols_in_both_captures_and_rejects_tampered_transport()
+    {
+        using var fixture = await Fixture.Create();
+        var symbols = fixture.PrepareCompilerSymbols();
+        await fixture.CapturePrimary(symbols);
+        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.NativeRequest() with { CompilerSymbolAssemblies = symbols }));
+        var transport = fixture.Transport();
+        var retainedAssembly = TestPathUtils.PathUnder(transport, "compiler-0000.dll");
+        var retainedPdb = TestPathUtils.PathUnder(transport, "compiler-0000.pdb");
+        Assert.Equal(File.ReadAllBytes(symbols[0]), File.ReadAllBytes(retainedAssembly));
+        var original = await File.ReadAllBytesAsync(retainedPdb);
+        Assert.Equal(await File.ReadAllBytesAsync(Path.ChangeExtension(symbols[0], ".pdb")), original);
+
+        await File.AppendAllTextAsync(retainedPdb, "altered");
+        var rejected = await CoverageFanIn.CaptureAsync(fixture.Import(transport));
+        Assert.NotEqual(CoverageOperationOutcome.Succeeded, rejected.Outcome);
+        Assert.False(Directory.Exists(fixture.Receiving));
+
+        await File.WriteAllBytesAsync(retainedPdb, original);
+        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.Import(transport)));
+        AssertSuccess(await CoverageFanIn.ComposeAsync(fixture.Compose()));
+        Assert.Equal(original, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Primary, "compiler-0000.pdb")));
+        Assert.Equal(original, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Receiving, "compiler-0000.pdb")));
     }
 
     [Fact]
@@ -694,8 +832,23 @@ public sealed class CoverageFanInNativeCollectionTests
 
         internal CoverageCaptureRequest NativeRequest() => new(Policy, Repository, Native, "native",
             TimingsPath: Timings, RawCoveragePaths: RawPaths);
-        internal async Task CapturePrimary() => AssertSuccess(await CoverageFanIn.CaptureAsync(
-            new(Policy, Repository, Primary, "primary", RawPaths[Projects[0]], Timings)));
+        internal string[] PrepareCompilerSymbols()
+        {
+            Policy = Policy with
+            {
+                ContractVersion = 3,
+                ReportProfileId = CoverageFanInReportProfiles.CoverletCoberturaAsync
+            };
+            const string source = "using System.Threading.Tasks; public class TestFixture { public async Task RunAsync() { await Task.Yield(); } }";
+            var compiled = CoverageFanInAsyncMethodMetadataTests.Compile("TestFixture", source, "/_/src/SymbolFixture.cs");
+            var directory = _temp.CreateDirectory("compiler-input");
+            var assembly = TestPathUtils.PathUnder(directory, "TestFixture.dll");
+            File.WriteAllBytes(assembly, compiled.Assembly);
+            File.WriteAllBytes(Path.ChangeExtension(assembly, ".pdb"), compiled.Pdb);
+            return [assembly];
+        }
+        internal async Task CapturePrimary(IReadOnlyList<string>? symbols = null) => AssertSuccess(await CoverageFanIn.CaptureAsync(
+            new(Policy, Repository, Primary, "primary", RawPaths[Projects[0]], Timings) { CompilerSymbolAssemblies = symbols }));
         internal CoverageCaptureRequest Import(string transport) => new(Policy, Repository, Receiving, "native",
             ImportDirectory: transport, OriginalSourceRoot: CoverageRunOutputLease.NormalizePlatformPath(Repository));
         internal CoverageComposeRequest Compose() => new(Policy, Repository, Primary, [Receiving], Composed);

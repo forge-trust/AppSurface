@@ -2,10 +2,22 @@
 
 This fixture preserves a consumer compiled against commit `540b59f7e2a3e1cb072645d0d7bff519dcf55589`. It is an executable with no test framework and no direct third-party package references. Its only direct package references are the four historical AppSurface packages; their existing transitive dependencies are restored from NuGet.
 
+Each row of `package-family.tsv` gives the package ID, repository-relative project path, and candidate MSBuild version property, separated by tabs. Keep the fixture package references aligned with this inventory when changing the package family. The compatibility runner uses it to pack and restore the family, and path-policy independently uses it to check the generated package manifest before compiling each fixture. [Path-policy documentation](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#repository-filesystem-path-policy)
+
 Run the reproducible baseline verifier from the repository root:
 
 ```text
 bash scripts/verify-config-compatibility.sh
+```
+
+Set `DOTNET_HOST_PATH` to select one .NET executable for packing, restoring, building, and running the fixtures. The verifier otherwise resolves `dotnet` through `PATH`.
+
+To replay a packed candidate family with Config listed first and an explicit SDK host, run the standalone regression from the repository root. It uses an isolated checkout of the pinned historical commit and puts a failing `dotnet` command first on `PATH` to detect any accidental fallback.
+
+```bash
+APPSURFACE_CONFIG_COMPATIBILITY_CANDIDATE_FEED=/absolute/path/to/candidate-packages \
+  DOTNET_HOST_PATH=/absolute/path/to/dotnet \
+  python3 -B -m unittest discover -s scripts/tests -p test_config_compatibility.py
 ```
 
 The verifier creates or reuses the detached checkout at `/tmp/appsurface-config-compatibility/archive`, rebuilds these packages into `/tmp/appsurface-config-compatibility/previous-packages`, and builds each run into a fresh `run.*` directory below `/tmp/appsurface-config-compatibility/previous-fixtures`:

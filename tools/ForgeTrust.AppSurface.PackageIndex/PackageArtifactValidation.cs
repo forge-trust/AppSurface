@@ -1489,6 +1489,12 @@ internal sealed class PackageArtifactValidator
         }
 
         using var stream = entry.Open();
+        return ReadBoundedPackageEntryBytes(stream, entryPath, packageId);
+    }
+
+    /// <summary>Reads the entry stream under the same limit as the archive metadata check.</summary>
+    internal static byte[] ReadBoundedPackageEntryBytes(Stream stream, string entryPath, string packageId)
+    {
         using var buffer = new MemoryStream();
         var readBuffer = new byte[81920];
         int bytesRead;

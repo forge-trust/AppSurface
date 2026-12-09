@@ -51,8 +51,8 @@ public sealed class AppSurfaceKeycloakThemeOptions
     /// Gets or sets the platform for exact-image evidence.
     /// </summary>
     /// <remarks>
-    /// Version one supports <c>linux/amd64</c> exact runtime proof. Other platforms can use deterministic source
-    /// validation, but must not claim the exact-image release proof.
+    /// Version one retains <c>linux/amd64</c> exact-image release qualification. <c>linux/arm64</c> theme activation
+    /// is available only through a supervised execution profile whose pinned Keycloak image matches this theme.
     /// </remarks>
     public string Platform { get; set; } = "linux/amd64";
 
@@ -97,11 +97,30 @@ public sealed class AppSurfaceKeycloakThemeOptions
         new(name, sourceDirectory, baseImage);
 
     /// <summary>
-    /// Validates the theme source and declared resource/property requirements using the AppHost process base directory.
+    /// Validates a <c>linux/amd64</c> theme for exact-image qualification using the AppHost process base directory.
     /// </summary>
+    /// <remarks>
+    /// For a supervised <c>linux/arm64</c> theme, set <see cref="AppSurfaceKeycloakOptions.LoginTheme"/> and
+    /// <see cref="AppSurfaceKeycloakOptions.SupervisedExecution"/> on the enclosing options and call
+    /// <see cref="AppSurfaceKeycloakOptions.Validate()"/>. That method checks the theme against the supervised
+    /// Keycloak image pin and validates the source and its declared requirements.
+    /// </remarks>
     public void Validate() => _ = CreateRegistration(AppContext.BaseDirectory);
 
-    internal AppSurfaceKeycloakThemeRegistrationState CreateRegistration(string sourceBaseDirectory)
+    internal AppSurfaceKeycloakThemeRegistrationState CreateRegistration(string sourceBaseDirectory) =>
+        CreateRegistrationCore(sourceBaseDirectory, supervisedExecution: null);
+
+    internal AppSurfaceKeycloakThemeRegistrationState CreateSupervisedRegistration(
+        string sourceBaseDirectory,
+        AppSurfaceKeycloakSupervisedOptions supervisedExecution)
+    {
+        ArgumentNullException.ThrowIfNull(supervisedExecution);
+        return CreateRegistrationCore(sourceBaseDirectory, supervisedExecution);
+    }
+
+    private AppSurfaceKeycloakThemeRegistrationState CreateRegistrationCore(
+        string sourceBaseDirectory,
+        AppSurfaceKeycloakSupervisedOptions? supervisedExecution)
     {
         if (!ThemeNamePattern.IsMatch(Name))
         {
@@ -114,9 +133,32 @@ public sealed class AppSurfaceKeycloakThemeOptions
         }
 
         ArgumentNullException.ThrowIfNull(BaseImage);
-        if (!string.Equals(Platform, "linux/amd64", StringComparison.Ordinal))
+        var expectedPlatform = supervisedExecution is null ? "linux/amd64" : "linux/arm64";
+        if (!string.Equals(Platform, expectedPlatform, StringComparison.Ordinal))
         {
-            throw Invalid(nameof(Platform), "only linux/amd64 is eligible for the exact-image proof in version one.");
+            var detail = supervisedExecution is null
+                ? "only linux/amd64 is eligible for the exact-image proof in version one."
+                : "supervised theme activation requires Platform to be explicitly set to linux/arm64.";
+            throw Invalid(nameof(Platform), detail);
+        }
+
+        if (supervisedExecution is not null)
+        {
+            string supervisedImage;
+            try
+            {
+                supervisedImage = AppSurfaceKeycloakImageReference.ParseRepositoryDigest(supervisedExecution.KeycloakImage);
+            }
+            catch (AppSurfaceKeycloakException)
+            {
+                throw Invalid(
+                    $"{nameof(AppSurfaceKeycloakOptions.SupervisedExecution)}.{nameof(AppSurfaceKeycloakSupervisedOptions.KeycloakImage)}",
+                    "must be a valid fully-qualified immutable image reference with a SHA-256 digest.");
+            }
+            if (!string.Equals(BaseImage.RepositoryDigest, supervisedImage, StringComparison.Ordinal))
+            {
+                throw Invalid(nameof(BaseImage), "the theme image must match the supervised Keycloak image by registry, repository, and SHA-256 digest.");
+            }
         }
 
         var sourceDirectory = ResolveDirectory(SourceDirectory, sourceBaseDirectory, nameof(SourceDirectory));
@@ -127,9 +169,9 @@ public sealed class AppSurfaceKeycloakThemeOptions
             sourceDirectory,
             manifest,
             BaseImage,
+            Platform,
             templateBaselineDigest,
-            developmentOnlyResourcePaths,
-            new AppSurfaceKeycloakThemeRegistration(Name, BaseImage.Value, Platform, manifest.Digest, templateBaselineDigest));
+            developmentOnlyResourcePaths);
     }
 
     internal AppSurfaceKeycloakThemeOptions CreateSnapshot()

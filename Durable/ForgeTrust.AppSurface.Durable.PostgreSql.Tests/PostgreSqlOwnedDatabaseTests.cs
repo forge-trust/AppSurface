@@ -321,7 +321,12 @@ public sealed class PostgreSqlOwnedDatabaseTests
                         await using (var observer = await OpenObserverAsync(maintenanceConnectionString, cancellationToken))
                         {
                             Assert.Equal(cloneOid, await ReadDatabaseOidAsync(observer, cloneName, cancellationToken));
-                            Assert.Equal(0, await ReadDatabaseSessionCountAsync(observer, cloneOid!.Value, cancellationToken));
+                            var sessionCount = await WaitForDatabaseSessionCountAsync(
+                                observer,
+                                cloneOid!.Value,
+                                expected: 0,
+                                cancellationToken);
+                            Assert.Equal(0, sessionCount);
                             await ExecuteNonQueryAsync(
                                 observer,
                                 $"ALTER DATABASE {QuoteIdentifier(cloneName)} RENAME TO {QuoteIdentifier(parkedCloneName)};");
@@ -608,7 +613,12 @@ public sealed class PostgreSqlOwnedDatabaseTests
             {
                 Assert.Equal(originalDatabaseOid, await ReadDatabaseOidAsync(observer, ownedName));
                 owned.DataSource.Clear();
-                Assert.Equal(0, await ReadDatabaseSessionCountAsync(observer, originalDatabaseOid!.Value));
+                var sessionCount = await WaitForDatabaseSessionCountAsync(
+                    observer,
+                    originalDatabaseOid!.Value,
+                    expected: 0,
+                    CancellationToken.None);
+                Assert.Equal(0, sessionCount);
                 await ExecuteNonQueryAsync(observer, $"ALTER DATABASE {QuoteIdentifier(ownedName)} RENAME TO {QuoteIdentifier(parkedDatabaseName)};");
                 originalDatabaseRenamed = true;
                 await ExecuteNonQueryAsync(observer, $"CREATE DATABASE {QuoteIdentifier(ownedName)};");
@@ -954,6 +964,33 @@ public sealed class PostgreSqlOwnedDatabaseTests
             observer);
         command.Parameters.AddWithValue("pid", backendPid);
         return (bool)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<long> WaitForDatabaseSessionCountAsync(
+        NpgsqlConnection observer,
+        uint databaseOid,
+        long expected,
+        CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var observed = -1L;
+        try
+        {
+            while (true)
+            {
+                observed = await ReadDatabaseSessionCountAsync(observer, databaseOid, deadline.Token);
+                if (observed == expected)
+                {
+                    return observed;
+                }
+                await Task.Delay(TimeSpan.FromMilliseconds(25), deadline.Token);
+            }
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return observed;
+        }
     }
 
     private static async Task<long> ReadDatabaseSessionCountAsync(
