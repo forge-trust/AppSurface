@@ -284,19 +284,32 @@ public sealed class KeycloakDesiredConfigurationTests
     // fails_when: a rejected URI or identifier appears in the public validation error.
     // seam: the public Validate exception from the canonical validator.
     // no_claim: this does not audit process logs, dashboards, or worker exceptions.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void InvalidDeclarationDiagnosticDoesNotEchoInput(bool invalidIdn)
+    [Fact]
+    public void InvalidDeclarationDiagnosticDoesNotEchoInput()
     {
         const string marker = "credential-marker";
-        var configuration = invalidIdn
-            ? Valid() with
-            {
-                Authority = new Uri("https://login.example.test/realms/sample"),
-                ApprovedHttpsOrigins = [new Uri("https://\u200d." + marker + ".example.test/")],
-            }
-            : Valid() with { Authority = new Uri("https://localhost:8443/realms/sample?value=" + marker) };
+        var configuration = Valid() with { Authority = new Uri("https://localhost:8443/realms/sample?value=" + marker) };
+
+        var failure = Assert.Throws<ArgumentException>(configuration.Validate);
+
+        Assert.Equal("configuration", failure.ParamName);
+        Assert.DoesNotContain(marker, failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MalformedApprovedHostnameIsRejectedInEitherOrder(bool matchingOriginFirst)
+    {
+        const string marker = "credential-marker";
+        var matching = new Uri("https://login.example.test/");
+        var malformed = new Uri("https://\u200d." + marker + ".example.test/");
+        var configuration = Valid() with
+        {
+            Authority = new Uri(matching, "realms/sample"),
+            TransportOrigin = new Uri("https://localhost:8443/"),
+            ApprovedHttpsOrigins = matchingOriginFirst ? [matching, malformed] : [malformed, matching],
+        };
 
         var failure = Assert.Throws<ArgumentException>(configuration.Validate);
 

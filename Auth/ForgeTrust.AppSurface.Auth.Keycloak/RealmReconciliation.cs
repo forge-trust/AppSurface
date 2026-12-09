@@ -104,6 +104,7 @@ internal static class RealmReconciler
             if (!Uri.TryCreate(value, UriKind.Absolute, out var origin) || value.Contains('*')
                 || !IsDefaultPortHttpsOrigin(origin) || origin.IsLoopback)
                 throw new Failure("InvalidConfiguration");
+            _ = ReadIdnHost(origin);
             origins[index] = origin;
         }
         return origins;
@@ -126,13 +127,15 @@ internal static class RealmReconciler
     internal static bool IsDefaultPortHttpsOrigin(Uri uri) =>
         uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && HasOriginShape(uri);
 
-    private static bool SameOrigin(Uri left, Uri right)
+    private static bool SameOrigin(Uri left, Uri right) => left.Scheme == right.Scheme
+        && ReadIdnHost(left).Equals(ReadIdnHost(right), StringComparison.OrdinalIgnoreCase)
+        && left.Port == right.Port;
+
+    private static string ReadIdnHost(Uri uri)
     {
         try
         {
-            return left.Scheme == right.Scheme
-                && left.IdnHost.Equals(right.IdnHost, StringComparison.OrdinalIgnoreCase)
-                && left.Port == right.Port;
+            return uri.IdnHost;
         }
         catch (UriFormatException)
         {

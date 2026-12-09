@@ -110,9 +110,9 @@ public sealed record KeycloakDesiredConfiguration(
     /// Gets or initializes exact approved external HTTPS origins for the issuer and browser callbacks.
     /// </summary>
     /// <remarks>
-    /// The default is empty. At most 32 origins are accepted; each must be a non-loopback HTTPS origin on port 443 with
-    /// no wildcard, path, query, fragment, or user information. Approval is exact-origin matching, not a provider or
-    /// production trust decision.
+    /// The default is empty. At most 32 origins are accepted. Each must be a non-loopback HTTPS origin on port 443 with a
+    /// valid hostname and no wildcard, path, query, fragment, or user information. The approval applies to exact origin
+    /// matching for this local AppHost run.
     /// </remarks>
     public ImmutableArray<Uri> ApprovedHttpsOrigins { get; init; } = [];
 

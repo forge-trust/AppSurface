@@ -155,26 +155,42 @@ public sealed class RealmReconciliationTests
         Assert.Empty(handler.Requests);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task InvalidDeclarationPrecedesInvalidCredentialsWithoutSendingRequests(bool invalidIdn)
+    [Fact]
+    public async Task InvalidDeclarationPrecedesInvalidCredentialsWithoutSendingRequests()
     {
         var handler = new ScriptedHandler((_, _) => Json(HttpStatusCode.OK, "{}"));
         using var client = Client(handler);
-        var desired = invalidIdn
-            ? Desired() with
-            {
-                Authority = "https://login.example.test/realms/sample",
-                ApprovedHttpsOrigins = ["https://\u200d.example.test/"],
-            }
-            : Desired() with { Realm = "invalid/realm" };
+        var desired = Desired() with { Realm = "invalid/realm" };
         var credentials = Credentials() with { AdminPassword = "" };
 
         var result = await RealmReconciler.ReconcileAsync(client, desired, credentials, CancellationToken.None);
 
         Assert.False(result.Ready);
         Assert.Equal("InvalidConfiguration", result.Code);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MalformedApprovedHostnameIsRejectedInEitherOrderBeforeAnyRequest(bool matchingOriginFirst)
+    {
+        const string matching = "https://login.example.test/";
+        const string malformed = "https://\u200d.example.test/";
+        var handler = new ScriptedHandler((_, _) => Json(HttpStatusCode.OK, "{}"));
+        using var client = Client(handler);
+        var desired = Desired() with
+        {
+            Authority = matching + "realms/sample",
+            TransportOrigin = "https://localhost:8443/",
+            ApprovedHttpsOrigins = matchingOriginFirst ? [matching, malformed] : [malformed, matching],
+        };
+
+        var result = await RealmReconciler.ReconcileAsync(client, desired, Credentials(), CancellationToken.None);
+
+        Assert.False(result.Ready);
+        Assert.Equal("InvalidConfiguration", result.Code);
+        Assert.Equal("validation", result.Stage);
         Assert.Empty(handler.Requests);
     }
 
