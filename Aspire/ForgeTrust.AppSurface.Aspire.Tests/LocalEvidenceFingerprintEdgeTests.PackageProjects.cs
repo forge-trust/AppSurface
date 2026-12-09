@@ -440,4 +440,58 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             root.Delete(recursive: true);
         }
     }
+
+    [Fact]
+    public void EnumerateProofProjects_SkipsLinkWhenAncestorVerificationCannotListItsParent()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Exercises Unix directory permissions.
+
+        var root = Directory.CreateTempSubdirectory("package-ancestor-permissions-");
+        try
+        {
+            // The walker skips bin directly. The project remains reachable through the in-worktree link.
+            var searchOnly = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "bin")).FullName;
+            var source = Directory.CreateDirectory(TestPathUtils.PathUnder(searchOnly, "Source")).FullName;
+            var alternate = TestPathUtils.PathUnder(searchOnly, "SOURCE");
+            if (!Directory.Exists(alternate))
+                return; // Requires case-insensitive lookup so ancestor identity needs verification.
+
+            var nested = Directory.CreateDirectory(TestPathUtils.PathUnder(source, "nested")).FullName;
+            var sourceProject = TestPathUtils.PathUnder(source, "Project.csproj");
+            var controlProject = TestPathUtils.PathUnder(root.FullName, "Control.csproj");
+            File.WriteAllText(sourceProject, "<Project />");
+            File.WriteAllText(controlProject, "<Project />");
+            var sourceLink = TestPathUtils.PathUnder(root.FullName, "source-link");
+            Directory.CreateSymbolicLink(sourceLink, source);
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(nested, "back-to-source"), alternate);
+
+            var originalMode = File.GetUnixFileMode(searchOnly);
+            File.SetUnixFileMode(searchOnly, UnixFileMode.UserExecute);
+            try
+            {
+                var listingError = Record.Exception(() => Directory.GetDirectories(searchOnly));
+                if (listingError is null)
+                    return; // A privileged test host can bypass the directory's mode.
+                Assert.IsType<UnauthorizedAccessException>(listingError);
+
+                Assert.Equal(
+                    new[]
+                    {
+                        new RepositoryPackageProjectPaths.Project(controlProject, controlProject),
+                        new RepositoryPackageProjectPaths.Project(TestPathUtils.PathUnder(sourceLink, "Project.csproj"), sourceProject),
+                    },
+                    RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null)
+                        .OrderBy(project => project.LogicalPath, StringComparer.Ordinal));
+            }
+            finally
+            {
+                File.SetUnixFileMode(searchOnly, originalMode);
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
 }

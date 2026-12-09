@@ -39,7 +39,7 @@ internal static class RepositoryPackageProjectPaths
     private sealed record PendingDirectory(string LogicalPath, DirectoryInfo Directory, PendingDirectory? Parent, int Depth);
 
     /// <summary>Enumerates projects and templates for a fresh package proof under their logical paths.</summary>
-    /// <remarks>Skips links it cannot resolve within the worktree and directory links back to an ancestor.</remarks>
+    /// <remarks>Skips links it cannot verify within the worktree and directory links back to an ancestor.</remarks>
     /// <param name="repository">The full worktree path.</param>
     /// <param name="ignoredBuildDirectories">Additional build directories that Git confirmed as ignored.</param>
     /// <param name="token">Cancels project discovery.</param>
@@ -47,8 +47,8 @@ internal static class RepositoryPackageProjectPaths
         CancellationToken token = default)
     {
         var root = NormalizeRepositoryPath(repository);
-        return EnumerateProjects(root, ignoredBuildDirectories, (_, entry) => ResolveProofPath(root, entry, token),
-            pruneDirectoryCycles: true, budget: null, token);
+        return EnumerateProjects(root, ignoredBuildDirectories, (parent, _, entry) => ResolveProofPath(root, parent, entry, token),
+            budget: null, token);
     }
 
     /// <summary>Enumerates projects and templates for a package input fingerprint under their logical paths.</summary>
@@ -61,13 +61,13 @@ internal static class RepositoryPackageProjectPaths
     internal static IEnumerable<Project> EnumerateFingerprintProjects(string repository, IReadOnlySet<string>? ignoredBuildDirectories,
         Func<string, FileSystemInfo, string> resolvePath, (Action<string> CountEntry, Action<string, int> CheckDepth) budget,
         CancellationToken token = default) =>
-        EnumerateProjects(NormalizeRepositoryPath(repository), ignoredBuildDirectories, resolvePath,
-            pruneDirectoryCycles: false, budget, token);
+        EnumerateProjects(NormalizeRepositoryPath(repository), ignoredBuildDirectories,
+            (_, logicalPath, entry) => resolvePath(logicalPath, entry), budget, token);
 
     private static string NormalizeRepositoryPath(string repository) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(repository));
 
     private static IEnumerable<Project> EnumerateProjects(string repository, IReadOnlySet<string>? ignoredBuildDirectories,
-        Func<string, FileSystemInfo, string?> resolvePath, bool pruneDirectoryCycles,
+        Func<PendingDirectory, string, FileSystemInfo, string?> resolvePath,
         (Action<string> CountEntry, Action<string, int> CheckDepth)? budget, CancellationToken token)
     {
         var ignoredPaths = new GeneratedDirectoryPaths(
@@ -87,10 +87,8 @@ internal static class RepositoryPackageProjectPaths
                     if (ShouldSkipDirectory(Path.GetRelativePath(repository, logicalPath)) || ignoredPaths.Contains(logicalPath))
                         continue;
 
-                    var physicalPath = resolvePath(logicalPath, directory);
+                    var physicalPath = resolvePath(parent, logicalPath, directory);
                     if (physicalPath is null || (physicalPath != logicalPath && ignoredPaths.ContainsDirectoryOrAncestor(physicalPath)))
-                        continue;
-                    if (pruneDirectoryCycles && physicalPath != directory.FullName && IsAncestor(parent, physicalPath, token))
                         continue;
 
                     var depth = parent.Depth + 1;
@@ -102,7 +100,7 @@ internal static class RepositoryPackageProjectPaths
 
                 if (entry.Name.EndsWith(".csproj", PathComparison) || entry.Name.EndsWith(".csproj.template", PathComparison))
                 {
-                    var readPath = resolvePath(logicalPath, entry);
+                    var readPath = resolvePath(parent, logicalPath, entry);
                     if (readPath is not null)
                         yield return new(logicalPath, readPath);
                 }
@@ -126,14 +124,18 @@ internal static class RepositoryPackageProjectPaths
         return false;
     }
 
-    private static string? ResolveProofPath(string repository, FileSystemInfo entry, CancellationToken token)
+    private static string? ResolveProofPath(string repository, PendingDirectory parent, FileSystemInfo entry, CancellationToken token)
     {
         if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
             return entry.FullName;
 
         try
         {
-            return OperatingSystem.IsWindows() ? ResolveWorktreeLink(repository, entry, token) : ResolveUnixProofLink(repository, entry, token);
+            var target = OperatingSystem.IsWindows() ? ResolveWorktreeLink(repository, entry, token) : ResolveUnixProofLink(repository, entry, token);
+            if (target is not null && entry is DirectoryInfo && target != entry.FullName && IsAncestor(parent, target, token))
+                return null;
+
+            return target;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
