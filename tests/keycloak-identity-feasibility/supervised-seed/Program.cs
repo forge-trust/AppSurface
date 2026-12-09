@@ -241,7 +241,8 @@ try
 
     stage = "receipt";
     await WriteReceiptAsync(receiptPath, new SeedReceipt(true, subject, seedMode == "success" ? "Seeded" : "FixtureDriftWritten", runId,
-        username, clientId, realm, authority, expectedAppSubject) { Roles = [roleName] }, stop.Token);
+        username, clientId, realm, authority, expectedAppSubject)
+    { Roles = [roleName] }, stop.Token);
     return 0;
 }
 catch (OperationCanceledException)

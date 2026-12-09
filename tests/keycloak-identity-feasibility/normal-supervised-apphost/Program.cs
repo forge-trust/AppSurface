@@ -8,17 +8,18 @@ using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
-if(args is not [var root,var scenario])return 64;
-var input=JsonSerializer.Deserialize<Input>(File.ReadAllBytes(Path.Join(root,"input.json")))!;
+if (args is not [var root, var scenario]) return 64;
+var input = JsonSerializer.Deserialize<Input>(File.ReadAllBytes(Path.Join(root, "input.json")))!;
 var projectDirectory = input.ProjectDirectory is null ? root : Path.GetFullPath(input.ProjectDirectory);
 AppSurfaceKeycloakThemeOptions? AcceptanceTheme() => input.ThemeDirectory is null ? null :
     new AppSurfaceKeycloakThemeOptions("acceptance", input.ThemeDirectory,
         AppSurfaceKeycloakImageReference.Parse(input.ThemeImageReference
-            ?? throw new InvalidDataException("A pinned theme image reference is required."))) { Platform = "linux/arm64" };
-var execution=new AppSurfaceKeycloakSupervisedOptions{LeaseRoot=input.LeaseRoot,RunRoot=Path.Join(Directory.GetParent(root)!.FullName,"runs")};
+            ?? throw new InvalidDataException("A pinned theme image reference is required.")))
+    { Platform = "linux/arm64" };
+var execution = new AppSurfaceKeycloakSupervisedOptions { LeaseRoot = input.LeaseRoot, RunRoot = Path.Join(Directory.GetParent(root)!.FullName, "runs") };
 if (Environment.GetEnvironmentVariable("DOCKER_HOST") is { } dockerEndpoint)
     execution.DockerEndpoint = dockerEndpoint;
-if(scenario.StartsWith("recover-",StringComparison.Ordinal))
+if (scenario.StartsWith("recover-", StringComparison.Ordinal))
 {
     try
     {
@@ -29,7 +30,7 @@ if(scenario.StartsWith("recover-",StringComparison.Ordinal))
                 while (!File.Exists(Path.Join(root, "recovery.preclear.release"))) await Task.Delay(20, ct);
             })
             : await AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(execution, input.VolumeName, input.ExpectedOwner!);
-        File.WriteAllText(Path.Join(root,"recovery.json"),JsonSerializer.Serialize(recovery));return 0;
+        File.WriteAllText(Path.Join(root, "recovery.json"), JsonSerializer.Serialize(recovery)); return 0;
     }
     catch (AppSurfaceKeycloakException error) when (error.Code == AppSurfaceKeycloakDiagnosticCodes.RecoveryRejected)
     {
@@ -72,12 +73,12 @@ var acceptance = neutral || skoolit;
 var google = scenario is "skoolit-google" or "skoolit-google-id-only";
 var samplePostSeedScenario = scenario == "post-seed-clean" || scenario.StartsWith("drift-", StringComparison.Ordinal);
 var holdForManagedReadback = input.HoldForManagedReadback ?? (acceptance || samplePostSeedScenario);
-var builder=DistributedApplication.CreateBuilder(new DistributedApplicationOptions{Args=[],DisableDashboard=true,ProjectDirectory=projectDirectory});
-builder.Services.AddSingleton<IHostLifetime,ControlledLifetime>();
-var user=builder.AddParameter("local-admin-user",()=>"proof-admin");
-var pass=builder.AddParameter("local-admin-password",()=>File.ReadAllText(Path.Join(root,"private/admin")),secret:true);
+var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions { Args = [], DisableDashboard = true, ProjectDirectory = projectDirectory });
+builder.Services.AddSingleton<IHostLifetime, ControlledLifetime>();
+var user = builder.AddParameter("local-admin-user", () => "proof-admin");
+var pass = builder.AddParameter("local-admin-password", () => File.ReadAllText(Path.Join(root, "private/admin")), secret: true);
 var client = neutral ? null : builder.AddParameter("local-client", () => File.ReadAllText(Path.Join(root, "private/client")), secret: true);
-var seedPassword=builder.AddParameter("seed-password",()=>File.ReadAllText(Path.Join(root,"private/user")),secret:true);
+var seedPassword = builder.AddParameter("seed-password", () => File.ReadAllText(Path.Join(root, "private/user")), secret: true);
 var credentials = new AppSurfaceKeycloakCredentialBindings { ClientSecret = client };
 if (samplePostSeedScenario || scenario is "skoolit-google" or "skoolit-google-secret-only")
     credentials.IdentityProviderSecrets.Add("google", builder.AddParameter("proof-broker", () => File.ReadAllText(Path.Join(root, "private/broker")), secret: true));
@@ -141,10 +142,10 @@ catch (AppSurfaceKeycloakException error) when (
     File.WriteAllText(Path.Join(root, "registration-rejection.json"), JsonSerializer.Serialize(new { error.Code }));
     return 44;
 }
-var run=wrapper.SupervisedRun!;
-run.LifecycleObservation=async(phase,ct)=>
+var run = wrapper.SupervisedRun!;
+run.LifecycleObservation = async (phase, ct) =>
 {
-    File.WriteAllText(Path.Join(root,"lifecycle-"+phase+".json"),run.RunDirectory);
+    File.WriteAllText(Path.Join(root, "lifecycle-" + phase + ".json"), run.RunDirectory);
     if (holdForManagedReadback && phase is ("worker-completed" or "seeds-completed"))
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -153,10 +154,10 @@ run.LifecycleObservation=async(phase,ct)=>
         while (!File.Exists(release)) await Task.Delay(20, deadline.Token);
         if (File.ReadAllText(release) != "unchanged") throw new InvalidDataException("Managed-state acceptance rejected.");
     }
-    var target=scenario.StartsWith("loss-",StringComparison.Ordinal)?scenario[5..]:scenario.StartsWith("cancel-",StringComparison.Ordinal)?scenario[7..]:null;
-    if(target!=phase)return;
-    File.WriteAllText(Path.Join(root,"phase.ready"),phase);
-    while(!File.Exists(Path.Join(root,"phase.release")))await Task.Delay(20,ct);
+    var target = scenario.StartsWith("loss-", StringComparison.Ordinal) ? scenario[5..] : scenario.StartsWith("cancel-", StringComparison.Ordinal) ? scenario[7..] : null;
+    if (target != phase) return;
+    File.WriteAllText(Path.Join(root, "phase.ready"), phase);
+    while (!File.Exists(Path.Join(root, "phase.release"))) await Task.Delay(20, ct);
 };
 var publicInputs = new Dictionary<string, string>
 {
@@ -166,16 +167,18 @@ var publicInputs = new Dictionary<string, string>
 };
 if (scenario == "skoolit-tunnel") publicInputs["PublicWebOrigin"] = "https://app-dev.getskoolit.com";
 run.WithPublicInputs(publicInputs);
-var probeSeed=scenario.EndsWith("required-seed-started",StringComparison.Ordinal)||scenario=="launch-failure";
-run.WithSeed(new("required-seed",input.Payload,probeSeed?"LifecycleProbe.dll":"SupervisedSeed.dll",probeSeed?[scenario=="launch-failure"?"fail":"hold"]:["/proof/public/config.json","/proof/private/input.json","/proof/state/seed-result.json"])
-{PrivateInputs=new Dictionary<string,Aspire.Hosting.ApplicationModel.IResourceBuilder<Aspire.Hosting.ApplicationModel.ParameterResource>>
-    {{"AdminUsername",user},{"AdminPassword",pass},{"UserPassword",seedPassword}}.ToImmutableDictionary()});
-run.WithWeb(new("real-web",input.Payload,"SupervisedWeb.dll",["/proof/public/config.json"]));
-run.InjectUnverifiedStop=scenario=="uncertain-stop";
-run.BeforeCleanObservation=async ct=>
+var probeSeed = scenario.EndsWith("required-seed-started", StringComparison.Ordinal) || scenario == "launch-failure";
+run.WithSeed(new("required-seed", input.Payload, probeSeed ? "LifecycleProbe.dll" : "SupervisedSeed.dll", probeSeed ? [scenario == "launch-failure" ? "fail" : "hold"] : ["/proof/public/config.json", "/proof/private/input.json", "/proof/state/seed-result.json"])
 {
-    File.WriteAllText(Path.Join(root,"preclean.ready"),run.RunDirectory);
-    while(!File.Exists(Path.Join(root,"preclean.release")))await Task.Delay(30,ct);
+    PrivateInputs = new Dictionary<string, Aspire.Hosting.ApplicationModel.IResourceBuilder<Aspire.Hosting.ApplicationModel.ParameterResource>>
+    {{"AdminUsername",user},{"AdminPassword",pass},{"UserPassword",seedPassword}}.ToImmutableDictionary()
+});
+run.WithWeb(new("real-web", input.Payload, "SupervisedWeb.dll", ["/proof/public/config.json"]));
+run.InjectUnverifiedStop = scenario == "uncertain-stop";
+run.BeforeCleanObservation = async ct =>
+{
+    File.WriteAllText(Path.Join(root, "preclean.ready"), run.RunDirectory);
+    while (!File.Exists(Path.Join(root, "preclean.release"))) await Task.Delay(30, ct);
 };
 // The driver polls this path while the AppHost is live. Publish only after closing the complete record.
 var registration = PathUtils.PathUnder(root, "registration.json");
@@ -191,24 +194,24 @@ using (var file = new FileStream(pendingRegistration, FileMode.CreateNew, FileAc
     });
 }
 AtomicFilePublication.Publish(pendingRegistration, registration);
-var app=builder.Build();
-using var cancel=new CancellationTokenSource();
-using var sig=System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM,c=>{c.Cancel=true;cancel.Cancel();});
-var finish=run.RunAsync(app,cancel.Token);
-while(!finish.IsCompleted)
+var app = builder.Build();
+using var cancel = new CancellationTokenSource();
+using var sig = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, c => { c.Cancel = true; cancel.Cancel(); });
+var finish = run.RunAsync(app, cancel.Token);
+while (!finish.IsCompleted)
 {
-    if(File.Exists(Path.Join(root,"stop.request"))){cancel.Cancel();break;}
+    if (File.Exists(Path.Join(root, "stop.request"))) { cancel.Cancel(); break; }
     await Task.Delay(50);
 }
-var result=await finish;
-File.WriteAllText(Path.Join(root,"host-result.json"),JsonSerializer.Serialize(result));
+var result = await finish;
+File.WriteAllText(Path.Join(root, "host-result.json"), JsonSerializer.Serialize(result));
 return result.ExitCode;
 
-sealed record Input(string LeaseRoot,string VolumeName,int KeycloakPort,int WebPort,string Payload,string? ExpectedOwner,
-    string? ProjectDirectory = null,string? ThemeDirectory = null,string? ThemeImageReference = null,
+sealed record Input(string LeaseRoot, string VolumeName, int KeycloakPort, int WebPort, string Payload, string? ExpectedOwner,
+    string? ProjectDirectory = null, string? ThemeDirectory = null, string? ThemeImageReference = null,
     bool? HoldForManagedReadback = null);
-sealed class ControlledLifetime:IHostLifetime
+sealed class ControlledLifetime : IHostLifetime
 {
-    public Task WaitForStartAsync(CancellationToken cancellationToken)=>Task.CompletedTask;
-    public Task StopAsync(CancellationToken cancellationToken)=>Task.CompletedTask;
+    public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

@@ -107,7 +107,9 @@ static class LibraryProbe
     {
         var start = new ProcessStartInfo("/usr/share/dotnet/dotnet")
         {
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
         };
         start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
         start.ArgumentList.Add(JsonSerializer.Serialize(reference, JsonOptions));

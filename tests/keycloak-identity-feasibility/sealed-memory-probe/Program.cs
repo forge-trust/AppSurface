@@ -151,9 +151,14 @@ static class Probe
             await process.WaitForExitAsync(timeout.Token);
             var output = await outputTask;
             using var json = JsonDocument.Parse(output);
-            Console.Error.WriteLine(JsonSerializer.Serialize(new { stage = "reader-observation", expectedAccepted = shouldAccept,
-                exitCode = process.ExitCode, accepted = json.RootElement.GetProperty("accepted").GetBoolean(),
-                failureStage = json.RootElement.GetProperty("failureStage").GetString() }));
+            Console.Error.WriteLine(JsonSerializer.Serialize(new
+            {
+                stage = "reader-observation",
+                expectedAccepted = shouldAccept,
+                exitCode = process.ExitCode,
+                accepted = json.RootElement.GetProperty("accepted").GetBoolean(),
+                failureStage = json.RootElement.GetProperty("failureStage").GetString()
+            }));
             return process.ExitCode == (shouldAccept ? 0 : 20)
                 && json.RootElement.GetProperty("accepted").GetBoolean() == shouldAccept
                 && json.RootElement.GetProperty("failureStage").GetString() == expectedStage
@@ -173,8 +178,10 @@ static class Probe
         var host = Environment.ProcessPath ?? throw new InvalidOperationException();
         var start = new ProcessStartInfo(host)
         {
-            UseShellExecute = false, RedirectStandardInput = true,
-            RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
         };
         if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(Assembly.GetEntryAssembly()!.Location);
@@ -248,8 +255,12 @@ static class Probe
             if (expected is not null) CryptographicOperations.ZeroMemory(expected);
             if (actual is not null) CryptographicOperations.ZeroMemory(actual);
         }
-        Console.WriteLine(JsonSerializer.Serialize(new { stage = accepted ? "reader-accepted" : "reader-rejected", accepted,
-            failureStage = accepted ? "none" : failureStage }));
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            stage = accepted ? "reader-accepted" : "reader-rejected",
+            accepted,
+            failureStage = accepted ? "none" : failureStage
+        }));
         return accepted ? 0 : 20;
     }
 
@@ -356,8 +367,14 @@ static class Probe
     }
 
     private static void Summary(string stage, bool passed, bool children, int tests) =>
-        Console.WriteLine(JsonSerializer.Serialize(new { stage, passed, childrenStopped = children,
-            testCount = tests, platformVersion = Environment.Version.ToString() }));
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            stage,
+            passed,
+            childrenStopped = children,
+            testCount = tests,
+            platformVersion = Environment.Version.ToString()
+        }));
 
     private sealed record Header(string Run, string Authority, string Client, long ExpiresUtcTicks);
     private sealed record Descriptor(int ParentPid, long ParentStartTicks, int Fd, ulong Inode, string Run, string Authority, string Client);
