@@ -341,6 +341,42 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             }
         }
 
+        // protects=absolute directory links with alternate checkout-root casing are followed only when both spellings identify the same worktree; fails_when=an in-worktree alias is skipped or a distinct case-only sibling is scanned; seam=temporary checkout with volume-detected casing behavior; no_claim=does not cover case variants in nested path components.
+        [DirectorySymlinkFact]
+        public void FindNeutralProjectReferenceViolations_HandlesAbsoluteLinksWithAlternateCheckoutRootCasing()
+        {
+            const string projectXml = """<Project><ItemGroup><PackageReference Include="Google.Cloud.Tasks.V2" /></ItemGroup></Project>""";
+            var sandbox = Directory.CreateTempSubdirectory("cloudtasks-root-casing-link-");
+            try
+            {
+                var repositoryRoot = Directory.CreateDirectory(TestPathUtils.PathUnder(sandbox.FullName, "Checkout")).FullName;
+                var alternateRootSpelling = TestPathUtils.PathUnder(sandbox.FullName, "checkout");
+                var isCaseInsensitive = Directory.Exists(alternateRootSpelling);
+                var cliDirectory = Directory.CreateDirectory(TestPathUtils.PathUnder(repositoryRoot, "Cli")).FullName;
+                File.WriteAllText(TestPathUtils.PathUnder(cliDirectory, "Control.csproj"), projectXml);
+
+                var targetRoot = isCaseInsensitive ? repositoryRoot : alternateRootSpelling;
+                var projectDirectory = Directory.CreateDirectory(TestPathUtils.PathUnder(targetRoot, "project-source")).FullName;
+                File.WriteAllText(TestPathUtils.PathUnder(projectDirectory, "Candidate.csproj"), projectXml);
+                Directory.CreateSymbolicLink(TestPathUtils.PathUnder(cliDirectory, "absolute-alias"),
+                    TestPathUtils.PathUnder(alternateRootSpelling, "project-source"));
+
+                var violations = CloudTasksPackageConsumerProof.FindNeutralProjectReferenceViolations(repositoryRoot);
+                var expected = new List<string>
+                {
+                    TestPathUtils.RelativePath("Cli", "Control.csproj") + ":Google.Cloud.Tasks.V2",
+                };
+                if (isCaseInsensitive)
+                    expected.Add(TestPathUtils.RelativePath("Cli", "absolute-alias", "Candidate.csproj") + ":Google.Cloud.Tasks.V2");
+
+                Assert.Equal(expected.Order(StringComparer.Ordinal), violations);
+            }
+            finally
+            {
+                sandbox.Delete(recursive: true);
+            }
+        }
+
         [UnixFileSystemFact]
         public void FindNeutralProjectReferenceViolations_RetainsProjectsThroughAnAmbiguousDirectoryLink()
         {

@@ -35,9 +35,10 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             var entries = new HashSet<string>(StringComparer.Ordinal);
             var depths = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            var projects = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored,
-                resolvePath: verifyPaths ? ResolveCountedPath : null,
-                budget: verifyPaths ? (path => Assert.True(entries.Add(path)), (path, depth) => depths.Add(path, depth)) : null).ToArray();
+            var projects = (verifyPaths
+                ? RepositoryPackageProjectPaths.EnumerateFingerprintProjects(root.FullName, ignored, ResolveCountedPath,
+                    (path => Assert.True(entries.Add(path)), (path, depth) => depths.Add(path, depth)))
+                : RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, ignored)).ToArray();
 
             var aliasedInput = TestPathUtils.PathUnder(root.FullName, "workspace", "Input.csproj");
             Assert.Equal(new[] { input, aliasedInput }, projects.Select(project => project.LogicalPath).Order(StringComparer.Ordinal));
@@ -50,7 +51,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
                 Assert.Equal(1, depths[TestPathUtils.PathUnder(root.FullName, "workspace")]);
             }
 
-            var unpruned = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName,
+            var unpruned = RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName,
                 verifyPaths ? new HashSet<string>(StringComparer.Ordinal) : null).ToArray();
             Assert.Contains(unpruned, project => project.LogicalPath == TestPathUtils.PathUnder(root.FullName, "workspace", "Bin", "Generated.csproj"));
 
@@ -95,7 +96,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             Directory.CreateSymbolicLink(alias, alternate);
             Directory.CreateSymbolicLink(secondAlias, alternate);
             var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories($"!! {reportedParent}/Bin/\0");
-            var projects = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored).ToArray();
+            var projects = RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, ignored).ToArray();
 
             Assert.DoesNotContain(projects, project => Path.GetFileName(project.LogicalPath) == "Generated.csproj");
             if (sameDirectory)
@@ -214,7 +215,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             File.WriteAllText(input, "<Project />");
             var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories($"!! {folder}/Bin/\0");
 
-            var project = Assert.Single(RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored));
+            var project = Assert.Single(RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, ignored));
             Assert.Equal(input, project.LogicalPath);
         }
         finally
@@ -234,12 +235,13 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! Bin/\0");
             using var cancellation = new CancellationTokenSource();
             var failure = Assert.Throws<OperationCanceledException>(() =>
-                RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, ignored, cancellation.Token,
+                RepositoryPackageProjectPaths.EnumerateFingerprintProjects(root.FullName, ignored,
                     resolvePath: (_, _) =>
                     {
                         cancellation.Cancel();
                         return alternate;
-                    }).ToArray());
+                    },
+                    budget: (_ => { }, (_, _) => { }), cancellation.Token).ToArray());
 
             Assert.Equal(cancellation.Token, failure.CancellationToken);
         }
@@ -267,7 +269,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "second"), cycle ? "First.csproj" : "Project.csproj");
 
             Assert.Equal(cycle ? null : target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, first));
-            var projects = RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, null).ToArray();
+            var projects = RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null).ToArray();
             Assert.Contains(new RepositoryPackageProjectPaths.Project(target, target), projects);
             if (cycle)
                 Assert.DoesNotContain(projects, project => project.LogicalPath == alias);
@@ -300,7 +302,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
 
             Assert.Equal(target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, link));
             Assert.Contains(new RepositoryPackageProjectPaths.Project(link.FullName, target),
-                RepositoryPackageProjectPaths.EnumerateProjects(root.FullName, null));
+                RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null));
         }
         finally
         {
@@ -309,7 +311,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Fact]
-    public void EnumerateProjects_SkipsDirectoryLinksBackToAnAncestor()
+    public void EnumerateProofProjects_SkipsDirectoryLinksBackToAnAncestor()
     {
         if (OperatingSystem.IsWindows())
             return; // Creating symbolic links may require privileges on Windows.
@@ -323,7 +325,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             Directory.CreateSymbolicLink(TestPathUtils.PathUnder(source, "back-to-root"), "../");
 
             Assert.Equal(new[] { new RepositoryPackageProjectPaths.Project(project, project) },
-                RepositoryPackageProjectPaths.EnumerateProjects(root.FullName + Path.DirectorySeparatorChar, null));
+                RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName + Path.DirectorySeparatorChar, null));
         }
         finally
         {

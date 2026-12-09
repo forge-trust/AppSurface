@@ -596,7 +596,7 @@ internal sealed class CloudTasksPackageConsumerProof
     {
         const string allowedCloudTasksConsumer = "Durable/packed-consumers/CloudTasks/CloudTasksConsumer.csproj.template";
         var result = new List<string>();
-        foreach (var candidate in RepositoryPackageProjectPaths.EnumerateProjects(repositoryRoot, ignoredBuildDirectories, token))
+        foreach (var candidate in RepositoryPackageProjectPaths.EnumerateProofProjects(repositoryRoot, ignoredBuildDirectories, token))
         {
             var project = candidate.LogicalPath;
             var normalized = Path.GetFullPath(project);

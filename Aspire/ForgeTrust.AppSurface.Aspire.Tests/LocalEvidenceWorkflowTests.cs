@@ -1262,7 +1262,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         const string scratchProject = "TestResults/repository-evidence/local/.scratch/Cli/Generated.csproj";
         await ChangeAsync(fixture, scratchProject, "<Project />");
         var ignoredBuildDirectories = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
-        var discovered = RepositoryPackageProjectPaths.EnumerateProjects(fixture.Root, ignoredBuildDirectories)
+        var discovered = RepositoryPackageProjectPaths.EnumerateProofProjects(fixture.Root, ignoredBuildDirectories)
             .Select(project => Path.GetRelativePath(fixture.Root, project.LogicalPath).Replace(Path.DirectorySeparatorChar, '/'))
             .ToArray();
         Assert.Contains(".gstack/Cli/nested/Archived.csproj", discovered);

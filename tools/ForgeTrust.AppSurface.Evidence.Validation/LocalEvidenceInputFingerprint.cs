@@ -197,9 +197,9 @@ internal static class LocalEvidenceInputFingerprint
         CancellationToken token)
     {
         var budget = new DirectoryWalkBudget(MaximumPackageDirectoryEntries, MaximumPackageDirectoryDepth);
-        return RepositoryPackageProjectPaths.EnumerateProjects(repository, ignoredBuildDirectories, token,
-                resolvePath: (path, entry) => ResolveInputPath(repository, path, entry),
-                budget: (budget.CountEntry, budget.CheckDepth))
+        return RepositoryPackageProjectPaths.EnumerateFingerprintProjects(repository, ignoredBuildDirectories,
+                resolvePath: (path, entry) => ResolveInputPath(repository, path, entry, token),
+                budget: (budget.CountEntry, budget.CheckDepth), token)
             .Select(project => new InputEntry(project.LogicalPath, project.ReadPath, IsDirectory: false));
     }
 
@@ -233,7 +233,7 @@ internal static class LocalEvidenceInputFingerprint
         var generatedDirectories = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths(
             builtInDirectories.Concat(ignoredBuildDirectories ?? Enumerable.Empty<string>())
                 .Select(path => PathUtils.PathUnder(repository, path)), token);
-        foreach (var root in EnumerateIgnoredRoots(repository, paths, generatedDirectories))
+        foreach (var root in EnumerateIgnoredRoots(repository, paths, generatedDirectories, token))
         {
             token.ThrowIfCancellationRequested();
             budget.CountEntry(root.LogicalPath);
@@ -288,7 +288,7 @@ internal static class LocalEvidenceInputFingerprint
     }
 
     private static IEnumerable<InputEntry> EnumerateIgnoredRoots(string repository, IReadOnlyList<string> paths,
-        RepositoryPackageProjectPaths.GeneratedDirectoryPaths generatedDirectories)
+        RepositoryPackageProjectPaths.GeneratedDirectoryPaths generatedDirectories, CancellationToken token)
     {
         foreach (var path in paths)
         {
@@ -314,7 +314,7 @@ internal static class LocalEvidenceInputFingerprint
                 && !relative.Split('/').Any(segment => string.Equals(segment, "node_modules", PathComparison)))
                 throw new InputInventoryException(UnavailableReason.UnsupportedIgnoredDirectory, fullPath);
 
-            yield return new(fullPath, ResolveInputPath(repository, fullPath, new DirectoryInfo(fullPath)), IsDirectory: true);
+            yield return new(fullPath, ResolveInputPath(repository, fullPath, new DirectoryInfo(fullPath), token), IsDirectory: true);
         }
     }
 
@@ -337,7 +337,7 @@ internal static class LocalEvidenceInputFingerprint
                     continue;
 
                 var logicalPath = PathUtils.PathUnder(pending.LogicalPath, entry.Name);
-                var physicalPath = ResolveInputPath(repository, logicalPath, entry);
+                var physicalPath = ResolveInputPath(repository, logicalPath, entry, token);
                 yield return new(logicalPath, physicalPath, isDirectory);
                 // Bind the link itself even when its target is inside Git-ignored build output.
                 if (isDirectory && (physicalPath == entry.FullName || !generatedDirectories.ContainsDirectoryOrAncestor(physicalPath)))
@@ -346,14 +346,14 @@ internal static class LocalEvidenceInputFingerprint
         }
     }
 
-    private static string ResolveInputPath(string repository, string logicalPath, FileSystemInfo entry)
+    private static string ResolveInputPath(string repository, string logicalPath, FileSystemInfo entry, CancellationToken token)
     {
         try
         {
             if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return entry.FullName;
 
-            var target = RepositoryPackageProjectPaths.ResolveWorktreeLink(repository, entry);
+            var target = RepositoryPackageProjectPaths.ResolveWorktreeLink(repository, entry, token);
             if (target is null)
                 throw new IOException("A worktree input has an unresolved link target.");
 

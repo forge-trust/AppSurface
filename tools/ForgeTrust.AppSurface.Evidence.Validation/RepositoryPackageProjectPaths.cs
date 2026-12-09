@@ -38,18 +38,38 @@ internal static class RepositoryPackageProjectPaths
 
     private sealed record PendingDirectory(string LogicalPath, DirectoryInfo Directory, PendingDirectory? Parent, int Depth);
 
-    /// <summary>Enumerates projects and templates reachable inside the worktree under their logical paths.</summary>
-    /// <remarks>The default proof scan skips links it cannot resolve within the worktree, including directory cycles.</remarks>
+    /// <summary>Enumerates projects and templates for a fresh package proof under their logical paths.</summary>
+    /// <remarks>Skips links it cannot resolve within the worktree and directory links back to an ancestor.</remarks>
     /// <param name="repository">The full worktree path.</param>
     /// <param name="ignoredBuildDirectories">Additional build directories that Git confirmed as ignored.</param>
     /// <param name="token">Cancels project discovery.</param>
-    /// <param name="resolvePath">Optionally checks and resolves each candidate and descended directory before use.</param>
-    /// <param name="budget">Optional checks for each entry before resolution and each directory before descent.</param>
-    internal static IEnumerable<Project> EnumerateProjects(string repository, IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token = default,
-        Func<string, FileSystemInfo, string>? resolvePath = null,
-        (Action<string> CountEntry, Action<string, int> CheckDepth)? budget = null)
+    internal static IEnumerable<Project> EnumerateProofProjects(string repository, IReadOnlySet<string>? ignoredBuildDirectories,
+        CancellationToken token = default)
     {
-        repository = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repository));
+        var root = NormalizeRepositoryPath(repository);
+        return EnumerateProjects(root, ignoredBuildDirectories, (_, entry) => ResolveProofPath(root, entry, token),
+            pruneDirectoryCycles: true, budget: null, token);
+    }
+
+    /// <summary>Enumerates projects and templates for a package input fingerprint under their logical paths.</summary>
+    /// <remarks>Unverifiable inputs and directory cycles can make the inventory unavailable through the supplied checks.</remarks>
+    /// <param name="repository">The full worktree path.</param>
+    /// <param name="ignoredBuildDirectories">Additional build directories that Git confirmed as ignored.</param>
+    /// <param name="resolvePath">Verifies and resolves each candidate and descended directory or rejects the inventory.</param>
+    /// <param name="budget">Checks every visited entry and bounds descent, including through directory cycles.</param>
+    /// <param name="token">Cancels project discovery.</param>
+    internal static IEnumerable<Project> EnumerateFingerprintProjects(string repository, IReadOnlySet<string>? ignoredBuildDirectories,
+        Func<string, FileSystemInfo, string> resolvePath, (Action<string> CountEntry, Action<string, int> CheckDepth) budget,
+        CancellationToken token = default) =>
+        EnumerateProjects(NormalizeRepositoryPath(repository), ignoredBuildDirectories, resolvePath,
+            pruneDirectoryCycles: false, budget, token);
+
+    private static string NormalizeRepositoryPath(string repository) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(repository));
+
+    private static IEnumerable<Project> EnumerateProjects(string repository, IReadOnlySet<string>? ignoredBuildDirectories,
+        Func<string, FileSystemInfo, string?> resolvePath, bool pruneDirectoryCycles,
+        (Action<string> CountEntry, Action<string, int> CheckDepth)? budget, CancellationToken token)
+    {
         var ignoredPaths = new GeneratedDirectoryPaths(
             ignoredBuildDirectories?.Select(path => Path.GetFullPath(JoinNativeRelativePath(repository, path))) ?? [], token);
         var pending = new Stack<PendingDirectory>();
@@ -67,12 +87,10 @@ internal static class RepositoryPackageProjectPaths
                     if (ShouldSkipDirectory(Path.GetRelativePath(repository, logicalPath)) || ignoredPaths.Contains(logicalPath))
                         continue;
 
-                    var physicalPath = resolvePath is null
-                        ? ResolveProofPath(repository, directory)
-                        : resolvePath(logicalPath, directory);
+                    var physicalPath = resolvePath(logicalPath, directory);
                     if (physicalPath is null || (physicalPath != logicalPath && ignoredPaths.ContainsDirectoryOrAncestor(physicalPath)))
                         continue;
-                    if (resolvePath is null && physicalPath != directory.FullName && IsAncestor(parent, physicalPath))
+                    if (pruneDirectoryCycles && physicalPath != directory.FullName && IsAncestor(parent, physicalPath))
                         continue;
 
                     var depth = parent.Depth + 1;
@@ -84,7 +102,7 @@ internal static class RepositoryPackageProjectPaths
 
                 if (entry.Name.EndsWith(".csproj", PathComparison) || entry.Name.EndsWith(".csproj.template", PathComparison))
                 {
-                    var readPath = resolvePath is null ? ResolveProofPath(repository, entry) : resolvePath(logicalPath, entry);
+                    var readPath = resolvePath(logicalPath, entry);
                     if (readPath is not null)
                         yield return new(logicalPath, readPath);
                 }
@@ -107,14 +125,14 @@ internal static class RepositoryPackageProjectPaths
         return false;
     }
 
-    private static string? ResolveProofPath(string repository, FileSystemInfo entry)
+    private static string? ResolveProofPath(string repository, FileSystemInfo entry, CancellationToken token)
     {
         if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
             return entry.FullName;
 
         try
         {
-            return OperatingSystem.IsWindows() ? ResolveWorktreeLink(repository, entry) : ResolveUnixProofLink(repository, entry);
+            return OperatingSystem.IsWindows() ? ResolveWorktreeLink(repository, entry, token) : ResolveUnixProofLink(repository, entry, token);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -122,7 +140,7 @@ internal static class RepositoryPackageProjectPaths
         }
     }
 
-    private static string? ResolveUnixProofLink(string repository, FileSystemInfo entry)
+    private static string? ResolveUnixProofLink(string repository, FileSystemInfo entry, CancellationToken token)
     {
         var current = Path.GetDirectoryName(entry.FullName)!;
         var pending = new Stack<string>();
@@ -157,7 +175,7 @@ internal static class RepositoryPackageProjectPaths
 
             if (Path.IsPathRooted(target))
             {
-                if (WorktreeRelativePath(repository, target) is not { } relative)
+                if (WorktreeRelativePath(repository, target, token) is not { } relative)
                     return null;
                 current = repository;
                 target = relative;
@@ -174,28 +192,41 @@ internal static class RepositoryPackageProjectPaths
         return current;
     }
 
-    private static string? WorktreeRelativePath(string repository, string path)
+    private static string? WorktreeRelativePath(string repository, string path, CancellationToken token)
     {
         repository = Path.TrimEndingDirectorySeparator(repository);
         if (path == repository)
             return string.Empty;
 
         var prefix = Path.EndsInDirectorySeparator(repository) ? repository : repository + Path.DirectorySeparatorChar;
-        return path.StartsWith(prefix, StringComparison.Ordinal) ? path[prefix.Length..] : null;
+        if (path.StartsWith(prefix, StringComparison.Ordinal))
+            return path[prefix.Length..];
+        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            !path.Equals(repository, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        // Case folding only identifies a candidate. A case-sensitive volume can contain both directories.
+        if (!VerifySameDirectory(path[..repository.Length], repository, Directory.Exists, Directory.EnumerateDirectories, token))
+            return null;
+
+        return path.Length == repository.Length ? string.Empty : path[prefix.Length..];
     }
 
     /// <summary>Resolves in-worktree link chains whose targets can be verified without lexical aliasing.</summary>
-    internal static string? ResolveWorktreeLink(string repository, FileSystemInfo link)
+    /// <param name="repository">The full worktree path used to verify and rebase a target.</param>
+    /// <param name="link">The first link in the chain.</param>
+    /// <param name="token">Cancels filesystem spelling checks.</param>
+    internal static string? ResolveWorktreeLink(string repository, FileSystemInfo link, CancellationToken token = default)
     {
         for (var hops = 0; hops < MaximumLinkHops; hops++)
         {
-            if (link.LinkTarget is not { } rawTarget || HasAmbiguousParentTraversal(repository, link.FullName, rawTarget)
+            if (link.LinkTarget is not { } rawTarget || HasAmbiguousParentTraversal(repository, link.FullName, rawTarget, token)
                 || link.ResolveLinkTarget(returnFinalTarget: false) is not { } target
-                || !HasPlainWorktreeParents(repository, target.FullName))
+                || PlainWorktreeRelativePath(repository, target.FullName, token) is not { } relative)
                 return null;
 
             if (target.LinkTarget is null)
-                return target.FullName;
+                return JoinNativeRelativePath(repository, relative);
 
             link = target;
         }
@@ -203,7 +234,7 @@ internal static class RepositoryPackageProjectPaths
         return null;
     }
 
-    private static bool HasAmbiguousParentTraversal(string repository, string link, string target)
+    private static bool HasAmbiguousParentTraversal(string repository, string link, string target, CancellationToken token)
     {
         // The filesystem can follow a link before processing a later ".." in its path.
         var rootLength = Path.GetPathRoot(target.AsSpan()).Length;
@@ -216,7 +247,7 @@ internal static class RepositoryPackageProjectPaths
             {
                 if (newDepth > 0)
                 {
-                    if (!HasPlainWorktreeParents(repository, current)
+                    if (PlainWorktreeRelativePath(repository, current, token) is null
                         || (File.GetAttributes(current) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
                         return true;
                     newDepth--;
@@ -234,21 +265,78 @@ internal static class RepositoryPackageProjectPaths
         return false;
     }
 
-    private static bool HasPlainWorktreeParents(string repository, string path)
+    private static string? PlainWorktreeRelativePath(string repository, string path, CancellationToken token)
     {
-        var relative = WorktreeRelativePath(repository, path);
+        var relative = WorktreeRelativePath(repository, path, token);
         if (relative is null)
-            return false;
+            return null;
 
         var parent = repository;
         foreach (var component in relative.Split(Path.DirectorySeparatorChar).SkipLast(1))
         {
             parent = JoinNativeRelativePath(parent, component);
             if (File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint))
+                return null;
+        }
+
+        return relative;
+    }
+
+    private static bool VerifySameDirectory(string path, string reportedPath, Func<string, bool> directoryExists,
+        Func<string, IEnumerable<string>> enumerateDirectories, CancellationToken token)
+    {
+        if (!directoryExists(path) || !directoryExists(reportedPath))
+            return false;
+
+        // Check differing names against the reported ancestry so there is no need to enumerate an unverified directory.
+        while (path != reportedPath)
+        {
+            if (Path.GetDirectoryName(path) is not { } parent || Path.GetDirectoryName(reportedPath) is not { } reportedParent)
+                return OperatingSystem.IsWindows() && path.Length == 3 && reportedPath.Length == 3
+                    && path[1] == Path.VolumeSeparatorChar && path.Equals(reportedPath, StringComparison.OrdinalIgnoreCase);
+
+            var name = Path.GetFileName(reportedPath);
+            if (Path.GetFileName(path) != name && !HasUniqueDirectoryEntry(reportedParent, name, enumerateDirectories, token))
                 return false;
+
+            path = parent;
+            reportedPath = reportedParent;
         }
 
         return true;
+    }
+
+    private static bool HasUniqueDirectoryEntry(string parent, string name, Func<string, IEnumerable<string>> enumerateDirectories,
+        CancellationToken token)
+    {
+        if (GetSpellingKey(name) is not { } key)
+            return false;
+
+        var matched = false;
+        foreach (var directory in enumerateDirectories(parent))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!string.Equals(GetSpellingKey(Path.GetFileName(directory)), key, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (matched)
+                return false;
+            matched = true;
+        }
+
+        return matched;
+    }
+
+    private static string? GetSpellingKey(string path)
+    {
+        try
+        {
+            return path.Normalize();
+        }
+        catch (ArgumentException)
+        {
+            // Some filesystems accept names that .NET cannot normalize. They still support exact matching.
+            return null;
+        }
     }
 
     /// <summary>Matches generated directories by exact paths or filesystem-confirmed alternate spellings for one scan.</summary>
@@ -302,65 +390,11 @@ internal static class RepositoryPackageProjectPaths
             var spellings = (path, reportedPath);
             if (!_verifiedSpellings.TryGetValue(spellings, out var sameDirectory))
             {
-                sameDirectory = VerifySameDirectory(path, reportedPath);
+                sameDirectory = VerifySameDirectory(path, reportedPath, _directoryExists, _enumerateDirectories, token);
                 _verifiedSpellings.Add(spellings, sameDirectory);
             }
 
             return sameDirectory;
-        }
-
-        private bool VerifySameDirectory(string path, string reportedPath)
-        {
-            if (!_directoryExists(path) || !_directoryExists(reportedPath))
-                return false;
-
-            // Both spellings must resolve, and each differing component must have only one matching
-            // directory entry. Case and Unicode variants can coexist on filesystems that distinguish them.
-            while (path != reportedPath)
-            {
-                if (Path.GetDirectoryName(path) is not { } parent || Path.GetDirectoryName(reportedPath) is not { } reportedParent)
-                    return false;
-
-                var name = Path.GetFileName(reportedPath);
-                if (Path.GetFileName(path) != name && !HasUniqueDirectoryEntry(parent, name))
-                    return false;
-
-                path = parent;
-                reportedPath = reportedParent;
-            }
-
-            return true;
-        }
-
-        private bool HasUniqueDirectoryEntry(string parent, string name)
-        {
-            // The reported path had a normalized lookup key, so its basename can be normalized directly.
-            var key = name.Normalize();
-            var matched = false;
-            foreach (var directory in _enumerateDirectories(parent))
-            {
-                token.ThrowIfCancellationRequested();
-                if (!string.Equals(GetSpellingKey(Path.GetFileName(directory)), key, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (matched)
-                    return false;
-                matched = true;
-            }
-
-            return matched;
-        }
-
-        private static string? GetSpellingKey(string path)
-        {
-            try
-            {
-                return path.Normalize();
-            }
-            catch (ArgumentException)
-            {
-                // Some filesystems accept names that .NET cannot normalize. They still support exact matching.
-                return null;
-            }
         }
     }
 

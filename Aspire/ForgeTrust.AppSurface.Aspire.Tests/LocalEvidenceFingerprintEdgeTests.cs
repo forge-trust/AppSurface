@@ -33,6 +33,58 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Fact]
+    public async Task CapturePackageProjectsAsync_VerifiesCaseVariantsOfTheWorktreeRoot()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        var fixture = Directory.CreateTempSubdirectory("package-fingerprint-root-case-");
+        try
+        {
+            var repository = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.FullName, "Worktree")).FullName;
+            var alternate = TestPathUtils.PathUnder(fixture.FullName, "worktree");
+            var sameDirectory = Directory.Exists(alternate);
+            var project = TestPathUtils.PathUnder(repository, "Project.csproj");
+            var target = TestPathUtils.PathUnder(alternate, "Project.csproj");
+            await File.WriteAllTextAsync(project, "<Project />");
+            if (!sameDirectory)
+            {
+                Directory.CreateDirectory(alternate);
+                await File.WriteAllTextAsync(target, "<Project />");
+            }
+
+            var baseline = await CaptureAsync();
+            Assert.True(baseline.IsCaptured);
+            var alias = TestPathUtils.PathUnder(repository, "Alias.csproj");
+            File.CreateSymbolicLink(alias, target);
+            var snapshot = await CaptureAsync();
+
+            if (sameDirectory)
+            {
+                Assert.True(snapshot.IsCaptured);
+                Assert.NotEqual(baseline.Digest, snapshot.Digest);
+                File.Delete(alias);
+                File.CreateSymbolicLink(alias, project);
+                Assert.Equal(snapshot.Digest, (await CaptureAsync()).Digest);
+            }
+            else
+            {
+                Assert.False(snapshot.IsCaptured);
+                Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable, snapshot.Reason);
+                Assert.Equal("Alias.csproj", snapshot.DiagnosticPath);
+            }
+
+            Task<PackageProjectSnapshot> CaptureAsync() =>
+                LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, CancellationToken.None,
+                    new HashSet<string>(StringComparer.Ordinal));
+        }
+        finally
+        {
+            fixture.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task CapturePackageProjectsAsync_ReportsAnUnavailableInventoryWhenWorktreeIsMissing()
     {
         using var repository = await RepositoryFixture.CreateAsync();
@@ -72,6 +124,22 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         Assert.False(exceeded.IsCaptured);
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded, exceeded.Reason);
         Assert.EndsWith("/too-deep", exceeded.DiagnosticPath, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CapturePackageProjectsAsync_RejectsADirectoryCycleAtTheDepthLimit()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var source = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "src")).FullName;
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(source, "back-to-root"), "../");
+
+        var snapshot = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository.Root, CancellationToken.None);
+
+        Assert.False(snapshot.IsCaptured);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputLimitExceeded, snapshot.Reason);
     }
 
     [Fact]
