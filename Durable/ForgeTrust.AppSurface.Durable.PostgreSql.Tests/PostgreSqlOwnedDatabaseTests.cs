@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using Npgsql;
@@ -322,7 +321,12 @@ public sealed class PostgreSqlOwnedDatabaseTests
                         await using (var observer = await OpenObserverAsync(maintenanceConnectionString, cancellationToken))
                         {
                             Assert.Equal(cloneOid, await ReadDatabaseOidAsync(observer, cloneName, cancellationToken));
-                            Assert.Equal(0, await ReadDatabaseSessionCountAsync(observer, cloneOid!.Value, cancellationToken));
+                            var sessionCount = await WaitForDatabaseSessionCountAsync(
+                                observer,
+                                cloneOid!.Value,
+                                expected: 0,
+                                cancellationToken);
+                            Assert.Equal(0, sessionCount);
                             await ExecuteNonQueryAsync(
                                 observer,
                                 $"ALTER DATABASE {QuoteIdentifier(cloneName)} RENAME TO {QuoteIdentifier(parkedCloneName)};");
@@ -613,7 +617,7 @@ public sealed class PostgreSqlOwnedDatabaseTests
                     observer,
                     originalDatabaseOid!.Value,
                     expected: 0,
-                    timeout: TimeSpan.FromSeconds(5));
+                    CancellationToken.None);
                 Assert.Equal(0, sessionCount);
                 await ExecuteNonQueryAsync(observer, $"ALTER DATABASE {QuoteIdentifier(ownedName)} RENAME TO {QuoteIdentifier(parkedDatabaseName)};");
                 originalDatabaseRenamed = true;
@@ -966,23 +970,27 @@ public sealed class PostgreSqlOwnedDatabaseTests
         NpgsqlConnection observer,
         uint databaseOid,
         long expected,
-        TimeSpan timeout)
+        CancellationToken cancellationToken)
     {
-        var deadline = Stopwatch.GetTimestamp() + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
-        long observed;
-        do
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var observed = -1L;
+        try
         {
-            observed = await ReadDatabaseSessionCountAsync(observer, databaseOid);
-            if (observed == expected)
+            while (true)
             {
-                return observed;
+                observed = await ReadDatabaseSessionCountAsync(observer, databaseOid, deadline.Token);
+                if (observed == expected)
+                {
+                    return observed;
+                }
+                await Task.Delay(TimeSpan.FromMilliseconds(25), deadline.Token);
             }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(25));
         }
-        while (Stopwatch.GetTimestamp() < deadline);
-
-        return observed;
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return observed;
+        }
     }
 
     private static async Task<long> ReadDatabaseSessionCountAsync(

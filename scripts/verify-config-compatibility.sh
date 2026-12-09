@@ -9,6 +9,10 @@ package_root=/tmp/appsurface-config-compatibility/previous-packages
 fixture_root=/tmp/appsurface-config-compatibility/previous-fixtures
 candidate_root=
 configuration=Release
+compiler_inputs=
+snapshot_commit=
+source_repository=$repo_root
+dotnet_host=${DOTNET_HOST_PATH:-dotnet}
 
 usage() {
   cat <<'EOF'
@@ -20,6 +24,9 @@ Options:
   --fixtures DIR            Retained fixture build directory.
   --candidate-packages DIR  Candidate package directory to preflight.
   --configuration NAME      Build configuration (default: Release).
+  --prepare-path-policy DIR Build isolated compiler inputs for path-policy.
+  --snapshot COMMIT         Exact Git commit to pack in preparation mode.
+  --source-repository DIR   Git repository containing the two commits in preparation mode.
 EOF
 }
 
@@ -30,10 +37,90 @@ while (($# > 0)); do
     --fixtures) fixture_root=$2; shift 2 ;;
     --candidate-packages) candidate_root=$2; shift 2 ;;
     --configuration) configuration=$2; shift 2 ;;
+    --prepare-path-policy) compiler_inputs=$2; shift 2 ;;
+    --snapshot) snapshot_commit=$2; shift 2 ;;
+    --source-repository) source_repository=$2; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+required_ids=(
+  ForgeTrust.AppSurface.Core
+  ForgeTrust.AppSurface.Config
+  ForgeTrust.AppSurface.Config.LocalSecrets
+  ForgeTrust.AppSurface.Config.GoogleSecretManager
+)
+
+package_path() {
+  local root=$1 id=$2 version=$3
+  printf '%s/%s.%s.nupkg' "$root" "$id" "$version"
+}
+
+pack_family() {
+  local source_root=$1 version=$2 output=$3 restore_mode=$4 id project
+  for id in "${required_ids[@]}"; do
+    if [[ "$id" == ForgeTrust.AppSurface.Core ]]; then
+      project="$source_root/$id/$id.csproj"
+    else
+      project="$source_root/Config/$id/$id.csproj"
+    fi
+    "$dotnet_host" restore "$project" "$restore_mode" --disable-build-servers -m:1
+    "$dotnet_host" pack "$project" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
+      -p:Version="$version" -p:PackageVersion="$version" --output "$output"
+  done
+}
+
+apply_previous_overlay() {
+  # The historical Config project omitted references used by its source.
+  local previous_source=$1 fixture_source=$2
+  cp "$fixture_source/tests/config-key-compatibility/old-build/Directory.Build.targets" "$previous_source/Directory.Build.targets"
+}
+
+if [[ -n "$compiler_inputs" || -n "$snapshot_commit" ]]; then
+  if [[ -z "$compiler_inputs" || ! "$snapshot_commit" =~ ^[0-9a-f]{40}$ || -n "$candidate_root" ]]; then
+    echo "Path-policy preparation requires a fresh output directory and an exact snapshot commit." >&2
+    exit 2
+  fi
+  for commit in "$old_commit" "$snapshot_commit"; do
+    if [[ "$(git -C "$source_repository" cat-file -t "$commit" 2>/dev/null)" != commit ]]; then
+      echo "Path-policy package source commit $commit is unavailable. Fetch that exact commit before retrying." >&2
+      exit 2
+    fi
+  done
+
+  mkdir -m 700 "$compiler_inputs"
+  compiler_inputs=$(cd "$compiler_inputs" && pwd -P)
+  mkdir "$compiler_inputs"/{previous-source,candidate-source,previous,candidate,pack-cache,http-cache,scratch}
+  export NUGET_PACKAGES="$compiler_inputs/pack-cache"
+  export NUGET_HTTP_CACHE_PATH="$compiler_inputs/http-cache"
+  export NUGET_SCRATCH="$compiler_inputs/scratch"
+
+  git -C "$source_repository" archive "$old_commit" | tar -xf - -C "$compiler_inputs/previous-source"
+  git -C "$source_repository" archive "$snapshot_commit" | tar -xf - -C "$compiler_inputs/candidate-source"
+  apply_previous_overlay "$compiler_inputs/previous-source" "$compiler_inputs/candidate-source"
+  candidate_version="0.2.0-pathpolicy.$snapshot_commit"
+  pack_family "$compiler_inputs/previous-source" "$old_package_version" "$compiler_inputs/previous" --force-evaluate
+  pack_family "$compiler_inputs/candidate-source" "$candidate_version" "$compiler_inputs/candidate" --locked-mode
+
+  {
+    printf '1\t%s\t%s\t%s\t%s\n' "$snapshot_commit" "$old_commit" "$old_package_version" "$candidate_version"
+    for family in previous candidate; do
+      version=$old_package_version
+      if [[ "$family" == candidate ]]; then version=$candidate_version; fi
+      for id in "${required_ids[@]}"; do
+        artifact=$(package_path "$compiler_inputs/$family" "$id" "$version")
+        if command -v sha256sum >/dev/null; then
+          digest=$(sha256sum < "$artifact")
+        else
+          digest=$(shasum -a 256 < "$artifact")
+        fi
+        printf '%s\t%s\t%s\n' "$family" "$id" "${digest%% *}"
+      done
+    done
+  } > "$compiler_inputs/packages.tsv"
+  exit 0
+fi
 
 mkdir -p "$package_root" "$fixture_root"
 run_root=$(mktemp -d "$fixture_root/run.XXXXXX")
@@ -56,37 +143,9 @@ if [[ "$(git -C "$archive_root" rev-parse HEAD)" != "$old_commit" ]]; then
   exit 2
 fi
 
-# The historical Config source used Hosting/Logging types without declaring those references in its project.
-# Copying this build-only overlay into /tmp keeps the archived source and the current production tree untouched.
-cp "$repo_root/tests/config-key-compatibility/old-build/Directory.Build.targets" "$archive_root/Directory.Build.targets"
-
-old_projects=(
-  "$archive_root/ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj"
-  "$archive_root/Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj"
-  "$archive_root/Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj"
-  "$archive_root/Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj"
-)
-
+apply_previous_overlay "$archive_root" "$repo_root"
 echo "Building previous package family from $old_commit"
-for project in "${old_projects[@]}"; do
-  dotnet restore "$project" --force-evaluate --disable-build-servers -m:1
-  dotnet pack "$project" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
-    -p:Version="$old_package_version" \
-    -p:PackageVersion="$old_package_version" \
-    --output "$package_root"
-done
-
-required_ids=(
-  ForgeTrust.AppSurface.Core
-  ForgeTrust.AppSurface.Config
-  ForgeTrust.AppSurface.Config.LocalSecrets
-  ForgeTrust.AppSurface.Config.GoogleSecretManager
-)
-
-package_path() {
-  local root=$1 id=$2 version=$3
-  printf '%s/%s.%s.nupkg' "$root" "$id" "$version"
-}
+pack_family "$archive_root" "$old_package_version" "$package_root" --force-evaluate
 
 for id in "${required_ids[@]}"; do
   artifact=$(package_path "$package_root" "$id" "$old_package_version")

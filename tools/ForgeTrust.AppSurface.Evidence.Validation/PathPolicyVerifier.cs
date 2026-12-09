@@ -87,11 +87,13 @@ internal static partial class PathPolicyVerifier
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
             await MaterializeSnapshotsAsync(repository, headTree, headRoot, scratch, cancellationToken);
+            var compatibilityRunnerRoot = PathUtils.PathUnder(headRoot, ReleaseConfiguration);
             if (partialTypes.Count > 0)
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
             var (head, expandedHeadPaths) = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
+                CompatibilityInputs(headTree.Commit, headArtifacts),
                 lateSourceCandidates: requiredPaths);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
@@ -108,7 +110,8 @@ internal static partial class PathPolicyVerifier
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
-                (before, _) = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
+                (before, _) = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken,
+                    CompatibilityInputs(baseTree.Commit, baseArtifacts));
             }
 
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
@@ -132,6 +135,13 @@ internal static partial class PathPolicyVerifier
             if (violations.Count > 0) return 1;
             Console.WriteLine("C# path policy passed.");
             return 0;
+
+            Func<CancellationToken, Task<PathPolicyCompatibilityInputs>> CompatibilityInputs(string commit, string artifacts)
+            {
+                Task<PathPolicyCompatibilityInputs>? prepared = null;
+                return token => prepared ??= PathPolicyCompatibilityInputs.PrepareAsync(
+                    repository, compatibilityRunnerRoot, commit, artifacts, dotnet, token);
+            }
         }
         finally
         {
@@ -389,7 +399,8 @@ internal static partial class PathPolicyVerifier
 
     private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string root, IReadOnlyCollection<string> paths,
         IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
-        CancellationToken cancellationToken, IReadOnlyCollection<string>? lateSourceCandidates = null)
+        CancellationToken cancellationToken, Func<CancellationToken, Task<PathPolicyCompatibilityInputs>> compatibilityInputs,
+        IReadOnlyCollection<string>? lateSourceCandidates = null)
     {
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
@@ -397,7 +408,8 @@ internal static partial class PathPolicyVerifier
         foreach (var configuration in Configurations)
         {
             var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
-                PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration);
+                PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration,
+                compatibilityInputs);
             coveredPaths.UnionWith(contexts.Select(context => context.Path));
             foreach (var context in contexts)
             {

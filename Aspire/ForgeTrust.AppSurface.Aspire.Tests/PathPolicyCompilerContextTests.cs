@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis.CSharp;
@@ -49,34 +50,106 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(unowned);
     }
 
-    [Fact]
-    public async Task LoadAsync_UsesOneExactPackageVersionForCandidateBootstrapCompilerInputs()
+    [Theory]
+    [InlineData("candidate-bootstrap/CandidateBootstrap.csproj", CandidatePackageVersion)]
+    [InlineData("previous-consumer/PreviousConsumer.csproj", PreviousPackageVersion)]
+    [InlineData("previous-provider-plugin/PreviousProviderPlugin.csproj", PreviousPackageVersion)]
+    public async Task LoadAsync_UsesVerifiedPackageInputsForCompatibilityCompilerCapture(string fixtureProject, string version)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        const string fixture = "tests/config-key-compatibility/candidate-bootstrap";
-        const string source = fixture + "/Input.cs";
-        WriteFile(snapshot, fixture + "/CandidateBootstrap.csproj", """
+        var packageInputs = TestPathUtils.PathUnder(scratch.Root, "inputs");
+        WriteCompatibilityPackages(packageInputs);
+        var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot);
+        var project = "tests/config-key-compatibility/" + fixtureProject;
+        var fixture = project[..project.LastIndexOf('/')];
+        var source = fixture + "/Input.cs";
+        var condition = version == CandidatePackageVersion
+            ? $"""
+                '$(AppSurfaceCorePackageVersion)' != '[{version}]'
+                    Or '$(AppSurfaceConfigPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                    Or '$(AppSurfaceLocalSecretsPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                    Or '$(AppSurfaceGooglePackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                """
+            : $"'$(AppSurfacePackageVersion)' != '[{version}]'";
+        WriteFile(snapshot, project, $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
               <Target Name="RequireCoherentCompilerReferences" BeforeTargets="CoreCompile">
-                <Error
-                  Condition="'$(AppSurfaceCorePackageVersion)' != '[0.2.0-preview.15]'
-                    Or '$(AppSurfaceConfigPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
-                    Or '$(AppSurfaceLocalSecretsPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
-                    Or '$(AppSurfaceGooglePackageVersion)' != '$(AppSurfaceCorePackageVersion)'"
-                  Text="Candidate bootstrap compiler acquisition needs one exact published package set." />
+                <Error Condition="{condition}"
+                  Text="Compatibility compiler acquisition needs one exact package set." />
+                <Error Condition="'$(RestoreConfigFile)' == '' Or '$(RestorePackagesPath)' == ''"
+                  Text="Compatibility compiler acquisition needs an isolated restore." />
+                <Error Condition="'$(NuGetLockFilePath)' == '' Or '$(RestoreLockedMode)' != 'false'"
+                  Text="Compatibility compiler acquisition needs a fresh lock path." />
               </Target>
             </Project>
             """);
         WriteFile(snapshot, source, "public sealed class BootstrapCompilerInput { }");
 
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            compatibilityInputs: _ => Task.FromResult(inputs)));
 
         Assert.Equal(source, context.Path);
         Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
+    }
+
+    [Theory]
+    [InlineData("snapshot")]
+    [InlineData("missing")]
+    [InlineData("altered")]
+    [InlineData("mixed")]
+    public void CompatibilityInputs_RejectsAnUnverifiedPackageFamily(string change)
+    {
+        using var scratch = new ScratchDirectory();
+        WriteCompatibilityPackages(scratch.Root);
+        var fileName = $"ForgeTrust.AppSurface.Config.{PreviousPackageVersion}.nupkg";
+        var previous = TestPathUtils.PathUnder(scratch.Root, "previous", fileName);
+        switch (change)
+        {
+            case "missing":
+                File.Delete(previous);
+                break;
+            case "altered":
+                File.AppendAllText(previous, "changed");
+                break;
+            case "mixed":
+                File.Move(previous, TestPathUtils.PathUnder(scratch.Root, "previous",
+                    $"ForgeTrust.AppSurface.Config.{CandidatePackageVersion}.nupkg"));
+                break;
+        }
+        var snapshot = change == "snapshot" ? new string('b', 40) : CompatibilitySnapshot;
+
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompatibilityInputs.Load(scratch.Root, snapshot));
+    }
+
+    private const string CompatibilitySnapshot = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private const string PreviousPackageVersion = "1.0.0-historical";
+    private const string CandidatePackageVersion = "2.0.0-candidate";
+
+    private static void WriteCompatibilityPackages(string root)
+    {
+        var rows = new List<string>
+        {
+            $"1\t{CompatibilitySnapshot}\t{new string('c', 40)}\t{PreviousPackageVersion}\t{CandidatePackageVersion}",
+        };
+        foreach (var (family, version) in new[] { ("previous", PreviousPackageVersion), ("candidate", CandidatePackageVersion) })
+        {
+            foreach (var id in new[]
+            {
+                "ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Config",
+                "ForgeTrust.AppSurface.Config.LocalSecrets", "ForgeTrust.AppSurface.Config.GoogleSecretManager",
+            })
+            {
+                var package = $"{family}/{id}.{version}.nupkg";
+                WriteFile(root, package, package);
+                var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(TestPathUtils.PathUnder(root, package))));
+                rows.Add($"{family}\t{id}\t{hash}");
+            }
+        }
+        File.WriteAllLines(TestPathUtils.PathUnder(root, "packages.tsv"), rows);
     }
 
     [Fact]
