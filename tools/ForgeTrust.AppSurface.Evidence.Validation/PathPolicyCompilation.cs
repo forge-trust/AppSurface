@@ -774,6 +774,20 @@ internal static class PathPolicyCompilation
         // Preserve their own package props and lockfile, without importing monorepo build defaults.
         if (project.StartsWith("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal))
             arguments.AddRange(["-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false"]);
+
+        // The compatibility runner supplies a freshly packed version of all four packages.
+        // Path-policy compiles both snapshots independently against one published package set.
+        if (project.Equals("tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj",
+                StringComparison.Ordinal))
+        {
+            const string bootstrapCompilerPackageVersion = "[0.2.0-preview.15]";
+            arguments.AddRange([
+                "-p:AppSurfaceCorePackageVersion=" + bootstrapCompilerPackageVersion,
+                "-p:AppSurfaceConfigPackageVersion=" + bootstrapCompilerPackageVersion,
+                "-p:AppSurfaceLocalSecretsPackageVersion=" + bootstrapCompilerPackageVersion,
+                "-p:AppSurfaceGooglePackageVersion=" + bootstrapCompilerPackageVersion,
+            ]);
+        }
     }
 
     private static bool IsContainedBy(string root, string path)

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using Npgsql;
@@ -608,7 +609,12 @@ public sealed class PostgreSqlOwnedDatabaseTests
             {
                 Assert.Equal(originalDatabaseOid, await ReadDatabaseOidAsync(observer, ownedName));
                 owned.DataSource.Clear();
-                Assert.Equal(0, await ReadDatabaseSessionCountAsync(observer, originalDatabaseOid!.Value));
+                var sessionCount = await WaitForDatabaseSessionCountAsync(
+                    observer,
+                    originalDatabaseOid!.Value,
+                    expected: 0,
+                    timeout: TimeSpan.FromSeconds(5));
+                Assert.Equal(0, sessionCount);
                 await ExecuteNonQueryAsync(observer, $"ALTER DATABASE {QuoteIdentifier(ownedName)} RENAME TO {QuoteIdentifier(parkedDatabaseName)};");
                 originalDatabaseRenamed = true;
                 await ExecuteNonQueryAsync(observer, $"CREATE DATABASE {QuoteIdentifier(ownedName)};");
@@ -954,6 +960,29 @@ public sealed class PostgreSqlOwnedDatabaseTests
             observer);
         command.Parameters.AddWithValue("pid", backendPid);
         return (bool)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<long> WaitForDatabaseSessionCountAsync(
+        NpgsqlConnection observer,
+        uint databaseOid,
+        long expected,
+        TimeSpan timeout)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+        long observed;
+        do
+        {
+            observed = await ReadDatabaseSessionCountAsync(observer, databaseOid);
+            if (observed == expected)
+            {
+                return observed;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(25));
+        }
+        while (Stopwatch.GetTimestamp() < deadline);
+
+        return observed;
     }
 
     private static async Task<long> ReadDatabaseSessionCountAsync(

@@ -50,6 +50,36 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_UsesOneExactPackageVersionForCandidateBootstrapCompilerInputs()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string fixture = "tests/config-key-compatibility/candidate-bootstrap";
+        const string source = fixture + "/Input.cs";
+        WriteFile(snapshot, fixture + "/CandidateBootstrap.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Target Name="RequireCoherentCompilerReferences" BeforeTargets="CoreCompile">
+                <Error
+                  Condition="'$(AppSurfaceCorePackageVersion)' != '[0.2.0-preview.15]'
+                    Or '$(AppSurfaceConfigPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                    Or '$(AppSurfaceLocalSecretsPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                    Or '$(AppSurfaceGooglePackageVersion)' != '$(AppSurfaceCorePackageVersion)'"
+                  Text="Candidate bootstrap compiler acquisition needs one exact published package set." />
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, source, "public sealed class BootstrapCompilerInput { }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(source, context.Path);
+        Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
+    }
+
+    [Fact]
     public async Task LoadAsync_RejectsAnAbsentSnapshotAndSkipsAnAbsentExpandedOwner()
     {
         using var scratch = new ScratchDirectory();

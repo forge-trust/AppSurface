@@ -65,7 +65,7 @@
     <MSBuild
       Projects="$(RealmReadyWorkerProject)"
       Targets="Publish"
-      Properties="Configuration=$(Configuration);NoBuild=false;TargetFramework=$(TargetFramework);RuntimeIdentifier=;SelfContained=false;UseAppHost=false;PublishSingleFile=false;DebugType=None;DebugSymbols=false;UseSharedCompilation=false;BuildProjectReferences=false;PublishDir=$(RealmReadyWorkerPublishDirectory);_AppSurfaceKeycloakRefreshWorkerClosure=true" />
+      Properties="Configuration=$(Configuration);NoBuild=false;TargetFramework=$(TargetFramework);RuntimeIdentifier=;SelfContained=false;UseAppHost=false;PublishSingleFile=false;DebugType=portable;DebugSymbols=true;CopyOutputSymbolsToPublishDirectory=false;UseSharedCompilation=false;BuildProjectReferences=false;PublishDir=$(RealmReadyWorkerPublishDirectory);_AppSurfaceKeycloakRefreshWorkerClosure=true" />
   </Target>
 
   <Target Name="CollectRealmReadyWorkerPayload" DependsOnTargets="BuildRealmReadyWorker">
