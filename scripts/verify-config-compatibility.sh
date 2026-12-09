@@ -24,6 +24,7 @@ Options:
   --fixtures DIR            Retained fixture build directory.
   --candidate-packages DIR  Candidate package directory to preflight.
   --configuration NAME      Build configuration (default: Release).
+  --print-baseline-commit   Print the pinned historical package source commit.
   --prepare-path-policy DIR Build isolated compiler inputs for path-policy.
   --snapshot COMMIT         Exact Git commit to pack in preparation mode.
   --source-repository DIR   Git repository containing the two commits in preparation mode.
@@ -37,6 +38,7 @@ while (($# > 0)); do
     --fixtures) fixture_root=$2; shift 2 ;;
     --candidate-packages) candidate_root=$2; shift 2 ;;
     --configuration) configuration=$2; shift 2 ;;
+    --print-baseline-commit) printf '%s\n' "$old_commit"; exit 0 ;;
     --prepare-path-policy) compiler_inputs=$2; shift 2 ;;
     --snapshot) snapshot_commit=$2; shift 2 ;;
     --source-repository) source_repository=$2; shift 2 ;;
@@ -83,7 +85,7 @@ if [[ -n "$compiler_inputs" || -n "$snapshot_commit" ]]; then
     exit 2
   fi
   for commit in "$old_commit" "$snapshot_commit"; do
-    if [[ "$(git -C "$source_repository" cat-file -t "$commit" 2>/dev/null)" != commit ]]; then
+    if [[ "$(git --no-replace-objects -C "$source_repository" cat-file -t "$commit" 2>/dev/null)" != commit ]]; then
       echo "Path-policy package source commit $commit is unavailable. Fetch that exact commit before retrying." >&2
       exit 2
     fi
@@ -96,8 +98,8 @@ if [[ -n "$compiler_inputs" || -n "$snapshot_commit" ]]; then
   export NUGET_HTTP_CACHE_PATH="$compiler_inputs/http-cache"
   export NUGET_SCRATCH="$compiler_inputs/scratch"
 
-  git -C "$source_repository" archive "$old_commit" | tar -xf - -C "$compiler_inputs/previous-source"
-  git -C "$source_repository" archive "$snapshot_commit" | tar -xf - -C "$compiler_inputs/candidate-source"
+  git --no-replace-objects -C "$source_repository" archive "$old_commit" | tar -xf - -C "$compiler_inputs/previous-source"
+  git --no-replace-objects -C "$source_repository" archive "$snapshot_commit" | tar -xf - -C "$compiler_inputs/candidate-source"
   apply_previous_overlay "$compiler_inputs/previous-source" "$compiler_inputs/candidate-source"
   candidate_version="0.2.0-pathpolicy.$snapshot_commit"
   pack_family "$compiler_inputs/previous-source" "$old_package_version" "$compiler_inputs/previous" --force-evaluate

@@ -41,6 +41,25 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve pinned Config compatibility baseline
+        id: config-baseline
+        shell: bash
+        run: |
+          commit=$(bash scripts/verify-config-compatibility.sh --print-baseline-commit)
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned Config compatibility baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.config-baseline.outputs.commit }}
+          path: .path-policy-config-baseline
+          persist-credentials: false
+      - name: Import pinned Config compatibility source
+        shell: bash
+        env:
+          BASELINE_COMMIT: ${{ steps.config-baseline.outputs.commit }}
+        run: |
+          git fetch --no-tags --no-write-fetch-head --update-shallow ./.path-policy-config-baseline "$BASELINE_COMMIT"
+          git cat-file -e "${BASELINE_COMMIT}^{commit}"
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         env:
