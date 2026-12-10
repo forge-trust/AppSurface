@@ -135,7 +135,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 9,
+                schema = 10,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -398,9 +398,9 @@ internal static class LocalEvidenceInputFingerprint
         return sdk;
     }
 
-    /// <summary>Reads the selected SDK and installed workload identities reported by the .NET host.</summary>
+    /// <summary>Reads the SDK, host, workloads and installed shared runtimes reported by the selected .NET launcher.</summary>
     /// <param name="report">The bounded, English-language SDK information report.</param>
-    /// <returns>The selected SDK identity, or null when the report does not identify it.</returns>
+    /// <returns>The toolchain identity, or null when the report does not identify the SDK, host or shared runtimes.</returns>
     internal static SdkIdentity? ReadSdkIdentity(string report)
     {
         var lines = report.Split('\n', StringSplitOptions.TrimEntries);
@@ -412,17 +412,26 @@ internal static class LocalEvidenceInputFingerprint
         var sdk = lines[(sdkSection + 1)..runtimeSection];
         var version = ReadValue(sdk, "Version:");
         var workloadVersion = ReadValue(sdk, "Workload version:");
-        var runtime = lines.Skip(runtimeSection + 1).TakeWhile(line => line.Length > 0);
-        var basePath = ReadValue(runtime, "Base Path:");
+        var basePath = ReadValue(ReadSection(runtimeSection), "Base Path:");
         if (string.IsNullOrWhiteSpace(version) || basePath is null || !Path.IsPathFullyQualified(basePath))
             return null;
 
         var workloadsSection = Array.IndexOf(lines, ".NET workloads installed:");
         var hostSection = Array.IndexOf(lines, "Host:");
+        var host = ReadSection(hostSection).ToArray();
+        var installedRuntimes = ReadSection(Array.IndexOf(lines, ".NET runtimes installed:")).Order(StringComparer.Ordinal).ToArray();
+        if (string.IsNullOrWhiteSpace(ReadValue(host, "Version:")) ||
+            !installedRuntimes.Any(line => line.StartsWith("Microsoft.NETCore.App ", StringComparison.Ordinal)))
+            return null;
+
         var installedWorkloads = workloadsSection >= 0 && hostSection > workloadsSection
             ? lines[(workloadsSection + 1)..hostSection].Where(IsWorkloadIdentityLine).ToArray()
             : [];
-        return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads);
+        return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads,
+            host, installedRuntimes);
+
+        IEnumerable<string> ReadSection(int header) =>
+            header < 0 ? [] : lines.Skip(header + 1).TakeWhile(line => line.Length > 0);
 
         static string? ReadValue(IEnumerable<string> section, string label) =>
             section.FirstOrDefault(line => line.StartsWith(label, StringComparison.Ordinal))?[label.Length..].Trim();
@@ -436,12 +445,15 @@ internal static class LocalEvidenceInputFingerprint
             || line.StartsWith("Workload version:", StringComparison.Ordinal);
     }
 
-    /// <summary>The selected SDK and its installed workloads, excluding unrelated host inventory.</summary>
+    /// <summary>The selected toolchain identity, excluding the inventory of unrelated SDK versions.</summary>
     /// <param name="Version">Version selected for this repository.</param>
     /// <param name="BasePath">The selected SDK installation directory.</param>
     /// <param name="WorkloadVersion">The workload version reported by the selected SDK, when available.</param>
     /// <param name="InstalledWorkloads">The workload IDs and manifest identity reported for that SDK.</param>
-    internal sealed record SdkIdentity(string Version, string BasePath, string? WorkloadVersion, IReadOnlyList<string> InstalledWorkloads);
+    /// <param name="Host">The selected launcher's reported host identity.</param>
+    /// <param name="InstalledRuntimes">The launcher's reported shared runtime identities in ordinal order.</param>
+    internal sealed record SdkIdentity(string Version, string BasePath, string? WorkloadVersion, IReadOnlyList<string> InstalledWorkloads,
+        IReadOnlyList<string> Host, IReadOnlyList<string> InstalledRuntimes);
 
     private static void CaptureInheritedConfig(string repository, IDictionary<string, string> files, CancellationToken token)
     {

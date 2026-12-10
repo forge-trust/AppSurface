@@ -19,7 +19,10 @@ public sealed class LocalEvidenceSdkIdentityTests
     [InlineData("Version: 10.0.402", "Version: 10.0.403")]
     [InlineData("Workload version: 10.0.400-manifests.abc", "Workload version: 10.0.400-manifests.def")]
     [InlineData("Manifest Version: 10.0.1/10.0.400", "Manifest Version: 10.0.2/10.0.400")]
-    public void SelectedSdkIdentity_ChangesWithSelectedSdkOrWorkload(string previous, string replacement)
+    [InlineData("Version: 10.0.13", "Version: 10.0.16")]
+    [InlineData("Microsoft.NETCore.App 10.0.13", "Microsoft.NETCore.App 10.0.16")]
+    [InlineData("Microsoft.AspNetCore.App 10.0.13", "Microsoft.AspNetCore.App 10.0.16")]
+    public void SelectedSdkIdentity_ChangesWithSdkWorkloadHostOrRuntime(string previous, string replacement)
     {
         var before = SdkReport();
         var after = before.Replace(previous, replacement, StringComparison.Ordinal);
@@ -42,6 +45,10 @@ public sealed class LocalEvidenceSdkIdentityTests
     [InlineData("Version: 10.0.402", "Version: ")]
     [InlineData("Runtime Environment:", "Other Environment:")]
     [InlineData("Base Path:", "Other Path:")]
+    [InlineData("Host:", "Other Host:")]
+    [InlineData("Version: 10.0.13", "Version: ")]
+    [InlineData(".NET runtimes installed:", ".NET runtime inventory unavailable:")]
+    [InlineData("Microsoft.NETCore.App", "Other.Framework")]
     public void SelectedSdkIdentity_RejectsAnIncompleteReport(string previous, string replacement)
     {
         var report = SdkReport().Replace(previous, replacement, StringComparison.Ordinal);
@@ -90,6 +97,18 @@ public sealed class LocalEvidenceSdkIdentityTests
             identity.InstalledWorkloads);
     }
 
+    [Fact]
+    public void SelectedSdkIdentity_IgnoresTheOrderOfInstalledRuntimes()
+    {
+        const string core = "  Microsoft.NETCore.App 10.0.13 [core]";
+        const string aspNet = "  Microsoft.AspNetCore.App 10.0.13 [aspnet]";
+        var before = SdkReport();
+        var after = before.Replace($"{aspNet}\n{core}", $"{core}\n{aspNet}", StringComparison.Ordinal);
+
+        Assert.NotEqual(before, after);
+        Assert.Equal(IdentityDigest(before), IdentityDigest(after));
+    }
+
     private static string IdentityDigest(string report)
     {
         var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report);
@@ -118,6 +137,10 @@ public sealed class LocalEvidenceSdkIdentityTests
             .NET SDKs installed:
               10.0.301 [other]
               10.0.402 [selected]
+
+            .NET runtimes installed:
+              Microsoft.AspNetCore.App 10.0.13 [aspnet]
+              Microsoft.NETCore.App 10.0.13 [core]
             """;
     }
 }

@@ -94,8 +94,9 @@ non-regular input, validation runs fresh.
 The identity covers HEAD, the index, working-tree changes, the resolved comparison revision, the policy
 snapshot, the selected plan and scope, the validator build, OS and runtime, and the inherited environment.
 Volatile shell bookkeeping and the per-invocation Codex tool call ID are excluded from the environment identity.
-Plans with producers also bind the selected .NET host and SDK, inherited build configuration, and
-recognized ignored inputs outside the normal generated output directories. The bounded reuse inventory
+Plans with producers also bind the selected .NET host and SDK, the shared runtimes reported by that host,
+inherited build configuration, and recognized ignored inputs outside the normal generated output directories.
+If the selected host cannot report its toolchain identity, validation runs fresh. The bounded reuse inventory
 includes files and in-worktree link targets in ignored `.gstack/` and `node_modules/` trees. Each resolved file
 counts once toward the byte limit, and each link path and target still contributes to the identity. When a package
 manager links to a source workspace, its Git-ignored build directories stay excluded through that link.
