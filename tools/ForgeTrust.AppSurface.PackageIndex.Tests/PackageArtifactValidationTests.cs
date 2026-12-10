@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -2776,30 +2775,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactValidator_ReadPackageEntryBytesRejectsStreamThatExceedsTheSizeLimitDespiteArchiveMetadata()
+    public void PackageArtifactValidator_ReadRequiredPackageEntryStreamRejectsContentOverTheSizeLimit()
     {
-        var packagePath = CombineSafeChildPath(_repositoryRoot, "artifacts/malformed-size-entry.nupkg");
-        Directory.CreateDirectory(Path.GetDirectoryName(packagePath)!);
-        using (var archive = ZipFile.Open(packagePath, ZipArchiveMode.Create))
-        {
-            var entry = archive.CreateEntry("build/tailwind.release.json", CompressionLevel.NoCompression);
-            using var stream = entry.Open();
-            stream.Write(new byte[(1024 * 1024) + 1]);
-        }
-
-        var archiveBytes = File.ReadAllBytes(packagePath);
-        var centralDirectoryOffset = archiveBytes.AsSpan().IndexOf("PK\u0001\u0002"u8);
-        Assert.True(centralDirectoryOffset >= 0, "The test package must contain a central-directory entry.");
-        BinaryPrimitives.WriteUInt32LittleEndian(archiveBytes.AsSpan(centralDirectoryOffset + 24), 0);
-        File.WriteAllBytes(packagePath, archiveBytes);
+        const string entryPath = "build/tailwind.release.json";
+        const string packageId = "ForgeTrust.AppSurface.Web.Tailwind";
+        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1], writable: false);
 
         var error = Assert.Throws<PackageIndexException>(
-            () => PackageArtifactValidator.ReadPackageEntryBytes(
-                packagePath,
-                "build/tailwind.release.json",
-                "ForgeTrust.AppSurface.Web.Tailwind"));
+            () => PackageArtifactValidator.ReadRequiredPackageEntryStream(stream, entryPath, packageId));
 
-        Assert.Contains("exceeds the 1048576-byte validation limit", error.Message, StringComparison.Ordinal);
+        Assert.Equal(
+            "Package 'ForgeTrust.AppSurface.Web.Tailwind' required entry 'build/tailwind.release.json' exceeds the 1048576-byte validation limit.",
+            error.Message);
     }
 
     [Theory]

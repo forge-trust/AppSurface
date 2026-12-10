@@ -137,6 +137,10 @@ neither a successful run nor publication authority; use the [package guide](../.
 
 ## Tailwind artifact provenance (#798)
 
+Package validation caps the required `build/tailwind.release.json` and `build/tailwind.version` entries
+at 1 MiB. It checks the size declared by the archive before opening each entry and enforces the
+same limit on the bytes read from the entry stream.
+
 ### Exact artifact transport (#910)
 
 The protected, nonpublishing Tailwind rehearsal uses the internal `verify-tailwind-evidence --mode artifact-transport` gate to verify one current-attempt producer archive by exact artifact ID before content validation. Start with the canonical [receipt, command, trust boundary, limits, refusal-code anchors and recovery reference](../../docs/tailwind-artifact-provenance.md#exact-github-actions-artifact-transport-910); this private maintainer mode adds no public package API or dependency.
