@@ -60,7 +60,7 @@ The Assignment ran on 2026-12-11. The fixture is three real Coverlet 10.0.1 coll
 - **Cobertura cannot carry arm identity.** It writes one `<condition number="19" type="jump" coverage="50%">` per branch site: how much of the site ran, not which arm. The true-arm and false-arm Cobertura files are identical at every branch, so no merge tool can recover the union. The test pins this as well.
 - **OpenCover can.** It writes one `BranchPoint` per arm (`path`, `ordinal`, `offsetend`), and ReportGenerator unions them by identity. The async state-machine rows fold into the owning class, as with Cobertura.
 - **Consequence for the Evidence below.** The raw-to-raw merges in the Evidence section used Cobertura inputs, so their cross-platform gains (91 lines, 148 branches) come only from branch *sites* that one run covered fully and another partially. Opposite arms covered on different operating systems, or by different test projects in the primary run, are still lost. Today's CI primary report has the same limit, because it merges per-project Cobertura reports. The Evidence figures are therefore lower bounds for the OpenCover merge.
-- **Platforms.** All eight cases pass on macOS. The test class is named so that the native Windows and macOS coverage shards select it; the Linux run comes from the primary test job. Linux and Windows results are recorded once CI has run them.
+- **Platforms.** All eight cases pass on Linux, Windows and macOS: the native coverage shards on all three operating systems and the Linux solution coverage job ([run 48735783130](https://github.com/forge-trust/AppSurface/actions/runs/48735783130)).
 
 ## Evidence
 
@@ -203,7 +203,7 @@ The existing coordinated NuGet release train and `appsurface` tool ship the chan
 
 ## Next Steps
 
-1. ~~Build the controlled branch-identity fixture~~ (done on macOS; confirm the Linux and Windows CI runs). Switch the collectors to `Format=opencover,cobertura` and keep the OpenCover files in the collection artifacts.
+1. ~~Build the controlled branch-identity fixture~~ (done; passes on all three operating systems). Switch the collectors to `Format=opencover,cobertura` and keep the OpenCover files in the collection artifacts.
 2. Extract `MergeCoverage` from the ReportGenerator wrapper already linked into `Evidence.Coverage`; add raw primary report binding and path normalization; prove semantic equality with the CI primary artifact.
 3. Implement `CountCoverage` with its golden fixtures (including the record and same-line closure cases); switch the direct gate, scoped reader, `coverage run` and `coverage merge`.
 4. Switch the v3 acceptance path and verifier to `MergeCoverage` + `CountCoverage`; reproduce the success-criteria figures on the recorded artifacts. Ship milestone 1.
