@@ -253,9 +253,10 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task BeginAsync_DeclinesMatchingReceiptWhenToolchainChangesDuringRecheck(bool probeFails)
+    [InlineData("runtime-updated", false)]
+    [InlineData("failed", true)]
+    [InlineData("incomplete", true)]
+    public async Task BeginAsync_DeclinesMatchingReceiptWhenToolchainChangesDuringRecheck(string nextResponse, bool sdkUnavailable)
     {
         if (!SupportsUnixInputInspection)
             return;
@@ -267,18 +268,19 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "MSBuild.dll"), "build");
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(compiler, "csc.dll"), "compiler");
         var dotnet = WriteFakeDotnet(repository.Root, """
-            runtime=10.0.13
+            runtime="10.0.13 [$PWD/frameworks]"
             if [ -f .git/sdk-probe-response ]; then
                 touch .git/sdk-probe-rechecked
-                if [ "$(cat .git/sdk-probe-response)" = failed ]; then
-                    exit 9
-                fi
-                runtime=10.0.16
+                case "$(cat .git/sdk-probe-response)" in
+                    failed) exit 9 ;;
+                    incomplete) runtime=unavailable ;;
+                    runtime-updated) runtime="10.0.16 [$PWD/frameworks]" ;;
+                esac
             fi
             if [ -f .git/next-sdk-probe-response ]; then
                 cp .git/next-sdk-probe-response .git/sdk-probe-response
             fi
-            printf '.NET SDK:\n Version: 10.0.402\n\nRuntime Environment:\n Base Path: %s/sdk\n\nHost:\n Version: 10.0.13\n\n.NET runtimes installed:\n Microsoft.NETCore.App %s [%s/frameworks]\n' "$PWD" "$runtime" "$PWD"
+            printf '.NET SDK:\n Version: 10.0.402\n\nRuntime Environment:\n Base Path: %s/sdk\n\nHost:\n Version: 10.0.13\n\n.NET runtimes installed:\n Microsoft.NETCore.App %s\n' "$PWD" "$runtime"
             """);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
             "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false);
@@ -288,14 +290,13 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         var control = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, ".git", "appsurface-local-evidence"));
         var reuse = new LocalEvidenceReuse(control.FullName, TestPathUtils.PathUnder(control.FullName, "latest.zip"));
         reuse.RecordSuccess(before.Digest, new string('a', 64));
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, ".git", "next-sdk-probe-response"),
-            probeFails ? "failed" : "runtime-updated");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, ".git", "next-sdk-probe-response"), nextResponse);
 
         var result = await reuse.BeginAsync(inputs, false, new RepositoryCommandSettlement(),
             _ => throw new Xunit.Sdk.XunitException("A changed toolchain must prevent source admission."),
             CancellationToken.None);
 
-        Assert.Equal(probeFails ? LocalEvidenceReuse.Decision.SdkUnavailable : LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
+        Assert.Equal(sdkUnavailable ? LocalEvidenceReuse.Decision.SdkUnavailable : LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
         Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, ".git", "sdk-probe-rechecked")));
         Assert.False(File.Exists(TestPathUtils.PathUnder(control.FullName, "latest-pass.json")));
     }

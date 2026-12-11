@@ -6,6 +6,9 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class LocalEvidenceSdkIdentityTests
 {
+    private const string CoreRuntimeName = "Microsoft.NETCore.App";
+    private const string AspNetRuntimeName = "Microsoft.AspNetCore.App";
+
     [Fact]
     public void SelectedSdkIdentity_IgnoresUnrelatedInstalledSdks()
     {
@@ -20,6 +23,8 @@ public sealed class LocalEvidenceSdkIdentityTests
     [InlineData("Workload version: 10.0.400-manifests.abc", "Workload version: 10.0.400-manifests.def")]
     [InlineData("Manifest Version: 10.0.1/10.0.400", "Manifest Version: 10.0.2/10.0.400")]
     [InlineData("Version: 10.0.13", "Version: 10.0.16")]
+    [InlineData("Architecture: arm64", "Architecture: x64")]
+    [InlineData("Commit: 4099f83977", "Commit: 52d87c9049")]
     [InlineData("Microsoft.NETCore.App 10.0.13", "Microsoft.NETCore.App 10.0.16")]
     [InlineData("Microsoft.AspNetCore.App 10.0.13", "Microsoft.AspNetCore.App 10.0.16")]
     public void SelectedSdkIdentity_ChangesWithSdkWorkloadHostOrRuntime(string previous, string replacement)
@@ -47,6 +52,7 @@ public sealed class LocalEvidenceSdkIdentityTests
     [InlineData("Base Path:", "Other Path:")]
     [InlineData("Host:", "Other Host:")]
     [InlineData("Version: 10.0.13", "Version: ")]
+    [InlineData("Version: 10.0.13", "Version: unavailable")]
     [InlineData(".NET runtimes installed:", ".NET runtime inventory unavailable:")]
     [InlineData("Microsoft.NETCore.App", "Other.Framework")]
     public void SelectedSdkIdentity_RejectsAnIncompleteReport(string previous, string replacement)
@@ -100,14 +106,73 @@ public sealed class LocalEvidenceSdkIdentityTests
     [Fact]
     public void SelectedSdkIdentity_IgnoresTheOrderOfInstalledRuntimes()
     {
-        const string core = "  Microsoft.NETCore.App 10.0.13 [core]";
-        const string aspNet = "  Microsoft.AspNetCore.App 10.0.13 [aspnet]";
+        var core = "  " + RuntimeRow(CoreRuntimeName);
+        var aspNet = "  " + RuntimeRow(AspNetRuntimeName);
         var before = SdkReport();
         var after = before.Replace($"{aspNet}\n{core}", $"{core}\n{aspNet}", StringComparison.Ordinal);
 
         Assert.NotEqual(before, after);
         Assert.Equal(IdentityDigest(before), IdentityDigest(after));
     }
+
+    [Fact]
+    public void SelectedSdkIdentity_IgnoresHostAndRuntimeDisplayFormatting()
+    {
+        var before = SdkReport();
+        var after = before.Replace(
+            "  Version: 10.0.13\n  Architecture: arm64\n  Commit: 4099f83977",
+            "  Commit:\t4099f83977\n  Version:      10.0.13\n  Architecture:   arm64", StringComparison.Ordinal)
+            .Replace("Microsoft.NETCore.App 10.0.13 [", "Microsoft.NETCore.App\t  10.0.13   [", StringComparison.Ordinal);
+
+        Assert.NotEqual(before, after);
+        Assert.Equal(IdentityDigest(before), IdentityDigest(after));
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_TracksRuntimeInstallationsAndPrereleaseVersions()
+    {
+        var relocation = TestPathUtils.PathUnder(Path.GetTempPath(), "new shared runtime", CoreRuntimeName);
+        var before = SdkReport();
+        var relocated = before.Replace(RuntimePath(CoreRuntimeName), relocation, StringComparison.Ordinal);
+        var prerelease = relocated.Replace("Microsoft.NETCore.App 10.0.13", "Microsoft.NETCore.App 11.0.0-preview.1+build.2",
+            StringComparison.Ordinal);
+
+        Assert.NotEqual(IdentityDigest(before), IdentityDigest(relocated));
+        Assert.NotEqual(IdentityDigest(relocated), IdentityDigest(prerelease));
+        var identity = Assert.IsType<LocalEvidenceInputFingerprint.SdkIdentity>(LocalEvidenceInputFingerprint.ReadSdkIdentity(prerelease));
+        var core = Assert.Single(identity.InstalledRuntimes, runtime => runtime.Name == CoreRuntimeName);
+        Assert.Equal(relocation, core.InstallationPath);
+        Assert.Equal("11.0.0-preview.1+build.2", core.Version);
+    }
+
+    [Theory]
+    [InlineData("Microsoft.NETCore.App unavailable")]
+    [InlineData("Microsoft.NETCore.App 10.0.13")]
+    [InlineData("Microsoft.NETCore.App 10.0.13 [relative]")]
+    [InlineData("Microsoft.NETCore.App 10.0.13 []")]
+    public void SelectedSdkIdentity_RejectsIncompleteRuntimeEntries(string replacement)
+    {
+        var before = SdkReport();
+        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(before.Replace(RuntimeRow(CoreRuntimeName), replacement, StringComparison.Ordinal)));
+        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(before + "\n  " + replacement));
+    }
+
+    [Theory]
+    [InlineData("unavailable")]
+    [InlineData("10.0")]
+    [InlineData("10.0.13.1")]
+    [InlineData("10.0.13-")]
+    [InlineData("10.0.13-preview_1")]
+    public void SelectedSdkIdentity_RejectsInvalidRuntimeVersions(string version)
+    {
+        var report = SdkReport().Replace($"{CoreRuntimeName} 10.0.13", $"{CoreRuntimeName} {version}", StringComparison.Ordinal);
+
+        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(report));
+    }
+
+    private static string RuntimeRow(string name) => $"{name} 10.0.13 [{RuntimePath(name)}]";
+
+    private static string RuntimePath(string name) => TestPathUtils.PathUnder(Path.GetTempPath(), "dotnet installation", "shared", name);
 
     private static string IdentityDigest(string report)
     {
@@ -133,14 +198,16 @@ public sealed class LocalEvidenceSdkIdentityTests
 
             Host:
               Version: 10.0.13
+              Architecture: arm64
+              Commit: 4099f83977
 
             .NET SDKs installed:
               10.0.301 [other]
               10.0.402 [selected]
 
             .NET runtimes installed:
-              Microsoft.AspNetCore.App 10.0.13 [aspnet]
-              Microsoft.NETCore.App 10.0.13 [core]
+              {RuntimeRow(AspNetRuntimeName)}
+              {RuntimeRow(CoreRuntimeName)}
             """;
     }
 }

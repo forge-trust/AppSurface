@@ -135,7 +135,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 10,
+                schema = 11,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -419,16 +419,20 @@ internal static class LocalEvidenceInputFingerprint
         var workloadsSection = Array.IndexOf(lines, ".NET workloads installed:");
         var hostSection = Array.IndexOf(lines, "Host:");
         var host = ReadSection(hostSection).ToArray();
-        var installedRuntimes = ReadSection(Array.IndexOf(lines, ".NET runtimes installed:")).Order(StringComparer.Ordinal).ToArray();
-        if (string.IsNullOrWhiteSpace(ReadValue(host, "Version:")) ||
-            !installedRuntimes.Any(line => line.StartsWith("Microsoft.NETCore.App ", StringComparison.Ordinal)))
+        var hostVersion = ReadValue(host, "Version:");
+        if (hostVersion is null || !IsRuntimeVersion(hostVersion))
+            return null;
+
+        var runtimes = ReadRuntimeIdentities(ReadSection(Array.IndexOf(lines, ".NET runtimes installed:")));
+        if (runtimes is null)
             return null;
 
         var installedWorkloads = workloadsSection >= 0 && hostSection > workloadsSection
             ? lines[(workloadsSection + 1)..hostSection].Where(IsWorkloadIdentityLine).ToArray()
             : [];
+        var hostIdentity = new DotnetHostIdentity(hostVersion, ReadValue(host, "Architecture:"), ReadValue(host, "Commit:"));
         return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads,
-            host, installedRuntimes);
+            hostIdentity, runtimes);
 
         IEnumerable<string> ReadSection(int header) =>
             header < 0 ? [] : lines.Skip(header + 1).TakeWhile(line => line.Length > 0);
@@ -445,6 +449,41 @@ internal static class LocalEvidenceInputFingerprint
             || line.StartsWith("Workload version:", StringComparison.Ordinal);
     }
 
+    private static SharedRuntimeIdentity[]? ReadRuntimeIdentities(IEnumerable<string> rows)
+    {
+        var runtimes = new List<SharedRuntimeIdentity>();
+        foreach (var row in rows)
+        {
+            // Split only the two leading fields so spaces within an installation path are preserved.
+            var fields = row.Split([' ', '\t'], 3, StringSplitOptions.RemoveEmptyEntries);
+            if (fields is not [var name, var version, var location] || !IsRuntimeVersion(version) ||
+                location is not ['[', .., ']'])
+                return null;
+
+            var installationPath = location[1..^1];
+            if (!Path.IsPathFullyQualified(installationPath))
+                return null;
+
+            runtimes.Add(new(name, version, Path.TrimEndingDirectorySeparator(installationPath)));
+        }
+
+        if (!runtimes.Any(runtime => runtime.Name == "Microsoft.NETCore.App"))
+            return null;
+
+        return runtimes.OrderBy(runtime => runtime.Name, StringComparer.Ordinal)
+            .ThenBy(runtime => runtime.Version, StringComparer.Ordinal)
+            .ThenBy(runtime => runtime.InstallationPath, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static bool IsRuntimeVersion(string value)
+    {
+        var parts = value.Split(['-', '+'], 2);
+        return Version.TryParse(parts[0], out var version) && version is { Build: >= 0, Revision: -1 }
+            && (parts.Length == 1 || (parts[1].Length > 0 && parts[1].All(character =>
+                char.IsAsciiLetterOrDigit(character) || character is '.' or '-' or '+')));
+    }
+
     /// <summary>The selected toolchain identity, excluding the inventory of unrelated SDK versions.</summary>
     /// <param name="Version">Version selected for this repository.</param>
     /// <param name="BasePath">The selected SDK installation directory.</param>
@@ -453,7 +492,19 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="Host">The selected launcher's reported host identity.</param>
     /// <param name="InstalledRuntimes">The launcher's reported shared runtime identities in ordinal order.</param>
     internal sealed record SdkIdentity(string Version, string BasePath, string? WorkloadVersion, IReadOnlyList<string> InstalledWorkloads,
-        IReadOnlyList<string> Host, IReadOnlyList<string> InstalledRuntimes);
+        DotnetHostIdentity Host, IReadOnlyList<SharedRuntimeIdentity> InstalledRuntimes);
+
+    /// <summary>Identifies the launcher host without depending on the report's display formatting.</summary>
+    /// <param name="Version">The reported host version.</param>
+    /// <param name="Architecture">The reported host CPU architecture, when supplied.</param>
+    /// <param name="Commit">The reported host build commit, when supplied.</param>
+    internal sealed record DotnetHostIdentity(string Version, string? Architecture, string? Commit);
+
+    /// <summary>Identifies one installed shared framework reported by the selected launcher.</summary>
+    /// <param name="Name">The shared framework name.</param>
+    /// <param name="Version">The installed version, including any prerelease or build suffix.</param>
+    /// <param name="InstallationPath">The absolute shared framework directory reported by the launcher.</param>
+    internal sealed record SharedRuntimeIdentity(string Name, string Version, string InstallationPath);
 
     private static void CaptureInheritedConfig(string repository, IDictionary<string, string> files, CancellationToken token)
     {
