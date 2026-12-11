@@ -2,7 +2,6 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-old_commit=540b59f7e2a3e1cb072645d0d7bff519dcf55589
 old_package_version=0.1.0-previous.540b59f7
 archive_root=/tmp/appsurface-config-compatibility/archive
 package_root=/tmp/appsurface-config-compatibility/previous-packages
@@ -35,6 +34,13 @@ while (($# > 0)); do
   esac
 done
 
+old_commit=$(<"$repo_root/tests/config-key-compatibility/baseline-commit.txt")
+old_commit=${old_commit%$'\r'}
+if [[ ! "$old_commit" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Invalid historical Config fixture baseline commit in tests/config-key-compatibility/baseline-commit.txt." >&2
+  exit 2
+fi
+
 mkdir -p "$package_root" "$fixture_root"
 run_root=$(mktemp -d "$fixture_root/run.XXXXXX")
 nuget_cache="$run_root/nuget-packages"
@@ -48,6 +54,18 @@ export NUGET_HTTP_CACHE_PATH="$nuget_http_cache"
 if [[ ! -d "$archive_root/.git" ]]; then
   mkdir -p "$(dirname "$archive_root")"
   git clone --no-local "$repo_root" "$archive_root"
+fi
+
+# A commit fetched by SHA may exist in the source checkout without any ref for clone to copy.
+if ! git -C "$archive_root" cat-file -e "$old_commit^{commit}" 2>/dev/null; then
+  baseline_source=$repo_root
+  if ! git -C "$repo_root" cat-file -e "$old_commit^{commit}" 2>/dev/null; then
+    baseline_source=$(git -C "$repo_root" remote get-url origin)
+  fi
+
+  # Resolve a relative origin from the source checkout while writing objects only to the archive.
+  archive_git_dir=$(git -C "$archive_root" rev-parse --absolute-git-dir)
+  git -C "$repo_root" --git-dir="$archive_git_dir" fetch --no-tags --no-recurse-submodules -- "$baseline_source" "$old_commit"
 fi
 
 git -C "$archive_root" checkout --detach "$old_commit" >/dev/null

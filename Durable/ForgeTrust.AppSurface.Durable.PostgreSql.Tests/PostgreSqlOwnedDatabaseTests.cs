@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using Npgsql;
@@ -321,7 +322,7 @@ public sealed class PostgreSqlOwnedDatabaseTests
                         await using (var observer = await OpenObserverAsync(maintenanceConnectionString, cancellationToken))
                         {
                             Assert.Equal(cloneOid, await ReadDatabaseOidAsync(observer, cloneName, cancellationToken));
-                            Assert.Equal(0, await ReadDatabaseSessionCountAsync(observer, cloneOid!.Value, cancellationToken));
+                            await WaitForNoDatabaseSessionsAsync(observer, cloneOid!.Value, cancellationToken);
                             await ExecuteNonQueryAsync(
                                 observer,
                                 $"ALTER DATABASE {QuoteIdentifier(cloneName)} RENAME TO {QuoteIdentifier(parkedCloneName)};");
@@ -608,7 +609,7 @@ public sealed class PostgreSqlOwnedDatabaseTests
             {
                 Assert.Equal(originalDatabaseOid, await ReadDatabaseOidAsync(observer, ownedName));
                 owned.DataSource.Clear();
-                Assert.Equal(0, await ReadDatabaseSessionCountAsync(observer, originalDatabaseOid!.Value));
+                await WaitForNoDatabaseSessionsAsync(observer, originalDatabaseOid!.Value);
                 await ExecuteNonQueryAsync(observer, $"ALTER DATABASE {QuoteIdentifier(ownedName)} RENAME TO {QuoteIdentifier(parkedDatabaseName)};");
                 originalDatabaseRenamed = true;
                 await ExecuteNonQueryAsync(observer, $"CREATE DATABASE {QuoteIdentifier(ownedName)};");
@@ -954,6 +955,23 @@ public sealed class PostgreSqlOwnedDatabaseTests
             observer);
         command.Parameters.AddWithValue("pid", backendPid);
         return (bool)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task WaitForNoDatabaseSessionsAsync(
+        NpgsqlConnection observer,
+        uint databaseOid,
+        CancellationToken cancellationToken = default)
+    {
+        // Clearing the pool closes the client connections before PostgreSQL removes the backends.
+        var start = Stopwatch.GetTimestamp();
+        var sessions = await ReadDatabaseSessionCountAsync(observer, databaseOid, cancellationToken);
+        while (sessions != 0 && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken);
+            sessions = await ReadDatabaseSessionCountAsync(observer, databaseOid, cancellationToken);
+        }
+
+        Assert.Equal(0, sessions);
     }
 
     private static async Task<long> ReadDatabaseSessionCountAsync(
