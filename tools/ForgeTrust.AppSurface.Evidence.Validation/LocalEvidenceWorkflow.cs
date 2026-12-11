@@ -123,7 +123,8 @@ internal sealed class LocalEvidenceWorkflow
             common["--dotnet"] = dotnet;
             common["--repository"] = repository;
             common["--diff-base"] = changes.BaseCommit;
-            if (plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"))
+            // Both the repository-wide gate and scoped routes score the same pinned local patch.
+            if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
             {
                 var patch = PathUtils.PathUnder(output, "changed.patch");
                 await git.WriteLocalPatchAsync(repository, changes.BaseCommit, changes.Paths, patch, cancellationToken);

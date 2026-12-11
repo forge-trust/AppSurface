@@ -52,7 +52,8 @@ internal static class Program
 
                 Repository evidence: --operation plan|run|verify --policy <policy.json>
                 --changed-paths <git-paths.json> [--plan <planned/evidence-plan.json>]
-                [--scope all|native|coverage|packages]
+                [--scope all|native|coverage|packages] [--full-coverage true (coverage scope only)]
+                --full-coverage forces the repository-wide solution-coverage gate instead of path-selected scoped routes.
                 plan/run: --output <fresh-directory>
                 run: [--repository <checkout>] [--dotnet <absolute-host>]
                 [--coverage-cli <absolute-installed-appsurface>]
@@ -210,7 +211,7 @@ internal static class Program
 
     private static Dictionary<string, string> Parse(string[] args)
     {
-        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--no-restore"];
+        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--full-coverage", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--no-restore"];
         if (args.Length % 2 != 0) throw new ArgumentException("Options require values.");
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i += 2)
