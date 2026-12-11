@@ -171,6 +171,8 @@ scratch selection.
 | `storage` | `packed-storage` and coverage | The packed storage producer implementation. |
 | `consumer` | `installed-consumer` and coverage | The installed consumer producer, options, or checked-in fixture. |
 | `native-acceptance` | All four | Unmatched files, policy/workflow/shared infrastructure and native coverage/CLI implementation. |
+| `scoped-<area>` | One scoped coverage route and package checks | C# and other non-project files in a mapped leaf package area. See [scoped patch coverage routes](#scoped-patch-coverage-routes). |
+| `scoped-tests-<project>` | One scoped coverage route | Files in one solution test project directory. |
 
 The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) considers both names in a
 rename. This policy opts into `combineProfiles`: mixed changes select the union of their required
@@ -198,6 +200,69 @@ with 0.5-point tolerance and Codecov patch mode. The direct gate follows its doc
 [no-measurable-patch behavior](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate).
 A manifest-only patch has no Cobertura source lines. A tool update accompanied by C# implementation,
 tests, policy changes, or broader infrastructure changes follows the normal [native fan-in selection](../../guides/coverage-fan-in.md#current-ci-path).
+
+### Scoped patch coverage routes
+
+Most pull requests touch one package or one test project, yet the repository-wide `solution-coverage`
+producer runs all ~60 test projects (about 49 minutes of collection on CI) plus the native Linux,
+Windows and macOS matrix. The checked-in policy now routes those changes to the shipped
+[scoped patch coverage](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#scoped-patch-coverage)
+claim instead. A route runs only the affected test projects and scores only the changed lines of the
+assemblies it declares, with the same 95% line / 85% branch Codecov-mode patch thresholds and 0.5-point
+tolerance. A Web.Push source change, measured locally, ran its two scoped routes in 31 s and 34 s.
+
+**Reference.** The policy has two kinds of route:
+
+- `scoped-<area>` covers a leaf package area, such as `scoped-web-push` for
+  `Web/ForgeTrust.AppSurface.Web.Push/**`. It declares every test project that compiles, links or
+  transitively references a routed directory, plus `package-checks`. Rules for `<dir>/**/*.csproj`
+  (profile `code`) and `<dir>/**/*.md` (profile `packages`) outrank the area rule. That keeps a project
+  file edit on the repository-wide gate and a README edit on package checks alone.
+- `scoped-tests-<project>` covers one solution test project directory, such as `scoped-tests-cli-tests`.
+  It runs that project and any test project that references it. As an anchor it declares the first
+  non-test project the tests reference. A change confined to tests usually has no measurable source
+  lines, and the contract accepts that only because the changed path lies inside a declared test
+  project.
+
+Each route is a `coverage` producer whose ID starts with `scoped-` and that declares a `coverageScope`.
+`ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding exactly that
+declaration, pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
+`appsurface evidence run` then `evidence verify --for-gate` with the installed candidate CLI on CI, or the
+repository CLI project locally. It then republishes the verified `scoped-coverage-receipt.json`. Logs for
+each nested command stay under `coverage-scoped/<producer-id>/`. A failure names its stage (`settings`,
+`source`, `patch`, `evidence-run`, `evidence-verify` or `receipt`) and republishes the nested receipt
+reason when one exists. The validator accepts a scoped declaration only when it digest-matches the
+canonical template, so a policy edit cannot weaken the thresholds, timeout or receipt slot of one route.
+
+`selection.json` reports `requiresSolutionCoverage`, `requiresScopedCoverage`, and `requiresCoverage`
+(either one). When a change selects both `solution-coverage` and a scoped route, for example a Core edit
+together with a Web.Push edit, the scoped routes are dropped: the repository-wide gate already covers
+them. `requiresNativeCoverage` still needs `solution-coverage` plus another non-scoped producer, so a
+scoped route never starts the native matrix.
+
+**Decision.** Only leaf areas are routed. Core, Web, Evidence, the CLI, Aspire, RazorWire, Docs and the
+validation tool keep the repository-wide gate. Their transitive dependents include the slowest suites,
+so a route for them would save nothing and could miss a consumer. Pushes to `main`, schedules and
+manual runs pass `--full-coverage true`. That projects the coverage lane onto `solution-coverage` from
+the conservative profile, so the repository-wide aggregate gate still runs after every merge. Pull
+requests pass `--full-coverage false`. Locally, `--operation local` follows the policy selection; add
+`--scope coverage --full-coverage true` to reproduce the main-branch gate.
+
+**Pitfalls.**
+
+- A route is only as safe as its declared test list. `RepositoryScopedCoverageRoutingTests` re-reads
+  every tracked project file and fails when a project that compiles, links or references a routed
+  directory is missing from `coverageScope.projects`. The failure names the project to add. Run it after
+  adding a `ProjectReference` to a routed package.
+- Source patterns must be `<project directory>/**` for one non-nested project, and the declared
+  `assembly` must equal the project's `AssemblyName`. A scoped run counts only that assembly's
+  instrumented lines, and Coverlet excludes `*.Tests` assemblies by default.
+- `--full-coverage` is accepted only as `true` or `false`, and only with `--scope coverage`. Pass the same
+  value to `plan`, `run` and `verify`, because it changes the derived policy ID that verification rederives.
+- A scoped-only pull request skips Codecov coverage and test-result uploads, because no repository-wide
+  report exists. The scoped receipts and logs are uploaded with the coverage gate reports.
+- Scoped routes run their tests inside the `build` job, so that job installs pnpm, Node.js and the pinned
+  Aspire CLI bundle when `requires_scoped_coverage` is true.
 
 ### Coverage and package producers
 

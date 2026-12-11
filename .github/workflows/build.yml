@@ -99,6 +99,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       requires_coverage: ${{ steps.plan.outputs.requires_coverage }}
+      requires_solution_coverage: ${{ steps.plan.outputs.requires_solution_coverage }}
+      requires_scoped_coverage: ${{ steps.plan.outputs.requires_scoped_coverage }}
       requires_native_coverage: ${{ steps.plan.outputs.requires_native_coverage }}
       diff_base: ${{ steps.plan.outputs.diff_base }}
       v3_diff_base: ${{ steps.plan.outputs.v3_diff_base }}
@@ -137,12 +139,18 @@ jobs:
           $plan = Join-Path $root 'plan'
           dotnet $validation --operation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet $validation --operation plan --scope coverage --policy .github/evidence.policy.json --changed-paths (Join-Path $changes 'changed-paths.json') --output $plan
+          # Pull requests may take a scoped route; every other event runs the repository-wide gate.
+          $fullCoverage = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { 'false' } else { 'true' }
+          dotnet $validation --operation plan --scope coverage --full-coverage $fullCoverage --policy .github/evidence.policy.json --changed-paths (Join-Path $changes 'changed-paths.json') --output $plan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $source = Get-Content -Raw (Join-Path $changes 'source-state.json') | ConvertFrom-Json
           $selection = Get-Content -Raw (Join-Path $plan 'selection.json') | ConvertFrom-Json
           $required = if ([bool]$selection.requiresCoverage) { 'true' } else { 'false' }
           "requires_coverage=$required" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          $solutionRequired = if ([bool]$selection.requiresSolutionCoverage) { 'true' } else { 'false' }
+          "requires_solution_coverage=$solutionRequired" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          $scopedRequired = if ([bool]$selection.requiresScopedCoverage) { 'true' } else { 'false' }
+          "requires_scoped_coverage=$scopedRequired" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
           $nativeRequired = if ([bool]$selection.requiresNativeCoverage) { 'true' } else { 'false' }
           "requires_native_coverage=$nativeRequired" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
           $diffBase = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $source.baseCommit } else { '' }
@@ -879,14 +887,14 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download same-source CLI candidate package
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: coverage-cli-candidate-${{ github.run_attempt }}
           path: ${{ runner.temp }}/coverage-candidate-feed
 
       - name: Verify and install candidate CLI
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         shell: pwsh
         run: |
           $feed = Join-Path $env:RUNNER_TEMP "coverage-candidate-feed"
@@ -975,19 +983,19 @@ jobs:
         run: dotnet run --file tests/coverage-schedule-history/contracts.cs
 
       - name: Restore advisory coverage scheduling history
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: dotnet run --file .github/scripts/coverage-schedule-history.cs -- restore --output "$RUNNER_TEMP/coverage-schedule/timings.json"
 
       - name: Build validation tool
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
 
       - name: Collect solution coverage
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         env:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
         run: |
@@ -1003,7 +1011,7 @@ jobs:
           dotnet "$validation" "${args[@]}"
 
       - name: Preserve same-attempt coverage collection
-        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: solution-coverage-collection-${{ github.run_attempt }}
@@ -1012,7 +1020,7 @@ jobs:
           retention-days: 7
 
       - name: Publish advisory coverage scheduling timings
-        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-schedule-timings
@@ -1030,7 +1038,7 @@ jobs:
 
       - name: Upload test-result diagnostics
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         with:
           name: coverage-collection-diagnostics
           path: |
@@ -1039,7 +1047,7 @@ jobs:
           retention-days: 14
 
       - name: Publish bounded test-result and slow-test diagnostics summary
-        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         run: |
           diagnostics_markdown="$RUNNER_TEMP/solution-coverage-collection/coverage/slow-test-diagnostics.md"
           summary_preview_maximum_bytes=65536
@@ -1065,7 +1073,7 @@ jobs:
 
       - name: Upload test results to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && env.CODECOV_TOKEN_PRESENT == 'true' }}
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' && env.CODECOV_TOKEN_PRESENT == 'true' }}
         with:
           files: '${{ runner.temp }}/solution-coverage-collection/coverage/junit-*.xml'
           report_type: test_results
@@ -1130,7 +1138,7 @@ jobs:
         run: dotnet build Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj --configuration Release --no-restore
 
       - name: Download same-attempt coverage collection
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: solution-coverage-collection-${{ github.run_attempt }}
@@ -1198,6 +1206,25 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
 
+      # Scoped routes run their declared test projects here, so they need the same toolchain as full collection.
+      - name: Setup pnpm for scoped coverage
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: 11.1.3
+
+      - name: Setup Node.js for scoped coverage
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: Web/pnpm-lock.yaml
+
+      - name: Prepare pinned Aspire CLI bundle for scoped coverage
+        if: ${{ needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}
+        run: dnx --yes aspire.cli@13.6.5 -- setup --install-path "$HOME/.aspire" --non-interactive
+
       - name: Run solution coverage and gate
         id: solution-coverage
         env:
@@ -1210,8 +1237,10 @@ jobs:
           changes="$RUNNER_TEMP/coverage-changes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           plan="$RUNNER_TEMP/coverage-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           dotnet "$validation" --operation collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$changes"
-          dotnet "$validation" --operation plan --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
-          args=(--operation run --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")
+          full_coverage=true
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then full_coverage=false; fi
+          dotnet "$validation" --operation plan --scope coverage --full-coverage "$full_coverage" --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
+          args=(--operation run --scope coverage --full-coverage "$full_coverage" --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")
           if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-cli "$COVERAGE_CLI_PATH"); fi
           patch_base="$COVERAGE_DIFF_BASE"
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" && "$(jq -r '.requiresNativeCoverage' "$plan/selection.json")" == "true" ]]; then
@@ -1220,9 +1249,9 @@ jobs:
             args+=(--native-coverage-directory "$RUNNER_TEMP/coverage-native-inputs" --native-coverage-contract-version 3)
           fi
           if [[ -n "$patch_base" && "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--diff-base "$patch_base"); fi
-          if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-collection "$RUNNER_TEMP/solution-coverage-collection"); fi
+          if [[ "$(jq -r '.requiresSolutionCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-collection "$RUNNER_TEMP/solution-coverage-collection"); fi
           dotnet "$validation" "${args[@]}"
-          dotnet "$validation" --operation verify --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --manifest "$evidence_root/evidence-manifest.json" --artifact-root "$evidence_root/artifacts"
+          dotnet "$validation" --operation verify --scope coverage --full-coverage "$full_coverage" --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --manifest "$evidence_root/evidence-manifest.json" --artifact-root "$evidence_root/artifacts"
 
       - name: Verify retained v3 fan-in qualification
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
@@ -1355,6 +1384,8 @@ jobs:
             TestResults/coverage-evidence/coverage/aggregate-gate/**
             TestResults/coverage-evidence/coverage/patch-gate/**
             TestResults/coverage-evidence/coverage-fanin/**
+            TestResults/coverage-evidence/artifacts/scoped-*/**
+            TestResults/coverage-evidence/coverage-scoped/*/*.log
           if-no-files-found: warn
 
       - name: Upload unselected coverage manifest
@@ -1371,7 +1402,7 @@ jobs:
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && steps.solution-coverage.outcome == 'success' && env.CODECOV_TOKEN_PRESENT == 'true' }}
+        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' && steps.solution-coverage.outcome == 'success' && env.CODECOV_TOKEN_PRESENT == 'true' }}
         with:
           files: ${{ github.event_name == 'pull_request' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && 'TestResults/coverage-evidence/coverage-fanin/composed/coverage.cobertura.xml' || 'TestResults/coverage-evidence/coverage/coverage.cobertura.xml' }}
           disable_search: true

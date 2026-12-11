@@ -721,6 +721,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("source.baseCommit", preflightRun);
         Assert.Contains("--operation plan --scope coverage", preflightRun);
         Assert.Contains("selection.requiresCoverage", preflightRun);
+        Assert.Contains("requires_solution_coverage=$solutionRequired", preflightRun);
+        Assert.Contains("requires_scoped_coverage=$scopedRequired", preflightRun);
+        // Pull requests may take a scoped route; pushes, schedules and manual runs always run the repository-wide gate.
+        Assert.Contains("--full-coverage $fullCoverage", preflightRun);
+        Assert.Contains("$env:GITHUB_EVENT_NAME -eq 'pull_request') { 'false' } else { 'true' }", preflightRun);
         Assert.Contains("selection.requiresNativeCoverage", preflightRun);
         Assert.Contains("requires_native_coverage=$nativeRequired", preflightRun);
         Assert.Contains("\"diff_base=$diffBase\"", preflightRun);
@@ -808,6 +813,19 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", command);
         Assert.Contains("--coverage-collection \"$RUNNER_TEMP/solution-coverage-collection\"", command);
         Assert.Contains("jq -r '.requiresCoverage'", command);
+        // Only the repository-wide gate consumes the collection handoff; scoped routes run their own tests.
+        Assert.Contains("jq -r '.requiresSolutionCoverage'", command);
+        Assert.Equal(3, command.Split("--full-coverage \"$full_coverage\"", StringSplitOptions.None).Length - 1);
+        Assert.Contains("if [[ \"$GITHUB_EVENT_NAME\" == \"pull_request\" ]]; then full_coverage=false; fi", command);
+        foreach (var name in new[] { "Setup pnpm for scoped coverage", "Setup Node.js for scoped coverage", "Prepare pinned Aspire CLI bundle for scoped coverage" })
+        {
+            var step = FindStep(steps, name);
+            Assert.Contains("needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true'", step["if"].AsScalar());
+            Assert.True(IndexOf(steps, step) < IndexOf(steps, run));
+        }
+
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'",
+            FindStep(steps, "Download same-attempt coverage collection")["if"].AsScalar());
         Assert.Contains("jq -r '.requiresNativeCoverage'", command);
         Assert.Contains("GITHUB_EVENT_NAME" + "\" == \"pull_request\"", command);
         Assert.Equal(1, command.Split("--diff-base", StringSplitOptions.None).Length - 1);
@@ -831,8 +849,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("evidence-plan.json", unselectedCoveragePaths);
         Assert.Contains("selection.json", unselectedCoveragePaths);
         Assert.Contains("evidence-manifest.json", unselectedCoveragePaths);
+        var gateReports = FindStep(steps, "Upload coverage gate reports")["with"].AsMapping()["path"].AsScalar();
+        Assert.Contains("TestResults/coverage-evidence/artifacts/scoped-*/**", gateReports);
+        Assert.Contains("TestResults/coverage-evidence/coverage-scoped/*/*.log", gateReports);
+        // Scoped routes publish no repository-wide report, so Codecov only receives full-gate coverage.
         var coverageUpload = FindStep(steps, "Upload coverage reports to Codecov");
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", coverageUpload["if"].AsScalar());
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'", coverageUpload["if"].AsScalar());
         var coverageUploadFiles = coverageUpload["with"].AsMapping()["files"].AsScalar();
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageUploadFiles);
         Assert.Contains("coverage-fanin/composed/coverage.cobertura.xml", coverageUploadFiles);
@@ -1071,8 +1093,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var candidateInstall = FindStep(steps, "Verify and install candidate CLI");
         var collect = FindStep(steps, "Collect solution coverage");
         Assert.True(IndexOf(steps, candidateInstall) < IndexOf(steps, collect));
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", candidateInstall["if"].AsScalar());
-        Assert.Contains("requires_coverage == 'true'", collect["if"].AsScalar());
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'", candidateInstall["if"].AsScalar());
+        Assert.Contains("requires_solution_coverage == 'true'", collect["if"].AsScalar());
         Assert.Contains("--operation collect-coverage", collect["run"].AsScalar());
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", collect["run"].AsScalar());
         const string timingFile = "\"$RUNNER_TEMP/coverage-schedule/timings.json\"";
