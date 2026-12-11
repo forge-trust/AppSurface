@@ -8,7 +8,7 @@ These reports are real Coverlet collector 10.0.1 output for [`Arms.cs.txt`](Arms
 | `true-arm-repeat` | the same test in a second, separate run | true arm again |
 | `false-arm` | `Pick(false)`, `Both(false, false)`, `await PickAsync(false)` | false arm of every branch |
 
-Each run was collected once with `Format=opencover,cobertura`, so both files of a run describe the same execution.
+Each run was collected once with `Format=opencover,cobertura`, so both files of a run describe the same execution. Files are named `<run>.<format>.fixture.xml`: the repository's `.gitignore` ignores `*.cobertura.xml` as generated coverage output, so the collector's own file names would never be committed.
 
 - **OpenCover** records one `BranchPoint` per arm (`path`, `ordinal`, `offsetend`). Merging opposite-arm runs gives full branch coverage.
 - **Cobertura** records one `condition` per branch site with a percentage, not which arm ran. The true-arm and false-arm files are identical at every branch, so no merge can recover the union.
@@ -28,4 +28,4 @@ Create a class library containing `Arms.cs.txt` as `src/Fixture/Arms.cs` and an 
 dotnet test tests/Fixture.Tests --filter "FullyQualifiedName~TrueArms" --collect:"XPlat Code Coverage;Format=opencover,cobertura" --results-directory out/true-arm
 ```
 
-Repeat for `true-arm-repeat` (`TrueArms` again) and `false-arm` (`FalseArms`), then replace the absolute source paths with the placeholders above. Line numbers in the test refer to `Arms.cs.txt`; keep its layout unchanged.
+Repeat for `true-arm-repeat` (`TrueArms` again) and `false-arm` (`FalseArms`), then rename the files to the `.fixture.xml` names and replace the absolute source paths with the placeholders above. Line numbers in the test refer to `Arms.cs.txt`; keep its layout unchanged.

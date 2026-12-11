@@ -48,7 +48,7 @@ There is one definition of "covered" in the repository, for aggregate and patch 
 
 ## Branch identity result
 
-The Assignment ran on 2026-12-11. The fixture is three real Coverlet 10.0.1 collections of one small class: a run that takes every true arm, a second separate run that takes the true arms again, and a run that takes every false arm. Each was collected once as both OpenCover and Cobertura. They are merged with the pinned ReportGenerator 5.5.10 in both input orders ([`CoverageFanInBranchIdentityTests`](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInBranchIdentityTests.cs), fixtures in [`Fixtures/BranchIdentity`](../../Cli/ForgeTrust.AppSurface.Cli.Tests/Fixtures/BranchIdentity/README.md)).
+The Assignment ran on 2026-12-11. The fixture is three real Coverlet 10.0.1 collections of one small class: a run that takes every true arm, a second separate run that takes the true arms again, and a run that takes every false arm. Each was collected once as both OpenCover and Cobertura. They are merged with the pinned ReportGenerator 5.5.10 in both input orders ([`CoverageFanInBranchIdentityTests`](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInBranchIdentityTests.cs), fixtures in [`Fixtures/BranchIdentity`](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/Fixtures/BranchIdentity/README.md)).
 
 | Merge | Input format | `x ? a : b` | two sites on one line | `return flag ? 1 : 2` in an async method |
 | --- | --- | --- | --- | --- |

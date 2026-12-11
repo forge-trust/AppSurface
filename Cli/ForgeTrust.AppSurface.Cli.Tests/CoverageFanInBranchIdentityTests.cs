@@ -16,6 +16,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <c>false-arm</c> takes only the false arm. Each run exists as OpenCover and as Cobertura output from the
 /// same collection. The class name starts with <c>CoverageFanIn</c> so the native Windows and macOS coverage
 /// shards select it, which runs the merge on all three operating systems.
+/// The fixture files end in <c>.fixture.xml</c> because the repository ignores <c>*.cobertura.xml</c> as generated output.
 /// See <c>docs/designs/coverage-single-profile.md</c> for why this decides the fan-in merge input format.
 /// </remarks>
 public sealed class CoverageFanInBranchIdentityTests
@@ -79,8 +80,8 @@ public sealed class CoverageFanInBranchIdentityTests
     public void CoberturaRecordsForOppositeArmsAreIdentical()
     {
         var fixtures = FixtureDirectory();
-        var trueArm = ReadConditions(TestPathUtils.PathUnder(fixtures, "true-arm.cobertura.xml"));
-        var falseArm = ReadConditions(TestPathUtils.PathUnder(fixtures, "false-arm.cobertura.xml"));
+        var trueArm = ReadConditions(TestPathUtils.PathUnder(fixtures, "true-arm.cobertura.fixture.xml"));
+        var falseArm = ReadConditions(TestPathUtils.PathUnder(fixtures, "false-arm.cobertura.fixture.xml"));
 
         Assert.NotEmpty(trueArm);
         Assert.Equal(trueArm, falseArm);
@@ -113,7 +114,7 @@ public sealed class CoverageFanInBranchIdentityTests
     private static string WriteInput(
         TestDirectory temp, string format, string name, int index, string sourceRoot, string sourceFile)
     {
-        var template = File.ReadAllText(TestPathUtils.PathUnder(FixtureDirectory(), $"{name}.{format}.xml"));
+        var template = File.ReadAllText(TestPathUtils.PathUnder(FixtureDirectory(), $"{name}.{format}.fixture.xml"));
         var root = sourceRoot.EndsWith(Path.DirectorySeparatorChar) ? sourceRoot : sourceRoot + Path.DirectorySeparatorChar;
         var report = template.Replace(SourceFileToken, sourceFile, StringComparison.Ordinal)
             .Replace(SourceRootToken, root, StringComparison.Ordinal);
