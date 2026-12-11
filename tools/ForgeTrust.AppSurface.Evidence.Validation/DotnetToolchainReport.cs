@@ -15,9 +15,13 @@ internal static class DotnetToolchainReport
     internal static SdkIdentity? ReadIdentity(string report)
     {
         var lines = report.Split('\n', StringSplitOptions.TrimEntries);
-        var sdkSection = Array.IndexOf(lines, SdkHeading);
-        var runtimeEnvironmentSection = Array.IndexOf(lines, RuntimeEnvironmentHeading);
-        if (sdkSection < 0 || runtimeEnvironmentSection <= sdkSection)
+        var sections = IndexIdentitySections(lines);
+        if (sections is null ||
+            !sections.TryGetValue(SdkHeading, out var sdkSection) ||
+            !sections.TryGetValue(RuntimeEnvironmentHeading, out var runtimeEnvironmentSection) ||
+            runtimeEnvironmentSection.Start.Value <= sdkSection.Start.Value ||
+            !sections.TryGetValue(HostHeading, out var hostSection) ||
+            !sections.TryGetValue(RuntimesHeading, out var runtimesSection))
             return null;
 
         var sdk = ReadSection(sdkSection).ToArray();
@@ -27,26 +31,24 @@ internal static class DotnetToolchainReport
         if (string.IsNullOrWhiteSpace(version) || basePath is null || !Path.IsPathFullyQualified(basePath))
             return null;
 
-        var workloadsSection = Array.IndexOf(lines, WorkloadsHeading);
-        var hostSection = Array.IndexOf(lines, HostHeading);
         var host = ReadSection(hostSection).ToArray();
         var hostVersion = ReadValue(host, "Version:");
         if (hostVersion is null || !IsRuntimeVersion(hostVersion))
             return null;
 
-        var runtimes = ReadRuntimeIdentities(ReadSection(Array.IndexOf(lines, RuntimesHeading)));
+        var runtimes = ReadRuntimeIdentities(ReadSection(runtimesSection));
         if (runtimes is null)
             return null;
 
-        var installedWorkloads = workloadsSection >= 0 && hostSection > workloadsSection
+        var installedWorkloads = sections.TryGetValue(WorkloadsHeading, out var workloadsSection) &&
+            workloadsSection.Start.Value < hostSection.Start.Value
             ? ReadSection(workloadsSection).Where(IsWorkloadIdentityLine).ToArray()
             : [];
         var hostIdentity = new DotnetHostIdentity(hostVersion, ReadValue(host, "Architecture:"), ReadValue(host, "Commit:"));
         return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads,
             hostIdentity, runtimes);
 
-        IEnumerable<string> ReadSection(int header) =>
-            header < 0 ? [] : lines.Skip(header + 1).TakeWhile(line => !IsReportHeading(line)).Where(line => line.Length > 0);
+        IEnumerable<string> ReadSection(Range section) => lines[section].Where(line => line.Length > 0);
 
         static string? ReadValue(IEnumerable<string> section, string label) =>
             section.FirstOrDefault(line => line.StartsWith(label, StringComparison.Ordinal))?[label.Length..].Trim();
@@ -60,10 +62,32 @@ internal static class DotnetToolchainReport
             || line.StartsWith("Workload version:", StringComparison.Ordinal);
     }
 
-    // Match known headings so malformed runtime rows still reach the runtime parser.
-    private static bool IsReportHeading(string line) =>
-        line is SdkHeading or RuntimeEnvironmentHeading or WorkloadsHeading or HostHeading or ".NET SDKs installed:" or RuntimesHeading
-            or "Other architectures found:" or "Environment variables:" or "global.json file:" or "Learn more:" or "Download .NET:";
+    private static Dictionary<string, Range>? IndexIdentitySections(string[] lines)
+    {
+        var sections = new Dictionary<string, Range>(StringComparer.Ordinal);
+        string? activeHeading = null;
+        for (var index = 0; index < lines.Length; index++)
+        {
+            var line = lines[index];
+            var isIdentityHeading = line is SdkHeading or RuntimeEnvironmentHeading or WorkloadsHeading or HostHeading or RuntimesHeading;
+            // Match known headings so malformed runtime rows still reach the runtime parser.
+            if (!isIdentityHeading && !IsInformationalHeading(line))
+                continue;
+
+            if (activeHeading is not null)
+                sections[activeHeading] = sections[activeHeading].Start..index;
+
+            activeHeading = isIdentityHeading ? line : null;
+            if (activeHeading is not null && !sections.TryAdd(activeHeading, (index + 1)..lines.Length))
+                return null;
+        }
+
+        return sections;
+    }
+
+    private static bool IsInformationalHeading(string line) =>
+        line is ".NET SDKs installed:" or "Other architectures found:" or "Environment variables:" or "global.json file:"
+            or "Learn more:" or "Download .NET:";
 
     private static SharedRuntimeIdentity[]? ReadRuntimeIdentities(IEnumerable<string> rows)
     {

@@ -259,6 +259,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     [InlineData("incomplete", true)]
     [InlineData("invalid-version", true)]
     [InlineData("malformed-after-blank", true)]
+    [InlineData("duplicate-runtime-section", true)]
     public async Task BeginAsync_DeclinesMatchingReceiptWhenToolchainChangesDuringRecheck(string nextResponse, bool sdkUnavailable)
     {
         if (!SupportsUnixInputInspection)
@@ -280,6 +281,9 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
                     incomplete) runtime=unavailable ;;
                     invalid-version) runtime="10.0.13-preview..1 [$PWD/frameworks]" ;;
                     malformed-after-blank) runtime=$(printf '%s\n\n Microsoft.AspNetCore.App unavailable' "$runtime") ;;
+                    duplicate-runtime-section)
+                        runtime=$(printf '%s\n\n.NET runtimes installed:\n Microsoft.AspNetCore.App 10.0.16 [%s/frameworks]' "$runtime" "$PWD")
+                        ;;
                     runtime-updated) runtime="10.0.16 [$PWD/frameworks]" ;;
                     host-updated-after-blank) host_commit=52d87c9049 ;;
                 esac

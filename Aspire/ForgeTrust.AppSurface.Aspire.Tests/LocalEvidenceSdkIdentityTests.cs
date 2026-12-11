@@ -168,6 +168,29 @@ public sealed class LocalEvidenceSdkIdentityTests
     }
 
     [Fact]
+    public void SelectedSdkIdentity_RejectsRepeatedRuntimeInventory()
+    {
+        var report = SdkReport();
+        var additionalRuntime = RuntimeRow(AspNetRuntimeName, version: "10.0.16");
+
+        Assert.NotNull(DotnetToolchainReport.ReadIdentity(report + "\n  " + additionalRuntime));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report + "\n\n.NET runtimes installed:\n  " + additionalRuntime));
+    }
+
+    [Theory]
+    [InlineData(".NET SDK:\n Version: 10.0.403")]
+    [InlineData("Runtime Environment:\n OS Name: Other")]
+    [InlineData(".NET workloads installed:\n [another-workload]")]
+    [InlineData("Host:\n Version: 10.0.16\n Commit: 52d87c9049")]
+    public void SelectedSdkIdentity_RejectsRepeatedIdentitySections(string repeatedSection)
+    {
+        var report = SdkReport() + "\n\nOther architectures found:\n  None";
+
+        Assert.NotNull(DotnetToolchainReport.ReadIdentity(report));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report + "\n\n" + repeatedSection));
+    }
+
+    [Fact]
     public void SelectedSdkIdentity_TracksRuntimeInstallationsAndPrereleaseVersions()
     {
         var relocation = TestPathUtils.PathUnder(Path.GetTempPath(), "new shared runtime", CoreRuntimeName);
