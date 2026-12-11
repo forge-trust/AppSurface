@@ -205,6 +205,15 @@ public sealed class PathPolicyCompilerContextTests
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
         WritePackageProjects(snapshot, PathPolicyFixturePackages.DocsCandidate);
+        WriteFile(snapshot, "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Target Name="VerifyRazorWireGeneratedAssetsForPack" BeforeTargets="GenerateNuspec"
+                      Condition="'$(VerifyRazorWireGeneratedAssetsBeforePack)' != 'false'">
+                <Error Text="The compiler snapshot does not contain the browser build dependencies." />
+              </Target>
+            </Project>
+            """);
 
         WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs/DocsFixtureApi.cs", "public sealed class DocsFixtureApi { }");
         WriteFile(snapshot, "Directory.Packages.props", """

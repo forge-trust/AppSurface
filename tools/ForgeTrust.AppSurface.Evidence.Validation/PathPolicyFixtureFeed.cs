@@ -30,6 +30,7 @@ internal sealed class PathPolicyFixtureFeed
     private const string HistoricalVersion = "0.1.0-previous.540b59f7";
     private const string CandidateVersion = "0.2.0-pathpolicy";
     private const string ConfigFixtureRoot = "tests/config-key-compatibility/";
+    private const string RazorWireProject = "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj";
     // Keep these package lists in sync with the first-party fixture dependency graphs.
     // Source mapping causes restore to fail if the snapshot feed lacks a required first-party package.
     private static readonly ImmutableArray<string> ConfigProjects =
@@ -50,7 +51,7 @@ internal sealed class PathPolicyFixtureFeed
         "tools/ForgeTrust.AppSurface.ReleaseContracts/ForgeTrust.AppSurface.ReleaseContracts.csproj",
         "Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj",
         "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
-        "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj",
+        RazorWireProject,
         "Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj",
     ];
     private static readonly string[] CandidateVersionProperties =
@@ -152,6 +153,10 @@ internal sealed class PathPolicyFixtureFeed
                 ["pack", project, "--configuration", configuration, "--output", feed, "-m:1",
                     "-p:Version=" + version, "-p:PackageVersion=" + version, "-p:RestoreLockedMode=" + (historical ? "false" : "true")],
                 snapshotRoot);
+            // The isolated compiler feed uses the Git snapshot's assets. Release packs verify freshness separately.
+            if (relativeProject == RazorWireProject)
+                start.ArgumentList.Add("-p:VerifyRazorWireGeneratedAssetsBeforePack=false");
+
             var result = await PackedProofProcess.RunAsync("pack-" + id, start, PathUtils.PathUnder(root, id + ".log"),
                 cancellationToken, TimeSpan.FromMinutes(3)).ConfigureAwait(false);
             if (result.ExitCode != 0)
