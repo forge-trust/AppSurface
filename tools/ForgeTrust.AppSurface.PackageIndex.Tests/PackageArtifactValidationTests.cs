@@ -2775,23 +2775,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.Equal(1024 * 1024, bytes.Length);
     }
 
-    [Fact]
-    public void PackageArtifactValidator_ReadPackageEntryBytesRejectsStreamThatExceedsTheSizeLimitDespiteArchiveMetadata()
+    // Before .NET 10.0.16 the runtime streamed a stored entry past its declared size and only the read loop
+    // caught the extra data; from 10.0.16 the runtime stops at the declared size. These cases must be refused
+    // from the size metadata alone so the outcome does not depend on the runtime patch.
+    [Theory]
+    [InlineData((1024 * 1024) + 1, 0u)]
+    [InlineData(1025, 0u)]
+    [InlineData(4096, 1024u)]
+    public void PackageArtifactValidator_ReadPackageEntryBytesRejectsSizeMetadataThatUnderstatesTheArchivedData(
+        int storedBytes, uint declaredBytes)
     {
-        var packagePath = CombineSafeChildPath(_repositoryRoot, "artifacts/malformed-size-entry.nupkg");
-        Directory.CreateDirectory(Path.GetDirectoryName(packagePath)!);
-        using (var archive = ZipFile.Open(packagePath, ZipArchiveMode.Create))
-        {
-            var entry = archive.CreateEntry("build/tailwind.release.json", CompressionLevel.NoCompression);
-            using var stream = entry.Open();
-            stream.Write(new byte[(1024 * 1024) + 1]);
-        }
-
-        var archiveBytes = File.ReadAllBytes(packagePath);
-        var centralDirectoryOffset = archiveBytes.AsSpan().IndexOf("PK\u0001\u0002"u8);
-        Assert.True(centralDirectoryOffset >= 0, "The test package must contain a central-directory entry.");
-        BinaryPrimitives.WriteUInt32LittleEndian(archiveBytes.AsSpan(centralDirectoryOffset + 24), 0);
-        File.WriteAllBytes(packagePath, archiveBytes);
+        var packagePath = WriteStoredEntryWithDeclaredSize(
+            "artifacts/understated-size-entry.nupkg", storedBytes, declaredBytes);
 
         var error = Assert.Throws<PackageIndexException>(
             () => PackageArtifactValidator.ReadPackageEntryBytes(
@@ -2799,7 +2794,105 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 "build/tailwind.release.json",
                 "ForgeTrust.AppSurface.Web.Tailwind"));
 
-        Assert.Contains("exceeds the 1048576-byte validation limit", error.Message, StringComparison.Ordinal);
+        Assert.Contains("has inconsistent size metadata", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"{storedBytes} compressed bytes", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"declared {declaredBytes} bytes", error.Message, StringComparison.Ordinal);
+    }
+
+    // A slight understatement passes the metadata check. The read loop is the remaining guard on runtimes that
+    // stream past the declared size; newer runtimes stop at the declared size. Either way no more than the
+    // validation limit is ever returned.
+    [Fact]
+    public void PackageArtifactValidator_ReadPackageEntryBytesNeverReturnsMoreThanTheLimitWhenMetadataIsSlightlyLow()
+    {
+        const int limit = 1024 * 1024;
+        var packagePath = WriteStoredEntryWithDeclaredSize(
+            "artifacts/slightly-understated-entry.nupkg", limit + 1, limit);
+
+        var error = Record.Exception(
+            () => PackageArtifactValidator.ReadPackageEntryBytes(
+                packagePath,
+                "build/tailwind.release.json",
+                "ForgeTrust.AppSurface.Web.Tailwind"));
+
+        if (error is null)
+        {
+            var bytes = PackageArtifactValidator.ReadPackageEntryBytes(
+                packagePath,
+                "build/tailwind.release.json",
+                "ForgeTrust.AppSurface.Web.Tailwind");
+            Assert.Equal(limit, bytes.Length);
+        }
+        else
+        {
+            var validationError = Assert.IsType<PackageIndexException>(error);
+            Assert.Contains("exceeds the 1048576-byte validation limit", validationError.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(CompressionLevel.NoCompression)]
+    [InlineData(CompressionLevel.Optimal)]
+    [InlineData(CompressionLevel.SmallestSize)]
+    public void PackageArtifactValidator_ReadPackageEntryBytesAcceptsIncompressibleEntryAtTheSizeLimit(
+        CompressionLevel compressionLevel)
+    {
+        var packagePath = CombineSafeChildPath(_repositoryRoot, "artifacts/incompressible-entry.nupkg");
+        Directory.CreateDirectory(Path.GetDirectoryName(packagePath)!);
+        var content = new byte[1024 * 1024];
+        new Random(20261211).NextBytes(content);
+        using (var archive = ZipFile.Open(packagePath, ZipArchiveMode.Create))
+        {
+            var entry = archive.CreateEntry("build/tailwind.release.json", compressionLevel);
+            using var stream = entry.Open();
+            stream.Write(content);
+        }
+
+        using (var archive = ZipFile.OpenRead(packagePath))
+        {
+            var entry = archive.GetEntry("build/tailwind.release.json")!;
+            Assert.True(
+                compressionLevel == CompressionLevel.NoCompression || entry.CompressedLength >= entry.Length,
+                "Random data must not shrink, so this case exercises deflate framing overhead.");
+        }
+
+        var bytes = PackageArtifactValidator.ReadPackageEntryBytes(
+            packagePath,
+            "build/tailwind.release.json",
+            "ForgeTrust.AppSurface.Web.Tailwind");
+
+        Assert.Equal(content, bytes);
+    }
+
+    [Theory]
+    [InlineData(0L, 1024L)]
+    [InlineData(1023L, 2047L)]
+    [InlineData(1024L, 2049L)]
+    [InlineData(1024L * 1024, (1024L * 1024) + 2048)]
+    public void PackageArtifactValidator_MaxCompressedLengthAddsOneBytePerKibibyteAndOneKibibyte(
+        long uncompressedLength, long expected)
+    {
+        Assert.Equal(expected, PackageArtifactValidator.MaxCompressedLength(uncompressedLength));
+    }
+
+    private string WriteStoredEntryWithDeclaredSize(string relativePath, int storedBytes, uint declaredBytes)
+    {
+        var packagePath = CombineSafeChildPath(_repositoryRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(packagePath)!);
+        using (var archive = ZipFile.Open(packagePath, ZipArchiveMode.Create))
+        {
+            var entry = archive.CreateEntry("build/tailwind.release.json", CompressionLevel.NoCompression);
+            using var stream = entry.Open();
+            stream.Write(new byte[storedBytes]);
+        }
+
+        var archiveBytes = File.ReadAllBytes(packagePath);
+        var centralDirectoryOffset = archiveBytes.AsSpan().IndexOf("PK\u0001\u0002"u8);
+        Assert.True(centralDirectoryOffset >= 0, "The test package must contain a central-directory entry.");
+        Assert.Equal(0, BinaryPrimitives.ReadUInt16LittleEndian(archiveBytes.AsSpan(centralDirectoryOffset + 10)));
+        BinaryPrimitives.WriteUInt32LittleEndian(archiveBytes.AsSpan(centralDirectoryOffset + 24), declaredBytes);
+        File.WriteAllBytes(packagePath, archiveBytes);
+        return packagePath;
     }
 
     [Theory]
