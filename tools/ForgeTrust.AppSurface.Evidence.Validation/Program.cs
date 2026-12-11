@@ -45,6 +45,8 @@ internal static class Program
                 CI diff: --operation collect --repository <checkout> --event-file <event.json>
                 --event-name pull_request|push|workflow_dispatch --workflow-sha <sha> --output <fresh-directory>
 
+                Scoped coverage routes: --operation scoped-routes [--repository <checkout>] [--mode check|write]
+                  Regenerates or checks the scoped- routes in .github/evidence.policy.json from .github/scoped-coverage-areas.json.
                 C# path policy: --operation path-policy --repository <checkout>
                 --base <target-ref> OR --event-file <event.json> --event-name pull_request
                 [--dotnet <absolute-host>]
@@ -113,6 +115,7 @@ internal static class Program
                 }
                 if (operation is "local" or "local-plan") return await new LocalEvidenceWorkflow().RunAsync(options, cancellationToken);
                 if (operation == "path-policy") return await PathPolicyVerifier.RunAsync(options, cancellationToken);
+                if (operation == "scoped-routes") return await ScopedCoverageRoutes.RunAsync(options, cancellationToken);
                 if (operation == "collect-coverage") return await CollectCoverageAsync(options, cancellationToken, collectCoverage);
                 if (operation == "collect") return await CollectChangesAsync(options, cancellationToken);
                 if (operation == "capture-native") return await CaptureNativeAsync(options, cancellationToken);

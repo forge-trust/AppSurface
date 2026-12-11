@@ -725,6 +725,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("requires_scoped_coverage=$scopedRequired", preflightRun);
         // Pull requests may take a scoped route; pushes, schedules and manual runs always run the repository-wide gate.
         Assert.Contains("--full-coverage $fullCoverage", preflightRun);
+        Assert.Contains("\"full_coverage=$fullCoverage\"", preflightRun);
+        Assert.Equal("${{ steps.plan.outputs.full_coverage }}", preflight["outputs"].AsMapping()["full_coverage"].AsScalar());
         Assert.Contains("$env:GITHUB_EVENT_NAME -eq 'pull_request') { 'false' } else { 'true' }", preflightRun);
         Assert.Contains("selection.requiresNativeCoverage", preflightRun);
         Assert.Contains("requires_native_coverage=$nativeRequired", preflightRun);
@@ -816,13 +818,21 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         // Only the repository-wide gate consumes the collection handoff; scoped routes run their own tests.
         Assert.Contains("jq -r '.requiresSolutionCoverage'", command);
         Assert.Equal(3, command.Split("--full-coverage \"$full_coverage\"", StringSplitOptions.None).Length - 1);
-        Assert.Contains("if [[ \"$GITHUB_EVENT_NAME\" == \"pull_request\" ]]; then full_coverage=false; fi", command);
+        // The plan job alone decides the event rule; the build job must not re-derive it.
+        Assert.Contains("full_coverage=\"$FULL_COVERAGE\"", command);
+        Assert.DoesNotContain("full_coverage=false", command, StringComparison.Ordinal);
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.full_coverage }}", run["env"].AsMapping()["FULL_COVERAGE"].AsScalar());
         foreach (var name in new[] { "Setup pnpm for scoped coverage", "Setup Node.js for scoped coverage", "Prepare pinned Aspire CLI bundle for scoped coverage" })
         {
             var step = FindStep(steps, name);
             Assert.Contains("needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true'", step["if"].AsScalar());
             Assert.True(IndexOf(steps, step) < IndexOf(steps, run));
         }
+
+        // The collection job's Aspire step is pinned to the AppHost SDK; the scoped copy must stay identical to it.
+        var collectionSteps = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping()["steps"].AsSequence();
+        Assert.Equal(FindStep(collectionSteps, "Prepare pinned Aspire CLI bundle")["run"].AsScalar(),
+            FindStep(steps, "Prepare pinned Aspire CLI bundle for scoped coverage")["run"].AsScalar());
 
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'",
             FindStep(steps, "Download same-attempt coverage collection")["if"].AsScalar());
@@ -1151,6 +1161,49 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(["export-appsurface-docs", "build", "coverage-manifest-gate"],
             deploy["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Equal("${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}", deploy["if"].AsScalar());
+    }
+
+    /// <summary>
+    /// The pnpm and Node.js setup steps are repeated across the repository's ordinary workflows. Pins the pnpm version to
+    /// <c>Web/package.json</c>'s <c>packageManager</c> and every Node.js major to one value, so a toolchain bump that misses
+    /// a copy fails here instead of running that workflow's web build on a different toolchain. The evidence-profile
+    /// study workflows take their versions as inputs on purpose and are excluded.
+    /// </summary>
+    [Fact]
+    public void WorkflowWebToolchainPinsMatchThePackageManagerDeclaration()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        using var package = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(repository, "Web", "package.json")));
+        var packageManager = package.RootElement.GetProperty("packageManager").GetString()!;
+        Assert.StartsWith("pnpm@", packageManager, StringComparison.Ordinal);
+        var pnpmVersion = packageManager["pnpm@".Length..];
+        var pnpmPins = new List<string>();
+        var nodePins = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml")
+            .Where(file => !Path.GetFileName(file).StartsWith("evidence-profile-study", StringComparison.Ordinal)))
+        {
+            var workflow = LoadWorkflow(repository, Path.GetFileName(file));
+            foreach (var (_, job) in workflow["jobs"].AsMapping().Children)
+            {
+                if (!job.AsMapping().Children.TryGetValue(new YamlScalarNode("steps"), out var steps)) continue;
+                foreach (var step in steps.AsSequence().Select(node => node.AsMapping()))
+                {
+                    if (!step.Children.TryGetValue(new YamlScalarNode("uses"), out var uses)) continue;
+                    var with = step.Children.TryGetValue(new YamlScalarNode("with"), out var inputs) ? inputs.AsMapping() : new YamlMappingNode();
+                    var name = step.Children.TryGetValue(new YamlScalarNode("name"), out var named) ? named.AsScalar() : uses.AsScalar();
+                    var location = $"{Path.GetFileName(file)} step '{name}'";
+                    if (uses.AsScalar().StartsWith("pnpm/action-setup@", StringComparison.Ordinal))
+                        pnpmPins.Add(location + " pnpm " + with["version"].AsScalar());
+                    else if (uses.AsScalar().StartsWith("actions/setup-node@", StringComparison.Ordinal))
+                        nodePins.Add(location + " node " + with["node-version"].AsScalar());
+                }
+            }
+        }
+
+        Assert.NotEmpty(pnpmPins);
+        Assert.All(pnpmPins, pin => Assert.EndsWith(" pnpm " + pnpmVersion, pin, StringComparison.Ordinal));
+        Assert.NotEmpty(nodePins);
+        Assert.Single(nodePins.Select(pin => pin[(pin.LastIndexOf(" node ", StringComparison.Ordinal) + 6)..]).Distinct(StringComparer.Ordinal));
     }
 
     [Fact]

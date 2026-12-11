@@ -211,7 +211,24 @@ claim instead. A route runs only the affected test projects and scores only the 
 assemblies it declares, with the same 95% line / 85% branch Codecov-mode patch thresholds and 0.5-point
 tolerance. A Web.Push source change, measured locally, ran its two scoped routes in 31 s and 34 s.
 
-**Reference.** The policy has two kinds of route:
+**Reference.** The routes are generated, not hand-written. The only authored input is the area list in
+[`.github/scoped-coverage-areas.json`](https://github.com/forge-trust/AppSurface/blob/main/.github/scoped-coverage-areas.json).
+`--operation scoped-routes` derives everything else from the tracked project files and rewrites the policy's
+`scoped-` tail; hand-written profiles and rules are never touched:
+
+```bash
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation scoped-routes --mode write
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation scoped-routes
+```
+
+The default `--mode check` exits 1 when the checked-in policy differs from the generated one, and
+`ScopedCoverageRoutesTests.CheckedInPolicy_IsExactlyTheGeneratedRoutes` enforces the same thing in the test suite.
+Generation fails without writing when an area directory is not exactly one project, contains another
+project, or has no affected test project, or when a solution test project references no source project.
+Area profiles copy the policy's own `packages` profile producers and obligations, so package checks keep a
+single definition.
+
+The policy has two kinds of route:
 
 - `scoped-<area>` covers a leaf package area, such as `scoped-web-push` for
   `Web/ForgeTrust.AppSurface.Web.Push/**`. It declares every test project that compiles, links or
@@ -245,15 +262,20 @@ validation tool keep the repository-wide gate. Their transitive dependents inclu
 so a route for them would save nothing and could miss a consumer. Pushes to `main`, schedules and
 manual runs pass `--full-coverage true`. That projects the coverage lane onto `solution-coverage` from
 the conservative profile, so the repository-wide aggregate gate still runs after every merge. Pull
-requests pass `--full-coverage false`. Locally, `--operation local` follows the policy selection; add
+requests pass `--full-coverage false`. The `coverage-evidence-plan` job makes that event decision once and
+exports it as its `full_coverage` output; the build job reads the output instead of re-deriving it, because a
+plan and run that disagree derive different lane policy IDs. Locally, `--operation local` follows the policy selection; add
 `--scope coverage --full-coverage true` to reproduce the main-branch gate.
 
 **Pitfalls.**
 
-- A route is only as safe as its declared test list. `RepositoryScopedCoverageRoutingTests` re-reads
-  every tracked project file and fails when a project that compiles, links or references a routed
-  directory is missing from `coverageScope.projects`. The failure names the project to add. Run it after
-  adding a `ProjectReference` to a routed package.
+- Adding a project, a `ProjectReference` or a linked item can change a route. Rerun
+  `--operation scoped-routes --mode write` and commit the policy; the check fails until you do.
+  `RepositoryScopedCoverageRoutingTests` independently fails when a route misses a test project that
+  compiles, links or references a routed directory, and names the project.
+- The generator reads only tracked project files, so `git add` a new project before regenerating. It reads
+  project XML literally: references, linked items and `AssemblyName` that depend on MSBuild conditions or
+  properties are not evaluated, so keep such projects out of the area list.
 - Source patterns must be `<project directory>/**` for one non-nested project, and the declared
   `assembly` must equal the project's `AssemblyName`. A scoped run counts only that assembly's
   instrumented lines, and Coverlet excludes `*.Tests` assemblies by default.

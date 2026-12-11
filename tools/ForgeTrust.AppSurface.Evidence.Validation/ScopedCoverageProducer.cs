@@ -42,6 +42,8 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
 
     private const string ReceiptRelativePath = EvidenceScopedCoverageContract.ReceiptRelativeRoot + "/" + EvidenceScopedCoverageContract.ReceiptFileName;
     private const int MaximumManifestBytes = 16 * 1024 * 1024;
+    private const int MaximumCommandOutputBytes = 16 * 1024 * 1024;
+    private const string SolutionFileName = "ForgeTrust.AppSurface.slnx";
     private readonly RepositoryCheckSettings _settings;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
 
@@ -108,9 +110,10 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var work = PathUtils.PathUnder(Path.GetFullPath(_settings.OutputDirectory), OutputDirectoryName, Id);
         var run = PathUtils.PathUnder(work, "run");
+        var solution = PathUtils.PathUnder(root, SolutionFileName);
         try
         {
-            if (!File.Exists(PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"))
+            if (!File.Exists(solution)
                 || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
                 || Path.Exists(work))
                 throw new InvalidOperationException("Invalid or non-fresh scoped coverage paths.");
@@ -135,7 +138,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
 
             stage = "evidence-run";
             await ExecuteAsync("evidence-run", ["evidence", "run", "--policy", policy, "--diff-file", patch,
-                "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"), "--output", run],
+                "--solution", solution, "--output", run],
                 root, work, build: true, cancellationToken).ConfigureAwait(false);
 
             stage = "evidence-verify";
@@ -198,7 +201,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
                 "--configuration", "Release", .. build ? Array.Empty<string>() : ["--no-build", "--no-restore"], "--", .. args];
         var result = await RunAsync(new EvidenceCommandRequest(installed ?? _settings.DotnetPath, arguments, root,
             TimeSpan.FromSeconds(TimeoutSeconds + 600))
-        { MaximumOutputBytes = 16 * 1024 * 1024, Environment = _settings.CommandEnvironment }, cancellationToken).ConfigureAwait(false);
+        { MaximumOutputBytes = MaximumCommandOutputBytes, Environment = _settings.CommandEnvironment }, cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(PathUtils.PathUnder(work, name + ".log"),
             result.StandardOutput + "\n" + result.StandardError, CancellationToken.None).ConfigureAwait(false);
         if (result.ExitCode != 0 || result.OutputTruncated)
@@ -277,7 +280,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
     private string ReceiptPath(string run) => PathUtils.PathUnder(run, "artifacts", Id,
         EvidenceScopedCoverageContract.ReceiptRelativeRoot, EvidenceScopedCoverageContract.ReceiptFileName);
 
-    private static bool IsScopedId(string? id) => id is { Length: > 7 } && id.StartsWith(IdPrefix, StringComparison.Ordinal);
+    private static bool IsScopedId(string? id) => id is not null && id.Length > IdPrefix.Length && id.StartsWith(IdPrefix, StringComparison.Ordinal);
 
     private static bool IsRevision(string? value) => !string.IsNullOrWhiteSpace(value) && !value.StartsWith('-');
 

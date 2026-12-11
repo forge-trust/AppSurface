@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -139,9 +138,9 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     /// project that references a routed package without declaring its tests fails here with the missing project.
     /// </summary>
     [Fact]
-    public void ScopedRoutes_DeclareEveryTestProjectAffectedByTheirRoutedDirectories()
+    public async Task ScopedRoutes_DeclareEveryTestProjectAffectedByTheirRoutedDirectories()
     {
-        var graph = ProjectGraph.Load(_repository);
+        var graph = await RepositoryProjectGraph.LoadAsync(_repository, CancellationToken.None);
         var policy = ReadPolicy();
         var failures = new List<string>();
         var scopedProfiles = policy.Profiles.Where(profile => profile.Producers.Any(ScopedCoverageProducer.IsScoped)).ToArray();
@@ -158,7 +157,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
             foreach (var source in scope.Sources)
             {
                 var directory = TrimGlob(source.Pattern);
-                var project = graph.ProjectInDirectory(directory);
+                var project = directory is null ? null : graph.Projects.SingleOrDefault(candidate => RepositoryProjectGraph.DirectoryOf(candidate) == directory);
                 if (directory is null || project is null)
                 {
                     failures.Add($"{producer.Id}: source {source.Pattern} is not '<project directory>/**'.");
@@ -166,13 +165,14 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
                 }
 
                 sourceDirectories.Add(directory);
-                if (graph.AssemblyName(project) != source.Assembly)
-                    failures.Add($"{producer.Id}: source {source.Pattern} declares {source.Assembly}, the project builds {graph.AssemblyName(project)}.");
-                foreach (var nested in graph.Projects.Where(other => other != project && ProjectGraph.IsUnder(graph.Directory(other), directory)))
+                if (graph[project].AssemblyName != source.Assembly)
+                    failures.Add($"{producer.Id}: source {source.Pattern} declares {source.Assembly}, the project builds {graph[project].AssemblyName}.");
+                foreach (var nested in graph.Projects.Where(other => other != project
+                             && RepositoryProjectGraph.IsUnder(RepositoryProjectGraph.DirectoryOf(other), directory)))
                     failures.Add($"{producer.Id}: source {source.Pattern} contains another project {nested}.");
             }
 
-            var testDirectories = declared.Select(graph.Directory).ToArray();
+            var testDirectories = declared.Select(RepositoryProjectGraph.DirectoryOf).ToArray();
             var routed = policy.Rules.Where(rule => rule.ProfileId == profile.Id).ToArray();
             Assert.NotEmpty(routed);
             var routedDirectories = new List<string>();
@@ -252,92 +252,5 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
             EvidenceDigest.CanonicalSha256(x!) == EvidenceDigest.CanonicalSha256(y!);
 
         public int GetHashCode(EvidenceProducerDeclaration obj) => EvidenceDigest.CanonicalSha256(obj).GetHashCode(StringComparison.Ordinal);
-    }
-
-    /// <summary>The repository's project references, linked items and assembly names, read from tracked project files.</summary>
-    private sealed class ProjectGraph
-    {
-        private static readonly string[] LinkedItems = ["Compile", "Content", "None", "EmbeddedResource"];
-        private readonly Dictionary<string, string[]> _references = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, string[]> _links = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, string> _assemblies = new(StringComparer.Ordinal);
-
-        public IReadOnlyCollection<string> Projects => _references.Keys;
-
-        public HashSet<string> SolutionTests { get; } = new(StringComparer.Ordinal);
-
-        public static ProjectGraph Load(string repository)
-        {
-            var graph = new ProjectGraph();
-            var solution = XDocument.Load(TestPathUtils.PathUnder(repository, "ForgeTrust.AppSurface.slnx"));
-            foreach (var path in solution.Descendants("Project").Select(project => project.Attribute("Path")!.Value.Replace('\\', '/'))
-                .Where(IsTest))
-                graph.SolutionTests.Add(path);
-            foreach (var file in System.IO.Directory.EnumerateFiles(repository, "*.csproj", SearchOption.AllDirectories))
-            {
-                var relative = Path.GetRelativePath(repository, file).Replace('\\', '/');
-                if (relative.Split('/').Any(segment => segment is "bin" or "obj" or "node_modules" or "TestResults" or ".git" or "artifacts"))
-                    continue;
-                var directory = Path.GetDirectoryName(relative)!.Replace('\\', '/');
-                var document = XDocument.Load(file);
-                graph._references[relative] = document.Descendants("ProjectReference")
-                    .Select(item => Normalize(directory, item.Attribute("Include")!.Value)).ToArray();
-                graph._links[relative] = document.Descendants().Where(item => LinkedItems.Contains(item.Name.LocalName))
-                    .Select(item => item.Attribute("Include")?.Value.Replace('\\', '/'))
-                    .Where(include => include is not null && include.StartsWith("..", StringComparison.Ordinal))
-                    .Select(include => Normalize(directory, include!)).ToArray();
-                graph._assemblies[relative] = document.Descendants("AssemblyName").FirstOrDefault()?.Value
-                    ?? Path.GetFileNameWithoutExtension(file);
-            }
-
-            return graph;
-        }
-
-        public string Directory(string project) => Path.GetDirectoryName(project)!.Replace('\\', '/');
-
-        public string AssemblyName(string project) => _assemblies[project];
-
-        public string? ProjectInDirectory(string? directory) =>
-            directory is null ? null : Projects.SingleOrDefault(project => Directory(project) == directory);
-
-        public static bool IsUnder(string path, string directory) =>
-            path == directory || path.StartsWith(directory + "/", StringComparison.Ordinal);
-
-        /// <summary>Solution test projects that compile, link or transitively reference anything under the directories.</summary>
-        public IEnumerable<string> RequiredTests(IReadOnlyCollection<string> directories)
-        {
-            var affected = Projects.Where(project => directories.Any(directory =>
-                    IsUnder(Directory(project), directory) || IsUnder(directory, Directory(project)))
-                || _links[project].Any(link => directories.Any(directory => IsUnder(link, directory)
-                    || (link.Contains('*') && IsUnder(directory, link[..link.IndexOf('*')].TrimEnd('/'))))))
-                .ToHashSet(StringComparer.Ordinal);
-            return SolutionTests.Where(test => affected.Contains(test) || Closure(test).Overlaps(affected));
-        }
-
-        private HashSet<string> Closure(string project)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var pending = new Stack<string>([project]);
-            while (pending.TryPop(out var current))
-                foreach (var reference in _references.GetValueOrDefault(current, []))
-                    if (seen.Add(reference))
-                        pending.Push(reference);
-            return seen;
-        }
-
-        private static bool IsTest(string path) =>
-            path.EndsWith(".Tests.csproj", StringComparison.Ordinal) || path.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal);
-
-        private static string Normalize(string directory, string include)
-        {
-            var parts = new List<string>();
-            foreach (var segment in (directory + "/" + include.Replace('\\', '/')).Split('/', StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (segment == "..") parts.RemoveAt(parts.Count - 1);
-                else if (segment != ".") parts.Add(segment);
-            }
-
-            return string.Join('/', parts);
-        }
     }
 }

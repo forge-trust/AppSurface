@@ -102,6 +102,7 @@ jobs:
       requires_solution_coverage: ${{ steps.plan.outputs.requires_solution_coverage }}
       requires_scoped_coverage: ${{ steps.plan.outputs.requires_scoped_coverage }}
       requires_native_coverage: ${{ steps.plan.outputs.requires_native_coverage }}
+      full_coverage: ${{ steps.plan.outputs.full_coverage }}
       diff_base: ${{ steps.plan.outputs.diff_base }}
       v3_diff_base: ${{ steps.plan.outputs.v3_diff_base }}
     steps:
@@ -140,7 +141,9 @@ jobs:
           dotnet $validation --operation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Pull requests may take a scoped route; every other event runs the repository-wide gate.
+          # This is the only place that decides it; the build job reads the full_coverage output.
           $fullCoverage = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { 'false' } else { 'true' }
+          "full_coverage=$fullCoverage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
           dotnet $validation --operation plan --scope coverage --full-coverage $fullCoverage --policy .github/evidence.policy.json --changed-paths (Join-Path $changes 'changed-paths.json') --output $plan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $source = Get-Content -Raw (Join-Path $changes 'source-state.json') | ConvertFrom-Json
@@ -1229,6 +1232,7 @@ jobs:
         id: solution-coverage
         env:
           COVERAGE_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.diff_base }}
+          FULL_COVERAGE: ${{ needs.coverage-evidence-plan.outputs.full_coverage }}
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
         run: |
           set -euo pipefail
@@ -1237,8 +1241,8 @@ jobs:
           changes="$RUNNER_TEMP/coverage-changes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           plan="$RUNNER_TEMP/coverage-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           dotnet "$validation" --operation collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$changes"
-          full_coverage=true
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then full_coverage=false; fi
+          full_coverage="$FULL_COVERAGE"
+          if [[ "$full_coverage" != "true" && "$full_coverage" != "false" ]]; then echo "::error::Missing full_coverage plan output." >&2; exit 1; fi
           dotnet "$validation" --operation plan --scope coverage --full-coverage "$full_coverage" --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
           args=(--operation run --scope coverage --full-coverage "$full_coverage" --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")
           if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-cli "$COVERAGE_CLI_PATH"); fi
