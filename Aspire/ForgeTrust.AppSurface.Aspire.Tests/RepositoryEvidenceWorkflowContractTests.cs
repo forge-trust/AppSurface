@@ -949,7 +949,17 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var build = FindStep(steps, "Restore and build validator");
         Assert.Equal("pwsh", build["shell"].AsScalar());
         Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
-        var check = FindStep(steps, "Check pull request path policy")["run"].AsScalar();
+        var fetchBaseline = FindStep(steps, "Fetch the historical Config fixture baseline");
+        Assert.Equal("bash", fetchBaseline["shell"].AsScalar());
+        Assert.Contains("baseline=$(<tests/config-key-compatibility/baseline-commit.txt)", fetchBaseline["run"].AsScalar());
+        Assert.Contains("git fetch --no-tags origin \"$baseline\"", fetchBaseline["run"].AsScalar());
+        Assert.False(fetchBaseline.Children.ContainsKey(new YamlScalarNode("if")));
+        Assert.False(fetchBaseline.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
+        Assert.True(IndexOf(steps, checkout) < IndexOf(steps, fetchBaseline));
+
+        var checkStep = FindStep(steps, "Check pull request path policy");
+        Assert.True(IndexOf(steps, fetchBaseline) < IndexOf(steps, checkStep));
+        var check = checkStep["run"].AsScalar();
         Assert.True(IndexOf(steps, FindStep(steps, "Select exact coverage SDK")) < IndexOf(steps, build));
         Assert.True(IndexOf(steps, build) < IndexOf(steps, FindStep(steps, "Check pull request path policy")));
         Assert.Contains("dotnet \"$VALIDATOR_DLL\" --operation path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);

@@ -38,6 +38,16 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch the historical Config fixture baseline
+        shell: bash
+        run: |
+          baseline=$(<tests/config-key-compatibility/baseline-commit.txt)
+          baseline=${baseline%$'\r'}
+          if [[ ! "$baseline" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid historical Config fixture baseline commit in tests/config-key-compatibility/baseline-commit.txt." >&2
+            exit 2
+          fi
+          git fetch --no-tags origin "$baseline"
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         env:
