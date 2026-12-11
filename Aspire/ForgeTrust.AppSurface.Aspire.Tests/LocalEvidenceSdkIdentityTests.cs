@@ -38,7 +38,7 @@ public sealed class LocalEvidenceSdkIdentityTests
     [Fact]
     public void SelectedSdkIdentity_RequiresASelectedSdk()
     {
-        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity("""
+        Assert.Null(DotnetToolchainReport.ReadIdentity("""
             Host:
               Version: 10.0.13
             .NET SDKs installed:
@@ -53,13 +53,14 @@ public sealed class LocalEvidenceSdkIdentityTests
     [InlineData("Host:", "Other Host:")]
     [InlineData("Version: 10.0.13", "Version: ")]
     [InlineData("Version: 10.0.13", "Version: unavailable")]
+    [InlineData("Version: 10.0.13", "Version: 10.0.13+build+extra")]
     [InlineData(".NET runtimes installed:", ".NET runtime inventory unavailable:")]
     [InlineData("Microsoft.NETCore.App", "Other.Framework")]
     public void SelectedSdkIdentity_RejectsAnIncompleteReport(string previous, string replacement)
     {
         var report = SdkReport().Replace(previous, replacement, StringComparison.Ordinal);
 
-        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(report));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report));
     }
 
     [Fact]
@@ -73,7 +74,7 @@ public sealed class LocalEvidenceSdkIdentityTests
              Base Path: sdk{Path.DirectorySeparatorChar}10.0.402
             """;
 
-        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(report));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report));
     }
 
     [Fact]
@@ -83,7 +84,7 @@ public sealed class LocalEvidenceSdkIdentityTests
         var start = report.IndexOf(".NET workloads installed:", StringComparison.Ordinal);
         var end = report.IndexOf("Host:", start, StringComparison.Ordinal);
 
-        var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report.Remove(start, end - start));
+        var identity = DotnetToolchainReport.ReadIdentity(report.Remove(start, end - start));
 
         Assert.NotNull(identity);
         Assert.Empty(identity.InstalledWorkloads);
@@ -96,7 +97,7 @@ public sealed class LocalEvidenceSdkIdentityTests
             "Install Type: FileBased", "Workload version: 10.0.400.2"];
         var report = SdkReport().Replace("Host:", string.Join('\n', provenance) + "\n\nHost:", StringComparison.Ordinal);
 
-        var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report);
+        var identity = DotnetToolchainReport.ReadIdentity(report);
 
         Assert.NotNull(identity);
         Assert.Equal(new[] { "[wasm-tools]", "Manifest Version: 10.0.1/10.0.400" }.Concat(provenance),
@@ -139,7 +140,7 @@ public sealed class LocalEvidenceSdkIdentityTests
 
         Assert.NotEqual(IdentityDigest(before), IdentityDigest(relocated));
         Assert.NotEqual(IdentityDigest(relocated), IdentityDigest(prerelease));
-        var identity = Assert.IsType<LocalEvidenceInputFingerprint.SdkIdentity>(LocalEvidenceInputFingerprint.ReadSdkIdentity(prerelease));
+        var identity = Assert.IsType<DotnetToolchainReport.SdkIdentity>(DotnetToolchainReport.ReadIdentity(prerelease));
         var core = Assert.Single(identity.InstalledRuntimes, runtime => runtime.Name == CoreRuntimeName);
         Assert.Equal(relocation, core.InstallationPath);
         Assert.Equal("11.0.0-preview.1+build.2", core.Version);
@@ -153,8 +154,8 @@ public sealed class LocalEvidenceSdkIdentityTests
     public void SelectedSdkIdentity_RejectsIncompleteRuntimeEntries(string replacement)
     {
         var before = SdkReport();
-        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(before.Replace(RuntimeRow(CoreRuntimeName), replacement, StringComparison.Ordinal)));
-        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(before + "\n  " + replacement));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(before.Replace(RuntimeRow(CoreRuntimeName), replacement, StringComparison.Ordinal)));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(before + "\n  " + replacement));
     }
 
     [Theory]
@@ -163,11 +164,28 @@ public sealed class LocalEvidenceSdkIdentityTests
     [InlineData("10.0.13.1")]
     [InlineData("10.0.13-")]
     [InlineData("10.0.13-preview_1")]
+    [InlineData("10.0.013")]
+    [InlineData("10.0.13-preview.01")]
+    [InlineData("10.0.13-preview..1")]
+    [InlineData("10.0.13+.")]
+    [InlineData("10.0.13+build+extra")]
     public void SelectedSdkIdentity_RejectsInvalidRuntimeVersions(string version)
     {
         var report = SdkReport().Replace($"{CoreRuntimeName} 10.0.13", $"{CoreRuntimeName} {version}", StringComparison.Ordinal);
 
-        Assert.Null(LocalEvidenceInputFingerprint.ReadSdkIdentity(report));
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report));
+    }
+
+    [Theory]
+    [InlineData("11.0.0-preview.1")]
+    [InlineData("11.0.0+build.02")]
+    public void SelectedSdkIdentity_PreservesValidRuntimeSuffixes(string version)
+    {
+        var report = SdkReport().Replace($"{CoreRuntimeName} 10.0.13", $"{CoreRuntimeName} {version}", StringComparison.Ordinal);
+
+        var identity = Assert.IsType<DotnetToolchainReport.SdkIdentity>(DotnetToolchainReport.ReadIdentity(report));
+        var runtime = Assert.Single(identity.InstalledRuntimes, runtime => runtime.Name == CoreRuntimeName);
+        Assert.Equal(version, runtime.Version);
     }
 
     private static string RuntimeRow(string name) => $"{name} 10.0.13 [{RuntimePath(name)}]";
@@ -176,7 +194,7 @@ public sealed class LocalEvidenceSdkIdentityTests
 
     private static string IdentityDigest(string report)
     {
-        var identity = LocalEvidenceInputFingerprint.ReadSdkIdentity(report);
+        var identity = DotnetToolchainReport.ReadIdentity(report);
         Assert.NotNull(identity);
         return EvidenceDigest.CanonicalSha256(identity);
     }

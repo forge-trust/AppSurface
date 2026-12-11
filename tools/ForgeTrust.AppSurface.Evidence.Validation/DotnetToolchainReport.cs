@@ -1,0 +1,124 @@
+namespace ForgeTrust.AppSurface.Evidence.Validation;
+
+/// <summary>Extracts a stable toolchain identity from the selected launcher's bounded .NET information report.</summary>
+internal static class DotnetToolchainReport
+{
+    /// <summary>Reads the SDK, host, workloads and installed shared runtimes reported by the selected .NET launcher.</summary>
+    /// <param name="report">The bounded, English-language SDK information report.</param>
+    /// <returns>The toolchain identity, or null when the report does not identify the SDK, host or shared runtimes.</returns>
+    internal static SdkIdentity? ReadIdentity(string report)
+    {
+        var lines = report.Split('\n', StringSplitOptions.TrimEntries);
+        var sdkSection = Array.IndexOf(lines, ".NET SDK:");
+        var runtimeSection = Array.IndexOf(lines, "Runtime Environment:");
+        if (sdkSection < 0 || runtimeSection <= sdkSection)
+            return null;
+
+        var sdk = lines[(sdkSection + 1)..runtimeSection];
+        var version = ReadValue(sdk, "Version:");
+        var workloadVersion = ReadValue(sdk, "Workload version:");
+        var basePath = ReadValue(ReadSection(runtimeSection), "Base Path:");
+        if (string.IsNullOrWhiteSpace(version) || basePath is null || !Path.IsPathFullyQualified(basePath))
+            return null;
+
+        var workloadsSection = Array.IndexOf(lines, ".NET workloads installed:");
+        var hostSection = Array.IndexOf(lines, "Host:");
+        var host = ReadSection(hostSection).ToArray();
+        var hostVersion = ReadValue(host, "Version:");
+        if (hostVersion is null || !IsRuntimeVersion(hostVersion))
+            return null;
+
+        var runtimes = ReadRuntimeIdentities(ReadSection(Array.IndexOf(lines, ".NET runtimes installed:")));
+        if (runtimes is null)
+            return null;
+
+        var installedWorkloads = workloadsSection >= 0 && hostSection > workloadsSection
+            ? lines[(workloadsSection + 1)..hostSection].Where(IsWorkloadIdentityLine).ToArray()
+            : [];
+        var hostIdentity = new DotnetHostIdentity(hostVersion, ReadValue(host, "Architecture:"), ReadValue(host, "Commit:"));
+        return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads,
+            hostIdentity, runtimes);
+
+        IEnumerable<string> ReadSection(int header) =>
+            header < 0 ? [] : lines.Skip(header + 1).TakeWhile(line => line.Length > 0);
+
+        static string? ReadValue(IEnumerable<string> section, string label) =>
+            section.FirstOrDefault(line => line.StartsWith(label, StringComparison.Ordinal))?[label.Length..].Trim();
+
+        static bool IsWorkloadIdentityLine(string line) =>
+            (line.StartsWith('[') && line.EndsWith(']'))
+            || line.StartsWith("Installation Source:", StringComparison.Ordinal)
+            || line.StartsWith("Manifest Version:", StringComparison.Ordinal)
+            || line.StartsWith("Manifest Path:", StringComparison.Ordinal)
+            || line.StartsWith("Install Type:", StringComparison.Ordinal)
+            || line.StartsWith("Workload version:", StringComparison.Ordinal);
+    }
+
+    private static SharedRuntimeIdentity[]? ReadRuntimeIdentities(IEnumerable<string> rows)
+    {
+        var runtimes = new List<SharedRuntimeIdentity>();
+        foreach (var row in rows)
+        {
+            // Split only the two leading fields so spaces within an installation path are preserved.
+            var fields = row.Split([' ', '\t'], 3, StringSplitOptions.RemoveEmptyEntries);
+            if (fields is not [var name, var version, var location] || !IsRuntimeVersion(version) ||
+                location is not ['[', .., ']'])
+                return null;
+
+            var installationPath = location[1..^1];
+            if (!Path.IsPathFullyQualified(installationPath))
+                return null;
+
+            runtimes.Add(new(name, version, Path.TrimEndingDirectorySeparator(installationPath)));
+        }
+
+        if (!runtimes.Any(runtime => runtime.Name == "Microsoft.NETCore.App"))
+            return null;
+
+        return runtimes.OrderBy(runtime => runtime.Name, StringComparer.Ordinal)
+            .ThenBy(runtime => runtime.Version, StringComparer.Ordinal)
+            .ThenBy(runtime => runtime.InstallationPath, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static bool IsRuntimeVersion(string value)
+    {
+        var metadata = value.Split('+', 2);
+        var release = metadata[0].Split('-', 2);
+        var core = release[0];
+        return Version.TryParse(core, out var version) && version is { Build: >= 0, Revision: -1 }
+            && core.Split('.').All(component => component.All(char.IsAsciiDigit) && !HasLeadingZero(component))
+            && (release.Length == 1 || release[1].Split('.').All(IsPrereleaseIdentifier))
+            && (metadata.Length == 1 || metadata[1].Split('.').All(IsVersionIdentifier));
+    }
+
+    private static bool IsPrereleaseIdentifier(string identifier) =>
+        IsVersionIdentifier(identifier) && (!HasLeadingZero(identifier) || !identifier.All(char.IsAsciiDigit));
+
+    private static bool IsVersionIdentifier(string identifier) =>
+        identifier.Length > 0 && identifier.All(character => char.IsAsciiLetterOrDigit(character) || character == '-');
+
+    private static bool HasLeadingZero(string identifier) => identifier.Length > 1 && identifier[0] == '0';
+
+    /// <summary>The selected toolchain identity, excluding the inventory of unrelated SDK versions.</summary>
+    /// <param name="Version">Version selected for this repository.</param>
+    /// <param name="BasePath">The selected SDK installation directory.</param>
+    /// <param name="WorkloadVersion">The workload version reported by the selected SDK, when available.</param>
+    /// <param name="InstalledWorkloads">The workload IDs and manifest identity reported for that SDK.</param>
+    /// <param name="Host">The selected launcher's reported host identity.</param>
+    /// <param name="InstalledRuntimes">The launcher's reported shared runtime identities in ordinal order.</param>
+    internal sealed record SdkIdentity(string Version, string BasePath, string? WorkloadVersion, IReadOnlyList<string> InstalledWorkloads,
+        DotnetHostIdentity Host, IReadOnlyList<SharedRuntimeIdentity> InstalledRuntimes);
+
+    /// <summary>Identifies the launcher host without depending on the report's display formatting.</summary>
+    /// <param name="Version">The reported host version.</param>
+    /// <param name="Architecture">The reported host CPU architecture, when supplied.</param>
+    /// <param name="Commit">The reported host build commit, when supplied.</param>
+    internal sealed record DotnetHostIdentity(string Version, string? Architecture, string? Commit);
+
+    /// <summary>Identifies one installed shared framework reported by the selected launcher.</summary>
+    /// <param name="Name">The shared framework name.</param>
+    /// <param name="Version">The installed version, including any prerelease or build suffix.</param>
+    /// <param name="InstallationPath">The absolute shared framework directory reported by the launcher.</param>
+    internal sealed record SharedRuntimeIdentity(string Name, string Version, string InstallationPath);
+}
