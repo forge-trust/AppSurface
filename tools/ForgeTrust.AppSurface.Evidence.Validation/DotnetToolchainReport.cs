@@ -3,50 +3,50 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Extracts a stable toolchain identity from the selected launcher's bounded .NET information report.</summary>
 internal static class DotnetToolchainReport
 {
+    private const string SdkHeading = ".NET SDK:";
+    private const string RuntimeEnvironmentHeading = "Runtime Environment:";
+    private const string WorkloadsHeading = ".NET workloads installed:";
+    private const string HostHeading = "Host:";
+    private const string RuntimesHeading = ".NET runtimes installed:";
+
     /// <summary>Reads the SDK, host, workloads and installed shared runtimes reported by the selected .NET launcher.</summary>
     /// <param name="report">The bounded, English-language SDK information report.</param>
     /// <returns>The toolchain identity, or null when the report does not identify the SDK, host or shared runtimes.</returns>
     internal static SdkIdentity? ReadIdentity(string report)
     {
         var lines = report.Split('\n', StringSplitOptions.TrimEntries);
-        var sdkSection = Array.IndexOf(lines, ".NET SDK:");
-        var runtimeSection = Array.IndexOf(lines, "Runtime Environment:");
-        if (sdkSection < 0 || runtimeSection <= sdkSection)
+        var sdkSection = Array.IndexOf(lines, SdkHeading);
+        var runtimeEnvironmentSection = Array.IndexOf(lines, RuntimeEnvironmentHeading);
+        if (sdkSection < 0 || runtimeEnvironmentSection <= sdkSection)
             return null;
 
-        var sdk = lines[(sdkSection + 1)..runtimeSection];
+        var sdk = ReadSection(sdkSection).ToArray();
         var version = ReadValue(sdk, "Version:");
         var workloadVersion = ReadValue(sdk, "Workload version:");
-        var basePath = ReadValue(ReadSection(runtimeSection), "Base Path:");
+        var basePath = ReadValue(ReadSection(runtimeEnvironmentSection), "Base Path:");
         if (string.IsNullOrWhiteSpace(version) || basePath is null || !Path.IsPathFullyQualified(basePath))
             return null;
 
-        var workloadsSection = Array.IndexOf(lines, ".NET workloads installed:");
-        var hostSection = Array.IndexOf(lines, "Host:");
+        var workloadsSection = Array.IndexOf(lines, WorkloadsHeading);
+        var hostSection = Array.IndexOf(lines, HostHeading);
         var host = ReadSection(hostSection).ToArray();
         var hostVersion = ReadValue(host, "Version:");
         if (hostVersion is null || !IsRuntimeVersion(hostVersion))
             return null;
 
-        var runtimesSection = Array.IndexOf(lines, ".NET runtimes installed:");
-        if (runtimesSection < 0)
-            return null;
-
-        var runtimes = ReadRuntimeIdentities(lines.Skip(runtimesSection + 1)
-            .TakeWhile(line => !IsReportFooterHeading(line))
-            .Where(line => line.Length > 0));
+        var runtimes = ReadRuntimeIdentities(ReadSection(Array.IndexOf(lines, RuntimesHeading)));
         if (runtimes is null)
             return null;
 
         var installedWorkloads = workloadsSection >= 0 && hostSection > workloadsSection
-            ? lines[(workloadsSection + 1)..hostSection].Where(IsWorkloadIdentityLine).ToArray()
+            ? ReadSection(workloadsSection).Where(IsWorkloadIdentityLine).ToArray()
             : [];
         var hostIdentity = new DotnetHostIdentity(hostVersion, ReadValue(host, "Architecture:"), ReadValue(host, "Commit:"));
         return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads,
             hostIdentity, runtimes);
 
         IEnumerable<string> ReadSection(int header) =>
-            header < 0 ? [] : lines.Skip(header + 1).TakeWhile(line => line.Length > 0);
+            header < 0 ? [] : lines.Skip(header + 1).TakeWhile(line => !IsReportHeading(line)).Where(line => line.Length > 0);
 
         static string? ReadValue(IEnumerable<string> section, string label) =>
             section.FirstOrDefault(line => line.StartsWith(label, StringComparison.Ordinal))?[label.Length..].Trim();
@@ -60,9 +60,10 @@ internal static class DotnetToolchainReport
             || line.StartsWith("Workload version:", StringComparison.Ordinal);
     }
 
-    // A known footer heading ends the inventory. Parse every other nonempty line as a runtime row.
-    private static bool IsReportFooterHeading(string line) =>
-        line is "Other architectures found:" or "Environment variables:" or "global.json file:" or "Learn more:" or "Download .NET:";
+    // Match known headings so malformed runtime rows still reach the runtime parser.
+    private static bool IsReportHeading(string line) =>
+        line is SdkHeading or RuntimeEnvironmentHeading or WorkloadsHeading or HostHeading or ".NET SDKs installed:" or RuntimesHeading
+            or "Other architectures found:" or "Environment variables:" or "global.json file:" or "Learn more:" or "Download .NET:";
 
     private static SharedRuntimeIdentity[]? ReadRuntimeIdentities(IEnumerable<string> rows)
     {

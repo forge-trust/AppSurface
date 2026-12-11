@@ -125,6 +125,27 @@ public sealed class LocalEvidenceSdkIdentityTests
     }
 
     [Fact]
+    public void SelectedSdkIdentity_IgnoresBlankLinesWithinHost()
+    {
+        var before = SdkReport();
+        var spaced = AddBlankLineWithinHost(before);
+
+        Assert.NotEqual(before, spaced);
+        Assert.Equal(IdentityDigest(before), IdentityDigest(spaced));
+    }
+
+    [Theory]
+    [InlineData("Architecture: arm64", "Architecture: x64")]
+    [InlineData("Commit: 4099f83977", "Commit: 52d87c9049")]
+    public void SelectedSdkIdentity_TracksHostFieldChangesAfterBlankLines(string previous, string replacement)
+    {
+        var spaced = AddBlankLineWithinHost(SdkReport());
+        var updated = spaced.Replace(previous, replacement, StringComparison.Ordinal);
+
+        Assert.NotEqual(IdentityDigest(spaced), IdentityDigest(updated));
+    }
+
+    [Fact]
     public void SelectedSdkIdentity_TracksRuntimeRowsAcrossBlankLines()
     {
         const string footer = "\n\nOther architectures found:\n  None";
@@ -208,6 +229,9 @@ public sealed class LocalEvidenceSdkIdentityTests
     private static string RuntimeRow(string name, string version = "10.0.13") => $"{name} {version} [{RuntimePath(name)}]";
 
     private static string RuntimePath(string name) => TestPathUtils.PathUnder(Path.GetTempPath(), "dotnet installation", "shared", name);
+
+    private static string AddBlankLineWithinHost(string report) =>
+        report.Replace("  Version: 10.0.13\n", "  Version: 10.0.13\n\n", StringComparison.Ordinal);
 
     private static string IdentityDigest(string report)
     {
