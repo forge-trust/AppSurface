@@ -2775,13 +2775,13 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactValidator_ReadRequiredPackageEntryStreamRejectsBytesBeyondTheSizeLimit()
+    public void PackageArtifactValidator_ReadBoundedPackageEntryRejectsOversizedStream()
     {
-        // Test the actual read limit independently of how the runtime reads an archive entry.
-        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1], writable: false);
+        // Exercise the byte limit without relying on how the runtime handles inconsistent ZIP lengths.
+        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1]);
 
         var error = Assert.Throws<PackageIndexException>(
-            () => PackageArtifactValidator.ReadRequiredPackageEntryStream(
+            () => PackageArtifactValidator.ReadBoundedPackageEntry(
                 stream,
                 "build/tailwind.release.json",
                 "ForgeTrust.AppSurface.Web.Tailwind"));
