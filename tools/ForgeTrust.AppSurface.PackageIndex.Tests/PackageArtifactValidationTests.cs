@@ -2775,6 +2775,21 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.Equal(1024 * 1024, bytes.Length);
     }
 
+    [Fact]
+    public void PackageArtifactValidator_ReadBoundedPackageEntryRejectsOversizedStream()
+    {
+        // Exercise the byte limit without relying on how the runtime handles inconsistent ZIP lengths.
+        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1]);
+
+        var error = Assert.Throws<PackageIndexException>(
+            () => PackageArtifactValidator.ReadBoundedPackageEntry(
+                stream,
+                "build/tailwind.release.json",
+                "ForgeTrust.AppSurface.Web.Tailwind"));
+
+        Assert.Contains("exceeds the 1048576-byte validation limit", error.Message, StringComparison.Ordinal);
+    }
+
     // Before .NET 10.0.16 the runtime streamed a stored entry past its declared size and only the read loop
     // caught the extra data; from 10.0.16 the runtime stops at the declared size. These cases must be refused
     // from the size metadata alone so the outcome does not depend on the runtime patch.

@@ -1504,6 +1504,17 @@ internal sealed class PackageArtifactValidator
         }
 
         using var stream = entry.Open();
+        return ReadBoundedPackageEntry(stream, entryPath, packageId);
+    }
+
+    /// <summary>Enforces the required-entry size limit on the actual bytes returned by the archive stream.</summary>
+    /// <param name="stream">The open entry stream, which the caller owns.</param>
+    /// <param name="entryPath">Repository-style path of the required archive entry.</param>
+    /// <param name="packageId">Package identifier used in the failure message.</param>
+    /// <returns>The bytes read from the entry before the stream reaches its end.</returns>
+    /// <exception cref="PackageIndexException">Thrown when the stream exceeds the validation limit.</exception>
+    internal static byte[] ReadBoundedPackageEntry(Stream stream, string entryPath, string packageId)
+    {
         using var buffer = new MemoryStream();
         var readBuffer = new byte[81920];
         int bytesRead;

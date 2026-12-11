@@ -1,6 +1,6 @@
 # Config logical-key compatibility fixture
 
-This fixture preserves a consumer compiled against commit `540b59f7e2a3e1cb072645d0d7bff519dcf55589`. It is an executable with no test framework and no direct third-party package references. Its only direct package references are the four historical AppSurface packages; their existing transitive dependencies are restored from NuGet.
+This fixture preserves a consumer compiled against the [pinned baseline commit](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/baseline-commit.txt). It is an executable with no test framework and no direct third-party package references. Its only direct package references are the four historical AppSurface packages; their existing transitive dependencies are restored from NuGet.
 
 Run the reproducible baseline verifier from the repository root:
 
@@ -14,6 +14,8 @@ The verifier creates or reuses the detached checkout at `/tmp/appsurface-config-
 - `ForgeTrust.AppSurface.Config.0.1.0-previous.540b59f7.nupkg`
 - `ForgeTrust.AppSurface.Config.LocalSecrets.0.1.0-previous.540b59f7.nupkg`
 - `ForgeTrust.AppSurface.Config.GoogleSecretManager.0.1.0-previous.540b59f7.nupkg`
+
+If the archive lacks the pinned commit, the verifier fetches that exact commit from the source checkout when available, or from the source checkout's `origin` remote. A checkout whose branch and tag history omits the baseline can therefore start with an empty archive.
 
 The old Config project at that commit omitted framework package references that its source used. The verifier copies [the build-only overlay](old-build/Directory.Build.targets) into the isolated `/tmp` checkout before packing. It does not modify the archived source commit, the current branch, or production source. The old package build can emit its historical missing README warning and a Google logging assembly conflict warning; the package and fixture build remain successful.
 
