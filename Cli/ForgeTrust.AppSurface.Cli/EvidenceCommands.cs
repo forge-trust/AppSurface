@@ -140,10 +140,11 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
                 receiptWait = EvidenceReuseCommandOptions.ParseReceiptWaitTimeout(ReceiptWaitTimeout);
                 ValidateReadOnlyOutput(OutputDirectory, ReceiptStore);
             }
+            var request = CreatePlanningRequest();
             var resolution = Reuse
-                ? await Workflow.ResolveAsync(CreatePlanningRequest(ProfileId), cancellationToken)
+                ? await Workflow.ResolveAsync(request, cancellationToken)
                 : null;
-            var plan = resolution?.Plan ?? await Workflow.ExplainAsync(CreatePlanningRequest(ProfileId), cancellationToken);
+            var plan = resolution?.Plan ?? await Workflow.ExplainAsync(request, cancellationToken);
             EvidenceReuseCommandOptions.ValidateContext(Reuse, plan);
             var decisions = Reuse
                 ? await (_reuseResolver ?? throw new CommandException("ASEVD216: Read-only reuse explanation requires the built-in coverage adapter. Fix: run the installed appsurface tool with its Evidence services registered. Code: reuse.explain_unavailable."))
@@ -264,7 +265,7 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
             var receiptWait = ParseReuseOptions(Reuse, VerifyReuse, ReceiptWaitTimeout);
 
             var cancellationToken = console.RegisterCancellationHandler();
-            var resolution = await Workflow.ResolveAsync(CreatePlanningRequest(ProfileId), cancellationToken);
+            var resolution = await Workflow.ResolveAsync(CreatePlanningRequest(), cancellationToken);
             var plan = resolution.Plan;
             EvidenceReuseCommandOptions.ValidateContext(Reuse, plan);
             TestEvidenceRunSupport.ValidateSelection(plan);
@@ -593,12 +594,15 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     /// <inheritdoc />
     public abstract ValueTask ExecuteAsync(IConsole console);
 
+    /// <summary>Gets the bound profile ID, or null for path-only commands and omitted profile options.</summary>
+    protected virtual string? BoundProfileId => null;
+
     /// <summary>
     /// Admits the bound selectors and creates the request consumed by the planning workflow.
     /// </summary>
-    /// <remarks>Pass the nullable bound paths so an explicitly empty selector still conflicts with a named profile.</remarks>
-    protected EvidencePlanningRequest CreatePlanningRequest(string? profileId = null) =>
-        EvidencePlanningRequest.FromOptions(PolicyPath, _paths, DiffFile, profileId);
+    /// <remarks>Uses the raw option values to distinguish omitted selectors from explicitly empty ones.</remarks>
+    protected EvidencePlanningRequest CreatePlanningRequest() =>
+        EvidencePlanningRequest.FromOptions(PolicyPath, _paths, DiffFile, BoundProfileId);
 }
 
 /// <summary>Shares named profile option binding between <c>evidence explain</c> and <c>evidence run</c>.</summary>
@@ -614,4 +618,7 @@ internal abstract class EvidenceNamedPlanningCommandBase(EvidenceCliWorkflow wor
         get => _profileId;
         set => _profileId = value ?? string.Empty;
     }
+
+    /// <inheritdoc />
+    protected override string? BoundProfileId => ProfileId;
 }

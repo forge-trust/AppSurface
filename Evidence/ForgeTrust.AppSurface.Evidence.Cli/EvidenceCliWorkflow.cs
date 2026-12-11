@@ -389,10 +389,10 @@ internal sealed class EvidenceCliWorkflow
                 "Regenerate evidence-plan.json with the current AppSurface EvidenceHost command.");
         }
 
-        EvidencePlan resolvedPlan;
+        bool planDigestMatchesReplay;
         try
         {
-            resolvedPlan = _planner.ResolveRecordedPlan(plan);
+            planDigestMatchesReplay = _planner.MatchesRecordedSelection(plan);
         }
         catch (EvidencePlanningException exception)
         {
@@ -400,7 +400,6 @@ internal sealed class EvidenceCliWorkflow
                 "Regenerate evidence from a valid checked-in policy using its intended profile or changed-path selection.");
         }
 
-        var planDigestMatchesReplay = string.Equals(resolvedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
         if (mode == VerificationMode.ExpectedPlanGate
             && planDigestMatchesReplay
             && !string.Equals(manifest.PlanDigest, plan.PlanDigest, StringComparison.Ordinal)

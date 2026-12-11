@@ -76,14 +76,18 @@ public sealed class EvidencePlanner
         return ResolveCore(policy, (additionalPaths ?? []).Concat(patch.ChangedPaths).ToArray(), patch.Sha256);
     }
 
-    /// <summary>Replays selection from the recorded policy using the plan's validated selection inputs.</summary>
-    /// <param name="plan">The expected or frozen plan after checking its structure and digest binding.</param>
-    /// <returns>The canonical replay. The caller compares its digest with the supplied plan.</returns>
-    /// <remarks>Replay does not read the original patch or any policy or plan file from the run output.</remarks>
-    internal EvidencePlan ResolveRecordedPlan(EvidencePlan plan) =>
-        plan.RequestedProfileId is { } profileId
+    /// <summary>Checks whether replaying a plan's recorded selection reproduces its digest.</summary>
+    /// <param name="plan">A plan with a policy snapshot and recorded selection inputs.</param>
+    /// <returns>Whether the replay digest exactly matches the recorded plan digest.</returns>
+    /// <remarks>Replay uses only the plan's snapshot and selection. Callers also verify plan integrity before admission.</remarks>
+    /// <exception cref="EvidencePlanningException">The recorded policy or selection cannot be resolved.</exception>
+    internal bool MatchesRecordedSelection(EvidencePlan plan)
+    {
+        var replayedPlan = plan.RequestedProfileId is { } profileId
             ? ResolveProfile(plan.PolicySnapshot!, profileId)
             : ResolveCore(plan.PolicySnapshot!, plan.ChangedPaths, plan.PatchSha256);
+        return string.Equals(replayedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
+    }
 
     private static EvidencePlan ResolveCore(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> changedPaths,
         string? patchSha256)
@@ -311,6 +315,54 @@ public sealed class EvidencePlanner
             }
         }
 
+        ValidateProducerDeclarations(profile, resources, namedSelection);
+
+        var duplicateObligation = profile.Obligations
+            .GroupBy(static obligation => obligation.Id, StringComparer.Ordinal)
+            .FirstOrDefault(static group => group.Count() > 1);
+        if (duplicateObligation is not null)
+        {
+            throw new EvidencePlanningException("ASEVD112", $"Profile '{profile.Id}' declares obligation '{duplicateObligation.Key}' more than once.", "Use one declaration for each obligation id.");
+        }
+
+        foreach (var obligation in profile.Obligations)
+        {
+            RequireIdentifier(obligation.Id, "obligation id");
+            RequireIdentifier(obligation.RequiredAssertionId, "required assertion id");
+            if (obligation.RequiredProducerIds.Count == 0)
+            {
+                throw new EvidencePlanningException("ASEVD113", $"Obligation '{obligation.Id}' has no required producers.", "Declare at least one producer that can close the obligation.");
+            }
+
+            foreach (var producerId in obligation.RequiredProducerIds)
+            {
+                if (!producers.TryGetValue(producerId, out var producer))
+                {
+                    throw new EvidencePlanningException("ASEVD114", $"Obligation '{obligation.Id}' requires unknown producer '{producerId}'.", "Declare the producer in the same profile.");
+                }
+
+                if (!producer.AssertionIds.Contains(obligation.RequiredAssertionId, StringComparer.Ordinal))
+                {
+                    throw new EvidencePlanningException("ASEVD115", $"Producer '{producerId}' cannot close assertion '{obligation.RequiredAssertionId}'.", "Declare the assertion on the producer or select the correct producer.");
+                }
+            }
+        }
+
+        if (profile.IsEmpty() && profile.Scope != EvidenceProfileScope.Targeted)
+        {
+            throw new EvidencePlanningException("ASEVD116", $"Release profile '{profile.Id}' cannot be empty.", "Use a targeted no-evidence profile only for explicit low-risk rules.");
+        }
+
+        if (namedSelection)
+        {
+            ValidateNamedCoverageDeclarations(profile);
+        }
+    }
+
+    /// <summary>Validates producer declarations against the profile's validated resources.</summary>
+    private static void ValidateProducerDeclarations(EvidenceProfile profile,
+        IReadOnlyDictionary<string, EvidenceResourceDeclaration> resources, bool namedSelection)
+    {
         foreach (var producer in profile.Producers)
         {
             RequireIdentifier(producer.Id, "producer id");
@@ -380,47 +432,6 @@ public sealed class EvidencePlanner
                     throw new EvidencePlanningException("ASEVD111", $"Producer '{producer.Id}' requires undeclared resource '{resourceId}'.", "Declare the resource in the same profile.");
                 }
             }
-        }
-
-        var duplicateObligation = profile.Obligations
-            .GroupBy(static obligation => obligation.Id, StringComparer.Ordinal)
-            .FirstOrDefault(static group => group.Count() > 1);
-        if (duplicateObligation is not null)
-        {
-            throw new EvidencePlanningException("ASEVD112", $"Profile '{profile.Id}' declares obligation '{duplicateObligation.Key}' more than once.", "Use one declaration for each obligation id.");
-        }
-
-        foreach (var obligation in profile.Obligations)
-        {
-            RequireIdentifier(obligation.Id, "obligation id");
-            RequireIdentifier(obligation.RequiredAssertionId, "required assertion id");
-            if (obligation.RequiredProducerIds.Count == 0)
-            {
-                throw new EvidencePlanningException("ASEVD113", $"Obligation '{obligation.Id}' has no required producers.", "Declare at least one producer that can close the obligation.");
-            }
-
-            foreach (var producerId in obligation.RequiredProducerIds)
-            {
-                if (!producers.TryGetValue(producerId, out var producer))
-                {
-                    throw new EvidencePlanningException("ASEVD114", $"Obligation '{obligation.Id}' requires unknown producer '{producerId}'.", "Declare the producer in the same profile.");
-                }
-
-                if (!producer.AssertionIds.Contains(obligation.RequiredAssertionId, StringComparer.Ordinal))
-                {
-                    throw new EvidencePlanningException("ASEVD115", $"Producer '{producerId}' cannot close assertion '{obligation.RequiredAssertionId}'.", "Declare the assertion on the producer or select the correct producer.");
-                }
-            }
-        }
-
-        if (profile.IsEmpty() && profile.Scope != EvidenceProfileScope.Targeted)
-        {
-            throw new EvidencePlanningException("ASEVD116", $"Release profile '{profile.Id}' cannot be empty.", "Use a targeted no-evidence profile only for explicit low-risk rules.");
-        }
-
-        if (namedSelection)
-        {
-            ValidateNamedCoverageDeclarations(profile);
         }
     }
 

@@ -419,8 +419,7 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
 
         if (!EvidenceManifestBuilder.VerifyPlanIntegrity(frozen))
             throw new EvidenceHostException("reuse.plan_invalid", "The supplied plan or policy digest is invalid.", "Resolve a current policy into a digest-bound plan before preparation.");
-        var resolved = new EvidencePlanner().ResolveRecordedPlan(frozen);
-        if (!string.Equals(resolved.PlanDigest, frozen.PlanDigest, StringComparison.Ordinal))
+        if (!new EvidencePlanner().MatchesRecordedSelection(frozen))
             throw new EvidenceHostException("reuse.plan_invalid", "The plan is inconsistent with its current policy resolution.", "Resolve the complete policy before preparation; do not manufacture selected profile or claim fields.");
         return frozen.SnapshotCollections();
     }
