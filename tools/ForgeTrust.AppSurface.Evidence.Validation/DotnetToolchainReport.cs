@@ -28,7 +28,13 @@ internal static class DotnetToolchainReport
         if (hostVersion is null || !IsRuntimeVersion(hostVersion))
             return null;
 
-        var runtimes = ReadRuntimeIdentities(ReadSection(Array.IndexOf(lines, ".NET runtimes installed:")));
+        var runtimesSection = Array.IndexOf(lines, ".NET runtimes installed:");
+        if (runtimesSection < 0)
+            return null;
+
+        var runtimes = ReadRuntimeIdentities(lines.Skip(runtimesSection + 1)
+            .TakeWhile(line => !IsReportFooterHeading(line))
+            .Where(line => line.Length > 0));
         if (runtimes is null)
             return null;
 
@@ -53,6 +59,10 @@ internal static class DotnetToolchainReport
             || line.StartsWith("Install Type:", StringComparison.Ordinal)
             || line.StartsWith("Workload version:", StringComparison.Ordinal);
     }
+
+    // A known footer heading ends the inventory. Parse every other nonempty line as a runtime row.
+    private static bool IsReportFooterHeading(string line) =>
+        line is "Other architectures found:" or "Environment variables:" or "global.json file:" or "Learn more:" or "Download .NET:";
 
     private static SharedRuntimeIdentity[]? ReadRuntimeIdentities(IEnumerable<string> rows)
     {

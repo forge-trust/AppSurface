@@ -96,9 +96,10 @@ snapshot, the selected plan and scope, the validator build, OS and runtime, and 
 Volatile shell bookkeeping and the per-invocation Codex tool call ID are excluded from the environment identity.
 Plans with producers also bind the selected .NET host and SDK, the name, version, and path of each reported
 shared runtime, inherited build configuration, and recognized ignored inputs outside the normal generated
-output directories. The validator uses parsed host and runtime fields so changes to spacing or field order
-preserve that part of the fingerprint. A missing core runtime entry, malformed runtime row, or invalid host
-or runtime version makes the toolchain identity unavailable, so validation runs fresh. The bounded reuse inventory
+output directories. The validator uses parsed host and runtime fields so changes to spacing, field order, or
+blank lines within the runtime inventory preserve that part of the fingerprint. A missing core runtime entry,
+malformed runtime row, or invalid host or runtime version makes the toolchain identity unavailable, so validation
+runs fresh. The bounded reuse inventory
 includes files and in-worktree link targets in ignored `.gstack/` and `node_modules/` trees. Each resolved file
 counts once toward the byte limit, and each link path and target still contributes to the identity. When a package
 manager links to a source workspace, its Git-ignored build directories stay excluded through that link.

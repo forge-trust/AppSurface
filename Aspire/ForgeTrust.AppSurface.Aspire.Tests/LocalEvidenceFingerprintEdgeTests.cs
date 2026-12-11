@@ -257,6 +257,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     [InlineData("failed", true)]
     [InlineData("incomplete", true)]
     [InlineData("invalid-version", true)]
+    [InlineData("malformed-after-blank", true)]
     public async Task BeginAsync_DeclinesMatchingReceiptWhenToolchainChangesDuringRecheck(string nextResponse, bool sdkUnavailable)
     {
         if (!SupportsUnixInputInspection)
@@ -276,6 +277,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
                     failed) exit 9 ;;
                     incomplete) runtime=unavailable ;;
                     invalid-version) runtime="10.0.13-preview..1 [$PWD/frameworks]" ;;
+                    malformed-after-blank) runtime=$(printf '%s\n\n Microsoft.AspNetCore.App unavailable' "$runtime") ;;
                     runtime-updated) runtime="10.0.16 [$PWD/frameworks]" ;;
                 esac
             fi

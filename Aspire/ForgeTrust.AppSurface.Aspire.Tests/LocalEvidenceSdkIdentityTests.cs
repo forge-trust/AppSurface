@@ -66,14 +66,9 @@ public sealed class LocalEvidenceSdkIdentityTests
     [Fact]
     public void SelectedSdkIdentity_RejectsAnUnrootedSdkPath()
     {
-        var report = $"""
-            .NET SDK:
-             Version: 10.0.402
+        var report = SdkReport($"sdk{Path.DirectorySeparatorChar}10.0.402");
 
-            Runtime Environment:
-             Base Path: sdk{Path.DirectorySeparatorChar}10.0.402
-            """;
-
+        Assert.NotNull(DotnetToolchainReport.ReadIdentity(SdkReport()));
         Assert.Null(DotnetToolchainReport.ReadIdentity(report));
     }
 
@@ -127,6 +122,28 @@ public sealed class LocalEvidenceSdkIdentityTests
 
         Assert.NotEqual(before, after);
         Assert.Equal(IdentityDigest(before), IdentityDigest(after));
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_TracksRuntimeRowsAcrossBlankLines()
+    {
+        const string footer = "\n\nOther architectures found:\n  None";
+        var before = SdkReport();
+        var runtime = RuntimeRow(AspNetRuntimeName, version: "10.0.16");
+        var contiguous = $"{before}\n  {runtime}{footer}";
+        var separated = $"{before}\n\n  {runtime}{footer}";
+        var updated = $"{before}\n\n  {RuntimeRow(AspNetRuntimeName, version: "10.0.17")}{footer}";
+
+        Assert.Equal(IdentityDigest(contiguous), IdentityDigest(separated));
+        Assert.NotEqual(IdentityDigest(separated), IdentityDigest(updated));
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_RejectsMalformedRuntimeRowsAfterBlankLines()
+    {
+        var report = SdkReport() + "\n\n  Microsoft.AspNetCore.App unavailable\n\nOther architectures found:\n  None";
+
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report));
     }
 
     [Fact]
@@ -188,7 +205,7 @@ public sealed class LocalEvidenceSdkIdentityTests
         Assert.Equal(version, runtime.Version);
     }
 
-    private static string RuntimeRow(string name) => $"{name} 10.0.13 [{RuntimePath(name)}]";
+    private static string RuntimeRow(string name, string version = "10.0.13") => $"{name} {version} [{RuntimePath(name)}]";
 
     private static string RuntimePath(string name) => TestPathUtils.PathUnder(Path.GetTempPath(), "dotnet installation", "shared", name);
 
@@ -199,16 +216,16 @@ public sealed class LocalEvidenceSdkIdentityTests
         return EvidenceDigest.CanonicalSha256(identity);
     }
 
-    private static string SdkReport()
+    private static string SdkReport(string? sdkBasePath = null)
     {
-        var sdk = TestPathUtils.PathUnder(Path.GetTempPath(), "dotnet", "sdk", "10.0.402");
+        sdkBasePath ??= TestPathUtils.PathUnder(Path.GetTempPath(), "dotnet", "sdk", "10.0.402");
         return $"""
             .NET SDK:
              Version: 10.0.402
              Workload version: 10.0.400-manifests.abc
 
             Runtime Environment:
-             Base Path: {sdk}{Path.DirectorySeparatorChar}
+             Base Path: {sdkBasePath}{Path.DirectorySeparatorChar}
 
             .NET workloads installed:
              [wasm-tools]
