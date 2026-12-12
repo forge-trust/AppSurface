@@ -255,10 +255,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # coverage-collection runs these tests on Linux and publishes the Linux capture.
           # The native test projects run serially, then attest and upload. Windows has taken 54 minutes, so a
           # 60-minute limit left little room. Every lane uses the same limit as coverage-collection.
-          - os: ubuntu-latest
-            timeout: 85
           - os: windows-latest
             timeout: 85
           - os: macos-latest
@@ -447,7 +446,7 @@ jobs:
           COVERAGE_DOGFOOD_OUTPUT: ${{ steps.native-coverage-paths.outputs.capture-path }}
         run: |
           if (Test-Path -LiteralPath $env:COVERAGE_DOGFOOD_OUTPUT) { throw "Native coverage output path is not fresh." }
-          $platform = if ($IsWindows) { "Windows" } elseif ($IsMacOS) { "Darwin" } else { "Linux" }
+          $platform = if ($IsWindows) { "Windows" } else { "Darwin" }
           $contractVersion = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { '3' } else { '2' }
           $diffBase = if ($contractVersion -eq '3') { $env:COVERAGE_V3_DIFF_BASE } else { $env:COVERAGE_GATE_DIFF_BASE }
           if ($contractVersion -eq '3' -and $diffBase -cnotmatch '^[0-9a-f]{40}$') {
@@ -1034,6 +1033,51 @@ jobs:
           path: ${{ runner.temp }}/solution-coverage-collection
           overwrite: true
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Attest Linux native coverage from the solution collection
+        id: capture-linux-coverage
+        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
+        env:
+          COVERAGE_GATE_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.diff_base }}
+          COVERAGE_V3_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.v3_diff_base }}
+          COVERAGE_DOGFOOD_OUTPUT: ${{ runner.temp }}/coverage-native-linux-${{ github.run_id }}-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+        run: |
+          set -euo pipefail
+          args=(--operation native --repository "$GITHUB_WORKSPACE" --cli "$COVERAGE_CLI_PATH"
+            --output "$COVERAGE_DOGFOOD_OUTPUT" --configuration Release --native-platform Linux
+            --solution-collection-root "$RUNNER_TEMP/solution-coverage-collection/coverage"
+            --run-scope "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --attempt "$COVERAGE_RUN_ATTEMPT")
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            [[ "$COVERAGE_V3_DIFF_BASE" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "Native v3 coverage requires the full immutable pull-request base SHA-1 commit ID." >&2
+              exit 1
+            }
+            args+=(--contract-version 3 --diff-policy-id appsurface-visual-baseline-png-v1 --diff-base "$COVERAGE_V3_DIFF_BASE")
+          else
+            args+=(--contract-version 2)
+            if [[ -n "$COVERAGE_GATE_DIFF_BASE" ]]; then args+=(--diff-base "$COVERAGE_GATE_DIFF_BASE"); fi
+          fi
+          dotnet run --project tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj \
+            --configuration Release --no-restore -- "${args[@]}"
+
+      - name: Upload attested Linux native coverage
+        if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-native-linux-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+          path: ${{ runner.temp }}/coverage-native-linux-${{ github.run_id }}-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload failed Linux native capture result
+        if: ${{ !cancelled() && steps.capture-linux-coverage.outcome == 'failure' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-capture-failure-linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-native-linux-${{ github.run_id }}-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}/native-result.json
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Publish advisory coverage scheduling timings

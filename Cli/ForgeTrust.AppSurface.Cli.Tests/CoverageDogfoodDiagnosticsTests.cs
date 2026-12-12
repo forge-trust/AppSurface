@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -189,6 +191,104 @@ public sealed class CoverageDogfoodDiagnosticsTests
     }
 
     [Fact]
+    public void SolutionCollectionNarrowsVerifiedTimingsWithoutChangingSelectedEntries()
+    {
+        using var temp = TestDirectory.Create();
+        var original = SolutionTimings();
+        var timings = temp.WriteFile("collection/timings.json", original);
+        var collection = Path.GetDirectoryName(timings)!;
+        var output = TestPathUtils.PathUnder(temp.Path, "output");
+        var selectedPath = TestPathUtils.PathUnder(output, "selection/timings.json");
+
+        var (inputs, bytes) = NativeCoverageCaptureInputs.FromSolutionCollection(collection,
+            ["A.Tests", "B.Tests", "C.Tests"], ["A.Tests", "C.Tests"], "Release", 4096, output);
+
+        Assert.Equal(selectedPath, inputs.TimingsPath);
+        Assert.False(File.Exists(selectedPath));
+        Assert.Equal(["A.Tests", "C.Tests"], inputs.RawCoveragePaths.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(TestPathUtils.PathUnder(collection, "C.Tests.xml"), inputs.RawCoveragePaths["C.Tests"]);
+        using var before = JsonDocument.Parse(original);
+        using var after = JsonDocument.Parse(bytes);
+        var selected = after.RootElement.GetProperty("projects").EnumerateArray().ToArray();
+        var source = before.RootElement.GetProperty("projects").EnumerateArray().ToArray();
+        Assert.Equal(2, selected.Length);
+        Assert.True(JsonElement.DeepEquals(source[0], selected[0]));
+        Assert.True(JsonElement.DeepEquals(source[2], selected[1]));
+        Assert.Equal(2, after.RootElement.GetProperty("artifacts").GetProperty("coverageFiles").GetInt32());
+        var origin = after.RootElement.GetProperty("selectedFrom");
+        Assert.Equal(3, origin.GetProperty("projectCount").GetInt32());
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(timings))),
+            origin.GetProperty("timingsSha256").GetString());
+        Assert.Equal(original, File.ReadAllText(timings));
+    }
+
+    [Theory]
+    [InlineData("unselected-failed")]
+    [InlineData("missing-solution-project")]
+    [InlineData("native-outside-solution")]
+    [InlineData("configuration")]
+    [InlineData("oversized")]
+    public void SolutionCollectionRejectsIncompleteRunsBeforeNarrowing(string defect)
+    {
+        using var temp = TestDirectory.Create();
+        var timings = temp.WriteFile("collection/timings.json", SolutionTimings(defect == "unselected-failed" ? 1 : 0));
+        string[] solution = defect == "missing-solution-project"
+            ? ["A.Tests", "B.Tests", "C.Tests", "D.Tests"] : ["A.Tests", "B.Tests", "C.Tests"];
+        string[] native = defect == "native-outside-solution" ? ["A.Tests", "Other.Tests"] : ["A.Tests"];
+
+        Assert.Throws<InvalidDataException>(() => NativeCoverageCaptureInputs.FromSolutionCollection(
+            Path.GetDirectoryName(timings)!, solution, native, defect == "configuration" ? "Debug" : "Release",
+            defect == "oversized" ? 2 : 4096, TestPathUtils.PathUnder(temp.Path, "output")));
+    }
+
+    private static string SolutionTimings(int unselectedExitCode = 0) => JsonSerializer.Serialize(new
+    {
+        configuration = "Release",
+        coverageDriver = "collector",
+        merge = new { exitCode = 0 },
+        artifacts = new { coverageFiles = 3 },
+        projects = new[] { "A.Tests", "B.Tests", "C.Tests" }.Select(project => new
+        {
+            project,
+            exitCode = project == "B.Tests" ? unselectedExitCode : 0,
+            executionStatus = "completed",
+            coverageArtifactStatus = "produced",
+            coverageFile = project + ".xml"
+        })
+    });
+
+    [Theory]
+    [InlineData("native", "Linux", "--collection-root", null)]
+    [InlineData("native", "Windows", "--solution-collection-root", null)]
+    [InlineData("native", "Darwin", "--solution-collection-root", null)]
+    [InlineData("native", "Linux", "--solution-collection-root", "--collection-root")]
+    [InlineData("native", "Linux", "--solution-collection-root", "--raw-index")]
+    [InlineData("native", "Linux", "--solution-collection-root", "--timings")]
+    [InlineData("fanin", "Linux", "--solution-collection-root", null)]
+    public async Task CollectionSelectorsMustMatchThePlatformScope(string operation, string platform, string selector, string? extra)
+    {
+        using var temp = TestDirectory.Create();
+        var repositoryRoot = GitRepositoryRootResolver.FindRepositoryRoot(AppContext.BaseDirectory);
+        var (assembly, configuration) = FindDogfoodAssembly(repositoryRoot);
+        var output = TestPathUtils.PathUnder(temp.Path, "result");
+        var arguments = new List<string>
+        {
+            assembly, "--operation", operation, "--repository", TestPathUtils.PathUnder(temp.Path, "missing-source"),
+            "--cli", TestPathUtils.PathUnder(temp.Path, "appsurface"), "--output", output, "--configuration", configuration,
+            "--native-platform", platform, selector, TestPathUtils.PathUnder(temp.Path, "collection")
+        };
+        if (extra is not null) arguments.AddRange([extra, TestPathUtils.PathUnder(temp.Path, "extra")]);
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = new CoverageRunProcessRequest("dotnet", arguments, repositoryRoot, null, null, CoverageRunProcessLease.Detached());
+        var result = await new CliWrapCoverageRunProcessRunner().RunAsync(request, deadline.Token);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("ASCOV311 Dogfood failed at options (ArgumentException).", result.StandardError);
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
     public void ReplayInputsRetainExplicitIndexAndTimingsPaths()
     {
         using var temp = TestDirectory.Create();
@@ -339,7 +439,7 @@ public sealed class CoverageDogfoodDiagnosticsTests
         foreach (var option in modeOptions.Where(option => option != omittedOption))
         {
             arguments.Add(option);
-            arguments.Add(option == "--native-platform" ? "Linux" : TestPathUtils.PathUnder(temp.Path, option[2..]));
+            arguments.Add(option == "--native-platform" ? "Windows" : TestPathUtils.PathUnder(temp.Path, option[2..]));
         }
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));

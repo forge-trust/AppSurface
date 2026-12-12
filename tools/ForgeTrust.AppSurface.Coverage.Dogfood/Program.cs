@@ -33,7 +33,7 @@ internal static class CoverageDogfood
         if (args.Length == 1 && args[0] == "--help")
         {
             Console.WriteLine("Print the ordered test filter with --print-test-filter native|shared-cli|lifecycle-cli.");
-            Console.WriteLine("Native inputs: --collection-root <coverage-run-output> or --raw-index <project-to-original-json> --timings <json>.");
+            Console.WriteLine("Native inputs: --collection-root <coverage-run-output> (Windows|Darwin), --solution-collection-root <full-solution-coverage-run-output> (Linux), or --raw-index <project-to-original-json> --timings <json>.");
             Console.WriteLine("AppSurface policy adapter: --operation native|fanin --repository <clean-root> --cli <installed-appsurface> --output <fresh-parent> --configuration Debug|Release [--contract-version 2|3 (default 2)] [--diff-policy-id appsurface-visual-baseline-png-v1 (v3 only)] [--native-platform Linux|Windows|Darwin] [--primary <report> --timings <json> --native-inputs <directory> --diff-base <ref>] --run-scope <repository> --run-id <id> --attempt <positive-integer>");
             return 0;
         }
@@ -47,7 +47,7 @@ internal static class CoverageDogfood
             }
             if (args.Length % 2 != 0) throw new ArgumentException();
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
-            var allowed = new[] { "operation", "repository", "cli", "output", "configuration", "contract-version", "diff-policy-id", "native-platform", "collection-root", "raw-index", "primary", "timings", "native-inputs", "diff-base", "run-scope", "run-id", "attempt" }.ToHashSet(StringComparer.Ordinal);
+            var allowed = new[] { "operation", "repository", "cli", "output", "configuration", "contract-version", "diff-policy-id", "native-platform", "collection-root", "solution-collection-root", "raw-index", "primary", "timings", "native-inputs", "diff-base", "run-scope", "run-id", "attempt" }.ToHashSet(StringComparer.Ordinal);
             for (var i = 0; i < args.Length; i += 2)
                 if (!args[i].StartsWith("--", StringComparison.Ordinal) || !allowed.Contains(args[i][2..]) || !options.TryAdd(args[i][2..], args[i + 1])) throw new ArgumentException();
             var root = Path.GetFullPath(RequireOption(options, "repository"));
@@ -83,6 +83,10 @@ internal static class CoverageDogfood
             var collectionInputs = operationArguments is CollectionArguments collection
                 ? NativeCoverageCaptureInputs.FromCollection(collection.Root, nativeProjects, checked((int)limits.JsonBytes))
                 : null;
+            byte[]? selectedTimings = null;
+            if (operationArguments is SolutionCollectionArguments solutionCollection)
+                (collectionInputs, selectedTimings) = NativeCoverageCaptureInputs.FromSolutionCollection(solutionCollection.Root,
+                    projects, nativeProjects, configuration, checked((int)limits.JsonBytes), output);
             var measurements = new InvocationMeasurements();
             string gitVersion = "not-checked-v2";
             string commit;
@@ -113,7 +117,9 @@ internal static class CoverageDogfood
             var policy = new CoverageFanInPolicy(new(commit, tree, sdk.Trim(), configuration),
                 new("github-actions", RequireOption(options, "run-scope"), RequireOption(options, "run-id"),
                     int.Parse(RequireOption(options, "attempt"), CultureInfo.InvariantCulture)),
-                projects, new[] { "Linux", "Windows", "Darwin" }.Select(x => new CoverageSupplement(x.ToLowerInvariant(), x, nativeFilter, nativeProjects)).ToArray(),
+                projects, new[] { "Linux", "Windows", "Darwin" }.Select(x => new CoverageSupplement(x.ToLowerInvariant(), x,
+                    // Linux reuses the unfiltered solution collection instead of repeating the selected tests.
+                    x == "Linux" ? NativeCoverageCaptureInputs.UnfilteredScope : nativeFilter, nativeProjects)).ToArray(),
                 diffBase is not null
                     ? new(CoverageGateMode.AggregateAndPatch, DiffBase: diffBase) : new(CoverageGateMode.AggregateOnly),
                 Limits: limits)
@@ -137,6 +143,11 @@ internal static class CoverageDogfood
                 ? null : CoverageFanInNativeInputs.Discover(fanIn.NativeInputs, policy.Supplements.Select(x => x.Id));
             stage = "prepare-output";
             Directory.CreateDirectory(output);
+            if (selectedTimings is not null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(collectionInputs!.TimingsPath)!);
+                await File.WriteAllBytesAsync(collectionInputs.TimingsPath, selectedTimings);
+            }
             var accounting = new List<OperationAccounting>();
             async Task Invoke(string operation, object request, string suffix)
             {
@@ -216,6 +227,10 @@ internal static class CoverageDogfood
         if (hasCollectionRoot && (operation != "native" || options.ContainsKey("raw-index") || options.ContainsKey("timings")))
             throw new ArgumentException("--collection-root is valid only for native capture and cannot be combined with explicit replay inputs.");
 
+        var hasSolutionCollectionRoot = options.ContainsKey("solution-collection-root");
+        if (hasSolutionCollectionRoot && (operation != "native" || hasCollectionRoot || options.ContainsKey("raw-index") || options.ContainsKey("timings")))
+            throw new ArgumentException("--solution-collection-root is valid only for native capture and cannot be combined with other inputs.");
+
         if (operation == "fanin")
             return new FanInArguments(RequireOption(options, "primary"), RequireOption(options, "timings"),
                 RequireOption(options, "native-inputs"));
@@ -223,6 +238,11 @@ internal static class CoverageDogfood
         if (operation != "native") throw new ArgumentException();
         var platform = RequireOption(options, "native-platform");
         if (platform is not ("Linux" or "Windows" or "Darwin")) throw new ArgumentException();
+        // The policy declares unfiltered Linux execution and filtered Windows/Darwin execution.
+        if (platform == "Linux" ? hasCollectionRoot : hasSolutionCollectionRoot)
+            throw new ArgumentException("Linux uses --solution-collection-root; Windows and Darwin use --collection-root.");
+        if (hasSolutionCollectionRoot)
+            return new SolutionCollectionArguments(platform, RequireOption(options, "solution-collection-root"));
         return hasCollectionRoot
             ? new CollectionArguments(platform, RequireOption(options, "collection-root"))
             : new ReplayArguments(platform, RequireOption(options, "raw-index"), RequireOption(options, "timings"));
@@ -234,6 +254,7 @@ internal static class CoverageDogfood
     private abstract record OperationArguments;
     private abstract record NativeArguments(string Platform) : OperationArguments;
     private sealed record CollectionArguments(string Platform, string Root) : NativeArguments(Platform);
+    private sealed record SolutionCollectionArguments(string Platform, string Root) : NativeArguments(Platform);
     private sealed record ReplayArguments(string Platform, string RawIndex, string Timings) : NativeArguments(Platform);
     private sealed record FanInArguments(string Primary, string Timings, string NativeInputs) : OperationArguments;
 
