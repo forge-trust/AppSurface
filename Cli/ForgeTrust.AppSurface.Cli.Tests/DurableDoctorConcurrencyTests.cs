@@ -373,9 +373,11 @@ public sealed class DurableDoctorConcurrencyTests
         var clock = new DoctorManualClock();
         var targetStage = fenceBlocked ? DurableDoctorStage.Fence : DurableDoctorStage.Schema;
         var enteredTarget = Signal();
+        var closed = Signal();
         var service = new DurableDoctorService(clock, (stage, _) =>
         {
             if (stage == targetStage) enteredTarget.TrySetResult();
+            if (stage == DurableDoctorStage.Closed) closed.TrySetResult();
             return ValueTask.CompletedTask;
         });
         var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, applicationName),
@@ -392,7 +394,13 @@ public sealed class DurableDoctorConcurrencyTests
             clock.Advance(workDeadline);
             var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call.WaitAsync(testDeadline.Token));
             Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
-            Assert.Equal(["deadline"], failure.Categories);
+            // Cancellation during a table read can leave the transaction or explicit fence
+            // release unconfirmed. The service still has to close the owned connector.
+            if (!fenceBlocked && failure.Categories.Count == 2)
+                Assert.Equal(["deadline", "cleanup"], failure.Categories);
+            else
+                Assert.Equal(["deadline"], failure.Categories);
+            Assert.True(closed.Task.IsCompletedSuccessfully, "Doctor returned before closing its owned session.");
         }
         finally
         {
