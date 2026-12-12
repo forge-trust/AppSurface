@@ -230,7 +230,14 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 The default `--mode check` exits 1 when the checked-in policy differs from the generated one, and
 `ScopedCoverageRoutesTests.CheckedInPolicy_IsExactlyTheGeneratedRoutes` enforces the same thing in the test suite.
 Generation fails without writing when an area directory is not exactly one project, contains another
-project, or has no affected test project, or when a solution test project references no source project.
+project, or has no affected test project, when an `extraTests` entry is not a solution test project or is
+already derived, or when a solution test project references no source project.
+
+Each area has an `id`, its `directories`, and an optional `extraTests` list. Use `extraTests` for a test project
+that opens or runs an area file by path, which no project reference shows. For example,
+`ForgeTrust.AppSurface.Config.Tests` launches `examples/console-app` with `dotnet run`, so the `example-console`
+area names it.
+
 Area profiles copy the policy's own `packages` profile producers and obligations, so package checks keep a
 single definition.
 
@@ -238,14 +245,16 @@ The policy has two kinds of route:
 
 - `scoped-<area>` covers a leaf package area, such as `scoped-web-push` for
   `Web/ForgeTrust.AppSurface.Web.Push/**`. It declares every test project that compiles, links or
-  transitively references a routed directory, plus `package-checks`. Rules for `<dir>/**/*.csproj`
-  (profile `code`) and `<dir>/**/*.md` (profile `packages`) outrank the area rule. That keeps a project
-  file edit on the repository-wide gate and a README edit on package checks alone.
+  transitively references a routed directory, its `extraTests`, and `package-checks`. Rules for
+  `<dir>/**/*.csproj` and `<dir>/**/packages*.lock.json` (profile `code`) and `<dir>/**/*.md` (profile
+  `packages`) outrank the area rule. That keeps a project or lock file edit on the repository-wide gate and a
+  README edit on package checks alone.
 - `scoped-tests-<project>` covers one solution test project directory, such as `scoped-tests-cli-tests`.
   It runs that project and any test project that references it. As an anchor it declares the first
   non-test project the tests reference. A change confined to tests usually has no measurable source
   lines, and the contract accepts that only because the changed path lies inside a declared test
-  project.
+  project. Project and lock files in the directory use the `coverage` profile instead, because
+  repository-wide tests read every one of them.
 
 Each route is a `coverage` producer whose ID starts with `scoped-` and that declares a `coverageScope`.
 `ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding exactly that
@@ -265,7 +274,9 @@ scoped route never starts the native matrix.
 
 **Decision.** Only leaf areas are routed. Core, Web, Evidence, the CLI, Aspire, RazorWire, Docs and the
 validation tool keep the repository-wide gate. Their transitive dependents include the slowest suites,
-so a route for them would save nothing and could miss a consumer. Pushes to `main`, schedules and
+so a route for them would save nothing and could miss a consumer. `examples/durable-postgresql` is not routed
+either: the Cli, Docs and PackageIndex suites read its files by path, so a correct route would run three slow
+suites. Prefer `extraTests` for one fast reader and no route for several slow ones. Pushes to `main`, schedules and
 manual runs pass `--full-coverage true`. That projects the coverage lane onto `solution-coverage` from
 the conservative profile, so the repository-wide aggregate gate still runs after every merge. Pull
 requests pass `--full-coverage false`. The `coverage-evidence-plan` job makes that event decision once and
@@ -277,8 +288,11 @@ plan and run that disagree derive different lane policy IDs. Locally, `--operati
 
 - Adding a project, a `ProjectReference` or a linked item can change a route. Rerun
   `--operation scoped-routes --mode write` and commit the policy; the check fails until you do.
-  `RepositoryScopedCoverageRoutingTests` independently fails when a route misses a test project that
-  compiles, links or references a routed directory, and names the project.
+- The generator cannot see a test that opens or runs a routed file by path. Before adding an area, or a test that
+  reads another project's files, search the test projects for the directory and file names. Add the reader to
+  `extraTests`, drop the area, or add a hand-written `coverage` rule with precedence 50 for the shared files, as
+  `path-policy-fixtures-docs` does. A missed reader passes the pull request and first fails in the
+  repository-wide gate on `main`.
 - The generator reads only tracked project files, so `git add` a new project before regenerating. It reads
   project XML literally: references, linked items and `AssemblyName` that depend on MSBuild conditions or
   properties are not evaluated, so keep such projects out of the area list.

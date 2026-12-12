@@ -2651,6 +2651,7 @@
           "timeoutSeconds": 3600,
           "coverageScope": {
             "projects": [
+              "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
               "Console/ForgeTrust.AppSurface.Console.Tests/ForgeTrust.AppSurface.Console.Tests.csproj"
             ],
             "sources": [
@@ -2721,129 +2722,6 @@
           "rationale": "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
           "requiredProducerIds": [
             "scoped-example-console"
-          ],
-          "requiredAssertionId": "appsurface/coverage/patch-scoped@1"
-        },
-        {
-          "id": "package-checks-0",
-          "riskClass": "repository-change",
-          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
-          "requiredProducerIds": [
-            "package-checks"
-          ],
-          "requiredAssertionId": "package/manifest@1"
-        },
-        {
-          "id": "package-checks-1",
-          "riskClass": "repository-change",
-          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
-          "requiredProducerIds": [
-            "package-checks"
-          ],
-          "requiredAssertionId": "package/generated-docs@1"
-        },
-        {
-          "id": "package-checks-2",
-          "riskClass": "repository-change",
-          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
-          "requiredProducerIds": [
-            "package-checks"
-          ],
-          "requiredAssertionId": "package/archives-and-consumers@1"
-        }
-      ]
-    },
-    {
-      "id": "scoped-example-durable-postgresql",
-      "scope": "Targeted",
-      "resources": [],
-      "producers": [
-        {
-          "id": "scoped-example-durable-postgresql",
-          "kind": "coverage",
-          "version": "1.0.0",
-          "requiredResources": [],
-          "assertionIds": [
-            "appsurface/coverage/patch-scoped@1"
-          ],
-          "artifactSlots": [
-            {
-              "logicalName": "scoped-coverage-receipt",
-              "relativeRoot": "coverage-scope",
-              "mediaType": "application/json",
-              "required": true,
-              "maximumBytes": 262144
-            }
-          ],
-          "timeoutSeconds": 3600,
-          "coverageScope": {
-            "projects": [
-              "examples/durable-postgresql.tests/DurablePostgreSqlLocalExample.Tests.csproj"
-            ],
-            "sources": [
-              {
-                "pattern": "examples/durable-postgresql/**",
-                "assembly": "DurablePostgreSqlLocalExample"
-              }
-            ],
-            "minPatchLinePercent": 95,
-            "minPatchBranchPercent": 85,
-            "patchLineMode": "codecov",
-            "tolerancePercent": 0.5
-          }
-        },
-        {
-          "id": "package-checks",
-          "kind": "repository-validation",
-          "version": "1.0.0",
-          "requiredResources": [],
-          "assertionIds": [
-            "package/manifest@1",
-            "package/generated-docs@1",
-            "package/archives-and-consumers@1"
-          ],
-          "artifactSlots": [
-            {
-              "logicalName": "result",
-              "relativeRoot": "proof",
-              "mediaType": "application/json",
-              "required": true,
-              "maximumBytes": 1048576
-            },
-            {
-              "logicalName": "transcript",
-              "relativeRoot": "proof",
-              "mediaType": "application/json",
-              "required": true,
-              "maximumBytes": 16777216
-            },
-            {
-              "logicalName": "package-manifest",
-              "relativeRoot": "proof",
-              "mediaType": "application/json",
-              "required": true,
-              "maximumBytes": 2097152
-            },
-            {
-              "logicalName": "package-report",
-              "relativeRoot": "proof",
-              "mediaType": "text/markdown",
-              "required": true,
-              "maximumBytes": 2097152
-            }
-          ],
-          "timeoutSeconds": 3600,
-          "coverageGate": null,
-          "coverageArtifactRetention": "managed"
-        }
-      ],
-      "obligations": [
-        {
-          "id": "scoped-example-durable-postgresql-0",
-          "riskClass": "repository-change",
-          "rationale": "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
-          "requiredProducerIds": [
-            "scoped-example-durable-postgresql"
           ],
           "requiredAssertionId": "appsurface/coverage/patch-scoped@1"
         },
@@ -6728,6 +6606,18 @@
       "precedence": 0
     },
     {
+      "id": "path-policy-fixtures-docs",
+      "pattern": "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/**",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "path-policy-fixtures-razorwire",
+      "pattern": "Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi/**",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-aspire-testing:Aspire/ForgeTrust.AppSurface.Aspire.Testing",
       "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Testing/**",
       "profileId": "scoped-aspire-testing",
@@ -6736,6 +6626,12 @@
     {
       "id": "scoped-aspire-testing:Aspire/ForgeTrust.AppSurface.Aspire.Testing:project",
       "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Testing/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-aspire-testing:Aspire/ForgeTrust.AppSurface.Aspire.Testing:lock",
+      "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Testing/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6758,6 +6654,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-auth-keycloak:Auth/ForgeTrust.AppSurface.Auth.Keycloak:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Keycloak/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-auth-keycloak:Auth/ForgeTrust.AppSurface.Auth.Keycloak:docs",
       "pattern": "Auth/ForgeTrust.AppSurface.Auth.Keycloak/**/*.md",
       "profileId": "packages",
@@ -6772,6 +6674,12 @@
     {
       "id": "scoped-auth-keycloak:Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc:project",
       "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-auth-keycloak:Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6794,6 +6702,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-auth-testing:Auth/ForgeTrust.AppSurface.Auth.Testing:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Testing/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-auth-testing:Auth/ForgeTrust.AppSurface.Auth.Testing:docs",
       "pattern": "Auth/ForgeTrust.AppSurface.Auth.Testing/**/*.md",
       "profileId": "packages",
@@ -6808,6 +6722,12 @@
     {
       "id": "scoped-auth-testing:Web/ForgeTrust.RazorWire.Auth.AspNetCore:project",
       "pattern": "Web/ForgeTrust.RazorWire.Auth.AspNetCore/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-auth-testing:Web/ForgeTrust.RazorWire.Auth.AspNetCore:lock",
+      "pattern": "Web/ForgeTrust.RazorWire.Auth.AspNetCore/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6830,6 +6750,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-auth-testing:examples/auth-web-razorwire-proof:lock",
+      "pattern": "examples/auth-web-razorwire-proof/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-auth-testing:examples/auth-web-razorwire-proof:docs",
       "pattern": "examples/auth-web-razorwire-proof/**/*.md",
       "profileId": "packages",
@@ -6844,6 +6770,12 @@
     {
       "id": "scoped-config-testing:Config/ForgeTrust.AppSurface.Config.Testing:project",
       "pattern": "Config/ForgeTrust.AppSurface.Config.Testing/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-config-testing:Config/ForgeTrust.AppSurface.Config.Testing:lock",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.Testing/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6866,6 +6798,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-durable-cloud-tasks:Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-durable-cloud-tasks:Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks:docs",
       "pattern": "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks/**/*.md",
       "profileId": "packages",
@@ -6880,6 +6818,12 @@
     {
       "id": "scoped-durable-cloud-tasks:examples/durable-external-activation:project",
       "pattern": "examples/durable-external-activation/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-durable-cloud-tasks:examples/durable-external-activation:lock",
+      "pattern": "examples/durable-external-activation/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6902,6 +6846,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-durable-testing:Durable/ForgeTrust.AppSurface.Durable.Testing:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Testing/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-durable-testing:Durable/ForgeTrust.AppSurface.Durable.Testing:docs",
       "pattern": "Durable/ForgeTrust.AppSurface.Durable.Testing/**/*.md",
       "profileId": "packages",
@@ -6916,6 +6866,12 @@
     {
       "id": "scoped-durable-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:project",
       "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-durable-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:lock",
+      "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6938,6 +6894,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-durabletask-adapters:Flow/ForgeTrust.AppSurface.Flow.DurableTask:lock",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.DurableTask/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-durabletask-adapters:Flow/ForgeTrust.AppSurface.Flow.DurableTask:docs",
       "pattern": "Flow/ForgeTrust.AppSurface.Flow.DurableTask/**/*.md",
       "profileId": "packages",
@@ -6952,6 +6914,12 @@
     {
       "id": "scoped-durabletask-adapters:Workers/ForgeTrust.AppSurface.Workers.DurableTask:project",
       "pattern": "Workers/ForgeTrust.AppSurface.Workers.DurableTask/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-durabletask-adapters:Workers/ForgeTrust.AppSurface.Workers.DurableTask:lock",
+      "pattern": "Workers/ForgeTrust.AppSurface.Workers.DurableTask/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -6974,6 +6942,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-observability:Observability/ForgeTrust.AppSurface.Observability:lock",
+      "pattern": "Observability/ForgeTrust.AppSurface.Observability/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-observability:Observability/ForgeTrust.AppSurface.Observability:docs",
       "pattern": "Observability/ForgeTrust.AppSurface.Observability/**/*.md",
       "profileId": "packages",
@@ -6988,6 +6962,12 @@
     {
       "id": "scoped-web-openapi:Web/ForgeTrust.AppSurface.Web.OpenApi:project",
       "pattern": "Web/ForgeTrust.AppSurface.Web.OpenApi/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-web-openapi:Web/ForgeTrust.AppSurface.Web.OpenApi:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.OpenApi/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7010,6 +6990,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-web-openapi:Web/ForgeTrust.AppSurface.Web.Scalar:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Scalar/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-web-openapi:Web/ForgeTrust.AppSurface.Web.Scalar:docs",
       "pattern": "Web/ForgeTrust.AppSurface.Web.Scalar/**/*.md",
       "profileId": "packages",
@@ -7024,6 +7010,12 @@
     {
       "id": "scoped-web-push:Web/ForgeTrust.AppSurface.Web.Push:project",
       "pattern": "Web/ForgeTrust.AppSurface.Web.Push/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-web-push:Web/ForgeTrust.AppSurface.Web.Push:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Push/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7046,6 +7038,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-web-push:examples/web-pwa-install:lock",
+      "pattern": "examples/web-pwa-install/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-web-push:examples/web-pwa-install:docs",
       "pattern": "examples/web-pwa-install/**/*.md",
       "profileId": "packages",
@@ -7060,6 +7058,12 @@
     {
       "id": "scoped-adoption-metrics:tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics:project",
       "pattern": "tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-adoption-metrics:tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics:lock",
+      "pattern": "tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7082,6 +7086,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-markdown-snippets:tools/ForgeTrust.AppSurface.MarkdownSnippets:lock",
+      "pattern": "tools/ForgeTrust.AppSurface.MarkdownSnippets/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-markdown-snippets:tools/ForgeTrust.AppSurface.MarkdownSnippets:docs",
       "pattern": "tools/ForgeTrust.AppSurface.MarkdownSnippets/**/*.md",
       "profileId": "packages",
@@ -7096,6 +7106,12 @@
     {
       "id": "scoped-example-aspire-apphost:examples/aspire-apphost:project",
       "pattern": "examples/aspire-apphost/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-example-aspire-apphost:examples/aspire-apphost:lock",
+      "pattern": "examples/aspire-apphost/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7118,6 +7134,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-example-dev-auth:examples/auth-aspnetcore-dev-auth:lock",
+      "pattern": "examples/auth-aspnetcore-dev-auth/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-example-dev-auth:examples/auth-aspnetcore-dev-auth:docs",
       "pattern": "examples/auth-aspnetcore-dev-auth/**/*.md",
       "profileId": "packages",
@@ -7132,6 +7154,12 @@
     {
       "id": "scoped-example-console:examples/console-app:project",
       "pattern": "examples/console-app/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-example-console:examples/console-app:lock",
+      "pattern": "examples/console-app/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7154,26 +7182,14 @@
       "precedence": 50
     },
     {
-      "id": "scoped-example-console:examples/local-secrets:docs",
-      "pattern": "examples/local-secrets/**/*.md",
-      "profileId": "packages",
-      "precedence": 50
-    },
-    {
-      "id": "scoped-example-durable-postgresql:examples/durable-postgresql",
-      "pattern": "examples/durable-postgresql/**",
-      "profileId": "scoped-example-durable-postgresql",
-      "precedence": 40
-    },
-    {
-      "id": "scoped-example-durable-postgresql:examples/durable-postgresql:project",
-      "pattern": "examples/durable-postgresql/**/*.csproj",
+      "id": "scoped-example-console:examples/local-secrets:lock",
+      "pattern": "examples/local-secrets/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
     {
-      "id": "scoped-example-durable-postgresql:examples/durable-postgresql:docs",
-      "pattern": "examples/durable-postgresql/**/*.md",
+      "id": "scoped-example-console:examples/local-secrets:docs",
+      "pattern": "examples/local-secrets/**/*.md",
       "profileId": "packages",
       "precedence": 50
     },
@@ -7186,6 +7202,12 @@
     {
       "id": "scoped-example-named-canary-lab:examples/named-canary-lab:project",
       "pattern": "examples/named-canary-lab/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-example-named-canary-lab:examples/named-canary-lab:lock",
+      "pattern": "examples/named-canary-lab/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7208,6 +7230,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-example-product-readiness-lab:examples/product-readiness-lab:lock",
+      "pattern": "examples/product-readiness-lab/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-example-product-readiness-lab:examples/product-readiness-lab:docs",
       "pattern": "examples/product-readiness-lab/**/*.md",
       "profileId": "packages",
@@ -7222,6 +7250,12 @@
     {
       "id": "scoped-example-product-readiness-lab:examples/product-readiness-lab-verifier:project",
       "pattern": "examples/product-readiness-lab-verifier/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-example-product-readiness-lab:examples/product-readiness-lab-verifier:lock",
+      "pattern": "examples/product-readiness-lab-verifier/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
@@ -7244,6 +7278,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-example-brochure-starter:examples/razorwire-brochure-starter:lock",
+      "pattern": "examples/razorwire-brochure-starter/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-example-brochure-starter:examples/razorwire-brochure-starter:docs",
       "pattern": "examples/razorwire-brochure-starter/**/*.md",
       "profileId": "packages",
@@ -7262,6 +7302,12 @@
       "precedence": 50
     },
     {
+      "id": "scoped-example-tenant-theme:examples/tenant-theme-selection:lock",
+      "pattern": "examples/tenant-theme-selection/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
       "id": "scoped-example-tenant-theme:examples/tenant-theme-selection:docs",
       "pattern": "examples/tenant-theme-selection/**/*.md",
       "profileId": "packages",
@@ -7274,10 +7320,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-aspire-testing-tests:project",
+      "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Testing.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-aspire-testing-tests:lock",
+      "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Testing.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-aspire-tests",
       "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Tests/**",
       "profileId": "scoped-tests-aspire-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-aspire-tests:project",
+      "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-aspire-tests:lock",
+      "pattern": "Aspire/ForgeTrust.AppSurface.Aspire.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-auth-aspnetcore-devauth-tests",
@@ -7286,10 +7356,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-auth-aspnetcore-devauth-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-aspnetcore-devauth-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-auth-aspnetcore-oidc-tests",
       "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.Tests/**",
       "profileId": "scoped-tests-auth-aspnetcore-oidc-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-auth-aspnetcore-oidc-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-aspnetcore-oidc-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-auth-aspnetcore-tests",
@@ -7298,10 +7392,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-auth-aspnetcore-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-aspnetcore-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-auth-aspire-keycloak-tests",
       "pattern": "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/**",
       "profileId": "scoped-tests-auth-aspire-keycloak-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-auth-aspire-keycloak-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-aspire-keycloak-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-auth-keycloak-tests",
@@ -7310,10 +7428,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-auth-keycloak-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-keycloak-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-auth-testing-tests",
       "pattern": "Auth/ForgeTrust.AppSurface.Auth.Testing.Tests/**",
       "profileId": "scoped-tests-auth-testing-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-auth-testing-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Testing.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-testing-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Testing.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-auth-tests",
@@ -7322,10 +7464,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-auth-tests:project",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-auth-tests:lock",
+      "pattern": "Auth/ForgeTrust.AppSurface.Auth.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-caching-tests",
       "pattern": "Caching/ForgeTrust.AppSurface.Caching.Tests/**",
       "profileId": "scoped-tests-caching-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-caching-tests:project",
+      "pattern": "Caching/ForgeTrust.AppSurface.Caching.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-caching-tests:lock",
+      "pattern": "Caching/ForgeTrust.AppSurface.Caching.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-cli-tests",
@@ -7334,10 +7500,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-cli-tests:project",
+      "pattern": "Cli/ForgeTrust.AppSurface.Cli.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-cli-tests:lock",
+      "pattern": "Cli/ForgeTrust.AppSurface.Cli.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-config-googlesecretmanager-tests",
       "pattern": "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests/**",
       "profileId": "scoped-tests-config-googlesecretmanager-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-config-googlesecretmanager-tests:project",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-config-googlesecretmanager-tests:lock",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-config-localsecrets-tests",
@@ -7346,10 +7536,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-config-localsecrets-tests:project",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.LocalSecrets.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-config-localsecrets-tests:lock",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.LocalSecrets.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-config-testing-tests",
       "pattern": "Config/ForgeTrust.AppSurface.Config.Testing.Tests/**",
       "profileId": "scoped-tests-config-testing-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-config-testing-tests:project",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.Testing.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-config-testing-tests:lock",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.Testing.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-config-tests",
@@ -7358,10 +7572,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-config-tests:project",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-config-tests:lock",
+      "pattern": "Config/ForgeTrust.AppSurface.Config.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-console-tests",
       "pattern": "Console/ForgeTrust.AppSurface.Console.Tests/**",
       "profileId": "scoped-tests-console-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-console-tests:project",
+      "pattern": "Console/ForgeTrust.AppSurface.Console.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-console-tests:lock",
+      "pattern": "Console/ForgeTrust.AppSurface.Console.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-dependency-autofac-tests",
@@ -7370,10 +7608,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-dependency-autofac-tests:project",
+      "pattern": "Dependency/ForgeTrust.AppSurface.Dependency.Autofac.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-dependency-autofac-tests:lock",
+      "pattern": "Dependency/ForgeTrust.AppSurface.Dependency.Autofac.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-deployment-gcpcloudrun-tests",
       "pattern": "Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun.Tests/**",
       "profileId": "scoped-tests-deployment-gcpcloudrun-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-deployment-gcpcloudrun-tests:project",
+      "pattern": "Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-deployment-gcpcloudrun-tests:lock",
+      "pattern": "Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-deployment-tests",
@@ -7382,10 +7644,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-deployment-tests:project",
+      "pattern": "Deployment/ForgeTrust.AppSurface.Deployment.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-deployment-tests:lock",
+      "pattern": "Deployment/ForgeTrust.AppSurface.Deployment.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-durable-googlecloudtasks-tests",
       "pattern": "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests/**",
       "profileId": "scoped-tests-durable-googlecloudtasks-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-durable-googlecloudtasks-tests:project",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-googlecloudtasks-tests:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-durable-postgresql-tests",
@@ -7394,10 +7680,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-durable-postgresql-tests:project",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-postgresql-tests:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-durable-provider-tests",
       "pattern": "Durable/ForgeTrust.AppSurface.Durable.Provider.Tests/**",
       "profileId": "scoped-tests-durable-provider-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-durable-provider-tests:project",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Provider.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-provider-tests:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Provider.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-durable-templates-tests",
@@ -7406,10 +7716,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-durable-templates-tests:project",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Templates.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-templates-tests:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Templates.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-durable-testing-tests",
       "pattern": "Durable/ForgeTrust.AppSurface.Durable.Testing.Tests/**",
       "profileId": "scoped-tests-durable-testing-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-durable-testing-tests:project",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Testing.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-testing-tests:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Testing.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-durable-tests",
@@ -7418,10 +7752,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-durable-tests:project",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-tests:lock",
+      "pattern": "Durable/ForgeTrust.AppSurface.Durable.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-evidence-readiness-tests",
       "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Readiness.Tests/**",
       "profileId": "scoped-tests-evidence-readiness-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-evidence-readiness-tests:project",
+      "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Readiness.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-evidence-readiness-tests:lock",
+      "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Readiness.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-flow-durabletask-tests",
@@ -7430,10 +7788,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-flow-durabletask-tests:project",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.DurableTask.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-flow-durabletask-tests:lock",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.DurableTask.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-flow-generators-tests",
       "pattern": "Flow/ForgeTrust.AppSurface.Flow.Generators.Tests/**",
       "profileId": "scoped-tests-flow-generators-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-flow-generators-tests:project",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.Generators.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-flow-generators-tests:lock",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.Generators.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-flow-tests",
@@ -7442,10 +7824,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-flow-tests:project",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-flow-tests:lock",
+      "pattern": "Flow/ForgeTrust.AppSurface.Flow.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-core-tests",
       "pattern": "ForgeTrust.AppSurface.Core.Tests/**",
       "profileId": "scoped-tests-core-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-core-tests:project",
+      "pattern": "ForgeTrust.AppSurface.Core.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-core-tests:lock",
+      "pattern": "ForgeTrust.AppSurface.Core.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-theming-tests",
@@ -7454,10 +7860,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-theming-tests:project",
+      "pattern": "ForgeTrust.AppSurface.Theming.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-theming-tests:lock",
+      "pattern": "ForgeTrust.AppSurface.Theming.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-intelligence-tests",
       "pattern": "Intelligence/ForgeTrust.AppSurface.Intelligence.Tests/**",
       "profileId": "scoped-tests-intelligence-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-intelligence-tests:project",
+      "pattern": "Intelligence/ForgeTrust.AppSurface.Intelligence.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-intelligence-tests:lock",
+      "pattern": "Intelligence/ForgeTrust.AppSurface.Intelligence.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-observability-tests",
@@ -7466,10 +7896,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-observability-tests:project",
+      "pattern": "Observability/ForgeTrust.AppSurface.Observability.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-observability-tests:lock",
+      "pattern": "Observability/ForgeTrust.AppSurface.Observability.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-postgresql-testing-tests",
       "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/**",
       "profileId": "scoped-tests-postgresql-testing-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-postgresql-testing-tests:project",
+      "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-postgresql-testing-tests:lock",
+      "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-docs-tests",
@@ -7478,10 +7932,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-docs-tests:project",
+      "pattern": "Web/ForgeTrust.AppSurface.Docs.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-docs-tests:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Docs.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-web-openapi-tests",
       "pattern": "Web/ForgeTrust.AppSurface.Web.OpenApi.Tests/**",
       "profileId": "scoped-tests-web-openapi-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-web-openapi-tests:project",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.OpenApi.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-web-openapi-tests:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.OpenApi.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-web-push-tests",
@@ -7490,10 +7968,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-web-push-tests:project",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Push.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-web-push-tests:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Push.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-web-scalar-tests",
       "pattern": "Web/ForgeTrust.AppSurface.Web.Scalar.Tests/**",
       "profileId": "scoped-tests-web-scalar-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-web-scalar-tests:project",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Scalar.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-web-scalar-tests:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Scalar.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-web-tailwind-tests",
@@ -7502,10 +8004,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-web-tailwind-tests:project",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Tailwind.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-web-tailwind-tests:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Tailwind.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-web-tests",
       "pattern": "Web/ForgeTrust.AppSurface.Web.Tests/**",
       "profileId": "scoped-tests-web-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-web-tests:project",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-web-tests:lock",
+      "pattern": "Web/ForgeTrust.AppSurface.Web.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-razorwire-auth-aspnetcore-tests",
@@ -7514,10 +8040,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-razorwire-auth-aspnetcore-tests:project",
+      "pattern": "Web/ForgeTrust.RazorWire.Auth.AspNetCore.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-razorwire-auth-aspnetcore-tests:lock",
+      "pattern": "Web/ForgeTrust.RazorWire.Auth.AspNetCore.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-razorwire-cli-tests",
       "pattern": "Web/ForgeTrust.RazorWire.Cli.Tests/**",
       "profileId": "scoped-tests-razorwire-cli-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-razorwire-cli-tests:project",
+      "pattern": "Web/ForgeTrust.RazorWire.Cli.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-razorwire-cli-tests:lock",
+      "pattern": "Web/ForgeTrust.RazorWire.Cli.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-razorwire-integrationtests",
@@ -7526,10 +8076,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-razorwire-integrationtests:project",
+      "pattern": "Web/ForgeTrust.RazorWire.IntegrationTests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-razorwire-integrationtests:lock",
+      "pattern": "Web/ForgeTrust.RazorWire.IntegrationTests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-razorwire-tests",
       "pattern": "Web/ForgeTrust.RazorWire.Tests/**",
       "profileId": "scoped-tests-razorwire-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-razorwire-tests:project",
+      "pattern": "Web/ForgeTrust.RazorWire.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-razorwire-tests:lock",
+      "pattern": "Web/ForgeTrust.RazorWire.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-workers-durabletask-tests",
@@ -7538,10 +8112,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-workers-durabletask-tests:project",
+      "pattern": "Workers/ForgeTrust.AppSurface.Workers.DurableTask.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-workers-durabletask-tests:lock",
+      "pattern": "Workers/ForgeTrust.AppSurface.Workers.DurableTask.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-workers-tests",
       "pattern": "Workers/ForgeTrust.AppSurface.Workers.Tests/**",
       "profileId": "scoped-tests-workers-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-workers-tests:project",
+      "pattern": "Workers/ForgeTrust.AppSurface.Workers.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-workers-tests:lock",
+      "pattern": "Workers/ForgeTrust.AppSurface.Workers.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-aspireapphostexample-tests",
@@ -7550,10 +8148,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-aspireapphostexample-tests:project",
+      "pattern": "examples/aspire-apphost.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-aspireapphostexample-tests:lock",
+      "pattern": "examples/aspire-apphost.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-authaspirekeycloaklocalseedstore-tests",
       "pattern": "examples/auth-aspire-keycloak-local-seed-store.tests/**",
       "profileId": "scoped-tests-authaspirekeycloaklocalseedstore-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-authaspirekeycloaklocalseedstore-tests:project",
+      "pattern": "examples/auth-aspire-keycloak-local-seed-store.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-authaspirekeycloaklocalseedstore-tests:lock",
+      "pattern": "examples/auth-aspire-keycloak-local-seed-store.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-authaspnetcoredevauthexample-tests",
@@ -7562,10 +8184,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-authaspnetcoredevauthexample-tests:project",
+      "pattern": "examples/auth-aspnetcore-dev-auth.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-authaspnetcoredevauthexample-tests:lock",
+      "pattern": "examples/auth-aspnetcore-dev-auth.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-authwebrazorwireproofexample-tests",
       "pattern": "examples/auth-web-razorwire-proof.tests/**",
       "profileId": "scoped-tests-authwebrazorwireproofexample-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-authwebrazorwireproofexample-tests:project",
+      "pattern": "examples/auth-web-razorwire-proof.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-authwebrazorwireproofexample-tests:lock",
+      "pattern": "examples/auth-web-razorwire-proof.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-durableexternalactivationexample-tests",
@@ -7574,10 +8220,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-durableexternalactivationexample-tests:project",
+      "pattern": "examples/durable-external-activation.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durableexternalactivationexample-tests:lock",
+      "pattern": "examples/durable-external-activation.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-durablepostgresqllocalexample-tests",
       "pattern": "examples/durable-postgresql.tests/**",
       "profileId": "scoped-tests-durablepostgresqllocalexample-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-durablepostgresqllocalexample-tests:project",
+      "pattern": "examples/durable-postgresql.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durablepostgresqllocalexample-tests:lock",
+      "pattern": "examples/durable-postgresql.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-namedcanarylab-tests",
@@ -7586,10 +8256,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-namedcanarylab-tests:project",
+      "pattern": "examples/named-canary-lab.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-namedcanarylab-tests:lock",
+      "pattern": "examples/named-canary-lab.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-productreadinesslab-tests",
       "pattern": "examples/product-readiness-lab.Tests/**",
       "profileId": "scoped-tests-productreadinesslab-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-productreadinesslab-tests:project",
+      "pattern": "examples/product-readiness-lab.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-productreadinesslab-tests:lock",
+      "pattern": "examples/product-readiness-lab.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-northstarbrochurestarter-tests",
@@ -7598,10 +8292,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-northstarbrochurestarter-tests:project",
+      "pattern": "examples/razorwire-brochure-starter.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-northstarbrochurestarter-tests:lock",
+      "pattern": "examples/razorwire-brochure-starter.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-webpwainstallexample-tests",
       "pattern": "examples/web-pwa-install.tests/**",
       "profileId": "scoped-tests-webpwainstallexample-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-webpwainstallexample-tests:project",
+      "pattern": "examples/web-pwa-install.tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-webpwainstallexample-tests:lock",
+      "pattern": "examples/web-pwa-install.tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-testing-tests",
@@ -7610,10 +8328,34 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-testing-tests:project",
+      "pattern": "tests/ForgeTrust.AppSurface.Testing.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-testing-tests:lock",
+      "pattern": "tests/ForgeTrust.AppSurface.Testing.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-durable-adoptionmetrics-tests",
       "pattern": "tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics.Tests/**",
       "profileId": "scoped-tests-durable-adoptionmetrics-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-durable-adoptionmetrics-tests:project",
+      "pattern": "tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-durable-adoptionmetrics-tests:lock",
+      "pattern": "tools/ForgeTrust.AppSurface.Durable.AdoptionMetrics.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     },
     {
       "id": "scoped-tests-markdownsnippets-tests",
@@ -7622,16 +8364,52 @@
       "precedence": 40
     },
     {
+      "id": "scoped-tests-markdownsnippets-tests:project",
+      "pattern": "tools/ForgeTrust.AppSurface.MarkdownSnippets.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-markdownsnippets-tests:lock",
+      "pattern": "tools/ForgeTrust.AppSurface.MarkdownSnippets.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-packageindex-tests",
       "pattern": "tools/ForgeTrust.AppSurface.PackageIndex.Tests/**",
       "profileId": "scoped-tests-packageindex-tests",
       "precedence": 40
     },
     {
+      "id": "scoped-tests-packageindex-tests:project",
+      "pattern": "tools/ForgeTrust.AppSurface.PackageIndex.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-packageindex-tests:lock",
+      "pattern": "tools/ForgeTrust.AppSurface.PackageIndex.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
       "id": "scoped-tests-release-tests",
       "pattern": "tools/ForgeTrust.AppSurface.Release.Tests/**",
       "profileId": "scoped-tests-release-tests",
       "precedence": 40
+    },
+    {
+      "id": "scoped-tests-release-tests:project",
+      "pattern": "tools/ForgeTrust.AppSurface.Release.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-release-tests:lock",
+      "pattern": "tools/ForgeTrust.AppSurface.Release.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
     }
   ]
 }

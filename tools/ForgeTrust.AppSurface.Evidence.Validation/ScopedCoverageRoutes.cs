@@ -14,7 +14,8 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Only the area list is authored. Everything else is derived: each area's affected test projects, its source patterns
+/// Only the area list is authored, including each area's <c>extraTests</c>: tests that open or run an area file by path,
+/// which no project reference shows. Everything else is derived: each area's affected test projects, its source patterns
 /// and assembly names, one test-only route per solution test project, and the routing rules. Area profiles copy the
 /// policy's own <c>packages</c> profile producers and obligations, so package checks have one definition. Generated
 /// profiles and rules are the policy's <c>scoped-</c> tail; hand-written entries before it are never touched.
@@ -23,7 +24,8 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// Run <c>--operation scoped-routes --mode write</c> after editing the area list or any project reference, and commit the
 /// regenerated policy. <c>--mode check</c>, the default, fails when the checked-in policy differs from the generated one.
 /// Generation also fails when an area directory is not exactly one project, contains another project, has no affected
-/// test project, or when a solution test project references no source project to anchor its route.
+/// test project, when an <c>extraTests</c> entry is not a solution test project or is already derived, or when a solution
+/// test project references no source project to anchor its route.
 /// </para>
 /// </remarks>
 internal static partial class ScopedCoverageRoutes
@@ -37,7 +39,7 @@ internal static partial class ScopedCoverageRoutes
     /// <summary>A rule precedence above the broad source rules, so a mapped area wins over the code profile.</summary>
     internal const int RoutePrecedence = 40;
 
-    /// <summary>A rule precedence above <see cref="RoutePrecedence"/>, so project files and docs inside an area keep their profiles.</summary>
+    /// <summary>A rule precedence above <see cref="RoutePrecedence"/>, so project files, lock files and docs inside a route keep their profiles.</summary>
     internal const int OverridePrecedence = 50;
 
     private const string Rationale =
@@ -52,7 +54,11 @@ internal static partial class ScopedCoverageRoutes
     /// <summary>One authored area: a route id and the source directories it answers for.</summary>
     /// <param name="Id">The route suffix; the profile and producer id is <c>scoped-</c> plus this value.</param>
     /// <param name="Directories">Repository-relative project directories, one project each.</param>
-    internal sealed record Area(string Id, IReadOnlyList<string> Directories);
+    /// <param name="ExtraTests">
+    /// Solution test projects that open or run files in the directories by path, such as <c>dotnet run --project</c> on an
+    /// example. Leave it empty unless such a test exists; when the test suite is slow, drop the area instead.
+    /// </param>
+    internal sealed record Area(string Id, IReadOnlyList<string> Directories, IReadOnlyList<string> ExtraTests);
 
     /// <summary>Generated routes, or the problems that prevented them.</summary>
     /// <param name="Profiles">The generated scoped profiles, in area order then test project order.</param>
@@ -103,7 +109,13 @@ internal static partial class ScopedCoverageRoutes
         var result = areas.Select(node => new Area(
                 node?["id"]?.GetValue<string>() ?? throw new InvalidDataException("Every scoped coverage area needs an id."),
                 (node["directories"] as JsonArray)?.Select(directory => directory!.GetValue<string>()).ToArray()
-                    ?? throw new InvalidDataException("Every scoped coverage area needs a directories array.")))
+                    ?? throw new InvalidDataException("Every scoped coverage area needs a directories array."),
+                node["extraTests"] switch
+                {
+                    null => [],
+                    JsonArray tests => tests.Select(test => test!.GetValue<string>()).ToArray(),
+                    _ => throw new InvalidDataException("A scoped coverage area's extraTests must be an array."),
+                }))
             .ToArray();
         if (result.Select(area => area.Id).Distinct(StringComparer.Ordinal).Count() != result.Length)
             throw new InvalidDataException("Scoped coverage area ids must be unique.");
@@ -122,8 +134,8 @@ internal static partial class ScopedCoverageRoutes
         var rules = root["rules"]!.AsArray();
         var packages = profiles.Single(profile => profile!["id"]!.GetValue<string>() == "packages")!;
         var generation = Generate(areas, graph, packages);
-        RemoveGenerated(profiles, node => node!["id"]!.GetValue<string>().StartsWith(ScopedCoverageProducer.IdPrefix, StringComparison.Ordinal));
-        RemoveGenerated(rules, node => node!["id"]!.GetValue<string>().StartsWith(ScopedCoverageProducer.IdPrefix, StringComparison.Ordinal));
+        RemoveGenerated(profiles);
+        RemoveGenerated(rules);
         foreach (var profile in generation.Profiles) profiles.Add(profile!.DeepClone());
         foreach (var rule in generation.Rules) rules.Add(rule!.DeepClone());
         // Match the checked-in file: two-space indentation, LF line endings and one trailing newline.
@@ -140,7 +152,7 @@ internal static partial class ScopedCoverageRoutes
         var problems = new List<string>();
         var profiles = new JsonArray();
         var rules = new JsonArray();
-        var sourceProjects = graph.Projects.Where(project => !RepositoryProjectGraph.IsTestProject(project)).ToArray();
+        var sourceProjects = graph.Projects.Where(project => !RepositorySolution.IsTestProject(project)).ToArray();
         foreach (var area in areas)
         {
             var id = ScopedCoverageProducer.IdPrefix + area.Id;
@@ -151,8 +163,15 @@ internal static partial class ScopedCoverageRoutes
                          RepositoryProjectGraph.IsUnder(RepositoryProjectGraph.DirectoryOf(project), directory)
                          && RepositoryProjectGraph.DirectoryOf(project) != directory)))
                 problems.Add($"{area.Id}: {nested} is nested inside a routed directory.");
-            var tests = graph.RequiredTests(area.Directories);
-            if (tests.Count == 0) problems.Add($"{area.Id}: no solution test project covers it.");
+            var derived = graph.RequiredTests(area.Directories);
+            foreach (var extra in area.ExtraTests)
+            {
+                if (!graph.SolutionTests.Contains(extra)) problems.Add($"{area.Id}: extra test {extra} is not a solution test project.");
+                else if (derived.Contains(extra)) problems.Add($"{area.Id}: extra test {extra} is already derived; remove it from extraTests.");
+            }
+
+            var tests = derived.Union(area.ExtraTests, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            if (tests.Length == 0) problems.Add($"{area.Id}: no solution test project covers it.");
 
             var profile = Profile(id, tests, sources.Select(project => graph[project]));
             foreach (var producer in packagesProfile["producers"]!.AsArray()) profile["producers"]!.AsArray().Add(producer!.DeepClone());
@@ -161,7 +180,7 @@ internal static partial class ScopedCoverageRoutes
             foreach (var directory in area.Directories)
             {
                 rules.Add(Rule($"{id}:{directory}", directory + "/**", id, RoutePrecedence));
-                rules.Add(Rule($"{id}:{directory}:project", directory + "/**/*.csproj", "code", OverridePrecedence));
+                AddDependencyRules(rules, $"{id}:{directory}", directory, "code");
                 rules.Add(Rule($"{id}:{directory}:docs", directory + "/**/*.md", "packages", OverridePrecedence));
             }
         }
@@ -169,7 +188,7 @@ internal static partial class ScopedCoverageRoutes
         foreach (var test in graph.SolutionTests)
         {
             var anchor = graph.Contains(test)
-                ? graph[test].References.Where(reference => !RepositoryProjectGraph.IsTestProject(reference) && graph.Contains(reference))
+                ? graph[test].References.Where(reference => !RepositorySolution.IsTestProject(reference) && graph.Contains(reference))
                     .Order(StringComparer.Ordinal).FirstOrDefault()
                 : null;
             if (anchor is null)
@@ -182,6 +201,7 @@ internal static partial class ScopedCoverageRoutes
             var directory = RepositoryProjectGraph.DirectoryOf(test);
             profiles.Add(Profile(id, graph.RequiredTests([directory]), [graph[anchor]]));
             rules.Add(Rule(id, directory + "/**", id, RoutePrecedence));
+            AddDependencyRules(rules, id, directory, "coverage");
         }
 
         return new Generation(profiles, rules, problems);
@@ -256,6 +276,13 @@ internal static partial class ScopedCoverageRoutes
         };
     }
 
+    // Repository-wide tests read every project and lock file, so a scoped run cannot answer for a change to one.
+    private static void AddDependencyRules(JsonArray rules, string idPrefix, string directory, string profileId)
+    {
+        rules.Add(Rule(idPrefix + ":project", directory + "/**/*.csproj", profileId, OverridePrecedence));
+        rules.Add(Rule(idPrefix + ":lock", directory + "/**/packages*.lock.json", profileId, OverridePrecedence));
+    }
+
     private static JsonObject Rule(string id, string pattern, string profileId, int precedence) => new()
     {
         ["id"] = id,
@@ -264,11 +291,12 @@ internal static partial class ScopedCoverageRoutes
         ["precedence"] = precedence,
     };
 
-    private static void RemoveGenerated(JsonArray array, Func<JsonNode?, bool> generated)
+    // A generated profile or rule is exactly one whose id starts with the scoped prefix.
+    private static void RemoveGenerated(JsonArray entries)
     {
-        for (var index = array.Count - 1; index >= 0; index--)
-            if (generated(array[index]))
-                array.RemoveAt(index);
+        for (var index = entries.Count - 1; index >= 0; index--)
+            if (entries[index]!["id"]!.GetValue<string>().StartsWith(ScopedCoverageProducer.IdPrefix, StringComparison.Ordinal))
+                entries.RemoveAt(index);
     }
 
     [GeneratedRegex("[^a-z0-9]+")]

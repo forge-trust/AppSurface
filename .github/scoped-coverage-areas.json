@@ -1,5 +1,5 @@
 {
-  "description": "Hand-chosen leaf package areas for scoped patch coverage routes. Run `dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation -- --operation scoped-routes --mode write` after editing this file or any project reference, then commit the regenerated .github/evidence.policy.json. Packages whose dependents include the slowest suites (Core, Web, Evidence, Cli, Aspire, RazorWire, Docs, the validation tool) are deliberately absent and keep the repository-wide gate. Every solution test project gets its own test-only route automatically.",
+  "description": "Hand-chosen leaf package areas for scoped patch coverage routes. Run `dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation -- --operation scoped-routes --mode write` after editing this file or any project reference, then commit the regenerated .github/evidence.policy.json. Packages whose dependents include the slowest suites (Core, Web, Evidence, Cli, Aspire, RazorWire, Docs, the validation tool) are deliberately absent and keep the repository-wide gate. examples/durable-postgresql is absent because the Cli, Docs and PackageIndex tests read its files by path. List a test in extraTests when it opens or runs an area file by path; the generator cannot see that. Every solution test project gets its own test-only route automatically.",
   "areas": [
     { "id": "aspire-testing", "directories": ["Aspire/ForgeTrust.AppSurface.Aspire.Testing"] },
     { "id": "auth-keycloak", "directories": ["Auth/ForgeTrust.AppSurface.Auth.Keycloak", "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc"] },
@@ -15,8 +15,7 @@
     { "id": "markdown-snippets", "directories": ["tools/ForgeTrust.AppSurface.MarkdownSnippets"] },
     { "id": "example-aspire-apphost", "directories": ["examples/aspire-apphost"] },
     { "id": "example-dev-auth", "directories": ["examples/auth-aspnetcore-dev-auth"] },
-    { "id": "example-console", "directories": ["examples/console-app", "examples/local-secrets"] },
-    { "id": "example-durable-postgresql", "directories": ["examples/durable-postgresql"] },
+    { "id": "example-console", "directories": ["examples/console-app", "examples/local-secrets"], "extraTests": ["Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj"] },
     { "id": "example-named-canary-lab", "directories": ["examples/named-canary-lab"] },
     { "id": "example-product-readiness-lab", "directories": ["examples/product-readiness-lab", "examples/product-readiness-lab-verifier"] },
     { "id": "example-brochure-starter", "directories": ["examples/razorwire-brochure-starter"] },

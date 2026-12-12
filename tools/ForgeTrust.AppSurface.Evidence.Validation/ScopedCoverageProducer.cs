@@ -43,7 +43,6 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
     private const string ReceiptRelativePath = EvidenceScopedCoverageContract.ReceiptRelativeRoot + "/" + EvidenceScopedCoverageContract.ReceiptFileName;
     private const int MaximumManifestBytes = 16 * 1024 * 1024;
     private const int MaximumCommandOutputBytes = 16 * 1024 * 1024;
-    private const string SolutionFileName = "ForgeTrust.AppSurface.slnx";
     private readonly RepositoryCheckSettings _settings;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
 
@@ -110,7 +109,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var work = PathUtils.PathUnder(Path.GetFullPath(_settings.OutputDirectory), OutputDirectoryName, Id);
         var run = PathUtils.PathUnder(work, "run");
-        var solution = PathUtils.PathUnder(root, SolutionFileName);
+        var solution = RepositorySolution.PathIn(root);
         try
         {
             if (!File.Exists(solution)

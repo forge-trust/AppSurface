@@ -49,18 +49,13 @@ internal sealed class RepositoryProjectGraph
     internal IReadOnlyList<string> SolutionTests { get; }
 
     /// <summary>Reads every tracked <c>*.csproj</c> and the solution's test projects from a checkout.</summary>
-    /// <param name="repository">The checkout root holding <c>ForgeTrust.AppSurface.slnx</c>.</param>
+    /// <param name="repository">The checkout root holding <see cref="RepositorySolution.FileName"/>.</param>
     /// <param name="cancellationToken">Stops the Git listing.</param>
     internal static async Task<RepositoryProjectGraph> LoadAsync(string repository, CancellationToken cancellationToken)
     {
         var root = System.IO.Path.GetFullPath(repository);
-        var solution = XDocument.Load(PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"));
-        var solutionTests = solution.Descendants("Project")
-            .Select(project => project.Attribute("Path")?.Value.Replace('\\', '/'))
-            .OfType<string>()
-            .Where(IsTestProject);
         var tracked = await RepositoryGitChanges.ListTrackedFilesAsync(root, "*.csproj", cancellationToken);
-        return new RepositoryProjectGraph(tracked.Select(path => ReadProject(root, path)), solutionTests);
+        return new RepositoryProjectGraph(tracked.Select(path => ReadProject(root, path)), RepositorySolution.ReadTestProjects(root));
     }
 
     /// <summary>Reads one project file's references, linked items and assembly name.</summary>
@@ -87,10 +82,6 @@ internal sealed class RepositoryProjectGraph
             string.IsNullOrEmpty(assembly) ? System.IO.Path.GetFileNameWithoutExtension(path) : assembly);
     }
 
-    /// <summary>Whether a project path names a test project by the repository's naming convention.</summary>
-    internal static bool IsTestProject(string path) =>
-        path.EndsWith(".Tests.csproj", StringComparison.Ordinal) || path.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal);
-
     /// <summary>The project's directory with <c>/</c> separators.</summary>
     internal static string DirectoryOf(string project)
     {
@@ -113,6 +104,10 @@ internal sealed class RepositoryProjectGraph
     /// The solution test projects that must run when files under any of the directories change: every test project that
     /// lies in, contains, links from or transitively references a project affected by those directories.
     /// </summary>
+    /// <remarks>
+    /// A test that only opens or runs a routed file by path is invisible here. An area names such a test in its
+    /// <c>extraTests</c>; see <see cref="ScopedCoverageRoutes.Area"/>.
+    /// </remarks>
     /// <param name="directories">Repository-relative directories.</param>
     /// <returns>The required test project paths in ordinal order.</returns>
     internal IReadOnlyList<string> RequiredTests(IReadOnlyCollection<string> directories)

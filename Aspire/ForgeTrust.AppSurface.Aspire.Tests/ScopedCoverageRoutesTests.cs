@@ -50,7 +50,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             Project("lib/Other/Other.csproj", assembly: "Custom.Other"),
             Project("lib/Unrelated.Tests/Unrelated.Tests.csproj", references: ["lib/Other/Other.csproj"]));
 
-        var generation = ScopedCoverageRoutes.Generate([new("a", ["lib/A"])], graph, JsonNode.Parse(PackagesProfile)!);
+        var generation = ScopedCoverageRoutes.Generate([new("a", ["lib/A"], [])], graph, JsonNode.Parse(PackagesProfile)!);
 
         Assert.Empty(generation.Problems);
         var area = generation.Profiles[0]!;
@@ -65,10 +65,10 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             scope["projects"]!.AsArray().Select(project => project!.GetValue<string>()));
         Assert.Equal("lib/A/**", scope["sources"]![0]!["pattern"]!.GetValue<string>());
         Assert.Equal(95, scope["minPatchLinePercent"]!.GetValue<decimal>());
-        Assert.Equal(["scoped-a:lib/A", "scoped-a:lib/A:project", "scoped-a:lib/A:docs"],
-            generation.Rules.Take(3).Select(rule => rule!["id"]!.GetValue<string>()));
-        Assert.Equal(["scoped-a", "code", "packages"], generation.Rules.Take(3).Select(rule => rule!["profileId"]!.GetValue<string>()));
-        Assert.Equal([40, 50, 50], generation.Rules.Take(3).Select(rule => rule!["precedence"]!.GetValue<int>()));
+        Assert.Equal(["scoped-a:lib/A", "scoped-a:lib/A:project", "scoped-a:lib/A:lock", "scoped-a:lib/A:docs"],
+            generation.Rules.Take(4).Select(rule => rule!["id"]!.GetValue<string>()));
+        Assert.Equal(["scoped-a", "code", "code", "packages"], generation.Rules.Take(4).Select(rule => rule!["profileId"]!.GetValue<string>()));
+        Assert.Equal([40, 50, 50, 50], generation.Rules.Take(4).Select(rule => rule!["precedence"]!.GetValue<int>()));
 
         // Every solution test project gets a test-only route anchored on its first referenced source project.
         var testRoutes = generation.Profiles.Skip(1).ToDictionary(profile => profile!["id"]!.GetValue<string>(), profile => profile!);
@@ -79,6 +79,68 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             aTests["projects"]!.AsArray().Select(project => project!.GetValue<string>()));
         Assert.Equal("Custom.Other", testRoutes["scoped-tests-unrelated-tests"]["producers"]![0]!["coverageScope"]!["sources"]![0]!["assembly"]!.GetValue<string>());
         Assert.Single(testRoutes["scoped-tests-a-tests"]["producers"]!.AsArray());
+        Assert.Equal(["scoped-tests-a-tests|lib/A.Tests/**|scoped-tests-a-tests|40",
+                "scoped-tests-a-tests:project|lib/A.Tests/**/*.csproj|coverage|50",
+                "scoped-tests-a-tests:lock|lib/A.Tests/**/packages*.lock.json|coverage|50"],
+            generation.Rules.Where(rule => rule!["pattern"]!.GetValue<string>().StartsWith("lib/A.Tests/", StringComparison.Ordinal))
+                .Select(rule => $"{rule!["id"]}|{rule["pattern"]}|{rule["profileId"]}|{rule["precedence"]}"));
+    }
+
+    [Fact]
+    public void Generate_AddsExtraTestsAndReportsUnknownOrRedundantOnes()
+    {
+        const string aTests = "lib/A.Tests/A.Tests.csproj";
+        const string reader = "lib/Reader.Tests/Reader.Tests.csproj";
+        var graph = Graph(
+            Project("lib/A/A.csproj"),
+            Project("lib/Other/Other.csproj"),
+            Project(aTests, references: ["lib/A/A.csproj"]),
+            Project(reader, references: ["lib/Other/Other.csproj"]));
+        ScopedCoverageRoutes.Generation Generate(params string[] extraTests) =>
+            ScopedCoverageRoutes.Generate([new("a", ["lib/A"], extraTests)], graph, JsonNode.Parse(PackagesProfile)!);
+
+        var valid = Generate(reader);
+
+        Assert.Empty(valid.Problems);
+        Assert.Equal([aTests, reader], valid.Profiles[0]!["producers"]![0]!["coverageScope"]!["projects"]!.AsArray()
+            .Select(project => project!.GetValue<string>()));
+        Assert.Equal(["a: extra test lib/Gone.Tests/Gone.Tests.csproj is not a solution test project."],
+            Generate("lib/Gone.Tests/Gone.Tests.csproj").Problems);
+        Assert.Equal([$"a: extra test {aTests} is already derived; remove it from extraTests."], Generate(aTests).Problems);
+    }
+
+    [Fact]
+    public void RequiredTests_SelectsContainingContainedAndTransitiveProjectsOnly()
+    {
+        const string container = "lib/Container.Tests/Container.Tests.csproj";
+        const string nested = "lib/Container.Tests/fixtures/app/nested/Nested.Tests.csproj";
+        const string transitive = "lib/Transitive.Tests/Transitive.Tests.csproj";
+        var graph = Graph(
+            Project(container),
+            Project(nested),
+            Project("lib/Middle/Middle.csproj", references: [container]),
+            Project(transitive, references: ["lib/Middle/Middle.csproj"]),
+            Project("lib/Container.Tests.Other/Other.Tests.csproj"));
+
+        // The directory lies inside one project, holds another, and shares only a name prefix with a third.
+        Assert.Equal([container, nested, transitive], graph.RequiredTests(["lib/Container.Tests/fixtures/app"]));
+        Assert.Empty(graph.RequiredTests(["lib/Elsewhere"]));
+    }
+
+    [Fact]
+    public void ReadTestProjects_NormalizesFiltersSortsAndDeduplicates()
+    {
+        File.WriteAllText(RepositorySolution.PathIn(_root), """
+            <Solution>
+              <Folder Name="/x/"><Project Path="b\B.IntegrationTests\B.IntegrationTests.csproj" /></Folder>
+              <Project Path="a/A/A.csproj" />
+              <Project Path="a/A.Tests/A.Tests.csproj" />
+              <Project Path="a\A.Tests\A.Tests.csproj" />
+              <Project />
+            </Solution>
+            """);
+
+        Assert.Equal(["a/A.Tests/A.Tests.csproj", "b/B.IntegrationTests/B.IntegrationTests.csproj"], RepositorySolution.ReadTestProjects(_root));
     }
 
     [Fact]
@@ -91,7 +153,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             Project("lib/Orphan.Tests/Orphan.Tests.csproj", references: ["lib/Orphan.Helpers.Tests/Orphan.Helpers.Tests.csproj"]));
 
         var generation = ScopedCoverageRoutes.Generate(
-            [new("nested", ["lib/A"]), new("missing", ["lib/Missing"]), new("lonely", ["lib/Lonely"])],
+            [new("nested", ["lib/A"], []), new("missing", ["lib/Missing"], []), new("lonely", ["lib/Lonely"], [])],
             graph, JsonNode.Parse(PackagesProfile)!);
 
         Assert.Contains(generation.Problems, problem => problem.StartsWith("nested: lib/A/Nested/Nested.csproj is nested", StringComparison.Ordinal));
@@ -123,9 +185,20 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
     [InlineData("{}")]
     [InlineData("""{"areas":[{"directories":["a"]}]}""")]
     [InlineData("""{"areas":[{"id":"a"}]}""")]
+    [InlineData("""{"areas":[{"id":"a","directories":["a"],"extraTests":"x"}]}""")]
     [InlineData("""{"areas":[{"id":"a","directories":["a"]},{"id":"a","directories":["b"]}]}""")]
     public void ReadAreas_RejectsMalformedAreaLists(string json) =>
         Assert.Throws<InvalidDataException>(() => ScopedCoverageRoutes.ReadAreas(Encoding.UTF8.GetBytes(json)));
+
+    [Fact]
+    public void ReadAreas_ReadsOptionalExtraTests()
+    {
+        var areas = ScopedCoverageRoutes.ReadAreas(Encoding.UTF8.GetBytes(
+            """{"areas":[{"id":"a","directories":["a"],"extraTests":["x/X.Tests.csproj"]},{"id":"b","directories":["b"]}]}"""));
+
+        Assert.Equal(["x/X.Tests.csproj"], areas[0].ExtraTests);
+        Assert.Empty(areas[1].ExtraTests);
+    }
 
     [Fact]
     public void Render_ReplacesOnlyTheGeneratedTailAndKeepsHandWrittenEntries()
@@ -136,7 +209,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             """;
         var graph = Graph(Project("lib/A/A.csproj"), Project("lib/A.Tests/A.Tests.csproj", references: ["lib/A/A.csproj"]));
 
-        var (rendered, generation) = ScopedCoverageRoutes.Render(Encoding.UTF8.GetBytes(policy), [new("a", ["lib/A"])], graph);
+        var (rendered, generation) = ScopedCoverageRoutes.Render(Encoding.UTF8.GetBytes(policy), [new("a", ["lib/A"], [])], graph);
 
         Assert.Empty(generation.Problems);
         var text = Encoding.UTF8.GetString(rendered);
@@ -236,7 +309,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
     }
 
     private static RepositoryProjectGraph Graph(params RepositoryProject[] projects) =>
-        new(projects, projects.Select(project => project.Path).Where(RepositoryProjectGraph.IsTestProject));
+        new(projects, projects.Select(project => project.Path).Where(RepositorySolution.IsTestProject));
 
     private static RepositoryProject Project(string path, string[]? references = null, string[]? links = null, string? assembly = null) =>
         new(path, references ?? [], links ?? [], assembly ?? Path.GetFileNameWithoutExtension(path));

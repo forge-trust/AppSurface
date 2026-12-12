@@ -7,8 +7,10 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 /// <summary>
-/// Pins how the checked-in policy routes pull requests to scoped patch coverage, and guards every scoped route
-/// against the real project graph so a route can never skip a test project that compiles or references its sources.
+/// Pins how the checked-in policy routes pull requests to scoped patch coverage. <see cref="ScopedCoverageRoutesTests"/>
+/// proves that the routes are exactly the generated ones and that generation selects every test project that contains,
+/// links or references a routed directory. Neither can detect a test that only opens or runs a routed file by path; an
+/// area must name that test in its <c>extraTests</c>.
 /// </summary>
 [Collection("Native evidence program")]
 public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
@@ -29,6 +31,15 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
             ["scoped-tests-web-push-tests", "scoped-web-push"], false },
         // A project file can change what other assemblies receive, so it keeps the repository-wide gate.
         { ["Web/ForgeTrust.AppSurface.Web.Push/ForgeTrust.AppSurface.Web.Push.csproj"], "coverage", ["solution-coverage"], true },
+        // Repository-wide tests read every project and lock file, so neither takes a scoped route.
+        { ["Web/ForgeTrust.AppSurface.Web.Push/packages.lock.json"], "coverage", ["solution-coverage"], true },
+        { ["Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj"], "coverage", ["solution-coverage"], false },
+        { ["Cli/ForgeTrust.AppSurface.Cli.Tests/packages.lock.json"], "coverage", ["solution-coverage"], false },
+        // The path-policy tests in another project read these fixtures by path.
+        { ["Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/ApiFixtures.cs"], "coverage", ["solution-coverage"], false },
+        { ["Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi/ApiFixtures.cs"], "coverage", ["solution-coverage"], false },
+        // Slow suites in three other projects read this example's files by path, so it has no area route.
+        { ["examples/durable-postgresql/Program.cs"], "coverage", ["solution-coverage"], true },
         // Package documentation stays a package-only check.
         { ["Web/ForgeTrust.AppSurface.Web.Push/README.md"], null, ["package-checks"], false },
         // A test-only change runs only the changed test project.
@@ -57,6 +68,15 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         Assert.Equal(expectedProducers.Any(id => id == "solution-coverage" || id.StartsWith("scoped-", StringComparison.Ordinal)),
             selection.GetProperty("requiresCoverage").GetBoolean());
         Assert.Equal(plan.PlanDigest, new EvidencePlanner().Resolve(plan.PolicySnapshot!, plan.ChangedPaths).PlanDigest);
+    }
+
+    [Fact]
+    public async Task ConsoleExampleRoute_RunsTheConfigTestsThatLaunchTheExample()
+    {
+        var (plan, _) = await PlanAsync(["examples/console-app/Program.cs"], "coverage");
+
+        Assert.Contains("Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
+            Assert.Single(plan.Profile.Producers).CoverageScope!.Projects);
     }
 
     [Theory]
@@ -130,93 +150,6 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         Assert.Equal(RepositoryEvidenceWorkflow.Declaration("package-checks"),
             RepositoryEvidenceWorkflow.ExpectedDeclaration(RepositoryEvidenceWorkflow.Declaration("package-checks")), DeclarationComparer.Instance);
         Assert.Throws<ArgumentException>(() => RepositoryEvidenceWorkflow.ExpectedDeclaration(scoped with { Id = "x", CoverageScope = null }));
-    }
-
-    /// <summary>
-    /// The routing guard. A scoped route may only answer for a directory whose every consumer, by containment, by a
-    /// linked compile item or by a project reference, is executed by the route's declared test projects. Adding a
-    /// project that references a routed package without declaring its tests fails here with the missing project.
-    /// </summary>
-    [Fact]
-    public async Task ScopedRoutes_DeclareEveryTestProjectAffectedByTheirRoutedDirectories()
-    {
-        var graph = await RepositoryProjectGraph.LoadAsync(_repository, CancellationToken.None);
-        var policy = ReadPolicy();
-        var failures = new List<string>();
-        var scopedProfiles = policy.Profiles.Where(profile => profile.Producers.Any(ScopedCoverageProducer.IsScoped)).ToArray();
-        Assert.NotEmpty(scopedProfiles);
-        foreach (var profile in scopedProfiles)
-        {
-            var producer = Assert.Single(profile.Producers, ScopedCoverageProducer.IsScoped);
-            var scope = producer.CoverageScope!;
-            var declared = scope.Projects.ToHashSet(StringComparer.Ordinal);
-            foreach (var project in declared.Where(project => !graph.SolutionTests.Contains(project)))
-                failures.Add($"{producer.Id}: declared project {project} is not a solution test project.");
-
-            var sourceDirectories = new List<string>();
-            foreach (var source in scope.Sources)
-            {
-                var directory = TrimGlob(source.Pattern);
-                var project = directory is null ? null : graph.Projects.SingleOrDefault(candidate => RepositoryProjectGraph.DirectoryOf(candidate) == directory);
-                if (directory is null || project is null)
-                {
-                    failures.Add($"{producer.Id}: source {source.Pattern} is not '<project directory>/**'.");
-                    continue;
-                }
-
-                sourceDirectories.Add(directory);
-                if (graph[project].AssemblyName != source.Assembly)
-                    failures.Add($"{producer.Id}: source {source.Pattern} declares {source.Assembly}, the project builds {graph[project].AssemblyName}.");
-                foreach (var nested in graph.Projects.Where(other => other != project
-                             && RepositoryProjectGraph.IsUnder(RepositoryProjectGraph.DirectoryOf(other), directory)))
-                    failures.Add($"{producer.Id}: source {source.Pattern} contains another project {nested}.");
-            }
-
-            var testDirectories = declared.Select(RepositoryProjectGraph.DirectoryOf).ToArray();
-            var routed = policy.Rules.Where(rule => rule.ProfileId == profile.Id).ToArray();
-            Assert.NotEmpty(routed);
-            var routedDirectories = new List<string>();
-            foreach (var rule in routed)
-            {
-                var directory = RuleDirectory(rule.Pattern);
-                if (directory is null || !(sourceDirectories.Contains(directory) || testDirectories.Contains(directory)))
-                {
-                    failures.Add($"{producer.Id}: rule {rule.Id} ({rule.Pattern}) routes paths outside its declared sources and test projects.");
-                    continue;
-                }
-
-                routedDirectories.Add(directory);
-            }
-
-            foreach (var missing in graph.RequiredTests(routedDirectories).Where(test => !declared.Contains(test)))
-                failures.Add($"{producer.Id}: add {missing} to coverageScope.projects; it compiles or references a routed directory.");
-        }
-
-        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
-    }
-
-    [Fact]
-    public void ScopedRoutes_KeepProjectFilesOnTheRepositoryWideGate()
-    {
-        var policy = ReadPolicy();
-        var sourceRules = policy.Rules.Where(rule => rule.Id.StartsWith("scoped-", StringComparison.Ordinal)
-            && !rule.Id.StartsWith("scoped-tests-", StringComparison.Ordinal) && rule.Pattern.EndsWith("/**", StringComparison.Ordinal)).ToArray();
-
-        Assert.NotEmpty(sourceRules);
-        Assert.All(sourceRules, rule =>
-        {
-            var directory = rule.Pattern[..^3];
-            Assert.Contains(policy.Rules, other => other.Pattern == directory + "/**/*.csproj" && other.ProfileId == "code" && other.Precedence > rule.Precedence);
-        });
-    }
-
-    private static string? TrimGlob(string pattern) =>
-        pattern.EndsWith("/**", StringComparison.Ordinal) && !pattern[..^3].Contains('*') ? pattern[..^3] : null;
-
-    private static string? RuleDirectory(string pattern)
-    {
-        var index = pattern.IndexOf("/**", StringComparison.Ordinal);
-        return index > 0 && !pattern[..index].Contains('*') ? pattern[..index] : null;
     }
 
     private EvidencePolicy ReadPolicy() =>
