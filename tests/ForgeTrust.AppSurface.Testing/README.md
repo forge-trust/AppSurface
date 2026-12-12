@@ -18,6 +18,17 @@ The tests exercise both internal explicit-input overloads with temporary files a
 environment values. Keep these helpers limited to test subprocess host selection. Production
 command validation follows its own rules. [Resolver tests](../ForgeTrust.AppSurface.Testing.Tests/TestDotnetHostTests.cs)
 
+## Carry the SDK selection into fixtures
+
+The repository's [`global.json`](../../CONTRIBUTING.md#local-setup) does not apply to a subprocess started in
+temporary storage. When a test runs an SDK command there, call `TestSdkSelection.CopyTo(root)` on a directory at or
+above its working directory, or commit `ReadRepositoryConfiguration()` when the fixture is a Git repository. Otherwise
+a host that also has .NET 11 selects it while inheriting MSBuild settings from the .NET 10 test run, and evaluation fails.
+
+Use `HasPinnedSdk(host)` only for a test of behavior that requires the exact pinned version. Contributors may have
+only a newer .NET 10 SDK. CI always installs the exact version, so do not skip there.
+[Implementation](TestSdkSelection.cs)
+
 ## Use `PathUnder` for full fixture paths
 
 Use `TestPathUtils.PathUnder(basePath, segments)` whenever a test builds a full path under a repository root, temp workspace, project directory, output directory, or other trusted base.

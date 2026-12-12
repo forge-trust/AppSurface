@@ -134,7 +134,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
+    [PinnedSdkFact]
     public async Task ActualPackedConsumersRestoreTheOriginalReportsAndSkipWarmHostStartup()
     {
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
@@ -191,6 +191,18 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
                 NativeEvidenceTestDirectory.Delete(scratch);
             }
             else output.WriteLine("Retained packed consumer diagnostics: " + scratch);
+        }
+    }
+
+    /// <summary>Skips the exact-SDK proof on contributor hosts without the pinned version, but never in GitHub Actions.</summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class PinnedSdkFactAttribute : FactAttribute
+    {
+        public PinnedSdkFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true"
+                && !TestSdkSelection.HasPinnedSdk(TestDotnetHost.ResolveExisting()))
+                Skip = "Requires the exact SDK version pinned in global.json; newer SDKs are rejected by design.";
         }
     }
 
