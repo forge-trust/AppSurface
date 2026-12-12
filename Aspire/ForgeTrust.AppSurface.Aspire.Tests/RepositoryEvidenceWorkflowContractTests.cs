@@ -1140,17 +1140,18 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             Assert.Equal("0.1.0-ci.${{ github.run_id }}." + planned, environment["COVERAGE_CLI_CANDIDATE_VERSION"].AsScalar());
             if (name != "coverage-cli-candidate") Assert.Equal(planned, environment["COVERAGE_RUN_ATTEMPT"].AsScalar());
 
-            foreach (var step in job["steps"].AsSequence().Select(node => node.AsMapping()))
+            foreach (var step in job["steps"].AsSequence().Select(node => node.AsMapping())
+                .Where(step => step.Children.ContainsKey("uses")))
             {
-                if (!step.Children.TryGetValue("uses", out var action)) continue;
-                if (action.AsScalar().StartsWith("actions/download-artifact@", StringComparison.Ordinal))
+                var action = step["uses"].AsScalar();
+                if (action.StartsWith("actions/download-artifact@", StringComparison.Ordinal))
                 {
                     var inputs = step["with"].AsMapping();
                     var selector = inputs.Children.TryGetValue("name", out var exact) ? exact : inputs["pattern"];
                     Assert.EndsWith("-" + planned, selector.AsScalar(), StringComparison.Ordinal);
                     Assert.DoesNotContain(new YamlScalarNode("run-id"), inputs.Children.Keys);
                 }
-                else if (action.AsScalar().StartsWith("actions/upload-artifact@", StringComparison.Ordinal))
+                else if (action.StartsWith("actions/upload-artifact@", StringComparison.Ordinal))
                 {
                     // A rerun job publishes the same name again unless the name carries its own attempt.
                     var inputs = step["with"].AsMapping();
