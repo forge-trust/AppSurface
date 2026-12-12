@@ -156,7 +156,7 @@ verification in all three lanes. Configure that check as required in repository 
 adopting this workflow; a workflow file cannot configure branch protection itself.
 
 Native EvidenceHost acceptance has 25 minutes on Ubuntu and 45 minutes on macOS and Windows for
-package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 60 minutes
+package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 85 minutes
 on macOS and Windows, with a separate two-minute test hang detector. On Linux, the `coverage-collection`
 job runs those tests and publishes the [Linux capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection).
 
@@ -220,7 +220,7 @@ Native PR captures and the receiving producer select the [screenshot diff policy
 The checked-in `build.yml` PR-native path explicitly selects v3 with
 `--native-coverage-contract-version 3`, paired with the full pinned event PR base in AppSurface's 40-digit
 lowercase SHA-1 format and exactly three Linux,
-Windows and macOS captures from the current workflow attempt. The installed CLI must accept the fan-in and
+Windows and macOS captures from the selected [evidence attempt](#rerunning-failed-coverage-jobs). The installed CLI must accept the fan-in and
 then verify it independently in read-only mode. The validator checks and retains the typed primary and
 composed patch applicability with its bound diff and acceptance proof under the producer evidence. The
 acceptance receipt must use the same schema version as the verified CLI result. For v3, the retained diff
@@ -240,7 +240,7 @@ the three native captures and fan-in verification.
 The native producer requires the adapter's delivered `accept-result.json` and separate
 `verify-result.json` to report current-run patch acceptance and independent verification with completed
 cleanup. Its `nativeFanInProofSha256` result field hashes the retained acceptance receipt, which binds
-the two gate reports and composition receipt to the checked source and workflow attempt. This adapter
+the two gate reports and composition receipt to the checked source and [evidence attempt](#rerunning-failed-coverage-jobs). This adapter
 checks delivery and bindings; the installed verifier owns semantic composition, custody and measurable
 denominator validation. Missing results or altered bound reports cannot close the coverage assertion.
 CI coverage pins source identity and requires a clean, unchanged checkout before collection, after
@@ -273,19 +273,28 @@ It checks unchanged source before and after collection and writes `coverage/coll
 after every test project and coverage artifact passes validation. It does **not** evaluate gates, write an
 acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and
 `GITHUB_RUN_ATTEMPT`; local patches continue through the normal local workflow.
+`--evidence-attempt <n>` selects the [attempt recorded in the receipt](#rerunning-failed-coverage-jobs).
+
+The collection command stops after 75 minutes. The `coverage-collection` job allows 85, because full
+collection already takes 53 to 60 minutes and a 60-minute limit cancelled healthy runs. The 10-minute
+difference covers setup and lets a timed-out collection fail normally and upload its diagnostics. GitHub
+gives a job cancelled at its own limit no such chance. When changing either number, keep the job limit at
+least 10 minutes above `SolutionCoverageProducer.CollectionCommandTimeout`; a workflow contract test checks
+this. Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
+producer deadline in the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
 
 `run --scope coverage --coverage-collection <downloaded-directory>` imports that collection into fresh
 producer output. The schema-v1 receipt binds source commit/tree, SDK, Release configuration, repository,
-run and attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
+run and evidence attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
 paths, overlapping or occupied output, missing inputs, directories in place of files, malformed receipts,
 changed identities and altered report/timing bytes. Overlap checks reject case aliases conservatively on
 every host, including case-sensitive filesystems. Missing-file and JSON decoding errors raise
 `InvalidDataException` with the original I/O or JSON exception for diagnostics. The producer revalidates
 the exact solution inventory, unchanged current source and all normal aggregate, applicable
-patch and selected native fan-in gates. The workflow downloads `solution-coverage-collection-<attempt>`
-from its current run only. Rerun the whole workflow when evidence must be regenerated: earlier attempts,
-caches and timing history cannot serve as coverage proof. This receipt checks consistency between trusted
-workflow jobs; it does not authenticate arbitrary artifact producers.
+patch and selected native fan-in gates. The workflow downloads `solution-coverage-collection-<evidence-attempt>`
+from its current run only. Other evidence attempts, other runs, caches and timing history cannot serve as
+coverage proof. This receipt checks consistency between trusted workflow jobs; it does not authenticate
+arbitrary artifact producers.
 
 The internal `Program.RunAsync` collection callback is a test seam for option dispatch only; production
 entrypoints always use `SolutionCoverageProducer.CollectAsync`. Replacing that callback in tests does
@@ -306,6 +315,43 @@ has the runner to itself while it prepares and installs a candidate. Optional
 both `run` and `collect-coverage` resolve relative hint paths against the caller's current directory before
 starting collection in the selected repository. Use an absolute path when invoking from automation.
 Without history, unknown projects keep input order.
+
+### Rerunning failed coverage jobs
+
+GitHub's [**Re-run failed jobs**](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/re-running-workflows-and-jobs)
+increases `github.run_attempt` for the whole run, but keeps successful jobs, their outputs and their
+artifacts. A job that looks for its input under the current attempt number then misses what the earlier
+job uploaded. The coverage jobs in `build.yml` therefore share an *evidence attempt*: the attempt that ran
+`coverage-evidence-plan`, published as that job's `evidence_attempt` output.
+
+| Rerun choice | Evidence attempt | What is reused |
+| --- | --- | --- |
+| Re-run failed jobs | Unchanged, unless planning itself failed | Successful planning, candidate, native and collection jobs |
+| Re-run all jobs | The new attempt | Nothing; every job produces fresh evidence |
+
+The evidence attempt names the `coverage-cli-candidate-*`, `coverage-native-*` and
+`solution-coverage-collection-*` artifacts. It is also part of the candidate CLI version, the native capture
+manifests, the collection receipt and the final fan-in checks. Reuse stays within one run, so the source
+commit cannot change, and consumers still check the commit, tree, SDK and hashes.
+
+Pass it as `--evidence-attempt <n>` to `collect-coverage`, and to `run` with `--coverage-collection`.
+Without the option, the validator uses `GITHUB_RUN_ATTEMPT`. The value must be a positive integer no greater
+than `GITHUB_RUN_ATTEMPT`, and both commands must receive the same value or import rejects the collection.
+
+Keep these limits in mind:
+
+- Use **Re-run all jobs** when the evidence itself is suspect. A failed-jobs rerun trusts jobs that passed.
+- The shared artifacts expire after 7 days. After that, only a full rerun can succeed.
+- A rerun job replaces its own earlier artifacts, including diagnostics. Download diagnostics you need before
+  rerunning. Failed native captures and packed reuse diagnostics keep the real attempt number in their names,
+  so they are not replaced.
+- The [Linux native capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection) is part of
+  `coverage-collection`. If only that capture fails, **Re-run failed jobs** repeats the whole collection.
+- In a new coverage job, use `evidence_attempt` for anything another job reads. Use `github.run_attempt` only
+  for output that no other job consumes.
+
+This does not apply to release publication. The [release artifact transport](../../docs/tailwind-artifact-provenance.md#artifact-attempt-mismatch)
+deliberately rejects receipts from an earlier attempt and requires a full rerun.
 
 ### Coverage scheduling history
 
