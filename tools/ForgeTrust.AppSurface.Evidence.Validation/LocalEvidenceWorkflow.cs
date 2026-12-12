@@ -60,10 +60,12 @@ internal sealed class LocalEvidenceWorkflow
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
     internal async Task<int> RunAsync(LocalEvidenceRequest request, CancellationToken cancellationToken)
     {
+        // An empty inventory returns before planning, so planning alone would accept an unknown lane.
+        ValidationInputs.Scope(request.Scope);
         var operation = request.PlanOnly ? "local-plan" : "local";
-        var repository = Path.GetFullPath(request.Repository ?? Directory.GetCurrentDirectory());
+        var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
         cancellationToken.ThrowIfCancellationRequested();
-        var explicitOutput = request.Output is { } output ? Path.GetFullPath(output) : null;
+        var explicitOutput = ValidationInputs.OptionalPath(request.Output, "--output");
         if (!Path.Exists(PathUtils.PathUnder(repository, ".git")))
             throw new ValidationUsageException("--repository must be a Git worktree root.");
         var gitDirectory = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "rev-parse", "--absolute-git-dir");
@@ -77,7 +79,8 @@ internal sealed class LocalEvidenceWorkflow
     private async Task<LocalEvidenceOutput.RunOutcome> RunFreshAsync(LocalEvidenceRequest request, string repository,
         string output, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
     {
-        var policy = Path.GetFullPath(request.Policy ?? PathUtils.PathUnder(repository, ".github", "evidence.policy.json"));
+        var policy = ValidationInputs.OptionalPath(request.Policy, "--policy")
+            ?? PathUtils.PathUnder(repository, ".github", "evidence.policy.json");
         if (Path.Exists(output)) throw new ValidationUsageException("--output must be fresh; the path already exists.");
         var git = new RepositoryGitChanges();
         var changes = await git.CollectLocalAsync(repository, request.Base, cancellationToken);
@@ -85,7 +88,7 @@ internal sealed class LocalEvidenceWorkflow
         var policyDigest = EvidenceDigest.Sha256(policySnapshot.Span);
         Directory.CreateDirectory(output);
         if (request.Output is not null)
-            System.Console.WriteLine("Local evidence output: " + output);
+            ValidationConsole.Out.WriteLine("Local evidence output: " + output);
         var paths = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ChangedPathsFileName);
         var pathsBytes = EvidenceCanonicalJson.Serialize(changes.Paths);
         await File.WriteAllBytesAsync(paths, pathsBytes, cancellationToken);
@@ -94,7 +97,7 @@ internal sealed class LocalEvidenceWorkflow
             sourceStateBytes, cancellationToken);
         if (changes.Paths.Count == 0)
         {
-            System.Console.WriteLine("No local changes relative to the selected base; no evidence collected.");
+            ValidationConsole.Out.WriteLine("No local changes relative to the selected base; no evidence collected.");
             await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName),
                 "No changed paths. No evidence claim was produced.\n", cancellationToken);
             return LocalEvidenceOutput.RunOutcome.NoChanges;

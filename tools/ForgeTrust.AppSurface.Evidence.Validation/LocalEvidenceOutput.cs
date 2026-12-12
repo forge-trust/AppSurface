@@ -180,7 +180,7 @@ internal static class LocalEvidenceOutput
         var runFailed = false;
         var archivePublished = false;
         RunOutcome outcome;
-        System.Console.WriteLine("Local evidence scratch: " + output);
+        ValidationConsole.Out.WriteLine("Local evidence scratch: " + output);
         try
         {
             try

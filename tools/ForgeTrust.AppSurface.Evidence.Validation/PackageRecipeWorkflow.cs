@@ -57,16 +57,16 @@ internal static class PackageRecipeWorkflow
     /// <exception cref="ValidationUsageException">An input is invalid. No output has been created.</exception>
     internal static async Task<int> RunAsync(Request request, TextWriter standardOut, CancellationToken cancellationToken)
     {
-        var repository = Path.GetFullPath(request.Repository ?? Directory.GetCurrentDirectory());
+        var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
         var output = ValidationInputs.FreshOutput(request.OutputDirectory);
         var dotnet = ValidationInputs.ExistingHost(request.DotnetPath);
         var mode = request.Mode;
         if (mode is not ("all" or "storage" or "consumer")) throw new ValidationUsageException("--mode must be all, storage or consumer.");
-        var consumer = request.ConsumerProfilePath is { } profile
+        var consumer = ValidationInputs.OptionalPath(request.ConsumerProfilePath, "--consumer-profile") is { } profile
             ? JsonSerializer.Deserialize<ConsumerValidationOptions>(await File.ReadAllTextAsync(profile, cancellationToken), Program.JsonOptions)
-                ?? throw new ValidationUsageException("--consumer-profile must contain a JSON object.") : null;
+                ?? throw new InvalidDataException("--consumer-profile must contain a JSON object.") : null;
         var settings = new ValidationSettings(repository, Path.GetFullPath(request.PackagePath), request.Version, request.SourceCommit, dotnet,
-            Path.GetFullPath(request.ScratchParent ?? Path.GetTempPath()), output,
+            ValidationInputs.OptionalPath(request.ScratchParent, "--scratch-parent") ?? Path.GetFullPath(Path.GetTempPath()), output,
             request.MaximumScratchBytes, request.MinimumFreeBytes, consumer);
         var declarations = new List<EvidenceProducerDeclaration>();
         var producers = new List<IEvidenceProducer>();
@@ -81,10 +81,10 @@ internal static class PackageRecipeWorkflow
             producers.Add(new InstalledConsumerProducer(settings));
         }
         EvidenceCoverageFanInRequest? fanIn = null;
-        if (request.FanInRequestPath is { } fanInPath)
+        if (ValidationInputs.OptionalPath(request.FanInRequestPath, "--fan-in-request") is { } fanInPath)
         {
             fanIn = JsonSerializer.Deserialize<EvidenceCoverageFanInRequest>(await File.ReadAllTextAsync(fanInPath, cancellationToken), Program.JsonOptions)
-                ?? throw new ValidationUsageException("--fan-in-request must contain a JSON object.");
+                ?? throw new InvalidDataException("--fan-in-request must contain a JSON object.");
             declarations.Add(Declaration("native-fan-in", 300, ["coverage/verified-native-fan-in@1"]));
             producers.Add(new FanInProducer(fanIn));
         }

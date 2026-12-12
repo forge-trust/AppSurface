@@ -32,6 +32,47 @@ internal static class ValidationInputs
         return Path.GetFullPath(path);
     }
 
+    /// <summary>Returns a supported execution lane.</summary>
+    /// <exception cref="ValidationUsageException">The lane is not all, native, coverage or packages.</exception>
+    internal static string Scope(string scope) => scope is "all" or "native" or "coverage" or "packages" ? scope
+        : throw new ValidationUsageException("--scope must be all, native, coverage or packages.");
+
+    /// <summary>Returns an event name that change collection supports.</summary>
+    /// <exception cref="ValidationUsageException">The event is not pull_request, push or workflow_dispatch.</exception>
+    internal static string EventName(string name) => name is "pull_request" or "push" or "workflow_dispatch" ? name
+        : throw new ValidationUsageException("--event-name must be pull_request, push or workflow_dispatch.");
+
+    /// <summary>Returns a candidate version with the syntax that packed feeds support.</summary>
+    /// <exception cref="ValidationUsageException">The version is blank, too long or contains an unsupported character.</exception>
+    internal static string CandidateVersion(string version) => PackedCandidateIdentity.IsVersion(version) ? version
+        : throw new ValidationUsageException("--version must be a valid candidate package version.");
+
+    /// <summary>Returns a full candidate source commit.</summary>
+    /// <exception cref="ValidationUsageException">The commit is not 40 or 64 hexadecimal characters.</exception>
+    internal static string CandidateCommit(string commit) => FullCommit(commit, "--source-commit");
+
+    /// <summary>Returns a full commit ID.</summary>
+    /// <param name="commit">The supplied commit.</param>
+    /// <param name="option">The option name, including its leading dashes.</param>
+    /// <exception cref="ValidationUsageException">The commit is not 40 or 64 hexadecimal characters.</exception>
+    internal static string FullCommit(string commit, string option) => PackedCandidateIdentity.IsSourceCommit(commit) ? commit
+        : throw new ValidationUsageException($"{option} must be a full hexadecimal commit.");
+
+    /// <summary>Returns a revision that Git cannot read as an option. It does not check that the revision exists.</summary>
+    /// <param name="revision">The supplied commit or ref.</param>
+    /// <param name="option">The option name, including its leading dashes.</param>
+    /// <exception cref="ValidationUsageException">The revision is blank, starts with a dash or contains a control character.</exception>
+    internal static string Revision(string revision, string option) =>
+        !string.IsNullOrWhiteSpace(revision) && !revision.StartsWith('-') && !revision.Any(char.IsControl) ? revision
+            : throw new ValidationUsageException($"{option} must name a revision and must not start with a dash.");
+
+    /// <summary>Returns the full path of an optional option, or null when it is omitted.</summary>
+    /// <param name="value">The bound value, or null when omitted.</param>
+    /// <param name="option">The option name, including its leading dashes.</param>
+    /// <exception cref="ValidationUsageException">The value is present but blank.</exception>
+    internal static string? OptionalPath(string? value, string option) =>
+        value is null ? null : Path.GetFullPath(Required(value, option));
+
     /// <summary>Returns a conditionally required option value.</summary>
     /// <param name="value">The bound value, or null when omitted.</param>
     /// <param name="option">The option name, including its leading dashes.</param>

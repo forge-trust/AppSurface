@@ -307,8 +307,9 @@ public partial class CommandServiceTests
     [InlineData("test-cmd --unknownFlag123", 1)]
     public async Task ExecuteCommandAsync_ReturnsTheCliResultWithoutChangingTheProcessExitCode(string commandLine, int expected)
     {
+        using var console = new FakeInMemoryConsole();
         var services = new ServiceCollection();
-        services.AddSingleton<IConsole>(new FakeInMemoryConsole());
+        services.AddSingleton<IConsole>(console);
         services.AddTransient<TestCommand>();
         await using var provider = services.BuildServiceProvider();
         var service = new CommandService([new TestCommand()], new StartupContext(commandLine.Split(' '), new TestModule()),
@@ -317,11 +318,12 @@ public partial class CommandServiceTests
         var previousProvider = CommandService.PrimaryServiceProvider;
         try
         {
-            CommandService.PrimaryServiceProvider = provider;
+            CommandService.PrimaryServiceProvider = null;
             Environment.ExitCode = 42;
 
-            Assert.Equal(expected, await service.ExecuteCommandAsync());
+            Assert.Equal(expected, await service.ExecuteCommandAsync(provider));
             Assert.Equal(42, Environment.ExitCode);
+            Assert.Null(CommandService.PrimaryServiceProvider);
         }
         finally
         {

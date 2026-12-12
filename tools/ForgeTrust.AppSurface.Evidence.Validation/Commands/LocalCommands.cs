@@ -8,35 +8,41 @@ namespace ForgeTrust.AppSurface.Evidence.Validation.Commands;
 internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
 {
     /// <summary>Gets or sets the Git worktree root.</summary>
-    [CommandOption("repository", Description = "Git worktree root. Defaults to the current directory.")]
+    [CommandOption("repository", Validators = [typeof(NonblankOptionValidator)], Description = "Git worktree root. Defaults to the current directory.")]
     public string? Repository { get; set; }
 
     /// <summary>Gets or sets the revision whose merge base bounds the inventory.</summary>
-    [CommandOption("base", Description = "Revision to compare with, through its merge base.")]
+    [CommandOption("base", Validators = [typeof(NonblankOptionValidator)], Description = "Revision to compare with, through its merge base.")]
     public string Base { get; set; } = "origin/main";
 
     /// <summary>Gets or sets the evidence policy path.</summary>
-    [CommandOption("policy", Description = "Evidence policy. Defaults to .github/evidence.policy.json in the repository.")]
+    [CommandOption("policy", Validators = [typeof(NonblankOptionValidator)], Description = "Evidence policy. Defaults to .github/evidence.policy.json in the repository.")]
     public string? Policy { get; set; }
 
     /// <summary>Gets or sets an explicit fresh output directory.</summary>
-    [CommandOption("output", Description = "Fresh directory for complete unpacked results. Defaults to a compact archive under TestResults/repository-evidence/local.")]
+    [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh directory for complete unpacked results. Defaults to a compact archive under TestResults/repository-evidence/local.")]
     public string? Output { get; set; }
 
     /// <summary>Gets or sets an explicit SDK host.</summary>
-    [CommandOption("dotnet", Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
     public string? Dotnet { get; set; }
 
     /// <summary>Gets or sets the execution lane.</summary>
-    [CommandOption("scope", Description = "Producers to select: all, native, coverage or packages.")]
+    [CommandOption("scope", Validators = [typeof(NonblankOptionValidator)], Description = "Producers to select: all, native, coverage or packages.")]
     public string Scope { get; set; } = "all";
 
     /// <summary>Gets whether to stop after resolving the plan.</summary>
     protected abstract bool PlanOnly { get; }
 
     /// <inheritdoc />
-    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
-        new LocalEvidenceWorkflow().RunAsync(new LocalEvidenceRequest(PlanOnly)
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
+    {
+        // Check every supplied value here because planning and an empty inventory never reach the code that uses some of them.
+        ValidationInputs.Scope(Scope);
+        ValidationInputs.Revision(Base, "--base");
+        if (Output is not null) ValidationInputs.FreshOutput(Output);
+        if (Dotnet is not null) DotnetHost.Resolve(Dotnet);
+        return new LocalEvidenceWorkflow().RunAsync(new LocalEvidenceRequest(PlanOnly)
         {
             Repository = Repository,
             Base = Base,
@@ -45,6 +51,7 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
             Dotnet = Dotnet,
             Scope = Scope,
         }, cancellationToken);
+    }
 }
 
 /// <summary>Runs the producers selected for local changes.</summary>

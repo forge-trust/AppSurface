@@ -10,23 +10,23 @@ namespace ForgeTrust.AppSurface.Evidence.Validation.Commands;
 internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
 {
     /// <summary>Gets or sets the checkout to inspect.</summary>
-    [CommandOption("repository", Description = "Repository checkout.")]
+    [CommandOption("repository", Validators = [typeof(NonblankOptionValidator)], Description = "Repository checkout.")]
     public required string Repository { get; set; }
 
     /// <summary>Gets or sets the target ref.</summary>
-    [CommandOption("base", Description = "Target ref for a local comparison. Use this or --event-file.")]
+    [CommandOption("base", Validators = [typeof(NonblankOptionValidator)], Description = "Target ref for a local comparison. Use this or --event-file.")]
     public string? Base { get; set; }
 
     /// <summary>Gets or sets the pull request event.</summary>
-    [CommandOption("event-file", Description = "GitHub pull request event JSON. Requires --event-name pull_request.")]
+    [CommandOption("event-file", Validators = [typeof(NonblankOptionValidator)], Description = "GitHub pull request event JSON. Requires --event-name pull_request.")]
     public string? EventFile { get; set; }
 
     /// <summary>Gets or sets the event name.</summary>
-    [CommandOption("event-name", Description = "Event name; only pull_request is accepted.")]
+    [CommandOption("event-name", Validators = [typeof(NonblankOptionValidator)], Description = "Event name; only pull_request is accepted.")]
     public string? EventName { get; set; }
 
     /// <summary>Gets or sets an explicit SDK host.</summary>
-    [CommandOption("dotnet", Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
     public string? Dotnet { get; set; }
 
     /// <inheritdoc />

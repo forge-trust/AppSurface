@@ -15,8 +15,11 @@ internal abstract class EvidenceValidationCommand(EvidenceValidationInvocation i
     public async ValueTask ExecuteAsync(IConsole console)
     {
         invocation.ExitCode = FailureExitCode;
+        // Program.Main owns process interrupts because SystemConsole never detaches the handler it registers.
+        var callerConsole = console is not SystemConsole;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            invocation.CancellationToken, console.RegisterCancellationHandler());
+            invocation.CancellationToken, callerConsole ? console.RegisterCancellationHandler() : CancellationToken.None);
+        ValidationConsole.Use(callerConsole ? console : null);
         try
         {
             invocation.ExitCode = await ExecuteAsync(console, cancellation.Token);
@@ -30,7 +33,7 @@ internal abstract class EvidenceValidationCommand(EvidenceValidationInvocation i
 
     /// <summary>Runs the bound command.</summary>
     /// <param name="console">Console that receives command-owned output.</param>
-    /// <param name="cancellationToken">Cancelled by the caller or by the first interrupt.</param>
+    /// <param name="cancellationToken">Cancelled by the caller or a caller-supplied console.</param>
     /// <returns>The domain exit code.</returns>
     protected abstract Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken);
 

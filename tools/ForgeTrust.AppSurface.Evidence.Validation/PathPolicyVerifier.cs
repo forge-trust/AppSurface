@@ -50,7 +50,7 @@ internal static partial class PathPolicyVerifier
             throw new InvalidOperationException("Could not verify the PR merge base and head. Fetch the target ref and required Git history. " + exception.Message, exception);
         }
 
-        System.Console.WriteLine($"C# path policy: {range.BaseCommit}..{range.HeadCommit}");
+        ValidationConsole.Out.WriteLine($"C# path policy: {range.BaseCommit}..{range.HeadCommit}");
         var headTree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
@@ -79,7 +79,7 @@ internal static partial class PathPolicyVerifier
         if (pathsToCompare.Count == 0 && requiredPaths.Count == 0 && headOwners.Count == 0 && partialTypes.Count == 0)
         {
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
-            System.Console.WriteLine("C# path policy passed with no affected source or exception entries.");
+            ValidationConsole.Out.WriteLine("C# path policy passed with no affected source or exception entries.");
             return 0;
         }
 
@@ -135,7 +135,7 @@ internal static partial class PathPolicyVerifier
             WriteViolations(violations);
 
             if (violations.Count > 0) return 1;
-            System.Console.WriteLine("C# path policy passed.");
+            ValidationConsole.Out.WriteLine("C# path policy passed.");
             return 0;
         }
         finally
@@ -159,15 +159,15 @@ internal static partial class PathPolicyVerifier
             if (guidance.Length == 1)
             {
                 var advice = guidance[0];
-                System.Console.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
+                ValidationConsole.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
             }
             else
             {
-                System.Console.Error.WriteLine(header + related);
+                ValidationConsole.Error.WriteLine(header + related);
                 foreach (var advice in guidance)
-                    System.Console.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
+                    ValidationConsole.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
             }
-            System.Console.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
+            ValidationConsole.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
                 $"and category {SafeText(finding.Rule)} in {PathPolicyExceptions.RepositoryPath}.");
         }
     }

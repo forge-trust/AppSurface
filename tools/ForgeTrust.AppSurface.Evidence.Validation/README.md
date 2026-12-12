@@ -22,18 +22,19 @@ The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeT
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The command succeeded, or help was requested. |
-| `1` | Validation failed. For `path-policy`, a violation was found. |
-| `2` | Usage error: no command, an unknown command or option, or a missing or invalid value. For `path-policy`, any check error. |
+| `1` | Validation failed, including an input file or checkout that is missing, unreadable or has invalid contents, or a revision Git cannot resolve. For `path-policy`, a violation was found. |
+| `2` | Usage error, reported before any work starts: no command, an unknown command or option, or an option value or combination that is invalid on its face. This includes a blank or absent value, malformed syntax, a `--dotnet` or `--coverage-cli` executable that does not exist, an `--output` path that must be fresh but exists, and a local `--repository` that is not a worktree root. `run` also returns `2` when the plan selects a producer whose options are missing. For `path-policy`, any check error. |
 | `130` | The run was cancelled. |
 
 Pitfalls:
 
+- Every supplied value is checked, even when the command will not use it. An option given without a value is an error, not an omission (except `--no-restore`, where it means `true`), so an unset shell variable cannot silently disable a gate. Leave the option out to select its default.
 - The former `--operation NAME` syntax is rejected with exit code `2`. Put the command name first, as in `local-plan --base origin/main`. The former default mode, selected by `--package` alone, is now `package-recipe --package PATH`.
 - `--version` after a command is the candidate package version. Without a command it prints the validator version.
 - Unexpected failures print only the exception type, because messages can contain child-process output. Use the retained receipt, manifest or journey artifacts for detail. Usage errors print the option at fault.
 - Workflows that check out an older commit must use the syntax of that commit's validator.
 
-Commands bind options and delegate to a workflow type. Add new options to the command and its typed request together, and keep planning or execution logic out of the command. `EvidenceValidationCliApp` owns the exit contract: commands return an outcome and do not throw CliFx exceptions, so a parser failure can't be mistaken for a validation failure.
+Commands bind options and delegate to a workflow type. Add new options to the command and its typed request together, and keep planning or execution logic out of the command. `EvidenceValidationCliApp` owns the exit contract: commands return an outcome and do not throw CliFx exceptions, so a parser failure can't be mistaken for a validation failure. Put `NonblankOptionValidator` on every string option, check syntax before doing any work, and add an invalid value to `EvidenceValidationOptionTests`, which fails when an option has no entry.
 
 ## Repository filesystem path policy
 
@@ -278,7 +279,7 @@ collection and after gate verification, including direct runs without native fan
 Git base for native fan-in; a local patch override cannot be combined with native CI captures. Dirty
 local runs use their source digest and captured patch, with the local workflow checking that digest
 around execution instead of requiring a clean checkout. The local workflow supplies that digest check
-to each coverage checkpoint through an in-process callback. Direct `run --diff-file` calls fail closed;
+to each coverage checkpoint through an in-process callback. The `run` command therefore has no patch option;
 use `local` to collect and verify a dirty working tree.
 
 ### CI collection overlap and scheduling

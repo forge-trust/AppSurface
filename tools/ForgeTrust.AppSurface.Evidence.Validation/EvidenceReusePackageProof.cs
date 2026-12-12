@@ -114,7 +114,7 @@ internal static class EvidenceReusePackageProof
                 limitations = "Cooperative local workload proof on the current OS; no containment or unregistered-child settlement claim."
             }, JsonOptions), cancellationToken).ConfigureAwait(false);
             progress?.Record("proof-write", "completed");
-            System.Console.WriteLine("Packed Evidence CLI and prepared Kestrel host reuse proof passed.");
+            ValidationConsole.Out.WriteLine("Packed Evidence CLI and prepared Kestrel host reuse proof passed.");
             return 0;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -138,7 +138,7 @@ internal static class EvidenceReusePackageProof
             }
             catch (Exception reportException) when (reportException is IOException or UnauthorizedAccessException)
             {
-                System.Console.Error.WriteLine("ASEVD917 Could not write the packed reuse failure report 'proof.json'.");
+                ValidationConsole.Error.WriteLine("ASEVD917 Could not write the packed reuse failure report 'proof.json'.");
             }
             return RejectedProofExitCode;
         }
@@ -198,7 +198,7 @@ internal static class EvidenceReusePackageProof
             ? exception.Message : null;
 
     private static void WriteFailure(string stage, string reason)
-        => System.Console.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
+        => ValidationConsole.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
 
     // The embedded pin keeps copied validators independent of the checkout they are run from.
     private static async Task<string> WritePinnedSdkConfigurationAsync(string output, CancellationToken cancellationToken)

@@ -8,23 +8,31 @@ namespace ForgeTrust.AppSurface.Evidence.Validation.Commands;
 internal abstract class RepositoryEvidenceCommandBase(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
 {
     /// <summary>Gets or sets the evidence policy path.</summary>
-    [CommandOption("policy", Description = "Evidence policy JSON.")]
+    [CommandOption("policy", Validators = [typeof(NonblankOptionValidator)], Description = "Evidence policy JSON.")]
     public required string Policy { get; set; }
 
     /// <summary>Gets or sets the changed-path inventory.</summary>
-    [CommandOption("changed-paths", Description = "Changed-path JSON written by collect.")]
+    [CommandOption("changed-paths", Validators = [typeof(NonblankOptionValidator)], Description = "Changed-path JSON written by collect.")]
     public required string ChangedPaths { get; set; }
 
     /// <summary>Gets or sets the execution lane.</summary>
-    [CommandOption("scope", Description = "Producers to select: all, native, coverage or packages.")]
+    [CommandOption("scope", Validators = [typeof(NonblankOptionValidator)], Description = "Producers to select: all, native, coverage or packages.")]
     public string Scope { get; set; } = "all";
 
     /// <summary>Creates the typed workflow request.</summary>
     internal abstract RepositoryEvidenceRequest CreateRequest();
 
+    /// <summary>Rejects invalid option values before the policy or any other input file is read.</summary>
+    /// <remarks>An override must call this implementation. Every supplied value is checked, even when the plan will not use it.</remarks>
+    /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
+    protected virtual void ValidateOptions() => ValidationInputs.Scope(Scope);
+
     /// <inheritdoc />
-    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
-        RepositoryEvidenceWorkflow.RunAsync(CreateRequest(), cancellationToken);
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
+    {
+        ValidateOptions();
+        return RepositoryEvidenceWorkflow.RunAsync(CreateRequest(), cancellationToken);
+    }
 }
 
 /// <summary>Resolves repository policy without executing a producer.</summary>
@@ -33,8 +41,15 @@ internal abstract class RepositoryEvidenceCommandBase(EvidenceValidationInvocati
 internal sealed partial class PlanCommand(EvidenceValidationInvocation invocation) : RepositoryEvidenceCommandBase(invocation)
 {
     /// <summary>Gets or sets the fresh plan directory.</summary>
-    [CommandOption("output", Description = "Fresh plan directory.")]
+    [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh plan directory.")]
     public required string Output { get; set; }
+
+    /// <inheritdoc />
+    protected override void ValidateOptions()
+    {
+        base.ValidateOptions();
+        ValidationInputs.FreshOutput(Output);
+    }
 
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>
@@ -48,51 +63,47 @@ internal sealed partial class PlanCommand(EvidenceValidationInvocation invocatio
 internal sealed partial class RunCommand(EvidenceValidationInvocation invocation) : RepositoryEvidenceCommandBase(invocation)
 {
     /// <summary>Gets or sets the original plan.</summary>
-    [CommandOption("plan", Description = "Plan JSON written by plan.")]
+    [CommandOption("plan", Validators = [typeof(NonblankOptionValidator)], Description = "Plan JSON written by plan.")]
     public required string Plan { get; set; }
 
     /// <summary>Gets or sets the fresh proof directory.</summary>
-    [CommandOption("output", Description = "Fresh proof directory.")]
+    [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh proof directory.")]
     public required string Output { get; set; }
 
     /// <summary>Gets or sets the checkout under validation.</summary>
-    [CommandOption("repository", Description = "Repository checkout. Defaults to the current directory.")]
+    [CommandOption("repository", Validators = [typeof(NonblankOptionValidator)], Description = "Repository checkout. Defaults to the current directory.")]
     public string? Repository { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Description = ".NET host. Required when the plan selects a producer.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = ".NET host. Required when the plan selects a producer.")]
     public string? Dotnet { get; set; }
 
     /// <summary>Gets or sets the candidate package.</summary>
-    [CommandOption("package", Description = "Candidate CLI package. Required with --version and --source-commit by native producers.")]
+    [CommandOption("package", Validators = [typeof(NonblankOptionValidator)], Description = "Candidate CLI package. Required with --version and --source-commit by native producers.")]
     public string? Package { get; set; }
 
     /// <summary>Gets or sets the candidate package version.</summary>
-    [CommandOption("version", Description = "Exact candidate package version.")]
+    [CommandOption("version", Validators = [typeof(NonblankOptionValidator)], Description = "Exact candidate package version.")]
     public string? PackageVersion { get; set; }
 
     /// <summary>Gets or sets the candidate source commit.</summary>
-    [CommandOption("source-commit", Description = "Source commit recorded in the candidate package.")]
+    [CommandOption("source-commit", Validators = [typeof(NonblankOptionValidator)], Description = "Source commit recorded in the candidate package.")]
     public string? SourceCommit { get; set; }
 
     /// <summary>Gets or sets the scratch parent.</summary>
-    [CommandOption("scratch-parent", Description = "Existing parent for owned scratch. Defaults to the platform temporary directory.")]
+    [CommandOption("scratch-parent", Validators = [typeof(NonblankOptionValidator)], Description = "Existing parent for owned scratch. Defaults to the platform temporary directory.")]
     public string? ScratchParent { get; set; }
 
     /// <summary>Gets or sets the installed coverage CLI.</summary>
-    [CommandOption("coverage-cli", Description = "Absolute installed appsurface executable. Defaults to the source CLI; required by native fan-in.")]
+    [CommandOption("coverage-cli", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute installed appsurface executable. Defaults to the source CLI; required by native fan-in.")]
     public string? CoverageCli { get; set; }
 
     /// <summary>Gets or sets the coverage comparison commit.</summary>
-    [CommandOption("diff-base", Description = "Pinned comparison commit for patch coverage.")]
+    [CommandOption("diff-base", Validators = [typeof(NonblankOptionValidator)], Description = "Pinned comparison commit for patch coverage.")]
     public string? DiffBase { get; set; }
 
-    /// <summary>Gets or sets the local patch snapshot.</summary>
-    [CommandOption("diff-file", Description = "Immutable patch snapshot for patch coverage.")]
-    public string? DiffFile { get; set; }
-
     /// <summary>Gets or sets the native capture directory.</summary>
-    [CommandOption("native-coverage-directory", Description = "Native captures from the same workflow run.")]
+    [CommandOption("native-coverage-directory", Validators = [typeof(NonblankOptionValidator)], Description = "Native captures from the same workflow run.")]
     public string? NativeCoverageDirectory { get; set; }
 
     /// <summary>Gets or sets the native capture contract.</summary>
@@ -100,7 +111,7 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
     public int? NativeCoverageContractVersion { get; set; }
 
     /// <summary>Gets or sets the same-run coverage collection.</summary>
-    [CommandOption("coverage-collection", Description = "Coverage collection from the same workflow run.")]
+    [CommandOption("coverage-collection", Validators = [typeof(NonblankOptionValidator)], Description = "Coverage collection from the same workflow run.")]
     public string? CoverageCollection { get; set; }
 
     /// <summary>Gets or sets the workflow attempt that planned this evidence.</summary>
@@ -108,8 +119,26 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
     public int? EvidenceAttempt { get; set; }
 
     /// <summary>Gets or sets prior scheduling timings.</summary>
-    [CommandOption("coverage-schedule-timings", Description = "Prior timings used only to order coverage projects.")]
+    [CommandOption("coverage-schedule-timings", Validators = [typeof(NonblankOptionValidator)], Description = "Prior timings used only to order coverage projects.")]
     public string? CoverageScheduleTimings { get; set; }
+
+    /// <inheritdoc />
+    protected override void ValidateOptions()
+    {
+        base.ValidateOptions();
+        ValidationInputs.FreshOutput(Output);
+        if (Dotnet is not null) ValidationInputs.ExistingHost(Dotnet);
+        if (PackageVersion is not null) ValidationInputs.CandidateVersion(PackageVersion);
+        if (SourceCommit is not null) ValidationInputs.CandidateCommit(SourceCommit);
+        ValidationInputs.InstalledCoverageCli(CoverageCli);
+        if (DiffBase is not null) ValidationInputs.Revision(DiffBase, "--diff-base");
+        if (NativeCoverageDirectory is not null && DiffBase is null)
+            throw new ValidationUsageException("--native-coverage-directory requires --diff-base with a pinned commit.");
+        if (NativeCoverageContractVersion is not null && NativeCoverageDirectory is null)
+            throw new ValidationUsageException("--native-coverage-contract-version requires --native-coverage-directory.");
+        if (NativeCoverageContractVersion == 3 && !SolutionCoverageProducer.IsRepositoryCommit(DiffBase))
+            throw new ValidationUsageException("--diff-base must be a full lowercase SHA-1 commit for --native-coverage-contract-version 3.");
+    }
 
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>
@@ -126,7 +155,6 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
             ScratchParent = ScratchParent,
             CoverageCli = CoverageCli,
             DiffBase = DiffBase,
-            DiffFile = DiffFile,
             NativeCoverageDirectory = NativeCoverageDirectory,
             NativeCoverageContractVersion = NativeCoverageContractVersion,
             CoverageCollection = CoverageCollection,
@@ -141,15 +169,15 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
 internal sealed partial class VerifyCommand(EvidenceValidationInvocation invocation) : RepositoryEvidenceCommandBase(invocation)
 {
     /// <summary>Gets or sets the original plan.</summary>
-    [CommandOption("plan", Description = "Plan JSON written by plan.")]
+    [CommandOption("plan", Validators = [typeof(NonblankOptionValidator)], Description = "Plan JSON written by plan.")]
     public required string Plan { get; set; }
 
     /// <summary>Gets or sets the retained manifest.</summary>
-    [CommandOption("manifest", Description = "Evidence manifest JSON written by run.")]
+    [CommandOption("manifest", Validators = [typeof(NonblankOptionValidator)], Description = "Evidence manifest JSON written by run.")]
     public required string Manifest { get; set; }
 
     /// <summary>Gets or sets the retained artifact root.</summary>
-    [CommandOption("artifact-root", Description = "Artifact directory written by run.")]
+    [CommandOption("artifact-root", Validators = [typeof(NonblankOptionValidator)], Description = "Artifact directory written by run.")]
     public required string ArtifactRoot { get; set; }
 
     /// <inheritdoc />

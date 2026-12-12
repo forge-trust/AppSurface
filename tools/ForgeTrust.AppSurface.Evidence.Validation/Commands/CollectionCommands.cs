@@ -13,33 +13,34 @@ namespace ForgeTrust.AppSurface.Evidence.Validation.Commands;
 internal sealed partial class CollectCommand(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
 {
     /// <summary>Gets or sets the checkout containing the event commits.</summary>
-    [CommandOption("repository", Description = "Repository checkout.")]
+    [CommandOption("repository", Validators = [typeof(NonblankOptionValidator)], Description = "Repository checkout.")]
     public required string Repository { get; set; }
 
     /// <summary>Gets or sets the event payload.</summary>
-    [CommandOption("event-file", Description = "GitHub event JSON.")]
+    [CommandOption("event-file", Validators = [typeof(NonblankOptionValidator)], Description = "GitHub event JSON.")]
     public required string EventFile { get; set; }
 
     /// <summary>Gets or sets the event name.</summary>
-    [CommandOption("event-name", Description = "Event name: pull_request, push or workflow_dispatch.")]
+    [CommandOption("event-name", Validators = [typeof(NonblankOptionValidator)], Description = "Event name: pull_request, push or workflow_dispatch.")]
     public required string EventName { get; set; }
 
     /// <summary>Gets or sets the workflow commit.</summary>
-    [CommandOption("workflow-sha", Description = "Workflow commit used when the event has no usable head.")]
+    [CommandOption("workflow-sha", Validators = [typeof(NonblankOptionValidator)], Description = "Workflow commit used when the event has no usable head.")]
     public string? WorkflowSha { get; set; }
 
     /// <summary>Gets or sets the fresh collection directory.</summary>
-    [CommandOption("output", Description = "Fresh collection directory.")]
+    [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh collection directory.")]
     public required string Output { get; set; }
 
     /// <inheritdoc />
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
-        var output = ValidationInputs.FreshOutput(ValidationInputs.Required(Output, "--output"));
+        var output = ValidationInputs.FreshOutput(Output);
+        var workflowSha = WorkflowSha is null ? null : ValidationInputs.FullCommit(WorkflowSha, "--workflow-sha");
         var changes = await new RepositoryGitChanges().CollectEventAsync(
-            Path.GetFullPath(ValidationInputs.Required(Repository, "--repository")),
-            ValidationInputs.Required(EventFile, "--event-file"), ValidationInputs.Required(EventName, "--event-name"),
-            WorkflowSha, cancellationToken);
+            Path.GetFullPath(Repository),
+            EventFile, ValidationInputs.EventName(EventName),
+            workflowSha, cancellationToken);
         Directory.CreateDirectory(output);
         await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ChangedPathsFileName),
             EvidenceCanonicalJson.Serialize(changes.Paths), cancellationToken);
@@ -58,19 +59,19 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     : EvidenceValidationCommand(invocation)
 {
     /// <summary>Gets or sets the checkout under validation.</summary>
-    [CommandOption("repository", Description = "Repository checkout.")]
+    [CommandOption("repository", Validators = [typeof(NonblankOptionValidator)], Description = "Repository checkout.")]
     public required string Repository { get; set; }
 
     /// <summary>Gets or sets the fresh collection directory.</summary>
-    [CommandOption("output", Description = "Fresh collection directory.")]
+    [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh collection directory.")]
     public required string Output { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Description = "Absolute .NET host.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host.")]
     public required string Dotnet { get; set; }
 
     /// <summary>Gets or sets the installed coverage CLI.</summary>
-    [CommandOption("coverage-cli", Description = "Absolute installed appsurface executable. Defaults to the source CLI.")]
+    [CommandOption("coverage-cli", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute installed appsurface executable. Defaults to the source CLI.")]
     public string? CoverageCli { get; set; }
 
     /// <summary>Gets or sets the workflow attempt that planned this evidence.</summary>
@@ -78,18 +79,19 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     public int? EvidenceAttempt { get; set; }
 
     /// <summary>Gets or sets prior scheduling timings.</summary>
-    [CommandOption("coverage-schedule-timings", Description = "Prior timings used only to order coverage projects.")]
+    [CommandOption("coverage-schedule-timings", Validators = [typeof(NonblankOptionValidator)], Description = "Prior timings used only to order coverage projects.")]
     public string? CoverageScheduleTimings { get; set; }
 
     /// <inheritdoc />
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
-        var settings = new RepositoryCheckSettings(Path.GetFullPath(ValidationInputs.Required(Repository, "--repository")),
-            ValidationInputs.Required(Dotnet, "--dotnet"), Path.GetFullPath(ValidationInputs.Required(Output, "--output")))
+        var settings = new RepositoryCheckSettings(Path.GetFullPath(Repository),
+            DotnetHost.Resolve(Dotnet),
+            ValidationInputs.FreshOutput(Output))
         {
             CoverageCliPath = ValidationInputs.InstalledCoverageCli(CoverageCli),
             EvidenceAttempt = EvidenceAttempt,
-            CoverageScheduleTimingsPath = CoverageScheduleTimings is { } timings ? Path.GetFullPath(timings) : null,
+            CoverageScheduleTimingsPath = ValidationInputs.OptionalPath(CoverageScheduleTimings, "--coverage-schedule-timings"),
         };
         await collector(settings, cancellationToken);
         console.Output.WriteLine("Solution coverage collected; final gate verification is still required.");
@@ -103,34 +105,35 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
 internal sealed partial class CaptureNativeCommand(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
 {
     /// <summary>Gets or sets the unchanged checkout.</summary>
-    [CommandOption("repository", Description = "Unchanged repository checkout.")]
+    [CommandOption("repository", Validators = [typeof(NonblankOptionValidator)], Description = "Unchanged repository checkout.")]
     public required string Repository { get; set; }
 
     /// <summary>Gets or sets the normalized report.</summary>
-    [CommandOption("report", Description = "Normalized Cobertura report.")]
+    [CommandOption("report", Validators = [typeof(NonblankOptionValidator)], Description = "Normalized Cobertura report.")]
     public required string Report { get; set; }
 
     /// <summary>Gets or sets the original collector report.</summary>
-    [CommandOption("raw-report", Description = "Original collector report.")]
+    [CommandOption("raw-report", Validators = [typeof(NonblankOptionValidator)], Description = "Original collector report.")]
     public required string RawReport { get; set; }
 
     /// <summary>Gets or sets the fresh capture directory.</summary>
-    [CommandOption("output", Description = "Fresh capture directory.")]
+    [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh capture directory.")]
     public required string Output { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Description = "Absolute .NET host.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host.")]
     public required string Dotnet { get; set; }
 
     /// <inheritdoc />
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
-        var repository = Path.GetFullPath(ValidationInputs.Required(Repository, "--repository"));
+        var repository = Path.GetFullPath(Repository);
+        var dotnet = DotnetHost.Resolve(Dotnet);
+        var output = ValidationInputs.FreshOutput(Output);
         var head = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "rev-parse", "HEAD");
         var tree = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "rev-parse", "HEAD^{tree}");
         var clean = await new RepositoryGitChanges().CollectLocalAsync(repository, head, cancellationToken);
         ValidationProof.Require(clean.Paths.Count == 0, "native capture requires an unchanged checkout");
-        var dotnet = ValidationInputs.Required(Dotnet, "--dotnet");
         var sdk = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(dotnet, ["--version"], repository, TimeSpan.FromSeconds(30)), cancellationToken);
         ValidationProof.Require(sdk.ExitCode == 0 && !sdk.OutputTruncated, "native capture SDK identity");
         var expected = System.Xml.Linq.XDocument.Load(PathUtils.PathUnder(repository, "ForgeTrust.AppSurface.slnx"))
@@ -140,8 +143,8 @@ internal sealed partial class CaptureNativeCommand(EvidenceValidationInvocation 
         var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
             .ToDictionary(key => key, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
         await EvidenceCoverageFanIn.CaptureAsync(new EvidenceCoverageCaptureRequest(repository,
-            Path.GetFullPath(ValidationInputs.Required(Output, "--output")), Path.GetFullPath(ValidationInputs.Required(Report, "--report")),
-            Path.GetFullPath(ValidationInputs.Required(RawReport, "--raw-report")), null, "native", head, tree, sdk.StandardOutput.Trim(), "Release", run,
+            output, Path.GetFullPath(Report),
+            Path.GetFullPath(RawReport), null, "native", head, tree, sdk.StandardOutput.Trim(), "Release", run,
             OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Darwin" : "Linux", expected), cancellationToken);
         return 0;
     }

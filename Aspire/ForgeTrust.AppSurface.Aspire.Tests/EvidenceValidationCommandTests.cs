@@ -47,7 +47,6 @@ public sealed class EvidenceValidationCommandTests : IDisposable
             ScratchParent = "scratch",
             CoverageCli = "cli",
             DiffBase = "base",
-            DiffFile = "patch",
             NativeCoverageDirectory = "native",
             NativeCoverageContractVersion = 3,
             CoverageCollection = "collection",
@@ -68,7 +67,6 @@ public sealed class EvidenceValidationCommandTests : IDisposable
             ScratchParent = "scratch",
             CoverageCli = "cli",
             DiffBase = "base",
-            DiffFile = "patch",
             NativeCoverageDirectory = "native",
             NativeCoverageContractVersion = 3,
             CoverageCollection = "collection",
@@ -94,7 +92,122 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         Assert.Throws<CommandException>(() => new NoRestoreConverter().Convert("yes"));
     }
 
+    [Theory]
+    [InlineData("collect --repository {root} --event-file {file} --output {new} --event-name pussh", "--event-name must be")]
+    [InlineData("collect-coverage --repository {root} --output {new} --dotnet {missing}", "--dotnet must name")]
+    [InlineData("collect-coverage --repository {root} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("collect-coverage --repository {root} --output {root} --dotnet {file}", "--output must be fresh")]
+    [InlineData("capture-native --repository {root} --report {file} --raw-report {file} --output {new} --dotnet {missing}", "--dotnet must name")]
+    [InlineData("capture-native --repository {root} --report {file} --raw-report {file} --output {root} --dotnet {file}", "--output must be fresh")]
+    [InlineData("reuse-package-proof --feed {root} --version 1.0.0 --source-commit {commit} --output {new} --dotnet {missing}", "--dotnet must name")]
+    [InlineData("reuse-package-proof --feed {root} --version 1.0.0 --source-commit {commit} --output {root} --dotnet {file}", "--output must be fresh")]
+    [InlineData("reuse-package-proof --feed {root} --version bad/version --source-commit {commit} --output {new} --dotnet {file}", "--version must be")]
+    [InlineData("reuse-package-proof --feed {root} --version 1.0.0 --source-commit abc --output {new} --dotnet {file}", "--source-commit must be")]
+    [InlineData("pack-candidate-feed --repository {root} --output {new} --version 1.0.0 --source-commit {commit} --dotnet {file} --mode extend-neutral --package {file}", "--package cannot")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root}", "--native-coverage-directory requires --diff-base")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-contract-version 2", "--native-coverage-contract-version requires")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root} --native-coverage-contract-version 3 --diff-base main", "--diff-base must be a full lowercase")]
+    [InlineData("local --repository {root} --scope typo", "--scope must be")]
+    [InlineData("local-plan --repository {root} --scope typo", "--scope must be")]
+    public async Task InvalidOptionValues_AreUsageErrorsThatNameTheOption(string commandLine, string diagnostic)
+    {
+        var file = TestPathUtils.PathUnder(_root, "file.json");
+        await File.WriteAllTextAsync(file, "{}");
+        var output = TestPathUtils.PathUnder(_root, "new-output");
+        var args = commandLine.Split(' ').Select(argument => argument switch
+        {
+            "{root}" => _root,
+            "{file}" => file,
+            "{new}" => output,
+            "{missing}" => TestPathUtils.PathUnder(_root, "missing-dotnet"),
+            "{commit}" => new string('a', 40),
+            _ => argument,
+        }).ToArray();
+        using var console = new FakeInMemoryConsole();
+
+        Assert.Equal(2, await Program.RunAsync(args, console: console));
+
+        Assert.Contains("Invalid option: " + diagnostic, console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
+    public async Task ReuseProofRejection_ReportsTheReasonToTheSuppliedConsole()
+    {
+        using var console = new FakeInMemoryConsole();
+
+        var exitCode = await Program.RunAsync(["reuse-package-proof", "--feed", TestPathUtils.PathUnder(_root, "missing-feed"),
+            "--version", "1.0.0", "--source-commit", new string('a', 40), "--dotnet", TestDotnetHost.Resolve(),
+            "--output", TestPathUtils.PathUnder(_root, "proof")], console: console);
+
+        Assert.Equal(1, exitCode);
+        Assert.Contains("ASEVD917 Packed reuse proof failed at admission", console.ReadErrorString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OverlappingCommands_KeepSeparateConsoles()
+    {
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var firstConsole = new FakeInMemoryConsole();
+        using var secondConsole = new FakeInMemoryConsole();
+
+        var first = Program.RunAsync(CoverageArguments("first"), console: firstConsole, collectCoverage: async (_, _) =>
+        {
+            firstStarted.SetResult();
+            await releaseFirst.Task;
+            ValidationConsole.Out.WriteLine("first collector");
+        });
+        await firstStarted.Task;
+        Assert.Equal(0, await Program.RunAsync(CoverageArguments("second"), console: secondConsole, collectCoverage: (_, _) =>
+        {
+            ValidationConsole.Error.WriteLine("second collector");
+            return Task.CompletedTask;
+        }));
+        releaseFirst.SetResult();
+
+        Assert.Equal(0, await first);
+        Assert.Contains("first collector", firstConsole.ReadOutputString(), StringComparison.Ordinal);
+        Assert.Contains("second collector", secondConsole.ReadErrorString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("first collector", secondConsole.ReadOutputString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task NestedCommandWithoutAConsole_DoesNotWriteToItsCallersConsole()
+    {
+        using var outer = new FakeInMemoryConsole();
+
+        Assert.Equal(0, await Program.RunAsync(CoverageArguments("outer"), console: outer, collectCoverage: async (_, _) =>
+        {
+            Assert.Equal(0, await Program.RunAsync(CoverageArguments("inner"), collectCoverage: (_, _) =>
+            {
+                Assert.Same(System.Console.Out, ValidationConsole.Out);
+                return Task.CompletedTask;
+            }));
+            ValidationConsole.Out.WriteLine("outer again");
+        }));
+
+        Assert.Contains("outer again", outer.ReadOutputString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SuppliedConsoleCancellation_ReturnsTheCancelledExitCode()
+    {
+        using var console = new FakeInMemoryConsole();
+
+        var exitCode = await Program.RunAsync(CoverageArguments("cancelled"), console: console, collectCoverage: (_, token) =>
+        {
+            console.RequestCancellation();
+            return Task.Delay(Timeout.InfiniteTimeSpan, token);
+        });
+
+        Assert.Equal(130, exitCode);
+    }
+
     public void Dispose() => Directory.Delete(_root, recursive: true);
+
+    private string[] CoverageArguments(string output) => ["collect-coverage", "--repository", _root,
+        "--dotnet", TestDotnetHost.Resolve(), "--output", TestPathUtils.PathUnder(_root, output)];
 
     private static async Task RunAsync(params string[] args)
     {

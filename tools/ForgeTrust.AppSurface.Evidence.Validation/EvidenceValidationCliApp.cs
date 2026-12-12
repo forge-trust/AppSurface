@@ -28,7 +28,7 @@ internal static class EvidenceValidationCliApp
 
     /// <summary>Parses and runs one invocation with a fresh service provider.</summary>
     /// <param name="args">Command name and options.</param>
-    /// <param name="cancellationToken">Caller cancellation, linked with the console interrupt handler.</param>
+    /// <param name="cancellationToken">Caller cancellation. A supplied console can also cancel; process interrupts belong to <see cref="Program.Main"/>.</param>
     /// <param name="collectCoverage">Optional replacement for the coverage collection boundary.</param>
     /// <param name="console">Optional caller-owned console; null streams to the process console without buffering.</param>
     /// <returns>The process exit code.</returns>
@@ -56,17 +56,8 @@ internal static class EvidenceValidationCliApp
         await using var provider = services.BuildServiceProvider();
         var runtime = new CommandService(provider.GetServices<ICommand>(), context,
             provider.GetRequiredService<IOptionSuggester>(), ExecutableName);
-        var previousProvider = CommandService.PrimaryServiceProvider;
-        try
-        {
-            CommandService.PrimaryServiceProvider = provider;
-            var parserExitCode = await runtime.ExecuteCommandAsync();
-            return invocation.ExitCode ?? (parserExitCode != 0 || args.Length == 0 ? UsageExitCode : 0);
-        }
-        finally
-        {
-            CommandService.PrimaryServiceProvider = previousProvider;
-        }
+        var parserExitCode = await runtime.ExecuteCommandAsync(provider);
+        return invocation.ExitCode ?? (parserExitCode != 0 || args.Length == 0 ? UsageExitCode : 0);
     }
 }
 
@@ -74,7 +65,7 @@ internal static class EvidenceValidationCliApp
 /// <param name="cancellationToken">Cancellation supplied by the embedding caller.</param>
 internal sealed class EvidenceValidationInvocation(CancellationToken cancellationToken)
 {
-    /// <summary>Gets caller cancellation. Commands also honor the console interrupt handler.</summary>
+    /// <summary>Gets caller cancellation. Commands also honor a caller-supplied console.</summary>
     internal CancellationToken CancellationToken { get; } = cancellationToken;
 
     /// <summary>Gets or sets the command outcome; null means no command started, as for help and usage errors.</summary>
