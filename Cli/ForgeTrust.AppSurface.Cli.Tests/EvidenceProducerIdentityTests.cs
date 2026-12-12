@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -6,6 +7,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceProducerIdentityTests
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+
     [Fact]
     public async Task BuildAsync_ShouldBeStableAndIgnoreCommitHistory()
     {
@@ -38,7 +41,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldShareNamespaceAcrossLinkedWorktreesButNotClones()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/keep.cs", "one");
         await repo.CommitAsync("base");
         var source = await BuildAsync(repo);
@@ -54,16 +57,51 @@ public sealed class EvidenceProducerIdentityTests
             await repo.GitAsync("worktree", "remove", "--force", worktreePath);
         }
 
-        var clonePath = repo.Root + "-clone";
-        await repo.GitAsync("clone", "--quiet", "--local", repo.Root, clonePath);
-        try
+        await using var clone = new TestRepository(repo.Root + "-clone");
+        await repo.GitAsync("clone", "--quiet", "--local", repo.Root, clone.Root);
+        var cloneIdentity = await BuildAsync(clone);
+        Assert.NotEqual(source.Identity!.RepositoryNamespace, cloneIdentity.Identity!.RepositoryNamespace);
+    }
+
+    [Fact]
+    public async Task GitFixtureCleanup_RetriesAWindowsSharingViolation()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var clone = TestDirectory.Create();
+        var lockPath = clone.WriteFile(".git/index.lock", "fixture lock");
+        using var lockFile = File.Open(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var retries = 0;
+
+        await RemoveGitFixtureAsync(clone.Path, () =>
         {
-            var clone = await BuildAsync(new TestRepository(clonePath));
-            Assert.NotEqual(source.Identity!.RepositoryNamespace, clone.Identity!.RepositoryNamespace);
-        }
-        finally
+            retries++;
+            lockFile.Dispose();
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(1, retries);
+        Assert.False(Directory.Exists(clone.Path));
+    }
+
+    private static async Task RemoveGitFixtureAsync(string root, Func<Task>? waitForRetry = null)
+    {
+        var directory = new TestDirectory(root);
+        var started = Stopwatch.GetTimestamp();
+        while (true)
         {
-            new TestDirectory(clonePath).Dispose();
+            try
+            {
+                directory.Dispose();
+                return;
+            }
+            catch (IOException exception) when (OperatingSystem.IsWindows()
+                && exception.HResult == WindowsSharingViolation
+                && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5))
+            {
+                // A Windows sharing violation can outlast the fixture's Git commands.
+                await (waitForRetry?.Invoke() ?? Task.Delay(TimeSpan.FromMilliseconds(100)));
+            }
         }
     }
 
@@ -493,7 +531,7 @@ public sealed class EvidenceProducerIdentityTests
             CancellationToken.None);
     }
 
-    private sealed class TestRepository : IDisposable
+    private sealed class TestRepository : IDisposable, IAsyncDisposable
     {
         internal TestRepository(string root)
         {
@@ -532,5 +570,7 @@ public sealed class EvidenceProducerIdentityTests
             => (await EvidenceGitTestRunner.RunAsync(Root, arguments)).TrimEnd('\r', '\n');
 
         public void Dispose() => new TestDirectory(Root).Dispose();
+
+        public ValueTask DisposeAsync() => new(RemoveGitFixtureAsync(Root));
     }
 }

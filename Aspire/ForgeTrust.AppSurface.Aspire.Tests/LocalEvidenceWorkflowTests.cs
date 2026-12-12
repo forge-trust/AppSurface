@@ -63,16 +63,16 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         await ChangeAsync(fixture, "Web/ForgeTrust.AppSurface.Web.Push/Feature.cs", "class Feature { }");
         var workflow = new LocalEvidenceWorkflow((_, _) => throw new Xunit.Sdk.XunitException("Planning must not run producers."));
 
-        Assert.Equal(0, await workflow.RunAsync(Options(fixture, "local-plan"), CancellationToken.None));
+        Assert.Equal(0, await workflow.RunAsync(ExplicitOptions(fixture, "local-plan"), CancellationToken.None));
         Assert.Equal(["package-checks", "scoped-web-push"],
             ReadPlan(LastOutput).Profile.Producers.Select(item => item.Id).OrderBy(id => id, StringComparer.Ordinal));
 
-        var full = Options(fixture, "local-plan", "coverage");
+        var full = ExplicitOptions(fixture, "local-plan", "coverage");
         full["--full-coverage"] = "true";
         Assert.Equal(0, await workflow.RunAsync(full, CancellationToken.None));
         Assert.Equal(["solution-coverage"], ReadPlan(LastOutput).Profile.Producers.Select(item => item.Id));
 
-        var rejected = Options(fixture, "local-plan");
+        var rejected = ExplicitOptions(fixture, "local-plan");
         rejected["--full-coverage"] = "true";
         await Assert.ThrowsAsync<ArgumentException>(() => workflow.RunAsync(rejected, CancellationToken.None));
     }
