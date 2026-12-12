@@ -22,7 +22,7 @@ When a hand-built path starts with a local that precedes a separator or a drive 
 
 The verifier materializes a separate copy of each committed tree for Debug and Release so generated output from one build cannot alter binding in the other. It captures configuration-specific compiler inputs, generated files, and preprocessor symbols to bind production and test code, including linked files, file-based programs, and nested templates. A required source may belong to either configuration, and the verifier compares legacy occurrences within their owning configurations. A changed project can also affect unchanged code in referencing projects. When a member of a partial type can change how `Path`, `File`, or `Directory` binds, the check rescans the other declarations of that type. For a required source omitted from project evaluation, the verifier checks the nearest project directory for inputs added during compilation. Directory build props and targets can also trigger analysis of linked and included files outside their directory or projects that import them explicitly. Missing history, ambiguous merge bases or occurrences, invalid source entries, unresolved required contexts, and stale or invalid exceptions fail as check errors. A docs-only PR still validates the exception entries.
 
-The Linux, macOS, and Windows coverage jobs run the validator's focused path-policy tests as part of the native coverage selection. Their branch measurements contribute to the existing aggregate coverage evidence. The dedicated path-policy job checks the PR independently.
+The macOS and Windows coverage jobs run the validator's focused path-policy tests as part of the native coverage selection; full-solution collection runs them on Linux. Their branch measurements contribute to the existing aggregate coverage evidence. The dedicated path-policy job checks the PR independently.
 
 When a [Config compatibility fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/README.md) needs a compiler context, path policy builds the four matching packages into a run-owned feed. The candidate fixture uses the tree and configuration being analyzed. The previous consumer and provider plugin use the pinned historical commit and the fixture's build overlay. Each family has a private package cache, and fixture locks are generated beside the private feed. An unavailable historical commit or failed package build fails the check. The hosted path-policy job fetches the pinned commit explicitly. For a local checkout that lacks the baseline, fetch the exact commit from the [Config baseline file](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/baseline-commit.txt) before running the check. The scanner compiles the fixtures for analysis, while the [compatibility verifier](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-config-compatibility.sh) owns their runtime proof.
 
@@ -156,8 +156,9 @@ verification in all three lanes. Configure that check as required in repository 
 adopting this workflow; a workflow file cannot configure branch protection itself.
 
 Native EvidenceHost acceptance has 25 minutes on Ubuntu and 45 minutes on macOS and Windows for
-package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 35 minutes
-on Ubuntu and 60 minutes on macOS and Windows, with a separate two-minute test hang detector.
+package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 60 minutes
+on macOS and Windows, with a separate two-minute test hang detector. On Linux, the `coverage-collection`
+job runs those tests and publishes the [Linux capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection).
 
 The native acceptance and [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path) jobs
 select a fresh run-owned scratch root before building or testing. On Windows, they use the runner's

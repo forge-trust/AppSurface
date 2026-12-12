@@ -733,7 +733,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
 
         var coverageSecurity = jobs["coverage-security-platform"].AsMapping();
         Assert.Equal("Coverage security contracts (${{ matrix.os }})", coverageSecurity["name"].AsScalar());
-        AssertRunnerTimeouts(coverageSecurity, ("ubuntu-latest", "35"), ("windows-latest", "60"), ("macos-latest", "60"));
+        AssertRunnerTimeouts(coverageSecurity, ("windows-latest", "60"), ("macos-latest", "60"));
         Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate"], coverageSecurity["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageSecurity["if"].AsScalar());
         var securitySteps = coverageSecurity["steps"].AsSequence();
@@ -1118,6 +1118,42 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var timings = FindStep(steps, "Publish advisory coverage scheduling timings");
         Assert.Contains("github.event_name == 'push'", timings["if"].AsScalar());
         Assert.Contains("github.ref == 'refs/heads/main'", timings["if"].AsScalar());
+    }
+
+    [Fact]
+    public void LinuxNativeCaptureReusesUnfilteredSolutionCollection()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
+        Assert.StartsWith("ubuntu-", collection["runs-on"].AsScalar(), StringComparison.Ordinal);
+        var steps = collection["steps"].AsSequence();
+        var collect = FindStep(steps, "Collect solution coverage");
+        var capture = FindStep(steps, "Attest Linux native coverage from the solution collection");
+        var upload = FindStep(steps, "Upload attested Linux native coverage");
+        Assert.True(IndexOf(steps, collect) < IndexOf(steps, capture));
+        Assert.True(IndexOf(steps, capture) < IndexOf(steps, upload));
+        const string selected = "${{ success() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}";
+        Assert.Equal(selected, capture["if"].AsScalar());
+        Assert.Equal(selected, upload["if"].AsScalar());
+
+        var command = capture["run"].AsScalar();
+        Assert.Contains("--native-platform Linux", command);
+        Assert.Contains("--solution-collection-root \"$RUNNER_TEMP/solution-coverage-collection/coverage\"", command);
+        Assert.Contains("--contract-version 3 --diff-policy-id appsurface-visual-baseline-png-v1 --diff-base \"$COVERAGE_V3_DIFF_BASE\"", command);
+        Assert.Contains("\"$COVERAGE_V3_DIFF_BASE\" =~ ^[0-9a-f]{40}$", command);
+        Assert.Contains("--contract-version 2", command);
+        Assert.Equal("coverage-native-linux-${{ github.run_attempt }}", upload["with"].AsMapping()["name"].AsScalar());
+        Assert.Equal(capture["env"].AsMapping()["COVERAGE_DOGFOOD_OUTPUT"].AsScalar(), upload["with"].AsMapping()["path"].AsScalar());
+
+        // The Linux policy declares an unfiltered run, so the collector must never gain a test filter.
+        var producer = File.ReadAllText(TestPathUtils.PathUnder(repository,
+            "tools", "ForgeTrust.AppSurface.Evidence.Validation", "SolutionCoverageProducer.cs"));
+        Assert.Contains("\"coverage\", \"run\", \"--solution\"", producer, StringComparison.Ordinal);
+        Assert.DoesNotContain("--filter", producer, StringComparison.Ordinal);
+        Assert.DoesNotContain("--test-argument", producer, StringComparison.Ordinal);
+        var solution = File.ReadAllText(TestPathUtils.PathUnder(repository, "ForgeTrust.AppSurface.slnx"));
+        Assert.All(File.ReadAllLines(TestPathUtils.PathUnder(repository, ".github", "workflows", "native-coverage-test-projects.txt")),
+            project => Assert.Contains($"Path=\"{project}\"", solution, StringComparison.Ordinal));
     }
 
     [Fact]
