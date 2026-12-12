@@ -668,7 +668,7 @@ appsurface coverage run \
 
 The [coverage storage guide](../../guides/coverage-storage.md) defines the retention model and ownership boundaries. In `coverage run`, `--artifact-retention managed` (the default) removes raw Cobertura duplicates only after the canonical report is published and verified byte-identical; `full` retains them. In `coverage merge`, both accepted values retain every selected shard staged under `reportgenerator-input/`; managed does not prune those public-contract inputs. `--no-clean` skips pre-run cleanup and, for run, preserves raw duplicates in either mode; selected canonical files may still be replaced. Retention does not alter collection, merging, or gate thresholds. This behavior is implemented on this branch for the next release; installed-package availability depends on the package version, so check that version's help and release notes.
 
-Per-project `coverage-normalization.log` files are the extended diagnostic channel for secondary cleanup warnings. They are deliberately separate from `dotnet-test.log`, which failed runs replay to the console. The same warning appears as `coverageCleanupDiagnostic`, with its `coverageCleanupLog` path, in `timings.json`; `coverageCleanupLog` is `null` when AppSurface could not append the warning. Treat a warning as evidence that a temporary `.coverage.*.tmp` file may remain; the primary normalization outcome and the test result keep their original outcome.
+Per-project `coverage-normalization.log` files are the extended diagnostic channel for secondary cleanup warnings. They are deliberately separate from `dotnet-test.log`, which is [replayed to the console](#project-log-replay). The same warning appears as `coverageCleanupDiagnostic`, with its `coverageCleanupLog` path, in `timings.json`; `coverageCleanupLog` is `null` when AppSurface could not append the warning. Treat a warning as evidence that a temporary `.coverage.*.tmp` file may remain; the primary normalization outcome and the test result keep their original outcome.
 
 The v1 contract assumes selected test projects use VSTest and are already instrumented with Coverlet. The default `collector` driver requires one direct `coverlet.collector` reference in every selected project. Native .NET 10 Microsoft Testing Platform execution is intentionally rejected because it uses a different runner and `coverlet.MTP`; see the [.NET test runner selection](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test) and [Coverlet integration](https://github.com/coverlet-coverage/coverlet) guidance. No managed test result export happens by default. Use `--test-results junit` when AppSurface should own top-level JUnit artifacts, and make sure every selected test project references `JunitXml.TestLogger`. `junit` is the only managed test-result format supported in this release; `trx` and TUnit-compatible parsing are reserved for follow-up work. `--logger` remains raw `dotnet test` pass-through and does not create AppSurface-managed artifacts.
 
@@ -927,6 +927,8 @@ Patterns are intentionally strict: roots, drive-qualified or UNC paths, `.`, non
 
 This option controls test execution, not the build graph. The default solution build still compiles excluded projects; use `--no-build` only when an earlier build already proved the solution. Do not confuse `--exclude-test-project` with Coverlet's `--exclude`, which filters instrumented assemblies while the test project still runs, or with `--no-discover-exclusive`, which changes scheduling classification without removing any project.
 
+#### Coverage run artifacts
+
 Artifacts are local and private by default:
 
 - `coverage.cobertura.xml`: Merged Cobertura file consumed by `coverage gate`.
@@ -939,7 +941,7 @@ Artifacts are local and private by default:
 - `projects/<project-name-hash>/coverage-project.json`: Schema-versioned project identity manifest consumed by PackageIndex proof; it contains the normalized solution-relative project path and CLI-owned slug.
 - `projects/<project-name-hash>/collector-results/<run-id>/`: Unique raw collector attachment tree retained for diagnosis.
 - Invocation-owned VSTest sequence files (`Sequence.xml`, `Sequence_<id>.xml`, or `<id>_Sequence.xml`): Preserved under the current invocation's results directory when available; inspect locally alongside the safe last-started-test summary.
-- `projects/<project-name-hash>/dotnet-test.log`: Full `dotnet test` output for that project.
+- `projects/<project-name-hash>/dotnet-test.log`: Full `dotnet test` output for that project. The console shows a [bounded replay](#project-log-replay).
 - `projects/<project-name-hash>/coverage-normalization.log`: Secondary collector-artifact cleanup diagnostics that are intentionally not replayed to the console.
 - `coverage-watchdog.json`: Latest classified watchdog warning or termination, when one occurs.
 - `.appsurface-coverage-output`: Ownership marker containing `AppSurface coverage output directory`; it allows future runs to clean only known AppSurface-owned artifacts.
@@ -992,6 +994,17 @@ Use this GitHub Actions shape for a private pull request workflow that already h
 ```
 
 GitHub's default `pull_request` checkout is the synthetic merge commit. `fetch-depth: 2` brings in the merge commit and its base parent, so `--diff-base HEAD^1` reports the pull request changes as tested by the job without fetching the full repository. If `fetch-depth: 2` is omitted, `actions/checkout` fetches only `HEAD`, `HEAD^1` is unavailable, and the gate fails closed with `ASCOV010`. If a workflow checks out the pull request head instead, use a head-vs-base source for that same tree; do not reuse merge-ref coverage artifacts with a head diff.
+
+#### Project log replay
+
+After all selected test projects finish, `coverage run` replays each `dotnet-test.log` between `--- BEGIN <project> ---` and `--- END <project> (exit <code>) ---`, in stable project order. This applies to passing and failing projects. A log of at most 80,000 characters is replayed unchanged. A longer log is replayed in this order:
+
+1. Its first 10,000 characters.
+2. `[log truncated; see full log on disk]` and a line with the number of omitted characters.
+3. The failed tests found in the omitted text, with error message and stack trace. Each failure is limited to 4,000 characters and all failure detail to 32,000. Failures past that limit are listed by name in up to 8,000 more characters, then counted.
+4. Its last 30,000 characters, which normally hold the run totals or the reason a test host stopped.
+
+Use the replay to see which tests failed, and use the [artifact files](#coverage-run-artifacts) for complete evidence. Failures come from the English VSTest console result lines, so `--test-results junit` is not required. Localized output, a custom console logger, or a crash may leave nothing to recognize. The replay then prints `[no failed test results recognized in the omitted text]`, which does not mean that every test passed: check the exit code and the full log. A failure that the first or last part already shows in full is not repeated or counted in step 3.
 
 #### Coverage Efficiency Evidence Workflow
 

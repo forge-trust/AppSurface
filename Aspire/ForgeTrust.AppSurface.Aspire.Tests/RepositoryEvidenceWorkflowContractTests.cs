@@ -41,9 +41,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~CoverageArtifactEnumerationDecisionTests",
     ];
 
-    private static readonly string[] ExpectedCoverageSecurityOnlySelectors =
+    private static readonly string[] ExpectedNativeCoverageCliSelectors =
     [
         "FullyQualifiedName~CoverageRunArtifactReaderTests",
+        "FullyQualifiedName~CoverageRunLogReplayTests",
         "FullyQualifiedName~CoverageRunOutputGuardSecurityTests",
         "FullyQualifiedName~CoverageGateTests",
         "FullyQualifiedName~CoverageArtifact",
@@ -51,6 +52,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~CoverageRunProcessContractTests",
         "FullyQualifiedName~CoverageRunCollectorVersionPreflightTests",
         "FullyQualifiedName~CoverageFanIn",
+    ];
+
+    private static readonly string[] ExpectedNativeCoverageAspireSelectors =
+    [
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceHost",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePrepared",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceProducerKeyMaterialExecution",
@@ -467,9 +472,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var inventory = ReadSelectorInventory(repository);
         var selectors = inventory.Where(entry => entry.Scope is "native" or "shared-cli")
             .Select(entry => entry.Selector).ToArray();
-        var expected = ExpectedCoverageSecurityOnlySelectors.Take(8)
+        var expected = ExpectedNativeCoverageCliSelectors
             .Concat(ExpectedSharedCliSelectors.Take(2))
-            .Concat(ExpectedCoverageSecurityOnlySelectors.Skip(8))
+            .Concat(ExpectedNativeCoverageAspireSelectors)
             .Concat(ExpectedSharedCliSelectors.Skip(2))
             .Concat(ExpectedDocsAndCachingSelectors)
             .ToArray();
