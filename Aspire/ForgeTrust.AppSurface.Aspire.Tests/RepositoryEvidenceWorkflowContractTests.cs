@@ -133,7 +133,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var sdk = global.RootElement.GetProperty("sdk");
         var pinnedSdk = sdk.GetProperty("version").GetString();
         Assert.Equal("10.0.402", pinnedSdk);
-        Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
+        // Local builds may use a newer .NET 10 SDK; each worker below still installs only the exact version.
+        Assert.Equal("latestFeature", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
 
         var setups = 0;

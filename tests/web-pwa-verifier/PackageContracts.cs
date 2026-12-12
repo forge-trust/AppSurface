@@ -14,9 +14,8 @@ internal static class PackageContracts
         var consumer = Path.GetFullPath(temporary.Path);
         var example = TestPathUtils.PathUnder(TestHost.Root, "examples", "file-based-console");
         var globalJson = Path.Combine(TestHost.Root, "global.json");
-        using var sdkSettings = JsonDocument.Parse(await File.ReadAllTextAsync(globalJson));
-        var pinnedSdkVersion = sdkSettings.RootElement.GetProperty("sdk").GetProperty("version").GetString()
-            ?? throw new InvalidOperationException("The pinned SDK version is missing from global.json.");
+        // The pin rolls forward within .NET 10, so compare with the SDK the checkout selects, not the pinned literal.
+        var checkoutSdkVersion = await QuerySdkVersionAsync(TestHost.Root);
 
         await File.WriteAllTextAsync(
             Path.Combine(consumer, "NuGet.Config"),
@@ -76,13 +75,10 @@ internal static class PackageContracts
             }
             """);
 
-        var sdk = await TestHost.RunAsync(
-            TestHost.Command(TestHost.Dotnet, caller, "--version"),
-            TimeSpan.FromSeconds(30));
-        TestHost.Check(sdk.ExitCode == 0, $"Could not query the .NET SDK.\n{sdk.StandardError}");
+        var callerSdkVersion = await QuerySdkVersionAsync(caller);
         TestHost.Check(
-            sdk.StandardOutput.Trim() == pinnedSdkVersion,
-            $"Expected .NET SDK {pinnedSdkVersion}, got {sdk.StandardOutput.Trim()}.");
+            callerSdkVersion == checkoutSdkVersion,
+            $"Expected .NET SDK {checkoutSdkVersion}, got {callerSdkVersion}.");
 
         var artifacts = Path.Combine(consumer, ".artifacts");
         var helpResult = await RunConsumerAsync(
@@ -158,7 +154,16 @@ internal static class PackageContracts
             "Invalid settings reached the successful command output.");
         AssertSecretRedacted(invalidPortResult, "invalid port");
 
-        Console.WriteLine($"File-based package-consumer smoke checks passed with .NET SDK {pinnedSdkVersion}.");
+        Console.WriteLine($"File-based package-consumer smoke checks passed with .NET SDK {checkoutSdkVersion}.");
+
+        static async Task<string> QuerySdkVersionAsync(string directory)
+        {
+            var sdk = await TestHost.RunAsync(
+                TestHost.Command(TestHost.Dotnet, directory, "--version"),
+                TimeSpan.FromSeconds(30));
+            TestHost.Check(sdk.ExitCode == 0, $"Could not query the .NET SDK.\n{sdk.StandardError}");
+            return sdk.StandardOutput.Trim();
+        }
 
         async Task<CommandResult> RunConsumerAsync(
             string source,

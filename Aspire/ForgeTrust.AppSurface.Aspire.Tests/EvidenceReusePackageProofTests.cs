@@ -395,8 +395,10 @@ public sealed class EvidenceReusePackageProofTests
             var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
             var repositoryGlobalJson = await File.ReadAllTextAsync(Path.Join(repository, "global.json"), deadline.Token);
             var proofGlobalJson = await File.ReadAllTextAsync(globalJsonPath, deadline.Token);
-            Assert.Equal(repositoryGlobalJson, proofGlobalJson);
+            using var repositoryPin = JsonDocument.Parse(repositoryGlobalJson);
             using var globalJson = JsonDocument.Parse(proofGlobalJson);
+            Assert.Equal(repositoryPin.RootElement.GetProperty("sdk").GetProperty("version").GetString(),
+                globalJson.RootElement.GetProperty("sdk").GetProperty("version").GetString());
             Assert.Equal("disable", globalJson.RootElement.GetProperty("sdk").GetProperty("rollForward").GetString());
             Assert.False(globalJson.RootElement.GetProperty("sdk").GetProperty("allowPrerelease").GetBoolean());
 
@@ -819,17 +821,23 @@ public sealed class EvidenceReusePackageProofTests
             var (admitted, _) = await EvidenceReusePackageAdmission.InspectFeedAsync(fixture.Root, Version, Commit);
             Assert.Equal(7, admitted.Count);
             using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            var dotnet = TestDotnetHost.ResolveExisting();
+            // CI installs the exact pin. A contributor host may hold only a newer .NET 10 SDK, which the proof must
+            // reject at its SDK query instead of rolling forward to tool installation.
+            var hasPinnedSdk = TestSdkSelection.HasPinnedSdk(dotnet);
+            var failedStage = hasPinnedSdk ? "tool-install" : "sdk";
 
             var result = await EvidenceReusePackageProof.RunAsync(fixture.Root, Version, output,
-                TestDotnetHost.ResolveExisting(), Commit, deadline.Token);
+                dotnet, Commit, deadline.Token);
 
             Assert.Equal(1, result);
             using var proof = JsonDocument.Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output, "proof.json")));
             Assert.False(proof.RootElement.GetProperty("passed").GetBoolean());
-            Assert.Equal("tool-install", proof.RootElement.GetProperty("stage").GetString());
-            Assert.Equal("Native validation contract failed: packed-reuse/stage-tool-install",
+            Assert.Equal(hasPinnedSdk ? "tool-install" : "admission", proof.RootElement.GetProperty("stage").GetString());
+            Assert.Equal($"Native validation contract failed: packed-reuse/stage-{failedStage}",
                 proof.RootElement.GetProperty("contract").GetString());
-            Assert.True(File.Exists(TestPathUtils.PathUnder(output, "tool-install.log")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(output, $"{failedStage}.log")));
+            Assert.Equal(hasPinnedSdk, File.Exists(TestPathUtils.PathUnder(output, "tool-install.log")));
             Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "host-app")));
             Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "cli-inputs")));
             foreach (var package in admitted.Values)

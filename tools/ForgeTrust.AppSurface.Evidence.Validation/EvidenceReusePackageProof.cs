@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
@@ -200,17 +201,21 @@ internal static class EvidenceReusePackageProof
     private static void WriteFailure(string stage, string reason)
         => Console.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
 
-    // The embedded pin keeps copied validators independent of the checkout they are run from.
+    // The embedded pin keeps copied validators independent of the checkout they are run from. The checkout lets local
+    // builds roll forward; the proof disables that so a host holding newer SDKs still runs the exact recorded version.
     private static async Task<string> WritePinnedSdkConfigurationAsync(string output, CancellationToken cancellationToken)
     {
         using var resource = typeof(EvidenceReusePackageProof).Assembly.GetManifestResourceStream(PinnedSdkConfigurationResource)
             ?? throw new InvalidOperationException("The validator SDK configuration is missing.");
         using var reader = new StreamReader(resource);
         var configuration = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(configuration);
-        var version = document.RootElement.GetProperty("sdk").GetProperty("version").GetString()
+        var document = JsonNode.Parse(configuration);
+        var sdk = document?["sdk"] ?? throw new InvalidDataException("The validator SDK selection is missing.");
+        var version = sdk["version"]?.GetValue<string>()
             ?? throw new InvalidDataException("The validator SDK version is missing.");
-        await File.WriteAllTextAsync(Path.Join(output, "global.json"), configuration, cancellationToken).ConfigureAwait(false);
+        sdk["rollForward"] = "disable";
+        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "global.json"), document.ToJsonString(), cancellationToken)
+            .ConfigureAwait(false);
         return version;
     }
 

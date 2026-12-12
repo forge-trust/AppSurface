@@ -18,14 +18,16 @@ Avoid broad requests such as "improve the docs" without a concrete page, task, o
 
 ## Local setup
 
-Install **.NET SDK 10.0.402**, selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. SDK roll-forward and prerelease selection are disabled: a newer installed SDK does not replace this version. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
+Install **.NET SDK 10.0.402 or a newer .NET 10 SDK**, as selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. The `latestFeature` roll-forward policy picks the newest installed stable 10.0 SDK at or above the pin, so routine SDK updates need no repository change. It does not accept .NET 11: moving to a new major version is a deliberate change to CI, tests and docs. Prerelease SDKs are not selected. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
 
 ```bash
 dotnet restore
 dotnet build
 ```
 
-Every [CI workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) installs that pin in a job-owned SDK directory under the runner's temporary directory. This also keeps isolated package consumers outside the checkout on the same SDK through `PATH` and `DOTNET_ROOT`, even when the hosted image contains a newer major SDK. Keep the setup inputs, coverage SDK constant and root pin coordinated when advancing the toolchain; workflow contracts check their agreement. Package caches retain their existing independent policy. The pin selects build tooling and does not change consumer target frameworks or coverage thresholds.
+Every [CI workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) installs exactly the pinned version, 10.0.402, in a job-owned SDK directory under the runner's temporary directory. This also keeps isolated package consumers outside the checkout on the same SDK through `PATH` and `DOTNET_ROOT`, even when the hosted image contains a newer major SDK. Keep the setup inputs, coverage SDK constant and root pin coordinated when advancing the toolchain; workflow contracts check their agreement. Package caches retain their existing independent policy. The pin selects build tooling and does not change consumer target frameworks or coverage thresholds.
+
+A newer local SDK can report analyzer or formatting differences that CI does not. Reproduce CI with exactly 10.0.402. Some evidence scripts, such as [`verify-cloudtasks-activation.sh`](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-cloudtasks-activation.sh), reject any other version. If a newer 10.0 SDK is installed beside it, run them with a .NET host directory whose only 10.0 SDK at or above the pin is 10.0.402, because roll-forward otherwise selects the newer one.
 
 Run the sample or package-specific command you changed, and include that command in your pull request notes. For broad changes, also run the full test suite and coverage command listed in [Local verification](#local-verification).
 

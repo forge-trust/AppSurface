@@ -1241,6 +1241,7 @@ public sealed class RepositoryPathPolicyTests
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
+                ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
                 [path] = source,
                 ["tools/Fixture.Generators/Fixture.Generators.csproj"] = """
                     <Project Sdk="Microsoft.NET.Sdk">
