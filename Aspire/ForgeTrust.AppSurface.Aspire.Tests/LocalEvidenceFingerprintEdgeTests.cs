@@ -272,8 +272,8 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             LocalEvidenceReuse.Decision.SdkUnavailable);
 
     [Fact]
-    public Task BeginAsync_DeclinesMatchingReceiptWhenToolchainProbeFailsDuringRecheck() =>
-        AssertReceiptDeclinedOnRecheckAsync(_ => string.Empty, LocalEvidenceReuse.Decision.SdkUnavailable, recheckExitCode: 9);
+    public Task BeginAsync_DeclinesMatchingReceiptWhenProbeReturnsMatchingReportButFailsDuringRecheck() =>
+        AssertReceiptDeclinedOnRecheckAsync(report => report, LocalEvidenceReuse.Decision.SdkUnavailable, recheckExitCode: 9);
 
     private static async Task AssertReceiptDeclinedOnRecheckAsync(
         Func<string, string> changeReport, LocalEvidenceReuse.Decision expectedDecision, int recheckExitCode = 0)
