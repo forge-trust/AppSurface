@@ -1214,7 +1214,7 @@ internal sealed partial class CoverageRunOutputLease : IDisposable
     [ExcludeFromCodeCoverage(Justification = "Native stat kind layouts vary by Unix OS and architecture; the platform security lanes exercise their supported layouts.")]
     private static void RejectUnixWrongKind(SafeFileHandle handle, bool expectDirectory)
     {
-        var buffer = Marshal.AllocHGlobal(512);
+        var buffer = Marshal.AllocHGlobal(UnixStatBufferSize);
         try
         {
             if (UnixFStat(handle.DangerousGetHandle().ToInt32(), buffer) != 0)
@@ -1222,24 +1222,7 @@ internal sealed partial class CoverageRunOutputLease : IDisposable
                 throw NativeIOException("Unable to inspect an output entry.");
             }
 
-            uint mode;
-            if (OperatingSystem.IsMacOS())
-            {
-                mode = unchecked((ushort)Marshal.ReadInt16(buffer, 4));
-            }
-            else if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
-            {
-                mode = unchecked((uint)Marshal.ReadInt32(buffer, 24));
-            }
-            else if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
-            {
-                mode = unchecked((uint)Marshal.ReadInt32(buffer, 16));
-            }
-            else
-            {
-                throw new IOException($"Secure output inspection is unsupported on {RuntimeInformation.ProcessArchitecture} Linux.");
-            }
-
+            var mode = ReadUnixMode(buffer, OperatingSystem.IsMacOS(), RuntimeInformation.ProcessArchitecture);
             var expectedKind = expectDirectory ? UnixDirectoryType : UnixRegularFileType;
             if ((mode & UnixFileTypeMask) != expectedKind)
             {

@@ -175,6 +175,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     [Theory]
     [InlineData(".github/evidence.policy.json")]
     [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryEvidenceWorkflow.cs")]
+    [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs")]
     public async Task PolicyAndWorkflowEdits_UseConservativeProfile(string path)
     {
         var planned = await PlanAsync([path]);
@@ -371,9 +372,12 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var manifestPath = TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName);
         var managedRun = new LocalEvidenceOutput.ManagedRun(null);
         var sourceChecks = 0;
+        var inputChecks = 0;
+        var inputDigest = EvidenceDigest.Sha256("local evidence inputs"u8);
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(async cancellationToken =>
         {
             sourceChecks++;
+            Assert.Equal(1, inputChecks);
             var staged = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
                 await File.ReadAllBytesAsync(manifestPath, cancellationToken));
             Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
@@ -389,12 +393,23 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.False(File.Exists(manifestPath));
         Assert.False(managedRun.CleanupUnconfirmed);
 
-        await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(planned.Plan, candidate, output, execution, CancellationToken.None);
+        var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(planned.Plan, candidate, output,
+            execution, CancellationToken.None, verifyInputsAsync: async cancellationToken =>
+            {
+                Assert.Equal(0, sourceChecks);
+                var staged = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
+                    await File.ReadAllBytesAsync(manifestPath, cancellationToken));
+                Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
+                inputChecks++;
+                return inputDigest;
+            });
 
         var published = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(manifestPath));
         Assert.Equal(candidate.ManifestDigest, published.ManifestDigest);
         Assert.Equal(EvidenceClaimEligibility.PullRequestGate, published.Eligibility);
         Assert.Equal(1, sourceChecks);
+        Assert.Equal(1, inputChecks);
+        Assert.Equal(inputDigest, reusableInputDigest);
     }
 
     [Fact]

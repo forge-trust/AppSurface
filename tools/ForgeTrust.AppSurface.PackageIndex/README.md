@@ -98,6 +98,10 @@ It builds and runs the public GCP consumer from exact validated local archives, 
 and compares independent packed baseline and candidate neutral consumers in isolated caches. Invalid-token rejection
 before provider I/O, direct/transitive dependency isolation, public SDK-type leak scans and artifact hash bindings remain required.
 The API scan includes generic type and method constraints and protected members exposed to external subclasses.
+Project-reference discovery scans the candidate worktree. It reports in-worktree links under their checkout
+paths and skips directory cycles and links whose targets cannot be resolved within the worktree. For an
+absolute target that spells the checkout path with different casing, the filesystem must confirm that both
+spellings identify the same directory.
 Each new verification attempt removes the previous Cloud Tasks success report before restoring or packing artifacts,
 so a failed rerun cannot leave that earlier success beside new artifacts.
 Baseline restore and pack commands resolve project paths relative to their extracted source working directory;
@@ -132,6 +136,10 @@ and library hashes are retained. Any failed check withholds the manifest. Normal
 neither a successful run nor publication authority; use the [package guide](../../Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks/README.md#local-proof) for local commands and proof limits.
 
 ## Tailwind artifact provenance (#798)
+
+Package validation caps the required `build/tailwind.release.json` and `build/tailwind.version` entries
+at 1 MiB. It checks the size declared by the archive before opening each entry and enforces the
+same limit on the bytes read from the entry stream.
 
 ### Exact artifact transport (#910)
 

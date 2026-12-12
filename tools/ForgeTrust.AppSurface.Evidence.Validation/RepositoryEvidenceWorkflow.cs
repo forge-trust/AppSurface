@@ -204,8 +204,10 @@ internal static class RepositoryEvidenceWorkflow
     /// <param name="output">The proof output directory that contains the plan and producer artifacts.</param>
     /// <param name="execution">The local source verifier and managed cleanup state.</param>
     /// <param name="cancellationToken">Cancels verification before gate-eligible publication.</param>
-    internal static async Task FinalizeLocalManifestAsync(EvidencePlan plan, EvidenceManifest result, string output,
-        LocalExecutionContext execution, CancellationToken cancellationToken)
+    /// <param name="verifyInputsAsync">Optionally verifies validation inputs after the artifacts and before the pinned source.</param>
+    /// <returns>The confirmed reuse digest after manifest publication, or null when the run cannot be reused.</returns>
+    internal static async Task<string?> FinalizeLocalManifestAsync(EvidencePlan plan, EvidenceManifest result, string output,
+        LocalExecutionContext execution, CancellationToken cancellationToken, Func<CancellationToken, Task<string?>>? verifyInputsAsync = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(result);
@@ -227,9 +229,11 @@ internal static class RepositoryEvidenceWorkflow
                 "local repository and command cleanup is confirmed");
             await VerifyAsync(plan, result,
                 PathUtils.PathUnder(proofDirectory, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName), cancellationToken);
+            var reusableInputDigest = verifyInputsAsync is null ? null : await verifyInputsAsync(cancellationToken);
             await execution.VerifySourceAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(result), cancellationToken);
+            return reusableInputDigest;
         }
         catch (Exception failure) when (EvidenceHostBootstrap.IsNonFatalException(failure))
         {
@@ -239,6 +243,8 @@ internal static class RepositoryEvidenceWorkflow
             var note = claimWasDowngraded
                 ? "\nClaim downgraded to ObservationOnly; rerun evidence.\n"
                 : "\nLocal evidence verification failed; rerun evidence.\n";
+            if (failure is PackageProjectSnapshot.VerificationException packageFailure)
+                note = "\n\n    " + packageFailure.Diagnostic + "\n" + note;
             await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note);
             throw;
         }

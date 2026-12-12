@@ -417,6 +417,24 @@ public sealed class DurableTemplateTimingWorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task SampleFailureIsRetainedWhenCleanupAlsoFails()
+    {
+        var runner = new TimingRunner(this, emptyDaemonOrdinal: 1, failOperation: "sample-1-uninstall");
+
+        var receipt = await new DurableTemplateTimingWorkflow(runner, () => true)
+            .RunAsync(_input, DurableTemplateTimingMode.Cold, ColdDockerHosts, CancellationToken.None);
+
+        Assert.False(receipt.Succeeded);
+        var first = receipt.Samples[0];
+        var sample = Assert.IsType<DurableTemplateTimingSample>(first.Sample);
+        Assert.Equal("sample-failed", sample.FailureCode);
+        Assert.False(sample.CleanupComplete);
+        Assert.Contains("cleanup-incomplete", first.ValidationFailures);
+        Assert.All(receipt.Samples.Skip(1), result => Assert.True(result.Sample!.Succeeded));
+        Assert.All(runner.PrivateRoots, path => Assert.False(Directory.Exists(path)));
+    }
+
+    [Fact]
     public async Task SampleCleanupFailsWhenTheTemplateRemainsInstalledAfterUninstall()
     {
         var runner = new TimingRunner(this, templateRemainsInstalledOrdinal: 2);

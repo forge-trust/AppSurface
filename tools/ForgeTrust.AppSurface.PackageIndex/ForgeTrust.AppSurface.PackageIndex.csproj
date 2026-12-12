@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.PackageIndex.Tests" />
+    <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs" Link="RepositoryPackageProjectPaths.cs" />
   </ItemGroup>
 
   <ItemGroup>

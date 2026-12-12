@@ -37,9 +37,10 @@ internal static class Program
 
                 Local development: --operation local|local-plan [--base origin/main]
                 [--repository <checkout>] [--output <fresh-directory>] [--dotnet <absolute-host>]
-                [--policy <policy.json>] [--scope all|native|coverage|packages]
+                [--policy <policy.json>] [--scope all|native|coverage|packages] [--fresh true|false]
                 Local includes committed, staged, unstaged and untracked changes; only selected producers run.
                 Default local results are compact archives under TestResults/repository-evidence/local in the worktree.
+                Managed local runs reuse an unchanged verified pass. Use --fresh true to rerun.
                 Use --output with a fresh directory for complete unpacked results.
 
                 CI diff: --operation collect --repository <checkout> --event-file <event.json>
@@ -97,6 +98,8 @@ internal static class Program
             var operation = options.GetValueOrDefault("--operation");
             if (options.ContainsKey("--feed") && operation != "reuse-package-proof")
                 throw new ArgumentException("--feed requires --operation reuse-package-proof.");
+            if (options.ContainsKey("--fresh") && operation != "local")
+                throw new ArgumentException("--fresh requires --operation local.");
             if (options.ContainsKey("--no-restore") && operation != "pack-candidate-feed")
                 throw new ArgumentException("--no-restore requires --operation pack-candidate-feed.");
             if (operation is not null)
@@ -211,7 +214,7 @@ internal static class Program
 
     private static Dictionary<string, string> Parse(string[] args)
     {
-        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--evidence-attempt", "--no-restore"];
+        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--evidence-attempt", "--no-restore", "--fresh"];
         if (args.Length % 2 != 0) throw new ArgumentException("Options require values.");
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i += 2)

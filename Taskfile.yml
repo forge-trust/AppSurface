@@ -41,7 +41,7 @@ tasks:
               --operation local-plan {{.CLI_ARGS}}
 
     evidence:
-        desc: Run and verify the evidence checks selected for the current changes
+        desc: Run the selected evidence checks or reuse a verified pass for unchanged inputs
         cmds:
             - >-
               dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --

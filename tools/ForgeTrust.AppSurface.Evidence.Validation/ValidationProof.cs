@@ -41,8 +41,15 @@ internal static class ValidationProof
     internal static async Task<string> HashAsync(string path, CancellationToken cancellationToken)
     {
         await using var stream = File.OpenRead(path);
-        return Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+        return await HashAsync(stream, cancellationToken);
     }
+
+    /// <summary>Computes a SHA-256 digest from the current position and leaves the stream open.</summary>
+    /// <param name="stream">The readable stream containing the bytes to hash.</param>
+    /// <param name="cancellationToken">Cancels hashing the stream.</param>
+    /// <returns>The lowercase hexadecimal digest.</returns>
+    internal static async Task<string> HashAsync(Stream stream, CancellationToken cancellationToken) =>
+        Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancellationToken));
 
     /// <summary>Validates the package ID, exact version, and trusted source commit.</summary>
     internal static void VerifyPackage(ZipArchive archive, ValidationSettings settings)

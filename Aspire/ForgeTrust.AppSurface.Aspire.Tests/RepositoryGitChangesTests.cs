@@ -81,6 +81,59 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task ListIgnoredPathsAsync_KeepsReportedDirectoriesThatMatchIgnoreRules()
+    {
+        Initialize();
+        Write(".gitignore", "ignored-dir/\n");
+        Write("ignored-dir/file.txt", "ignored\n");
+
+        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+
+        Assert.Contains("ignored-dir/", paths);
+    }
+
+    [Fact]
+    public async Task ListIgnoredPathsAsync_DropsSyntheticParentWhenNoReportedDirectoryMatchesIgnoreRules()
+    {
+        Initialize();
+        Write(".gitignore", "nested/*.tmp\n");
+        Write("nested/ignored.tmp", "ignored\n");
+
+        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+
+        Assert.DoesNotContain("nested/", paths);
+        Assert.Contains("nested/ignored.tmp", paths);
+    }
+
+    [Fact]
+    public async Task ListIgnoredPathsAsync_ExcludesOnlyOwnedLocalEvidenceOutputs()
+    {
+        Initialize();
+        Write(".gitignore", "TestResults/\n");
+        var localEvidence = "TestResults/repository-evidence/local";
+        var retainedArchives = new[]
+        {
+            "latest.zip",
+            "latest-failure.zip",
+            "latest-cancelled.zip",
+            "latest-plan.zip",
+            "latest-plan-failure.zip",
+            "latest-plan-cancelled.zip",
+        };
+        foreach (var archive in retainedArchives)
+            Write($"{localEvidence}/{archive}", "archive\n");
+        Write($"{localEvidence}/.scratch/generated.csproj", "scratch\n");
+        Write($"{localEvidence}/custom/generated.csproj", "custom\n");
+
+        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+
+        Assert.DoesNotContain(paths, path => path.StartsWith($"{localEvidence}/.scratch/", StringComparison.Ordinal));
+        foreach (var archive in retainedArchives)
+            Assert.DoesNotContain($"{localEvidence}/{archive}", paths);
+        Assert.Contains($"{localEvidence}/custom/generated.csproj", paths);
+    }
+
+    [Fact]
     public async Task WriteLocalPatchAsync_UsesCurrentTrackedAndUntrackedContents()
     {
         Initialize();

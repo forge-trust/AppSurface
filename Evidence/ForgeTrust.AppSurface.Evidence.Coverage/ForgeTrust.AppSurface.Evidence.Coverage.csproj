@@ -26,6 +26,7 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Cli" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Aspire" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Validation" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Aspire.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.CoverageLeaseProbe" />

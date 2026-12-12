@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using CoverageNative = ForgeTrust.AppSurface.Evidence.Coverage.CoverageFileSystemInterop;
 
@@ -68,32 +69,63 @@ public sealed class CoverageArtifactDarwinInteropTests
     }
 
     /// <summary>Calls the host fstat on a real descriptor and validates fields from its native stat layout.</summary>
-    [Fact]
+    [CoverageUnixFact]
+    [UnsupportedOSPlatform("windows")]
     public void UnixFStat_OnHost_WritesExpectedStatLayout()
     {
-        if (OperatingSystem.IsWindows())
-            return;
-
         var assemblyPath = typeof(CoverageArtifactDarwinInteropTests).Assembly.Location;
         using var file = File.OpenRead(assemblyPath);
-        var buffer = Marshal.AllocHGlobal(512);
+        var buffer = Marshal.AllocHGlobal(CoverageNative.UnixStatBufferSize);
         try
         {
-            for (var index = 0; index < 512; index++) Marshal.WriteByte(buffer, index, 0);
+            for (var index = 0; index < CoverageNative.UnixStatBufferSize; index++) Marshal.WriteByte(buffer, index, 0);
             Assert.Equal(0, CoverageNative.UnixFStat(file.SafeFileHandle.DangerousGetHandle().ToInt32(), buffer));
             var inode = unchecked((ulong)Marshal.ReadInt64(buffer, 8));
-            var mode = OperatingSystem.IsMacOS()
-                ? unchecked((ushort)Marshal.ReadInt16(buffer, 4))
-                : RuntimeInformation.ProcessArchitecture == Architecture.X64
-                    ? unchecked((uint)Marshal.ReadInt32(buffer, 24))
-                    : unchecked((uint)Marshal.ReadInt32(buffer, 16));
+            var mode = CoverageNative.ReadUnixMode(buffer, OperatingSystem.IsMacOS(), RuntimeInformation.ProcessArchitecture);
             var fileLengthOffset = OperatingSystem.IsMacOS() ? 96 : 48;
             var length = Marshal.ReadInt64(buffer, fileLengthOffset);
             Assert.NotEqual(0UL, inode);
             Assert.NotEqual(0U, mode);
             Assert.Equal(0x8000U, mode & 0xF000U);
+            Assert.Equal((uint)File.GetUnixFileMode(assemblyPath), mode & 0x0FFFU);
             Assert.Equal(new FileInfo(assemblyPath).Length, length);
         }
         finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Reads only the mode field from each supported native layout.</summary>
+    [Theory]
+    [InlineData(true, Architecture.X64, 4)]
+    [InlineData(true, Architecture.Arm64, 4)]
+    [InlineData(false, Architecture.X64, 24)]
+    [InlineData(false, Architecture.Arm64, 16)]
+    public void ReadUnixMode_DecodesTheExpectedField(bool macos, Architecture architecture, int offset)
+    {
+        const uint mode = 0x81ED;
+        var bytes = new byte[CoverageNative.UnixStatBufferSize];
+        var buffer = Marshal.AllocHGlobal(bytes.Length);
+        try
+        {
+            Marshal.Copy(bytes, 0, buffer, bytes.Length);
+            if (macos)
+            {
+                Marshal.WriteInt16(buffer, offset, unchecked((short)mode));
+                Marshal.WriteInt16(buffer, offset + sizeof(short), 1);
+            }
+            else
+            {
+                Marshal.WriteInt32(buffer, offset, (int)mode);
+            }
+
+            Assert.Equal(mode, CoverageNative.ReadUnixMode(buffer, macos, architecture));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Rejects a Linux ABI without a verified mode layout before accessing the native buffer.</summary>
+    [Fact]
+    public void ReadUnixMode_RejectsUnsupportedLinuxArchitecture()
+    {
+        Assert.Throws<IOException>(() => CoverageNative.ReadUnixMode(nint.Zero, macos: false, Architecture.X86));
     }
 }

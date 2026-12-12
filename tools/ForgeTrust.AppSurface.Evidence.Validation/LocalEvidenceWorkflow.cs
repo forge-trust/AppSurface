@@ -10,9 +10,9 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// planning selects native producers. Uses the same host and manifest verifier as CI on the current OS.
 /// </summary>
 /// <remarks>
-/// No results are reused. The merge-base diff, index, working tree and untracked files are collected by
-/// <see cref="RepositoryGitChanges"/>. Source drift prevents gate success. Output belongs outside the
-/// source inventory. The default local output retains a compact result under ignored TestResults.
+/// The merge-base diff, index, working tree and untracked files are collected by <see cref="RepositoryGitChanges"/>.
+/// Source drift prevents gate success. Managed execution can reuse the worktree's verified pass when its
+/// archive and input identity still match. Explicit output executes fresh and belongs outside the source inventory.
 /// </remarks>
 internal sealed class LocalEvidenceWorkflow
 {
@@ -37,10 +37,14 @@ internal sealed class LocalEvidenceWorkflow
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
     internal async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
     {
-        string[] allowed = ["--operation", "--repository", "--base", "--policy", "--output", "--dotnet", "--scope"];
+        string[] allowed = ["--operation", "--repository", "--base", "--policy", "--output", "--dotnet", "--scope", "--fresh"];
         if (options.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new ArgumentException("Unsupported local evidence option.");
         var operation = options.GetValueOrDefault("--operation");
         if (operation is not ("local" or "local-plan")) throw new ArgumentException("Expected local or local-plan.");
+        if (!bool.TryParse(options.GetValueOrDefault("--fresh", "false"), out var fresh)
+            || (operation == "local-plan" && options.ContainsKey("--fresh")))
+            throw new ArgumentException("--fresh requires true or false and is only supported by local.");
+
         var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
         cancellationToken.ThrowIfCancellationRequested();
         var explicitOutput = options.TryGetValue("--output", out var output) ? Path.GetFullPath(output) : null;
@@ -50,12 +54,12 @@ internal sealed class LocalEvidenceWorkflow
         if (!Path.IsPathFullyQualified(gitDirectory))
             throw new ArgumentException("Local evidence requires an absolute worktree Git directory.");
         return await LocalEvidenceOutput.RunAsync(repository, operation, gitDirectory,
-            (scratch, managedRun) => RunFreshAsync(options, repository, operation, scratch, managedRun, cancellationToken),
+            (scratch, managedRun) => RunManagedOrFreshAsync(options, repository, operation, scratch, fresh, managedRun, cancellationToken),
             explicitOutput, cancellationToken);
     }
 
-    private async Task<LocalEvidenceOutput.RunOutcome> RunFreshAsync(IReadOnlyDictionary<string, string> options, string repository, string operation,
-        string output, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
+    private async Task<LocalEvidenceOutput.RunOutcome> RunManagedOrFreshAsync(IReadOnlyDictionary<string, string> options, string repository, string operation,
+        string output, bool fresh, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
     {
         var policy = Path.GetFullPath(options.GetValueOrDefault("--policy", PathUtils.PathUnder(repository, ".github", "evidence.policy.json")));
         var baseRevision = options.GetValueOrDefault("--base", "origin/main");
@@ -93,6 +97,7 @@ internal sealed class LocalEvidenceWorkflow
             LocalEvidenceArchive.ArchiveEntry.Snapshot(sourceStateBytes),
             LocalEvidenceArchive.ArchiveEntry.Snapshot(policyBytes));
 
+        var scope = options.GetValueOrDefault("--scope", "all");
         var planDirectory = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanDirectoryName);
         var common = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -100,7 +105,7 @@ internal sealed class LocalEvidenceWorkflow
             ["--changed-paths"] = paths,
             ["--operation"] = "plan",
             ["--output"] = planDirectory,
-            ["--scope"] = options.GetValueOrDefault("--scope", "all"),
+            ["--scope"] = scope,
         };
         await RepositoryEvidenceWorkflow.RunAsync(common, cancellationToken);
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
@@ -113,13 +118,32 @@ internal sealed class LocalEvidenceWorkflow
             token => RequireUnchangedAsync(git, repository, changes, policy, policyDigest, token));
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(verifySource, managedRun);
         await execution.VerifySourceAsync(cancellationToken);
+        var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(options.GetValueOrDefault("--dotnet")) : null;
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, baseRevision, changes.ComparisonCommit,
+            plan.PlanDigest, policyDigest, scope, dotnet, plan.Profile.Producers.Any(producer => producer.Id == "package-checks"));
+        string? initialInputDigest = null;
+        var packageProjects = PackageProjectSnapshot.NotSelected;
+        if (managedRun.Reuse is { } reuse)
+        {
+            var result = await reuse.BeginAsync(inputs, fresh, managedRun.Settlement, execution.VerifySourceAsync, cancellationToken);
+            if (result.Decision == LocalEvidenceReuse.Decision.Reused)
+                return LocalEvidenceOutput.RunOutcome.Reused;
+
+            RepositoryEvidenceOutputMessages.AnnounceReuseMiss(result.Decision, result.Inputs);
+            initialInputDigest = result.Inputs.Digest;
+            packageProjects = result.Inputs.PackageProjects;
+        }
+        else if (inputs.IncludesPackageChecks)
+        {
+            packageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, cancellationToken);
+        }
+
         var proof = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName);
         common["--operation"] = "run";
         common["--output"] = proof;
         common["--plan"] = planPath;
-        if (plan.Profile.Producers.Count > 0)
+        if (dotnet is not null)
         {
-            var dotnet = DotnetHost.Resolve(options.GetValueOrDefault("--dotnet"));
             common["--dotnet"] = dotnet;
             common["--repository"] = repository;
             common["--diff-base"] = changes.BaseCommit;
@@ -156,8 +180,29 @@ internal sealed class LocalEvidenceWorkflow
             }
         }
         var manifest = await _workflow(common, cancellationToken, execution);
-        await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution, cancellationToken);
-        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest);
+        var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution,
+            cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);
+        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, reusableInputDigest);
+
+        async Task<string?> VerifyFinalInputsAsync(CancellationToken token)
+        {
+            var currentPackageProjects = PackageProjectSnapshot.NotSelected;
+            string? verifiedDigest = null;
+            if (initialInputDigest is not null)
+            {
+                var current = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token);
+                currentPackageProjects = current.PackageProjects;
+                if (initialInputDigest == current.Digest)
+                    verifiedDigest = current.Digest;
+            }
+            else if (packageProjects.IsCaptured)
+            {
+                currentPackageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, token);
+            }
+
+            packageProjects.Verify(currentPackageProjects);
+            return verifiedDigest;
+        }
     }
 
     private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, RepositoryChangeSet original,

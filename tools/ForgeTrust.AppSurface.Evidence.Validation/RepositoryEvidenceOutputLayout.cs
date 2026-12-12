@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.RepositoryTooling;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -6,6 +7,12 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <remarks>Managed archives preserve this relative layout so extracted proof can be verified.</remarks>
 internal static class RepositoryEvidenceOutputLayout
 {
+    /// <summary>The case-preserving path prefix for generated test results.</summary>
+    internal const string TestResultsDirectory = RepositoryPackageProjectPaths.TestResultsDirectory;
+
+    /// <summary>The worktree-relative directory whose contents the local validator owns.</summary>
+    internal const string LocalManagedDirectory = RepositoryPackageProjectPaths.LocalEvidenceDirectory;
+
     /// <summary>The canonical changed-path inventory filename.</summary>
     internal const string ChangedPathsFileName = "changed-paths.json";
 

@@ -30,6 +30,8 @@
   <ItemGroup>
     <Compile Include="../../Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker/tests/AppSurfaceDurableWorker.Tests/FirstWorkFailureMarker.cs"
              Link="GeneratedTests/FirstWorkFailureMarker.cs" />
+    <Compile Include="../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceFingerprintEdgeTests.PackageProjects.cs"
+             Link="LocalEvidenceFingerprintEdgeTests.PackageProjects.cs" />
   </ItemGroup>
 
   <ItemGroup>

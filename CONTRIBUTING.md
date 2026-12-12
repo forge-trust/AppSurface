@@ -43,7 +43,7 @@ the repository root, even when invoked from a subdirectory. Use root-relative pr
 | `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. |
 | `task format:check` | Check whether .NET formatting would change files. Use `task format` to apply the edits. |
 | `task evidence:plan` | Preview the checks selected for changes against `origin/main`. |
-| `task evidence` | Run the selected checks and verify their results. See [local verification](#local-verification) for scope and prerequisites. |
+| `task evidence` | Run the selected checks or reuse the verified pass for unchanged worktree inputs. See [local verification](#local-verification) for scope and prerequisites. |
 | `task coverage` | Run the [compatibility coverage script](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) for the entire solution. It requires Bash and defaults to a non-sandboxed host. Configure it through the script's environment variables. |
 
 Pass arguments to the underlying command after `--`. For example, run one test project with
@@ -154,7 +154,7 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local
 ```
 
-The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. Give `--output` a fresh path when you need all raw outputs from a particular run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.
+The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. It reuses the verified pass when the current inputs and retained archive both match. Run `task evidence -- --fresh true` to execute the selected checks again with compact retention, or give `--output` a fresh path to keep the unpacked outputs of a new run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.
 
 The separate [repository path-policy check](#git-aware-pull-request-check) compares committed `HEAD` with a target ref and does not include working-tree edits. Run it after committing the intended source changes when you need the same changed-source comparison used by PR CI.
 

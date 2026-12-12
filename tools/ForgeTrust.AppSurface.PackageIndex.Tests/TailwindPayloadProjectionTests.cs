@@ -430,3 +430,30 @@ public sealed class UnixFileSystemFactAttribute : FactAttribute
         if (OperatingSystem.IsWindows()) Skip = "Requires Unix filesystem path and symlink semantics.";
     }
 }
+
+/// <summary>Discovers directory-symlink assertions only when the host permits directory symlinks.</summary>
+public sealed class DirectorySymlinkFactAttribute : FactAttribute
+{
+    public DirectorySymlinkFactAttribute()
+    {
+        var root = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-directory-symlink-probe", Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(root);
+            var target = TestPathUtils.PathUnder(root, "target");
+            Directory.CreateDirectory(target);
+            try
+            {
+                Directory.CreateSymbolicLink(TestPathUtils.PathUnder(root, "link"), target);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                Skip = $"Requires directory symlink support: {exception.Message}";
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+}
