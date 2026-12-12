@@ -443,8 +443,8 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             finally
             {
                 if (File.Exists(projectFileLink)) File.Delete(projectFileLink);
-                foreach (var link in new[] { directLink, firstAlias, secondAlias })
-                    if (Directory.Exists(link)) Directory.Delete(link);
+                foreach (var link in new[] { directLink, firstAlias, secondAlias }.Where(Directory.Exists))
+                    Directory.Delete(link);
                 root.Delete(recursive: true);
                 if (Directory.Exists(externalRoot)) Directory.Delete(externalRoot, recursive: true);
             }
