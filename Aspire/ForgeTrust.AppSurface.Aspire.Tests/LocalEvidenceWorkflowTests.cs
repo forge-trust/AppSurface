@@ -70,6 +70,11 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         Assert.Equal(0, await workflow.RunAsync(full, CancellationToken.None));
         Assert.Equal(["solution-coverage"], ReadPlan(LastOutput).Profile.Producers.Select(item => item.Id));
 
+        var commandLine = Options(fixture);
+        Assert.Equal(0, await Program.RunAsync(["local-plan", "--repository", commandLine.Repository!, "--base", commandLine.Base,
+            "--policy", commandLine.Policy!, "--output", commandLine.Output!, "--scope", "coverage", "--full-coverage", "true"]));
+        Assert.Equal(["solution-coverage"], ReadPlan(LastOutput).Profile.Producers.Select(item => item.Id));
+
         var rejected = Options(fixture, planOnly: true) with { FullCoverage = true };
         await Assert.ThrowsAsync<ValidationUsageException>(() => workflow.RunAsync(rejected, CancellationToken.None));
     }

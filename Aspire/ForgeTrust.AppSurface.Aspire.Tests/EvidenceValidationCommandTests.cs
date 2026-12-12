@@ -78,6 +78,27 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     }
 
     [Fact]
+    public void PlanAndVerify_ForwardFullCoverage()
+    {
+        // Only pushes to main pass true, so no pull request run would notice a dropped value.
+        var invocation = new EvidenceValidationInvocation(CancellationToken.None);
+        var plan = new PlanCommand(invocation) { Policy = "policy", ChangedPaths = "paths", Scope = "coverage", FullCoverage = true, Output = "output" };
+        var verify = new VerifyCommand(invocation)
+        {
+            Policy = "policy",
+            ChangedPaths = "paths",
+            Scope = "coverage",
+            FullCoverage = true,
+            Plan = "plan",
+            Manifest = "manifest",
+            ArtifactRoot = "artifacts",
+        };
+
+        Assert.True(plan.CreateRequest().FullCoverage);
+        Assert.True(verify.CreateRequest().FullCoverage);
+    }
+
+    [Fact]
     public void Converters_AcceptDocumentedValuesAndRejectOthers()
     {
         Assert.Equal(1048576, new ByteLimitConverter().Convert("1048576"));
