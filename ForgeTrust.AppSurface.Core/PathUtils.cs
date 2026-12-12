@@ -74,6 +74,24 @@ public static partial class PathUtils
         return candidatePath;
     }
 
+    /// <summary>Returns the absolute directory path after following symbolic links in the directory and its ancestors.</summary>
+    /// <param name="directory">The directory whose filesystem aliases should resolve to the same path.</param>
+    /// <returns>The resolved path using the host filesystem's name syntax.</returns>
+    /// <remarks>Use this for a consistent path identity. Callers still verify ownership, permissions, and existence where required.</remarks>
+    internal static string ResolvePhysicalDirectory(DirectoryInfo directory)
+    {
+        ArgumentNullException.ThrowIfNull(directory);
+        // Windows link resolution cannot query the volume root itself.
+        if (directory.Parent is not { } parent)
+            return directory.FullName;
+
+        if (directory.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo target)
+            return ResolvePhysicalDirectory(target);
+
+        // DirectoryInfo.Name is an existing path component and can use native names such as "C:temp" on Unix.
+        return Path.Join(ResolvePhysicalDirectory(parent), directory.Name);
+    }
+
     /// <summary>
     /// Locates the nearest ancestor directory (starting at <paramref name="startPath"/>) that contains a `.git` directory or file, effectively identifying the repository root.
     /// </summary>

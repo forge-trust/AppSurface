@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -19,16 +20,52 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Theory]
-    [InlineData("tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj", "ConfigCandidate")]
-    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "ConfigHistorical")]
-    [InlineData("tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj", "ConfigHistorical")]
-    [InlineData("tests/fixtures/docs-concept-consumer/DocsConceptConsumer.csproj", "DocsCandidate")]
-    [InlineData("tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj", "DocsCandidate")]
-    [InlineData("tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj", "DocsCandidate")]
-    [InlineData("tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj", "DocsCandidate")]
-    [InlineData("tests/fixtures/docs-native-consumer/Unrelated.csproj", null)]
-    public void GetPackageFamily_SelectsTheMatchingFixture(string path, string? family) =>
+    [InlineData("tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj", "ConfigCandidate", true)]
+    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "ConfigHistorical", true)]
+    [InlineData("tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj", "ConfigHistorical", true)]
+    [InlineData("tests/fixtures/docs-concept-consumer/DocsConceptConsumer.csproj", "DocsCandidate", false)]
+    [InlineData("tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj", "DocsCandidate", false)]
+    [InlineData("tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj", "DocsCandidate", false)]
+    [InlineData("tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj", "DocsCandidate", false)]
+    [InlineData("tests/fixtures/docs-native-consumer/Unrelated.csproj", null, false)]
+    [InlineData("tests/unmapped/Consumer.csproj", null, false)]
+    public void GetPackageFamily_SelectsTheMatchingFixture(string path, string? family, bool usesCompatibilityInputs)
+    {
         Assert.Equal(family, PathPolicyFixtureFeed.GetPackageFamily(path)?.ToString());
+        Assert.Equal(usesCompatibilityInputs, PathPolicyCompatibilityInputs.AppliesTo(path));
+    }
+
+    [Theory]
+    [InlineData("Bad Id\tpackages/one/One.csproj\tOneVersion")]
+    [InlineData("One\tpackages/one/One.csproj")]
+    [InlineData("One\tpackages/one/One.csproj\tBad-Version")]
+    [InlineData("One\t../One.csproj\tOneVersion")]
+    [InlineData("One\t./One.csproj\tOneVersion")]
+    [InlineData("Same\tpackages/one/One.csproj\tOneVersion\nSame\tpackages/two/Two.csproj\tTwoVersion")]
+    [InlineData("One\tpackages/shared/One.csproj\tOneVersion\nTwo\tpackages/shared/One.csproj\tTwoVersion")]
+    [InlineData("One\tpackages/one/One.csproj\tSharedVersion\nTwo\tpackages/two/Two.csproj\tsharedversion")]
+    [InlineData("")]
+    public void ConfigCompatibilityPackageInventory_ReadRejectsMalformedRows(string contents)
+    {
+        using var reader = new StringReader(contents);
+
+        Assert.Throws<InvalidDataException>(() => ConfigCompatibilityPackageInventory.Read(reader));
+    }
+
+    [Fact]
+    public void ConfigCompatibilityPackageInventory_EmbeddedMatchesTheCheckedInInventoryAndFixturePackages()
+    {
+        using var reader = File.OpenText(CompatibilityPackageInventory);
+        var rows = ConfigCompatibilityPackageInventory.Read(reader);
+        var embedded = ConfigCompatibilityPackageInventory.Embedded;
+
+        Assert.Equal<ConfigCompatibilityPackage>(rows, embedded);
+        foreach (var family in new[] { PathPolicyFixturePackages.ConfigCandidate, PathPolicyFixturePackages.ConfigHistorical })
+        {
+            Assert.Equal(rows.Select(package => (package.Id, package.ProjectPath)),
+                PathPolicyFixtureFeed.GetPackagesToPack(family));
+        }
+    }
 
     [Theory]
     [InlineData("<Project>", "failed to pack")]
@@ -277,13 +314,18 @@ public sealed class PathPolicyCompilerContextTests
 
     private static void WritePackageProjects(string root, PathPolicyFixturePackages family)
     {
-        const string packageProject = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-            </Project>
-            """;
-        foreach (var project in PathPolicyFixtureFeed.GetProjectsToPack(family))
-            WriteFile(root, project, packageProject);
+        foreach (var (id, projectPath) in PathPolicyFixtureFeed.GetPackagesToPack(family))
+        {
+            var packageProject = $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <PackageId>{id}</PackageId>
+                  </PropertyGroup>
+                </Project>
+                """;
+            WriteFile(root, projectPath, packageProject);
+        }
     }
 
     private static async Task<string> RunGitAsync(string repository, params string[] arguments)
@@ -335,6 +377,149 @@ public sealed class PathPolicyCompilerContextTests
 
         Assert.Contains("absent from this snapshot: 'Missing.cs'", absent.Message, StringComparison.Ordinal);
         Assert.Empty(unowned);
+    }
+
+    [Theory]
+    [InlineData("candidate-bootstrap/CandidateBootstrap.csproj", CandidatePackageVersion)]
+    [InlineData("previous-consumer/PreviousConsumer.csproj", PreviousPackageVersion)]
+    [InlineData("previous-provider-plugin/PreviousProviderPlugin.csproj", PreviousPackageVersion)]
+    public async Task LoadAsync_UsesVerifiedPackageInputsForCompatibilityCompilerCapture(string fixtureProject, string version)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        var packageInputs = TestPathUtils.PathUnder(scratch.Root, "inputs");
+        WriteCompatibilityPackages(packageInputs);
+        var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot, "Release", CompatibilityPackageInventory);
+        var project = "tests/config-key-compatibility/" + fixtureProject;
+        Assert.True(PathPolicyCompatibilityInputs.AppliesTo(project));
+        var fixture = project[..project.LastIndexOf('/')];
+        var source = fixture + "/Input.cs";
+        var lockFile = fixture + "/packages.lock.json";
+        var condition = version == CandidatePackageVersion
+            ? $"""
+                '$(AppSurfaceCorePackageVersion)' != '[{version}]'
+                    Or '$(AppSurfaceConfigPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                    Or '$(AppSurfaceLocalSecretsPackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                    Or '$(AppSurfaceGooglePackageVersion)' != '$(AppSurfaceCorePackageVersion)'
+                """
+            : $"'$(AppSurfacePackageVersion)' != '[{version}]'";
+        WriteFile(snapshot, project, $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+              </PropertyGroup>
+              <Target Name="RequireCoherentCompilerReferences" BeforeTargets="CoreCompile">
+                <Error Condition="{condition}"
+                  Text="Compatibility compiler acquisition needs one exact package set." />
+                <Error Condition="'$(RestoreConfigFile)' == '' Or '$(RestorePackagesPath)' == ''"
+                  Text="Compatibility compiler acquisition needs an isolated restore." />
+                <Error Condition="'$(NuGetLockFilePath)' == '' Or '$(RestoreLockedMode)' != 'false'"
+                  Text="Compatibility compiler acquisition needs a fresh lock path." />
+              </Target>
+            </Project>
+            """);
+        const string authoredLock = """{"version":1,"dependencies":{"net10.0":{}}}""";
+        WriteFile(snapshot, lockFile, authoredLock);
+        WriteFile(snapshot, source, "public sealed class BootstrapCompilerInput { }");
+
+        var resolvedProjects = new List<string>();
+        var settings = new PathPolicyProjectSettings(restoreArguments: (owner, _) =>
+        {
+            resolvedProjects.Add(owner);
+            return Task.FromResult<IReadOnlyList<string>?>(inputs.GetRestoreArguments(owner));
+        });
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None, projectSettings: settings));
+
+        Assert.Equal(source, context.Path);
+        Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
+        Assert.Equal(project, Assert.Single(resolvedProjects));
+        Assert.Equal(authoredLock, File.ReadAllText(TestPathUtils.PathUnder(snapshot, lockFile.Split('/'))));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(packageInputs, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json")));
+    }
+
+    [Theory]
+    [InlineData("tests/fixtures/docs-concept-consumer/DocsConceptConsumer.csproj")]
+    [InlineData("tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj")]
+    [InlineData("tests/unmapped/Consumer.csproj")]
+    public void CompatibilityInputs_RejectsDocsAndUnmappedProjects(string project)
+    {
+        using var scratch = new ScratchDirectory();
+        WriteCompatibilityPackages(scratch.Root);
+        var inputs = PathPolicyCompatibilityInputs.Load(scratch.Root, CompatibilitySnapshot, "Release", CompatibilityPackageInventory);
+
+        Assert.False(PathPolicyCompatibilityInputs.AppliesTo(project));
+        Assert.Throws<ArgumentException>(() => inputs.GetRestoreArguments(project));
+    }
+
+    [Theory]
+    [InlineData("snapshot")]
+    [InlineData("missing")]
+    [InlineData("altered")]
+    [InlineData("mixed")]
+    [InlineData("reduced-manifest")]
+    [InlineData("configuration")]
+    public void CompatibilityInputs_RejectsAnUnverifiedPackageFamily(string change)
+    {
+        using var scratch = new ScratchDirectory();
+        WriteCompatibilityPackages(scratch.Root);
+        var fileName = $"ForgeTrust.AppSurface.Config.{PreviousPackageVersion}.nupkg";
+        var previous = TestPathUtils.PathUnder(scratch.Root, "previous", fileName);
+        switch (change)
+        {
+            case "missing":
+                File.Delete(previous);
+                break;
+            case "altered":
+                File.AppendAllText(previous, "changed");
+                break;
+            case "mixed":
+                File.Move(previous, TestPathUtils.PathUnder(scratch.Root, "previous",
+                    $"ForgeTrust.AppSurface.Config.{CandidatePackageVersion}.nupkg"));
+                break;
+            case "reduced-manifest":
+                File.Delete(previous);
+                File.Delete(TestPathUtils.PathUnder(scratch.Root, "candidate",
+                    $"ForgeTrust.AppSurface.Config.{CandidatePackageVersion}.nupkg"));
+                var manifest = TestPathUtils.PathUnder(scratch.Root, "packages.tsv");
+                var rows = File.ReadAllLines(manifest)
+                    .Where(row => !row.Contains("\tForgeTrust.AppSurface.Config\t", StringComparison.Ordinal));
+                File.WriteAllLines(manifest, rows);
+                break;
+        }
+        var snapshot = change == "snapshot" ? new string('b', 40) : CompatibilitySnapshot;
+
+        var configuration = change == "configuration" ? "Debug" : "Release";
+        Assert.Throws<InvalidDataException>(() =>
+            PathPolicyCompatibilityInputs.Load(scratch.Root, snapshot, configuration, CompatibilityPackageInventory));
+    }
+
+    private const string CompatibilitySnapshot = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private const string PreviousPackageVersion = "1.0.0-historical";
+    private const string CandidatePackageVersion = "2.0.0-candidate";
+    private static string CompatibilityPackageInventory => TestPathUtils.PathUnder(
+        FindRepositoryRoot(), "tests", "config-key-compatibility", "package-family.tsv");
+
+    private static void WriteCompatibilityPackages(string root, string configuration = "Release")
+    {
+        var rows = new List<string>
+        {
+            $"2\t{CompatibilitySnapshot}\t{new string('c', 40)}\t{configuration}\t{PreviousPackageVersion}\t{CandidatePackageVersion}",
+        };
+        var packageIds = File.ReadAllLines(CompatibilityPackageInventory).Select(row => row.Split('\t')[0]).ToArray();
+        foreach (var (family, version) in new[] { ("previous", PreviousPackageVersion), ("candidate", CandidatePackageVersion) })
+        {
+            foreach (var id in packageIds)
+            {
+                var package = $"{family}/{id}.{version}.nupkg";
+                WriteFile(root, package, package);
+                var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(TestPathUtils.PathUnder(root, package))));
+                rows.Add($"{family}\t{id}\t{hash}");
+            }
+        }
+        File.WriteAllLines(TestPathUtils.PathUnder(root, "packages.tsv"), rows);
     }
 
     [Fact]
@@ -646,9 +831,17 @@ public sealed class PathPolicyCompilerContextTests
             """);
         WriteFile(snapshot, consumer + "/Packaged.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+              </PropertyGroup>
+              <Target Name="RequireAuthoredLock" BeforeTargets="CoreCompile">
+                <Error Condition="'$(RestoreLockedMode)' != 'true'"
+                  Text="The default restore must retain the authored lock." />
+              </Target>
             </Project>
             """);
+        WriteFile(snapshot, consumer + "/packages.lock.json", """{"version":1,"dependencies":{"net10.0":{}}}""");
         WriteFile(snapshot, source, """
             #if REPOSITORY_ONLY
             #error Repository props do not describe an external package consumer.
@@ -657,10 +850,40 @@ public sealed class PathPolicyCompilerContextTests
             """);
 
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            projectSettings: new PathPolicyProjectSettings(restoreArguments: (_, _) =>
+                Task.FromResult<IReadOnlyList<string>?>(null))));
 
         Assert.Equal("ExternalConsumer", GetDeclaredTypeName(context));
         Assert.Equal(new PathPolicyOwner(consumer + "/Packaged.csproj", "net10.0", "Release"), context.Owner);
+    }
+
+    [Fact]
+    public async Task LoadAsync_UsesPinnedPackagesInTheStandaloneFileBasedConsoleSample()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string source = "examples/file-based-console/Program.cs";
+        WriteFile(snapshot, "Directory.Packages.props", """
+            <Project>
+              <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+              <ItemGroup><PackageVersion Include="CliWrap" Version="3.10.1" /></ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, source, """
+            #:property TargetFramework=net10.0
+            #:property PublishAot=false
+            #:package CliWrap@3.10.1
+
+            System.Console.WriteLine(typeof(CliWrap.Command).FullName);
+            """);
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(source, context.Path);
+        Assert.Equal("CliWrap", context.Model.Compilation.GetTypeByMetadataName("CliWrap.Command")?.ContainingAssembly.Name);
     }
 
     [Fact]
@@ -783,6 +1006,86 @@ public sealed class PathPolicyCompilerContextTests
             Assert.Equal($"{project}|net10.0|Release|fixture:{fixtureDirectory}", context.Owner.ToString());
             Assert.True(context.IsTest);
             Assert.Equal(fixture.Type, GetDeclaredTypeName(context));
+        }
+    }
+
+    [Fact]
+    public async Task LoadAsync_CompilesStagedKeycloakSourcesIndependentlyWithSharedSeedReceipt()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string replay = "tests/keycloak-identity-feasibility";
+        const string project = replay + "/PathPolicyReplayFixtures.csproj";
+        const string seedReceipt = replay + "/SeedReceipt.cs";
+        const string lifecycleSource = replay + "/lifecycle-probe/Program.cs";
+        const string memoryLibrarySource = replay + "/memory-library-probe/Program.cs";
+
+        WriteFile(snapshot, project, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+                <ImplicitUsings>disable</ImplicitUsings>
+                <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+                <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+              </PropertyGroup>
+              <ItemGroup><Compile Include="SeedReceipt.cs" /></ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, seedReceipt, """
+            namespace PathPolicyReplay;
+            internal static class SeedReceipt
+            {
+                internal const string Root = "seed";
+            }
+            """);
+        WriteFile(snapshot, lifecycleSource, """
+            using System;
+            using System.IO;
+            using PathPolicyReplay;
+
+            Console.WriteLine(Path.Combine(SeedReceipt.Root, "lifecycle"));
+            """);
+        WriteFile(snapshot, memoryLibrarySource, """
+            using System;
+            using System.IO;
+            using PathPolicyReplay;
+
+            Console.WriteLine(Path.Combine(SeedReceipt.Root, "memory-library"));
+            """);
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [lifecycleSource, memoryLibrarySource],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal([lifecycleSource, memoryLibrarySource], contexts.Select(context => context.Path));
+        var lifecycleContext = Assert.Single(contexts, context => context.Path == lifecycleSource);
+        var memoryLibraryContext = Assert.Single(contexts, context => context.Path == memoryLibrarySource);
+        var lifecycleDirectory = replay + "/lifecycle-probe";
+        var memoryLibraryDirectory = replay + "/memory-library-probe";
+        Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", lifecycleDirectory), lifecycleContext.Owner);
+        Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", memoryLibraryDirectory), memoryLibraryContext.Owner);
+        Assert.Equal($"{project}|net10.0|Release|fixture:{lifecycleDirectory}", lifecycleContext.Owner.ToString());
+        Assert.Equal($"{project}|net10.0|Release|fixture:{memoryLibraryDirectory}", memoryLibraryContext.Owner.ToString());
+
+        var seedReceiptFullPath = TestPathUtils.PathUnder(snapshot, replay.Split('/').Append("SeedReceipt.cs").ToArray());
+        var lifecycleSourceFullPath = TestPathUtils.PathUnder(snapshot, lifecycleSource.Split('/'));
+        var memoryLibrarySourceFullPath = TestPathUtils.PathUnder(snapshot, memoryLibrarySource.Split('/'));
+        string[] AuthoredFixtureInputs(PathPolicySourceContext context) => context.Model.Compilation.SyntaxTrees
+            .Select(tree => tree.FilePath)
+            .Where(path => path == seedReceiptFullPath || path == lifecycleSourceFullPath || path == memoryLibrarySourceFullPath)
+            .Select(path => Path.GetRelativePath(snapshot, path).Replace(Path.DirectorySeparatorChar, '/'))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(new[] { seedReceipt, lifecycleSource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(lifecycleContext));
+        Assert.Equal(new[] { seedReceipt, memoryLibrarySource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(memoryLibraryContext));
+
+        foreach (var context in contexts)
+        {
+            var finding = Assert.Single(PathPolicyRules.Scan(context.Model, CancellationToken.None));
+            Assert.Equal("Path.Combine", finding.Rule);
+            Assert.Contains("System.IO.Path.Combine", finding.Binding, StringComparison.Ordinal);
         }
     }
 

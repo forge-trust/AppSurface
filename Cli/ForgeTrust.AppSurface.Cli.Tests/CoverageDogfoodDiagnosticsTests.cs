@@ -1,13 +1,119 @@
+extern alias DogfoodAssembly;
+
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using CoverageDogfood = DogfoodAssembly::CoverageDogfood;
+using CoverageDogfoodPolicyWriter = DogfoodAssembly::CoverageDogfoodPolicyWriter;
+using NativeCoverageCaptureInputs = DogfoodAssembly::NativeCoverageCaptureInputs;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Checks safe user-facing option diagnostics from the Dogfood executable.</summary>
 public sealed class CoverageDogfoodDiagnosticsTests
 {
+    [Theory]
+    [InlineData(CoverageFanInReportProfiles.CoverletCobertura)]
+    [InlineData(CoverageFanInReportProfiles.CoverletCoberturaAsync)]
+    public void VersionedPolicyWriterAcceptsEachSupportedV3ReportProfile(string profileId)
+    {
+        var policy = CoverageFanInPolicyTests.Policy() with
+        {
+            ContractVersion = 3,
+            ReportProfileId = profileId
+        };
+
+        var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 3);
+
+        Assert.Equal(profileId, projection.GetProperty("reportProfileId").GetString());
+        var decoded = JsonSerializer.Deserialize<CoverageFanInPolicy>(projection, CoverageDogfoodPolicyWriter.Json);
+        Assert.NotNull(decoded);
+        Assert.Equal(profileId, decoded.ReportProfileId);
+    }
+
+    [Fact]
+    public void VersionedPolicyWriterRejectsAnUnknownV3ReportProfile()
+    {
+        var policy = CoverageFanInPolicyTests.Policy() with
+        {
+            ContractVersion = 3,
+            ReportProfileId = "coverlet-collector-cobertura-typo-v1"
+        };
+
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 3));
+    }
+
+    [Fact]
+    public void VersionedPolicyWriterKeepsV2ProjectionFreeOfV3ProfileFields()
+    {
+        var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(
+            CoverageFanInPolicyTests.Policy(), 2);
+
+        Assert.False(projection.TryGetProperty("contractVersion", out _));
+        Assert.False(projection.TryGetProperty("reportProfileId", out _));
+        var decoded = JsonSerializer.Deserialize<CoverageFanInPolicy>(projection, CoverageDogfoodPolicyWriter.Json);
+        Assert.NotNull(decoded);
+        Assert.Equal(2, decoded.ContractVersion);
+        Assert.Null(decoded.ReportProfileId);
+    }
+
+    [Fact]
+    public async Task NativeAndFanInShadowProofWritersKeepTheirOperationAndSerializationContracts()
+    {
+        using var temp = TestDirectory.Create();
+        byte[] manifestBytes = Encoding.UTF8.GetBytes("{\n  \"producer\": \"linux\"\n}\n");
+        var nativeOutput = TestPathUtils.PathUnder(temp.Path, "native-output");
+        Directory.CreateDirectory(nativeOutput);
+        var manifestPath = TestPathUtils.PathUnder(nativeOutput, "capture", "manifest.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
+        await File.WriteAllBytesAsync(manifestPath, manifestBytes);
+        var expectedHash = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+        var binding = CoverageDogfood.ReadCaptureBinding(manifestPath, "linux-x64", manifestBytes.Length);
+        Assert.Equal(expectedHash, binding.ManifestSha256);
+        var totalBytesLimit = 1024L;
+        var policy = CoverageFanInPolicyTests.Policy() with
+        {
+            ContractVersion = 3,
+            ReportProfileId = CoverageFanInReportProfiles.CoverletCobertura,
+            Limits = new CoverageOperationLimits(TotalBytes: totalBytesLimit)
+        };
+        var accounting = new CoverageDogfood.OperationAccounting("capture", 0, totalBytesLimit,
+            0, 0, 0, 0, 0, 0);
+        var measurements = new CoverageDogfood.InvocationMeasurements();
+        await CoverageDogfood.WriteNativeShadowProofAsync(nativeOutput, policy, "git version 2.0",
+            measurements, [accounting], null, totalBytesLimit, binding);
+        var nativePath = TestPathUtils.PathUnder(nativeOutput, "shadow-proof.json");
+
+        using var native = JsonDocument.Parse(await File.ReadAllBytesAsync(nativePath));
+        var nativeRoot = native.RootElement;
+        Assert.Equal("native", nativeRoot.GetProperty("operation").GetString());
+        var nativeBinding = nativeRoot.GetProperty("captureBinding");
+        Assert.Equal("linux-x64", nativeBinding.GetProperty("producerId").GetString());
+        Assert.Equal(expectedHash, nativeBinding.GetProperty("manifestSha256").GetString());
+        Assert.Equal(expectedHash.ToLowerInvariant(), nativeBinding.GetProperty("manifestSha256").GetString());
+        Assert.Equal(JsonValueKind.Null, nativeRoot.GetProperty("diff").GetProperty("expectedPatchSha256").ValueKind);
+        Assert.True(nativeRoot.GetProperty("process").TryGetProperty("peakWorkingSetBytes", out var peakWorkingSet));
+        Assert.True(peakWorkingSet.ValueKind is JsonValueKind.Number or JsonValueKind.Null);
+
+        var fanInOutput = TestPathUtils.PathUnder(temp.Path, "fanin-output");
+        Directory.CreateDirectory(fanInOutput);
+        await CoverageDogfood.WriteFanInShadowProofAsync(fanInOutput, policy, "git version 2.0",
+            measurements, [accounting], null, totalBytesLimit);
+        var fanInPath = TestPathUtils.PathUnder(fanInOutput, "shadow-proof.json");
+        var fanInBytes = await File.ReadAllBytesAsync(fanInPath);
+        using var fanIn = JsonDocument.Parse(fanInBytes);
+        Assert.Equal("fanin", fanIn.RootElement.GetProperty("operation").GetString());
+        Assert.False(fanIn.RootElement.TryGetProperty("captureBinding", out _));
+        Assert.Equal(JsonValueKind.Null, fanIn.RootElement.GetProperty("diff").GetProperty("expectedPatchSha256").ValueKind);
+        Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(fanIn.RootElement, CoverageDogfoodPolicyWriter.Json), fanInBytes);
+    }
+
     [Theory]
     [InlineData("grouped-duplicate")]
     [InlineData("ungrouped-duplicate")]
@@ -283,6 +389,8 @@ public sealed class CoverageDogfoodDiagnosticsTests
     [InlineData("fanin", null)]
     [InlineData("native", "--raw-index")]
     [InlineData("native", "--timings")]
+    [InlineData("native", "--collection")]
+    [InlineData("native", "--native-producer")]
     public async Task CollectionRootRejectsFanInAndConflictingReplayInputs(string operation, string? conflictingOption)
     {
         using var temp = TestDirectory.Create();

@@ -11,3 +11,59 @@ entries:
     category: DynamicUnderBasePath
     path: Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs
     reason: README link policy intentionally resolves authored relative links with platform path semantics before asserting the result remains under the repository root.
+  - key: path-policy-v1:e989a53fe57deea3010ed5341ecca94557ced2af78db7620c12d04a017a1175f
+    category: Path.Combine
+    path: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs
+    reason: The standalone worker probes the receipt parent with a generated GUID filename and uses the BCL to keep AppSurface.Core out of its packaged runtime closure.
+  - key: path-policy-v1:3f62c3e9bd9b751f4a489765f0e9352e7740ac28dfc6a858287c0f516771b198
+    category: Path.Join
+    path: ForgeTrust.AppSurface.Core/PathUtils.cs
+    reason: The shared physical directory resolver rejoins a component obtained from DirectoryInfo.Name and preserves native Unix names that the portable PathUnder input rules reject.
+  - key: path-policy-v1:64d10b09119d0447fecf7b80bf7f73e477b9d594f8ecd3e3a865da9d76f88e8b
+    category: Path.Join
+    path: Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInCompilerSymbolsTests.cs
+    reason: The duplicate-assembly regression must retain the authored dot segment until the request validator normalizes it.
+  - key: path-policy-v1:4bfbe6c5dea14d844916bf47465920b9f1c3a3fdb3ed3fde39985546c5f5ed87
+    category: Path.Join
+    path: Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageFanInCapture.cs
+    reason: The standalone coverage engine joins validated relative artifact paths here and verifies retained custody without an AppSurface.Core package dependency.
+  - key: path-policy-v1:150529817646329fa78e7b204a384dc4b026e38626d45c99b8dcbfe56d6f8ea4
+    category: Path.Join
+    path: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakRealmImportPaths.cs
+    reason: The import directory resolver preserves its caller's relative root and native filename syntax after validating the resource segment.
+  - key: path-policy-v1:d0e5c9daa0e0804a5a8a0b847a52aff0b194c3e84d6b7f527475f3eb18eb5556
+    category: Path.Combine
+    path: Auth/ForgeTrust.AppSurface.Auth.Keycloak/RealmClientCapture.cs
+    reason: The standalone Keycloak library builds paths for fixed custody members here and keeps native handle verification and its runtime closure independent of AppSurface.Core.
+  - key: path-policy-v1:6b4a67f54f3d8f16009c6b1054baab0e70789c78ebe4f5dfd183a1a468d15fc4
+    category: Path.Join
+    path: Auth/ForgeTrust.AppSurface.Auth.Keycloak/RealmImportFilePathResolver.cs
+    reason: The shared realm import resolver preserves the caller's relative directory and native filename syntax after validating the realm segment.
+  - key: path-policy-v1:2299b5c721e5e92a1fd459393b57f3e39d26497c0e009460b46ff770fa549727
+    category: Path.Join
+    path: tests/keycloak-identity-feasibility/public-capture/PublicCaptureProbe.cs
+    reason: The extracted probe normalizes and validates containment with the framework so the pure Keycloak package remains its only non-framework reference.
+  - key: path-policy-v1:e5740e7cb7b41cb3804537bb917c27708f3a3e1b7222da1bc943225579f056b0
+    category: Path.Join
+    path: tools/ForgeTrust.AppSurface.Coverage.Dogfood/Program.cs
+    reason: The standalone coverage runner places a single fixed proof filename in the qualified output directory without introducing an AppSurface.Core dependency.
+  - key: path-policy-v1:0bba170976e7a3ad4afc513191944b6812e00f5895b09017de58082a5d3ac5f9
+    category: HandBuiltPath.Interpolation
+    path: Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakClientCredentialMemoryCapture.cs
+    reason: The standalone library reads the kernel's Linux procfs stat entry for a numeric process ID without adding an AppSurface.Core dependency.
+  - key: path-policy-v1:a418d9ad320d66baea7c25942ab5815e966d62399bb76b54aeaa75fc133e39e1
+    category: HandBuiltPath.Interpolation
+    path: tests/keycloak-identity-feasibility/lifecycle-probe/Program.cs
+    reason: The framework-only lifecycle probe reads the Linux procfs stat entry for a numeric process ID to observe the detached child's process group and session.
+  - key: path-policy-v1:b843442c5944034917f395f03618c29b2c2ef9c88cdbc5423124da1eaf0fe276
+    category: HandBuiltPath.Interpolation
+    path: tests/keycloak-identity-feasibility/memory-library-probe/Program.cs
+    reason: The standalone probe reads Linux procfs metadata for its numeric file descriptor to verify the fixture identity.
+  - key: path-policy-v1:3fafb6c0b9475134518cac72f36ef2ac5ceee48ca78e793c82a77ac498a8f427
+    category: HandBuiltPath.Interpolation
+    path: tests/keycloak-identity-feasibility/sealed-memory-probe/Program.cs
+    reason: The standalone probe reads a Linux procfs stat entry for a numeric process ID to verify the process identity.
+  - key: path-policy-v1:6755ff0950833f3788b7250dcafcb9cfdb26fd8d4a0fbb6e9eda57f16858d030
+    category: Path.Join
+    path: tools/ForgeTrust.AppSurface.Evidence.Validation/SolutionCoverageHandoff.cs
+    reason: The coverage handoff preserves native filenames from verified directory entries, including valid Unix names that resemble Windows drive-relative paths.

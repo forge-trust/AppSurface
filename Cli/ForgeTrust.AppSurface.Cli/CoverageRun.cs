@@ -592,7 +592,7 @@ internal sealed record CoverageRunRequest(
 /// <summary>Checks the exact collector package version from source-bound MSBuild capability output.</summary>
 internal static class CoverageRunCollectorVersionPreflight
 {
-    private const string CollectorPackageId = "coverlet.collector";
+    private const string CollectorPackageId = QualifiedCoverageCollectorPolicy.PackageId;
 
     /// <summary>Returns true only when the evaluated direct collector version equals the required version.</summary>
     internal static bool HasExactVersion(string capabilityJson, string? framework, string requiredVersion)

@@ -31,15 +31,7 @@ internal sealed class PathPolicyFixtureFeed
     private const string CandidateVersion = "0.2.0-pathpolicy";
     private const string ConfigFixtureRoot = "tests/config-key-compatibility/";
     private const string RazorWireProject = "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj";
-    // Keep these package lists in sync with the first-party fixture dependency graphs.
-    // Source mapping causes restore to fail if the snapshot feed lacks a required first-party package.
-    private static readonly ImmutableArray<string> ConfigProjects =
-    [
-        "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
-        "Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj",
-        "Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj",
-        "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj",
-    ];
+    // Source mapping causes restore to fail if this list omits a required first-party Docs package.
     private static readonly ImmutableArray<string> DocsProjects =
     [
         "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
@@ -53,11 +45,6 @@ internal sealed class PathPolicyFixtureFeed
         "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
         RazorWireProject,
         "Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj",
-    ];
-    private static readonly string[] CandidateVersionProperties =
-    [
-        "AppSurfaceCorePackageVersion", "AppSurfaceConfigPackageVersion",
-        "AppSurfaceLocalSecretsPackageVersion", "AppSurfaceGooglePackageVersion",
     ];
 
     private readonly string _root;
@@ -84,11 +71,13 @@ internal sealed class PathPolicyFixtureFeed
         return commit;
     }
 
-    /// <summary>Returns the immutable list of first-party projects packed for a fixture family.</summary>
+    /// <summary>Returns the package IDs and projects packed for a fixture family.</summary>
     /// <param name="family">The selected fixture package family.</param>
-    /// <returns>Repository-relative project paths in pack order.</returns>
-    internal static ImmutableArray<string> GetProjectsToPack(PathPolicyFixturePackages family) =>
-        family == PathPolicyFixturePackages.DocsCandidate ? DocsProjects : ConfigProjects;
+    /// <returns>Package IDs and repository-relative project paths in pack order.</returns>
+    internal static IEnumerable<(string Id, string ProjectPath)> GetPackagesToPack(PathPolicyFixturePackages family) =>
+        family == PathPolicyFixturePackages.DocsCandidate
+            ? DocsProjects.Select(project => (Path.GetFileNameWithoutExtension(project), project))
+            : ConfigCompatibilityPackageInventory.Embedded.Select(package => (package.Id, package.ProjectPath));
 
     /// <summary>Returns the fixture's package family, or null for ordinary project builds.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
@@ -145,9 +134,8 @@ internal sealed class PathPolicyFixtureFeed
                 PathUtils.PathUnder(source, "Directory.Build.targets"), overwrite: true);
         }
 
-        foreach (var relativeProject in GetProjectsToPack(family))
+        foreach (var (id, relativeProject) in GetPackagesToPack(family))
         {
-            var id = Path.GetFileNameWithoutExtension(relativeProject);
             var project = PathUtils.PathUnder(source, relativeProject.Split('/'));
             var start = PackedProofProcess.CreateStartInfo(dotnet,
                 ["pack", project, "--configuration", configuration, "--output", feed, "-m:1",
@@ -205,7 +193,8 @@ internal sealed class PathPolicyFixtureFeed
                 arguments.Add("-p:AppSurfacePackageVersion=[" + HistoricalVersion + "]");
                 break;
             case PathPolicyFixturePackages.ConfigCandidate:
-                arguments.AddRange(CandidateVersionProperties.Select(property => "-p:" + property + "=[" + CandidateVersion + "]"));
+                arguments.AddRange(ConfigCompatibilityPackageInventory.Embedded
+                    .Select(package => $"-p:{package.VersionProperty}=[{CandidateVersion}]"));
                 break;
             case PathPolicyFixturePackages.DocsCandidate:
                 // The authored projects restore from outside the monorepo in the Docs artifact proofs.

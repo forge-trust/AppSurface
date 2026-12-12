@@ -18,6 +18,11 @@ public sealed class SolutionCoverageHandoffTests
         Assert.Equal("{}", await File.ReadAllTextAsync(Path.Join(fixture.Destination, "timings.json")));
         Assert.Equal("diagnostic", await File.ReadAllTextAsync(Path.Join(fixture.Destination, "projects", "test.log")));
         Assert.True(File.Exists(Path.Join(fixture.Coverage, "collection-receipt.json")));
+        var run = JsonNode.Parse(await File.ReadAllTextAsync(fixture.Receipt))!["Run"]!.AsObject();
+        Assert.Equal(3, run.Count);
+        Assert.Equal("forge-trust/AppSurface", (string?)run["GITHUB_REPOSITORY"]);
+        Assert.Equal("123", (string?)run["GITHUB_RUN_ID"]);
+        Assert.Equal("2", (string?)run["GITHUB_RUN_ATTEMPT"]);
     }
 
     [Theory]
@@ -211,8 +216,7 @@ public sealed class SolutionCoverageHandoffTests
             Tree = defect == "tree" ? "short" : fixture.Identity.Tree,
             Sdk = defect == "sdk" ? "" : fixture.Identity.Sdk,
         };
-        var run = new Dictionary<string, string?>(fixture.Run);
-        if (defect == "provenance") run.Remove("GITHUB_RUN_ATTEMPT");
+        var run = fixture.Run with { EvidenceAttempt = defect == "provenance" ? string.Empty : fixture.Run.EvidenceAttempt };
         if (defect == "empty-report") await File.WriteAllTextAsync(Path.Join(fixture.Coverage, "coverage.cobertura.xml"), "");
 
         await Assert.ThrowsAsync<InvalidDataException>(() => SolutionCoverageHandoff.WriteAsync(fixture.Coverage, identity, run, CancellationToken.None));
@@ -248,8 +252,7 @@ public sealed class SolutionCoverageHandoffTests
         public string Destination => Path.Join(Root, "accepted", "coverage");
         public string Receipt => Path.Join(Coverage, "collection-receipt.json");
         public SolutionCoverageIdentity Identity { get; } = new(new string('a', 40), new string('b', 40), "10.0.402");
-        public IReadOnlyDictionary<string, string?> Run { get; } = new Dictionary<string, string?>
-        { ["GITHUB_REPOSITORY"] = "forge-trust/AppSurface", ["GITHUB_RUN_ID"] = "123", ["GITHUB_RUN_ATTEMPT"] = "2" };
+        public SolutionCoverageRun Run { get; } = new("forge-trust/AppSurface", "123", "2");
 
         public Fixture()
         {

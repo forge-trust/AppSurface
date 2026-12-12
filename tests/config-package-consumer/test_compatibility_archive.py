@@ -9,6 +9,7 @@ import unittest
 
 
 VERIFIER = Path(__file__).resolve().parents[2] / "scripts" / "verify-config-compatibility.sh"
+PACKAGE_INVENTORY = VERIFIER.parents[1] / "tests" / "config-key-compatibility" / "package-family.tsv"
 RESTORE_REACHED = 23
 
 
@@ -65,6 +66,7 @@ class CompatibilityArchiveTests(unittest.TestCase):
                     overlay = fixture / "old-build"
                     overlay.mkdir(parents=True)
                     (fixture / "baseline-commit.txt").write_text(f"{pin}\n", encoding="utf-8")
+                    shutil.copyfile(PACKAGE_INVENTORY, fixture / PACKAGE_INVENTORY.name)
                     (overlay / "Directory.Build.targets").write_text("<Project />\n", encoding="utf-8")
 
                     archive = source / "archive"

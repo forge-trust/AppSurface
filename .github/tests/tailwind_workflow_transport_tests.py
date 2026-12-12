@@ -21,6 +21,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_test_support import workflow_step_script
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RESOLVER = ROOT / ".github/scripts/resolve-tailwind-release-artifacts.sh"
@@ -30,18 +32,6 @@ PUBLISHERS = [
     ROOT / ".github/workflows/nuget-stable-publish.yml",
 ]
 RIDS = ["linux-x64", "linux-arm64", "osx-x64", "osx-arm64", "win-x64"]
-
-
-def workflow_step_script(source: str, name: str) -> str:
-    start = source.index(f"      - name: {name}\n")
-    end = source.find("\n      - name:", start + 1)
-    step = source[start : end if end >= 0 else len(source)]
-    body = step.split("        run: |\n", 1)[1]
-    return "\n".join(
-        line[10:] if line.startswith("          ") else ""
-        for line in body.splitlines()
-        if not line or line.startswith("          ")
-    )
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
