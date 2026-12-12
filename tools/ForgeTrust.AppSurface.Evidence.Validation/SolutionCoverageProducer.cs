@@ -105,7 +105,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             var aggregateArgs = GateArgs(report, root, aggregateGate, null, null, patch: false,
                 installed: _settings.CoverageCliPath is not null);
             await ExecuteAsync("aggregate-gate", aggregateArgs, root, proof, cancellationToken,
-                _settings.CoverageCliPath ?? _settings.DotnetPath).ConfigureAwait(false);
+                _settings.CoverageCliPath ?? _settings.DotnetPath, ProducerCommandTimeout).ConfigureAwait(false);
             _ = ReadValidatedGate(aggregateJson, cancellationToken, patch: false);
 
             string? patchJson = null;
@@ -131,7 +131,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 };
                 if (nativeContract == 3)
                     dogfoodArgs.AddRange(["--diff-policy-id", CoverageFanInPolicy.VisualBaselinePngDiffPolicyId]);
-                await ExecuteAsync("coverage-fanin", dogfoodArgs, root, proof, cancellationToken, _settings.DotnetPath).ConfigureAwait(false);
+                await ExecuteAsync("coverage-fanin", dogfoodArgs, root, proof, cancellationToken, _settings.DotnetPath, ProducerCommandTimeout).ConfigureAwait(false);
                 nativeProof = await ValidateNativeFanInAsync(fanInOutput, nativeContract, _settings.DiffBase!,
                     identity, run, cancellationToken).ConfigureAwait(false);
                 var primaryGateDir = PathUtils.PathUnder(coverage, "primary-gate");
@@ -152,7 +152,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 Directory.CreateDirectory(patchGate);
                 await ExecuteAsync("patch-gate", GateArgs(report, root, patchGate, _settings.DiffBase, _settings.DiffFile,
                     patch: true, installed: _settings.CoverageCliPath is not null), root, proof, cancellationToken,
-                    _settings.CoverageCliPath ?? _settings.DotnetPath).ConfigureAwait(false);
+                    _settings.CoverageCliPath ?? _settings.DotnetPath, ProducerCommandTimeout).ConfigureAwait(false);
                 _ = ReadValidatedGate(patchJson, cancellationToken, patch: true);
             }
 
@@ -268,9 +268,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,
-        CancellationToken ct, string? executable = null, TimeSpan? timeout = null)
+        CancellationToken ct, string executable, TimeSpan timeout)
     {
-        var result = await _command(new EvidenceCommandRequest(executable ?? _settings.DotnetPath, args, root, timeout ?? ProducerCommandTimeout)
+        var result = await _command(new EvidenceCommandRequest(executable, args, root, timeout)
         { MaximumOutputBytes = 16 * 1024 * 1024, Environment = _settings.CommandEnvironment }, ct).ConfigureAwait(false);
         proof.Add(new(name, result.ExitCode, result.ElapsedMilliseconds, result.OutputTruncated, Hash(result.StandardOutput), Hash(result.StandardError)));
         await File.WriteAllTextAsync(PathUtils.PathUnder(_settings.OutputDirectory, "coverage", name + ".log"),
