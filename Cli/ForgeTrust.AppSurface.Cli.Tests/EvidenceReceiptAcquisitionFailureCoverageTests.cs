@@ -6,6 +6,10 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
 {
+    // Acquisition polls and unwinds on the shared thread pool, and neighbouring tests can block every worker for
+    // several seconds. This bound only stops a hang; the exception type proves how the acquisition settled.
+    private static readonly TimeSpan SettlementBound = TimeSpan.FromSeconds(30);
+
     [Fact]
     public async Task CancellationWhileWaitingForSecondKeyReleasesFirstSpeculativeReservation()
     {
@@ -18,10 +22,11 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
         {
             RootDirectory = root,
             RepositoryNamespace = repositoryNamespace,
-            WaitTimeout = TimeSpan.FromSeconds(20),
+            // Longer than the signal bound, so a starved test still cancels before the key wait itself expires.
+            WaitTimeout = TimeSpan.FromSeconds(60),
         };
         EvidenceReceiptStore.EvidenceReceiptKeyLease? heldSecondKey = null;
-        var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var reachedSecondKey = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         IReadOnlyList<EvidenceReceiptStore.EvidenceReceiptKeyLease>? returnedLeases = null;
         Task<IReadOnlyList<EvidenceReceiptStore.EvidenceReceiptKeyLease>>? acquisition = null;
@@ -40,10 +45,10 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
                 });
             acquisition = pendingAcquisition;
 
-            await reachedSecondKey.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await reachedSecondKey.Task.WaitAsync(SettlementBound);
             Assert.False(pendingAcquisition.IsCompleted);
             cancellation.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pendingAcquisition.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pendingAcquisition.WaitAsync(SettlementBound));
 
             var index = ReadQuotaEntries(root);
             Assert.DoesNotContain(index, entry => entry.GetProperty("Key").GetString() == firstKey);
@@ -116,7 +121,7 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
         {
             RootDirectory = root,
             RepositoryNamespace = repositoryNamespace,
-            WaitTimeout = TimeSpan.FromSeconds(15),
+            WaitTimeout = TimeSpan.FromSeconds(60),
         });
         IReadOnlyList<EvidenceReceiptStore.EvidenceReceiptKeyLease>? setupLeases = null;
         CoverageArtifactOperationLease? nativeHolder = null;
@@ -146,8 +151,8 @@ public sealed class EvidenceReceiptAcquisitionFailureCoverageTests
                 corruptedDuringWait.TrySetResult();
             });
 
-            await corruptedDuringWait.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await Assert.ThrowsAsync<JsonException>(() => acquisition!.WaitAsync(TimeSpan.FromSeconds(5)));
+            await corruptedDuringWait.Task.WaitAsync(SettlementBound);
+            await Assert.ThrowsAsync<JsonException>(() => acquisition!.WaitAsync(SettlementBound));
             Assert.Equal(corruptIndexBytes, await File.ReadAllBytesAsync(indexPath));
             Assert.Equal(sentinelBytes, await File.ReadAllBytesAsync(outsideSentinel));
 
