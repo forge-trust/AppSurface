@@ -27,7 +27,9 @@ jobs:
     name: Pull request filesystem path policy
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Runtime grows with the C# sources in scope. About 40 changed files, or a change to a shared input such as
+    # global.json, has reached the former 20-minute limit.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -62,7 +64,7 @@ jobs:
       - name: Check pull request path policy
         shell: bash
         run: |
-          dotnet "$VALIDATOR_DLL" --operation path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
+          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
 
   config-package-contract:
     name: Config package contract (${{ matrix.os }})
@@ -148,9 +150,9 @@ jobs:
           $validation = $env:VALIDATOR_DLL
           $changes = Join-Path $root 'changes'
           $plan = Join-Path $root 'plan'
-          dotnet $validation --operation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changes
+          dotnet $validation collect --repository $env:GITHUB_WORKSPACE --event-file $env:GITHUB_EVENT_PATH --event-name $env:GITHUB_EVENT_NAME --workflow-sha $env:GITHUB_SHA --output $changes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet $validation --operation plan --scope coverage --policy .github/evidence.policy.json --changed-paths (Join-Path $changes 'changed-paths.json') --output $plan
+          dotnet $validation plan --scope coverage --policy .github/evidence.policy.json --changed-paths (Join-Path $changes 'changed-paths.json') --output $plan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $source = Get-Content -Raw (Join-Path $changes 'source-state.json') | ConvertFrom-Json
           $selection = Get-Content -Raw (Join-Path $plan 'selection.json') | ConvertFrom-Json
@@ -400,7 +402,7 @@ jobs:
           APPSURFACE_PACKED_JOURNEY_FEED: ${{ steps.native-coverage-paths.outputs.reuse-feed }}
         run: |
           dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --no-restore -- `
-            --operation pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $env:APPSURFACE_PACKED_JOURNEY_FEED `
+            pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $env:APPSURFACE_PACKED_JOURNEY_FEED `
             --version $env:COVERAGE_CLI_CANDIDATE_VERSION --source-commit $env:COVERAGE_SOURCE_COMMIT `
             --dotnet (Get-Command dotnet).Source --no-restore true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1016,7 +1018,7 @@ jobs:
         run: |
           set -euo pipefail
           validation="$VALIDATOR_DLL"
-          args=(--operation collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection" --evidence-attempt "$COVERAGE_RUN_ATTEMPT")
+          args=(collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection" --evidence-attempt "$COVERAGE_RUN_ATTEMPT")
           if [[ -f "$RUNNER_TEMP/coverage-schedule/timings.json" ]]; then
             args+=(--coverage-schedule-timings "$RUNNER_TEMP/coverage-schedule/timings.json")
             echo "Collecting coverage with restored scheduling timings."
@@ -1283,9 +1285,9 @@ jobs:
           evidence_root="TestResults/coverage-evidence"
           changes="$RUNNER_TEMP/coverage-changes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           plan="$RUNNER_TEMP/coverage-plan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          dotnet "$validation" --operation collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$changes"
-          dotnet "$validation" --operation plan --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
-          args=(--operation run --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")
+          dotnet "$validation" collect --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --workflow-sha "$GITHUB_SHA" --output "$changes"
+          dotnet "$validation" plan --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --output "$plan"
+          args=(run --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --output "$evidence_root")
           if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-cli "$COVERAGE_CLI_PATH"); fi
           patch_base="$COVERAGE_DIFF_BASE"
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" && "$(jq -r '.requiresNativeCoverage' "$plan/selection.json")" == "true" ]]; then
@@ -1296,7 +1298,7 @@ jobs:
           if [[ -n "$patch_base" && "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--diff-base "$patch_base"); fi
           if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-collection "$RUNNER_TEMP/solution-coverage-collection" --evidence-attempt "$COVERAGE_RUN_ATTEMPT"); fi
           dotnet "$validation" "${args[@]}"
-          dotnet "$validation" --operation verify --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --manifest "$evidence_root/evidence-manifest.json" --artifact-root "$evidence_root/artifacts"
+          dotnet "$validation" verify --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --manifest "$evidence_root/evidence-manifest.json" --artifact-root "$evidence_root/artifacts"
 
       - name: Verify retained v3 fan-in qualification
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}

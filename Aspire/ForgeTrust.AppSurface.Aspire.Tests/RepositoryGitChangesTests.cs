@@ -445,7 +445,7 @@ public sealed class RepositoryGitChangesTests : IDisposable
     [InlineData(" ")]
     [InlineData("bad\nref")]
     public async Task InvalidLocalBase_RejectsOptionsAndWhitespace(string revision) =>
-        await Assert.ThrowsAsync<ArgumentException>(() => _collector.CollectLocalAsync(_root, revision, CancellationToken.None));
+        await Assert.ThrowsAsync<ValidationUsageException>(() => _collector.CollectLocalAsync(_root, revision, CancellationToken.None));
 
     [Theory]
     [InlineData("M\0path")]

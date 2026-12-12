@@ -58,6 +58,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceReusePackageProofTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePackedReuseJourneyTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeEvidenceProgramTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceValidationCommandTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceValidationOptionTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicyCompilerContextTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicyInfrastructureTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicySemanticRuleTests",
@@ -325,7 +327,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(securitySteps, restoreStep) < IndexOf(securitySteps, preparationStep));
         Assert.Equal(CoverageReuseFeed, preparationStep["env"].AsMapping()["APPSURFACE_PACKED_JOURNEY_FEED"].AsScalar());
         var prepare = preparationStep["run"].AsScalar();
-        Assert.Contains("--operation pack-candidate-feed --mode reuse", prepare);
+        Assert.Contains("pack-candidate-feed --mode reuse", prepare);
         Assert.Contains("--output $env:APPSURFACE_PACKED_JOURNEY_FEED", prepare);
         Assert.Contains("--source-commit $env:COVERAGE_SOURCE_COMMIT", prepare);
         Assert.Contains("--no-restore true", prepare);
@@ -535,7 +537,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
         Assert.Contains("steps.build.outcome == 'success'", collect["if"].AsScalar());
         var command = collect["run"].AsScalar();
-        Assert.Contains("--operation collect", command);
+        Assert.Contains(" collect --repository ", command);
         Assert.Contains("--repository $env:GITHUB_WORKSPACE", command);
         Assert.Contains("--event-file $env:GITHUB_EVENT_PATH", command);
         Assert.Contains("--event-name $env:GITHUB_EVENT_NAME", command);
@@ -697,9 +699,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         })
         {
             var command = FindStep(steps, name)["run"].AsScalar();
-            Assert.Contains($"--operation {operation} --scope native", command);
+            Assert.Contains($"{operation} --scope native", command);
         }
-        Assert.Contains("'--operation', 'run', '--scope', 'native'", FindStep(steps, "Run selected evidence producers")["run"].AsScalar());
+        Assert.Contains("'run', '--scope', 'native'", FindStep(steps, "Run selected evidence producers")["run"].AsScalar());
     }
 
     [Fact]
@@ -719,9 +721,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var preflightPlan = FindStep(preflight["steps"].AsSequence(), "Collect and plan solution coverage");
         Assert.Equal("${{ github.event.pull_request.base.sha }}", preflightPlan["env"].AsMapping()["GITHUB_PULL_REQUEST_BASE_SHA"].AsScalar());
         var preflightRun = preflightPlan["run"].AsScalar();
-        Assert.Contains("--operation collect", preflightRun);
+        Assert.Contains(" collect --repository ", preflightRun);
         Assert.Contains("source.baseCommit", preflightRun);
-        Assert.Contains("--operation plan --scope coverage", preflightRun);
+        Assert.Contains("plan --scope coverage", preflightRun);
         Assert.Contains("selection.requiresCoverage", preflightRun);
         Assert.Contains("selection.requiresNativeCoverage", preflightRun);
         Assert.Contains("requires_native_coverage=$nativeRequired", preflightRun);
@@ -802,9 +804,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var run = FindStep(steps, "Run solution coverage and gate");
         Assert.DoesNotContain(new YamlScalarNode("if"), run.Children.Keys);
         var command = run["run"].AsScalar();
-        Assert.Contains("--operation plan --scope coverage", command);
-        Assert.Contains("--operation run --scope coverage", command);
-        Assert.Contains("--operation verify --scope coverage", command);
+        Assert.Contains("plan --scope coverage", command);
+        Assert.Contains("run --scope coverage", command);
+        Assert.Contains("verify --scope coverage", command);
         Assert.Contains("--native-coverage-directory", command);
         Assert.Contains("--native-coverage-contract-version 3", command);
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", command);
@@ -896,6 +898,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var job = jobs["path-policy"].AsMapping();
         Assert.Equal("${{ github.event_name == 'pull_request' }}", job["if"].AsScalar());
+        Assert.Equal("30", job["timeout-minutes"].AsScalar());
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("needs")));
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var permissions = job["permissions"].AsMapping();
@@ -932,7 +935,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var check = checkStep["run"].AsScalar();
         Assert.True(IndexOf(steps, FindStep(steps, "Select exact coverage SDK")) < IndexOf(steps, build));
         Assert.True(IndexOf(steps, build) < IndexOf(steps, FindStep(steps, "Check pull request path policy")));
-        Assert.Contains("dotnet \"$VALIDATOR_DLL\" --operation path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
+        Assert.Contains("dotnet \"$VALIDATOR_DLL\" path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
 
         foreach (var name in new[] { "coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build" })
         {
@@ -986,7 +989,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(steps, preparation) < IndexOf(steps, reuseProof));
         Assert.Contains("steps.pack.outcome == 'success'", preparation["if"].AsScalar());
         var preparationCommand = preparation["run"].AsScalar();
-        var neutralFeedCommand = FindDotnetInvocation(preparationCommand, "--operation", "pack-candidate-feed");
+        var neutralFeedCommand = FindDotnetInvocation(preparationCommand, "pack-candidate-feed");
         AssertCommandOption(neutralFeedCommand, "--mode", "neutral");
         AssertCommandOption(neutralFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
         AssertCommandOption(neutralFeedCommand, "--output", "$env:NATIVE_PACKAGE_FEED");
@@ -1017,13 +1020,13 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", reuseCommand, StringComparison.Ordinal);
         Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"proof-path=$proof\"", reuseCommand, StringComparison.Ordinal);
         Assert.Contains("$validation = $env:VALIDATOR_DLL", reuseCommand, StringComparison.Ordinal);
-        var extendFeedCommand = FindDotnetInvocation(reuseCommand, "--operation", "pack-candidate-feed");
+        var extendFeedCommand = FindDotnetInvocation(reuseCommand, "pack-candidate-feed");
         AssertCommandOption(extendFeedCommand, "--mode", "extend-neutral");
         AssertCommandOption(extendFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
         AssertCommandOption(extendFeedCommand, "--output", "$env:NATIVE_PACKAGE_FEED");
         AssertCommandOption(extendFeedCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
         AssertCommandOption(extendFeedCommand, "--source-commit", "$env:SOURCE_COMMIT");
-        var reuseProofCommand = FindDotnetInvocation(reuseCommand, "--operation", "reuse-package-proof");
+        var reuseProofCommand = FindDotnetInvocation(reuseCommand, "reuse-package-proof");
         AssertCommandOption(reuseProofCommand, "--feed", "$env:NATIVE_PACKAGE_FEED");
         AssertCommandOption(reuseProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
         AssertCommandOption(reuseProofCommand, "--source-commit", "$env:SOURCE_COMMIT");
@@ -1085,7 +1088,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(steps, candidateInstall) < IndexOf(steps, collect));
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", candidateInstall["if"].AsScalar());
         Assert.Contains("requires_coverage == 'true'", collect["if"].AsScalar());
-        Assert.Contains("--operation collect-coverage", collect["run"].AsScalar());
+        Assert.Contains("collect-coverage --repository ", collect["run"].AsScalar());
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", collect["run"].AsScalar());
         const string timingFile = "\"$RUNNER_TEMP/coverage-schedule/timings.json\"";
         Assert.Matches(
@@ -1249,8 +1252,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var steps = job["steps"].AsSequence();
         var plan = FindStep(steps, "Collect and plan package checks");
         var planCommand = plan["run"].AsScalar();
-        Assert.Contains("--operation collect", planCommand);
-        Assert.Contains("--operation plan --scope packages", planCommand);
+        Assert.Contains(" collect --repository ", planCommand);
+        Assert.Contains("plan --scope packages", planCommand);
         Assert.Contains("requiresPackageChecks", planCommand);
 
         var pnpm = FindStep(steps, "Setup pnpm");
@@ -1262,8 +1265,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(steps, plan) < IndexOf(steps, node));
 
         var evidence = FindStep(steps, "Run and verify scoped package evidence");
-        Assert.Contains("--operation run --scope packages", evidence["run"].AsScalar());
-        Assert.Contains("--operation verify --scope packages", evidence["run"].AsScalar());
+        Assert.Contains("run --scope packages", evidence["run"].AsScalar());
+        Assert.Contains("verify --scope packages", evidence["run"].AsScalar());
         var allCommands = string.Join("\n", steps.Select(step => step.AsMapping().Children.TryGetValue(new YamlScalarNode("run"), out var run) ? run.AsScalar() : ""));
         Assert.DoesNotContain("dotnet restore ForgeTrust.AppSurface.slnx", allCommands, StringComparison.Ordinal);
         Assert.DoesNotContain("dotnet build ForgeTrust.AppSurface.slnx", allCommands, StringComparison.Ordinal);

@@ -137,9 +137,9 @@ public sealed class CoverageSolutionScriptTests
             .ToArray();
         Assert.Contains("./.github/scripts/build-locked-validator.ps1", commands);
         Assert.Contains(commands, command => command?.Contains("validation=\"$VALIDATOR_DLL\"", StringComparison.Ordinal) == true);
-        Assert.Contains("--operation plan --scope coverage --policy .github/evidence.policy.json", workflow, StringComparison.Ordinal);
-        Assert.Contains("--operation run --scope coverage", workflow, StringComparison.Ordinal);
-        Assert.Contains("--operation verify --scope coverage", workflow, StringComparison.Ordinal);
+        Assert.Contains("plan --scope coverage --policy .github/evidence.policy.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("run --scope coverage", workflow, StringComparison.Ordinal);
+        Assert.Contains("verify --scope coverage", workflow, StringComparison.Ordinal);
         Assert.Contains("Verify Cloud Run execution fixture comparisons", workflow, StringComparison.Ordinal);
         Assert.Contains("COVERAGE_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.diff_base }}", workflow, StringComparison.Ordinal);
         Assert.Contains("--manifest \"$evidence_root/evidence-manifest.json\" --artifact-root \"$evidence_root/artifacts\"", workflow, StringComparison.Ordinal);
@@ -222,8 +222,8 @@ public sealed class CoverageSolutionScriptTests
             ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Run solution coverage and gate");
         Assert.Equal("solution-coverage", ((YamlScalarNode)coverage.Children[new YamlScalarNode("id")]).Value);
         var coverageCommand = ((YamlScalarNode)coverage.Children[new YamlScalarNode("run")]).Value!;
-        Assert.Contains("--operation run --scope coverage", coverageCommand, StringComparison.Ordinal);
-        Assert.Contains("--operation verify --scope coverage", coverageCommand, StringComparison.Ordinal);
+        Assert.Contains("run --scope coverage", coverageCommand, StringComparison.Ordinal);
+        Assert.Contains("verify --scope coverage", coverageCommand, StringComparison.Ordinal);
         Assert.Contains("--native-coverage-directory \"$RUNNER_TEMP/coverage-native-inputs\"", coverageCommand, StringComparison.Ordinal);
         Assert.False(coverage.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var environment = (YamlMappingNode)coverage.Children[new YamlScalarNode("env")];
@@ -253,7 +253,7 @@ public sealed class CoverageSolutionScriptTests
             ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Collect solution coverage");
         var collectCommand = ((YamlScalarNode)collectCoverage.Children[new YamlScalarNode("run")]).Value!;
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", collectCommand, StringComparison.Ordinal);
-        Assert.Contains("--operation collect-coverage", collectCommand, StringComparison.Ordinal);
+        Assert.Contains("collect-coverage --repository ", collectCommand, StringComparison.Ordinal);
         Assert.DoesNotContain(steps.Children.OfType<YamlMappingNode>(), step =>
             ((YamlScalarNode)step.Children[new YamlScalarNode("name")]).Value == "Upload test results to Codecov");
         var testResultsWith = (YamlMappingNode)testResults.Children[new YamlScalarNode("with")];

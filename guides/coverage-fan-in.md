@@ -238,8 +238,8 @@ For AppSurface CI, the optional [gate wrapper](https://github.com/forge-trust/Ap
 Plan the selected evidence without running producers, then execute it on the current OS:
 
 ```sh
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local-plan
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local-plan
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local
 ```
 
 Both commands compare local changes with `origin/main` by default. Add `--base <revision>` to select another base and `--scope all|native|coverage|packages` to select a lane. The `coverage` scope runs full-solution coverage against the local diff; local collection cannot substitute for any selected three-OS CI matrix. The latest local coverage reports and diagnostics are retained under ignored `TestResults/repository-evidence/local/`. See the [validation tool reference](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for archive retention, source drift, and explicit raw output.

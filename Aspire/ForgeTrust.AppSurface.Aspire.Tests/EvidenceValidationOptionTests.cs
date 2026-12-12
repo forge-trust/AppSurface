@@ -1,0 +1,194 @@
+using System.Reflection;
+using CliFx;
+using CliFx.Binding;
+using CliFx.Infrastructure;
+using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Aspire.Tests;
+
+/// <summary>Requires every validator option to reject bad input as a usage error before any work starts.</summary>
+/// <remarks>A new option fails <see cref="EveryOption_HasADeclaredInvalidValue"/> until it is added to <see cref="InvalidValues"/>.</remarks>
+[Collection("Native evidence program")]
+public sealed class EvidenceValidationOptionTests : IDisposable
+{
+    /// <summary>Marks an option that accepts any nonblank text, such as a path whose file is checked by the workflow.</summary>
+    private const string? AnyNonblank = null;
+
+    private static readonly Dictionary<string, string> Baselines = new()
+    {
+        ["collect"] = "--repository {root} --event-file {file} --event-name push --output {new}",
+        ["collect-coverage"] = "--repository {root} --output {new} --dotnet {file}",
+        ["capture-native"] = "--repository {root} --report {file} --raw-report {file} --output {new} --dotnet {file}",
+        ["plan"] = "--policy {file} --changed-paths {file} --output {new}",
+        ["run"] = "--policy {file} --changed-paths {file} --plan {file} --output {new}",
+        ["verify"] = "--policy {file} --changed-paths {file} --plan {file} --manifest {file} --artifact-root {root}",
+        ["local"] = "--repository {root}",
+        ["local-plan"] = "--repository {root}",
+        ["package-recipe"] = "--package {file} --version 1.0.0 --source-commit {commit} --dotnet {file} --output {new}",
+        ["pack-candidate-feed"] = "--mode neutral --repository {root} --output {new} --version 1.0.0 --source-commit {commit} --dotnet {file}",
+        ["reuse-package-proof"] = "--feed {root} --version 1.0.0 --source-commit {commit} --dotnet {file} --output {new}",
+        ["path-policy"] = "--repository {root} --base main",
+    };
+
+    private static readonly Dictionary<string, string?> InvalidValues = new()
+    {
+        ["collect --repository"] = AnyNonblank,
+        ["collect --event-file"] = AnyNonblank,
+        ["collect --event-name"] = "pussh",
+        ["collect --workflow-sha"] = "abc",
+        ["collect --output"] = "{root}",
+        ["collect-coverage --repository"] = AnyNonblank,
+        ["collect-coverage --output"] = "{root}",
+        ["collect-coverage --dotnet"] = "{missing}",
+        ["collect-coverage --coverage-cli"] = "{missing}",
+        ["collect-coverage --evidence-attempt"] = "0",
+        ["collect-coverage --coverage-schedule-timings"] = AnyNonblank,
+        ["capture-native --repository"] = AnyNonblank,
+        ["capture-native --report"] = AnyNonblank,
+        ["capture-native --raw-report"] = AnyNonblank,
+        ["capture-native --output"] = "{root}",
+        ["capture-native --dotnet"] = "{missing}",
+        ["plan --policy"] = AnyNonblank,
+        ["plan --changed-paths"] = AnyNonblank,
+        ["plan --scope"] = "typo",
+        ["plan --output"] = "{root}",
+        ["run --policy"] = AnyNonblank,
+        ["run --changed-paths"] = AnyNonblank,
+        ["run --scope"] = "typo",
+        ["run --plan"] = AnyNonblank,
+        ["run --output"] = "{root}",
+        ["run --repository"] = AnyNonblank,
+        ["run --dotnet"] = "{missing}",
+        ["run --package"] = AnyNonblank,
+        ["run --version"] = "bad/version",
+        ["run --source-commit"] = "abc",
+        ["run --scratch-parent"] = AnyNonblank,
+        ["run --coverage-cli"] = "{missing}",
+        ["run --diff-base"] = "main\nHEAD",
+        ["run --native-coverage-directory"] = AnyNonblank,
+        ["run --native-coverage-contract-version"] = "4",
+        ["run --coverage-collection"] = AnyNonblank,
+        ["run --evidence-attempt"] = "latest",
+        ["run --coverage-schedule-timings"] = AnyNonblank,
+        ["verify --policy"] = AnyNonblank,
+        ["verify --changed-paths"] = AnyNonblank,
+        ["verify --scope"] = "typo",
+        ["verify --plan"] = AnyNonblank,
+        ["verify --manifest"] = AnyNonblank,
+        ["verify --artifact-root"] = AnyNonblank,
+        ["local --repository"] = "{root}",
+        ["local --base"] = "main\nHEAD",
+        ["local --policy"] = AnyNonblank,
+        ["local --output"] = "{root}",
+        ["local --dotnet"] = "{missing}",
+        ["local --scope"] = "typo",
+        ["local-plan --repository"] = "{root}",
+        ["local-plan --base"] = "main\nHEAD",
+        ["local-plan --policy"] = AnyNonblank,
+        ["local-plan --output"] = "{root}",
+        ["local-plan --dotnet"] = "{missing}",
+        ["local-plan --scope"] = "typo",
+        ["package-recipe --package"] = AnyNonblank,
+        ["package-recipe --version"] = "bad/version",
+        ["package-recipe --source-commit"] = "abc",
+        ["package-recipe --dotnet"] = "{missing}",
+        ["package-recipe --output"] = "{root}",
+        ["package-recipe --repository"] = AnyNonblank,
+        ["package-recipe --scratch-parent"] = AnyNonblank,
+        ["package-recipe --mode"] = "typo",
+        ["package-recipe --consumer-profile"] = AnyNonblank,
+        ["package-recipe --fan-in-request"] = AnyNonblank,
+        ["package-recipe --maximum-scratch-bytes"] = "0",
+        ["package-recipe --minimum-free-bytes"] = "1GB",
+        ["pack-candidate-feed --mode"] = "typo",
+        ["pack-candidate-feed --repository"] = AnyNonblank,
+        ["pack-candidate-feed --output"] = "{root}",
+        ["pack-candidate-feed --version"] = "bad/version",
+        ["pack-candidate-feed --source-commit"] = "abc",
+        ["pack-candidate-feed --dotnet"] = "{missing}",
+        ["pack-candidate-feed --package"] = AnyNonblank,
+        ["pack-candidate-feed --no-restore"] = "yes",
+        ["reuse-package-proof --feed"] = AnyNonblank,
+        ["reuse-package-proof --version"] = "bad/version",
+        ["reuse-package-proof --source-commit"] = "abc",
+        ["reuse-package-proof --dotnet"] = "{missing}",
+        ["reuse-package-proof --output"] = "{root}",
+        ["path-policy --repository"] = AnyNonblank,
+        ["path-policy --base"] = "main\nHEAD",
+        ["path-policy --event-file"] = AnyNonblank,
+        ["path-policy --event-name"] = "push",
+        ["path-policy --dotnet"] = "{missing}",
+    };
+
+    private readonly string _root = Directory.CreateTempSubdirectory("appsurface-validation-options-").FullName;
+
+    public static IEnumerable<object[]> Options => DeclaredOptions().Select(item => new object[] { item.Item1, item.Item2 });
+
+    public static IEnumerable<object[]> SpecificValues => InvalidValues.Where(pair => pair.Value is not null)
+        .Select(pair => new object[] { pair.Key.Split(' ')[0], pair.Key.Split(' ')[1], pair.Value! });
+
+    [Fact]
+    public void EveryOption_HasADeclaredInvalidValue()
+    {
+        var declared = DeclaredOptions().Select(item => item.Item1 + " " + item.Item2).Order(StringComparer.Ordinal);
+
+        Assert.Equal(declared, InvalidValues.Keys.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [MemberData(nameof(Options))]
+    public async Task BlankOrAbsentValue_IsAUsageErrorThatNamesTheOption(string command, string option)
+    {
+        await AssertUsageErrorAsync(command, option, "");
+        await AssertUsageErrorAsync(command, option, " ");
+        // A bare switch is the documented spelling of true.
+        if (option != "--no-restore") await AssertUsageErrorAsync(command, option);
+    }
+
+    [Theory]
+    [MemberData(nameof(SpecificValues))]
+    public async Task InvalidValue_IsAUsageErrorThatNamesTheOption(string command, string option, string value) =>
+        await AssertUsageErrorAsync(command, option, value);
+
+    public void Dispose() => Directory.Delete(_root, recursive: true);
+
+    private static IEnumerable<(string, string)> DeclaredOptions() =>
+        from type in typeof(Program).Assembly.GetTypes()
+        where !type.IsAbstract && typeof(ICommand).IsAssignableFrom(type)
+        let command = type.GetCustomAttribute<CommandAttribute>()!.Name!
+        from property in type.GetProperties()
+        let option = property.GetCustomAttribute<CommandOptionAttribute>()
+        where option is not null
+        select (command, "--" + option.Name);
+
+    private async Task AssertUsageErrorAsync(string command, string option, params string[] value)
+    {
+        Assert.True(Baselines.TryGetValue(command, out var baseline), $"Add a baseline command line for {command}.");
+        var args = baseline.Split(' ').ToList();
+        var index = args.IndexOf(option);
+        if (index >= 0) args.RemoveRange(index, 2);
+        // The option under test goes last so that an absent value cannot consume the next option.
+        var output = TestPathUtils.PathUnder(_root, "new-output");
+        var file = TestPathUtils.PathUnder(_root, "file.json");
+        await File.WriteAllTextAsync(file, "{}");
+        var commandLine = args.Prepend(command).Append(option).Concat(value).Select(argument => argument switch
+        {
+            "{root}" => _root,
+            "{file}" => file,
+            "{new}" => output,
+            "{missing}" => TestPathUtils.PathUnder(_root, "missing-executable"),
+            "{commit}" => new string('a', 40),
+            _ => argument,
+        }).ToArray();
+        using var console = new FakeInMemoryConsole();
+
+        var exitCode = await Program.RunAsync(commandLine, console: console);
+
+        var diagnostic = console.ReadErrorString();
+        Assert.True(exitCode == 2, $"{string.Join(' ', commandLine)} returned {exitCode}: {diagnostic}");
+        // Parser errors print help afterwards, which lists every option, so only the first line identifies the fault.
+        Assert.Contains(option, diagnostic.TrimStart().Split('\n')[0], StringComparison.Ordinal);
+        Assert.False(Directory.Exists(output));
+    }
+}

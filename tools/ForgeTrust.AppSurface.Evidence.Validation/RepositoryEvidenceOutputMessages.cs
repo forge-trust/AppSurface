@@ -28,11 +28,11 @@ internal static class RepositoryEvidenceOutputMessages
 
     /// <summary>Reports an output file error while preserving the caller's result or original error.</summary>
     /// <param name="diagnostic">The message to write to standard error.</param>
-    internal static void ReportFileFailure(string diagnostic) => WriteLineBestEffort(Console.Error, diagnostic);
+    internal static void ReportFileFailure(string diagnostic) => WriteLineBestEffort(ValidationConsole.Error, diagnostic);
 
     /// <summary>Announces completed output without changing the result if standard output fails.</summary>
     /// <param name="message">The message to write to standard output.</param>
-    internal static void AnnounceBestEffort(string message) => WriteLineBestEffort(Console.Out, message);
+    internal static void AnnounceBestEffort(string message) => WriteLineBestEffort(ValidationConsole.Out, message);
 
     private static void WriteLineBestEffort(TextWriter writer, string message)
     {

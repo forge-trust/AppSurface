@@ -1,11 +1,10 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
-using NativeProgram = ForgeTrust.AppSurface.Evidence.Validation.Program;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
-// The native collector retains the entrypoint's raw MoveNext records separately from
+// The native collector retains the workflow's raw MoveNext records separately from
 // the folded primary report. Exercise the actual receipt/exit boundary in that cohort.
 [Collection("CoverageGate process state")]
 public sealed class CoverageArtifactNativeValidationProgramTests
@@ -25,25 +24,15 @@ public sealed class CoverageArtifactNativeValidationProgramTests
         var output = TestPathUtils.PathUnder(directory.Path, "evidence");
         using var cancellation = new CancellationTokenSource();
         using var writer = new CancelOnLineWriter(cancellation, cancellationLine);
-        using var errors = new StringWriter();
-        var originalOutput = global::System.Console.Out;
-        var originalError = global::System.Console.Error;
-        int exitCode;
-        try
-        {
-            global::System.Console.SetOut(writer);
-            global::System.Console.SetError(errors);
-            exitCode = await NativeProgram.RunAsync(
-                ["--package", package, "--version", "1.0.0", "--source-commit", "source",
-                    "--dotnet", TestDotnetHost.Resolve(), "--output", output, "--mode", "storage",
-                    "--scratch-parent", directory.Path, "--maximum-scratch-bytes", "1048576",
-                    "--minimum-free-bytes", "0"], cancellation.Token);
-        }
-        finally
-        {
-            global::System.Console.SetOut(originalOutput);
-            global::System.Console.SetError(originalError);
-        }
+
+        var exitCode = await PackageRecipeWorkflow.RunAsync(
+            new PackageRecipeWorkflow.Request(package, "1.0.0", "source", TestDotnetHost.Resolve(), output)
+            {
+                Mode = "storage",
+                ScratchParent = directory.Path,
+                MaximumScratchBytes = 1048576,
+                MinimumFreeBytes = 0,
+            }, writer, cancellation.Token);
 
         Assert.True(cancellation.IsCancellationRequested);
         Assert.Contains("Recipe: " + expectedOutcome, writer.ToString(), StringComparison.Ordinal);
