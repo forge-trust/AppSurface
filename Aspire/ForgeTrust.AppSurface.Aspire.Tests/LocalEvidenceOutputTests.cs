@@ -236,13 +236,16 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         Assert.Contains("Local evidence scratch retained for inspection", diagnostics.ToString(), StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task PublishedArchive_RetainsOnlyBoundedLogsReportsAndDeclaredEvidenceFiles()
+    [Theory]
+    [InlineData(false, "latest.zip")]
+    [InlineData(true, "latest-failure.zip")]
+    public async Task PublishedArchive_RetainsOnlyBoundedLogsReportsAndDeclaredEvidenceFiles(bool fail, string archiveName)
     {
         var retained = new[]
         {
             "plan/evidence-plan.json",
             "proof/package-checks/artifacts/package-artifact-manifest.json",
+            "proof/package-checks/artifacts/durable-template-consumer-proof.json",
             "plan/nested/detail.json",
             "proof/artifacts/producer/result.bin",
             "changed-paths.json",
@@ -280,6 +283,8 @@ public sealed class LocalEvidenceOutputTests : IDisposable
             "unrelated.txt",
             "feed/candidate.nupkg",
             "proof/package-checks/artifacts/nested/report.md",
+            "proof/package-checks/artifacts/nested/durable-template-consumer-proof.json",
+            "proof/package-checks/artifacts/private-child-output.json",
             "proof/package-checks/artifacts/report.txt",
             "proof/other-producer/output.log",
             "proof/coverage/nested/unlisted.bin",
@@ -287,14 +292,20 @@ public sealed class LocalEvidenceOutputTests : IDisposable
             "proof/coverage-scoped/scoped-web-push/run/nested.log",
         };
 
-        await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
+        async Task<RunOutcome> RunAsync(string scratch, LocalEvidenceOutput.ManagedRun _)
         {
             foreach (var path in retained.Concat(omitted))
                 await WriteOutputFileAsync(scratch, path, path);
-            return await CompleteRunAsync(scratch, "local");
-        });
+            var outcome = await CompleteRunAsync(scratch, "local");
+            if (fail) throw new InvalidOperationException("Expected package proof failure.");
+            return outcome;
+        }
 
-        using var archive = OpenArchive("latest.zip");
+        var invocation = LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, RunAsync);
+        if (fail) await Assert.ThrowsAsync<InvalidOperationException>(() => invocation);
+        else await invocation;
+
+        using var archive = OpenArchive(archiveName);
         var entries = EntryNames(archive);
         foreach (var path in retained)
             Assert.Contains(path, entries);

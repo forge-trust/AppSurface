@@ -69,6 +69,7 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
             ProofSummaryEntry,
             ProofPrefix + RepositoryEvidenceOutputLayout.SelectionFileName,
             $"{PackageChecksDirectory}/{RepositoryEvidenceOutputLayout.ArtifactsDirectoryName}/{RepositoryEvidenceOutputLayout.PackageArtifactManifestFileName}",
+            PackageChecksDirectory + "/artifacts/durable-template-consumer-proof.json",
         };
 
         foreach (var stageName in RepositoryEvidenceOutputLayout.PackageCheckStageNames)

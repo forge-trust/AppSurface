@@ -56,7 +56,9 @@ the corresponding `latest-plan` names. An empty change inventory or an error bef
 leaves the previous archives intact. Managed planning and both execution modes share a per-worktree
 lock in the worktree's Git metadata directory, including when `--output` is supplied.
 The archives keep the source identity, plan, manifest and its files, validation logs, coverage
-diagnostics and each scoped route's command logs. Before replacing a successful archive, the validator verifies the original resolved
+diagnostics and each scoped route's command logs. When package checks emit the bounded
+`durable-template-consumer-proof.json`, the compact archive retains its safe phase details.
+Before replacing a successful archive, the validator verifies the original resolved
 policy, source identity record, changed-path inventory, plan, and any verified manifest and declared
 artifacts inside the staged ZIP. Replacing the archive commits the result. The validator then attempts
 to print its path and the gate result. A cancellation observed before replacement preserves the previous
