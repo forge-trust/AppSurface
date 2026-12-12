@@ -151,7 +151,7 @@ internal static class RepositoryEvidenceWorkflow
             requiresCoverage = RequiresCoverage(plan.Profile),
             requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId),
             requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
-            requiresNativeCoverage = RequiresNativeCoverage(rootPlan, fullCoverage),
+            requiresNativeCoverage = RequiresNativeCoverage(rootPlan),
             requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == "package-checks"),
             producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
         }, Program.JsonOptions), cancellationToken);
@@ -387,12 +387,16 @@ internal static class RepositoryEvidenceWorkflow
 
     /// <summary>
     /// Whether the cross-platform native coverage matrix is required: only when the shared decision selects the
-    /// repository-wide gate together with another producer. Scoped routes never select it, and neither does a
-    /// <c>--full-coverage</c> run on its own, because the full gate is forced there by the lane, not by the change.
+    /// repository-wide gate together with another producer. Scoped routes never select it.
     /// </summary>
-    internal static bool RequiresNativeCoverage(EvidencePlan rootPlan, bool fullCoverage = false) =>
-        !fullCoverage
-        && rootPlan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId)
+    /// <remarks>
+    /// <c>--full-coverage</c> neither adds nor removes the matrix. It changes only the coverage lane, while
+    /// <paramref name="rootPlan"/> is the unforced decision for the change itself, so a push to <c>main</c> keeps the matrix
+    /// for the same changes that select it on a pull request.
+    /// </remarks>
+    /// <param name="rootPlan">The shared plan resolved from the whole policy, before any lane projection.</param>
+    internal static bool RequiresNativeCoverage(EvidencePlan rootPlan) =>
+        rootPlan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId)
         && rootPlan.Profile.Producers.Any(producer => producer.Id != SolutionCoverageId && !ScopedCoverageProducer.IsScoped(producer))
         && !IsToolManifestOnlyChange(rootPlan.ChangedPaths);
 

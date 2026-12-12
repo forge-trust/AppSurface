@@ -157,9 +157,64 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             graph, JsonNode.Parse(PackagesProfile)!);
 
         Assert.Contains(generation.Problems, problem => problem.StartsWith("nested: lib/A/Nested/Nested.csproj is nested", StringComparison.Ordinal));
-        Assert.Contains(generation.Problems, problem => problem.StartsWith("missing: every directory must hold exactly one source project", StringComparison.Ordinal));
+        Assert.Contains("missing: lib/Missing must hold exactly one source project.", generation.Problems);
         Assert.Contains("lonely: no solution test project covers it.", generation.Problems);
-        Assert.Contains("lib/Orphan.Tests/Orphan.Tests.csproj: a test-only route needs a referenced source project to anchor it.", generation.Problems);
+        Assert.Contains("lib/Orphan.Tests/Orphan.Tests.csproj: a test-only route needs a referenced source project that its coverage report can name.", generation.Problems);
+    }
+
+    [Fact]
+    public void Generate_ChecksEachAreaDirectoryForExactlyOneProject()
+    {
+        // Two projects in one directory must not make up for a directory that has none.
+        var graph = Graph(
+            Project("lib/Twin/One.csproj"),
+            Project("lib/Twin/Two.csproj"),
+            Project("lib/Twin.Tests/Twin.Tests.csproj", references: ["lib/Twin/One.csproj", "lib/Twin/Two.csproj"]));
+
+        var generation = ScopedCoverageRoutes.Generate([new("a", ["lib/Twin", "lib/Missing"], [])], graph, JsonNode.Parse(PackagesProfile)!);
+
+        Assert.Equal(["a: lib/Twin must hold exactly one source project.", "a: lib/Missing must hold exactly one source project."],
+            generation.Problems);
+    }
+
+    [Fact]
+    public void Generate_DeclaresOnlyAssembliesTheCoverageReportCanName()
+    {
+        const string tests = "lib/T.Tests/T.Tests.csproj";
+        var graph = Graph(
+            Project("lib/Analyzer/Analyzer.csproj"),
+            Project("lib/Host/Host.csproj", excluded: true),
+            Project("lib/Runtime/Runtime.csproj"),
+            Project("lib/OnlyHidden.Tests/OnlyHidden.Tests.csproj", references: ["lib/Host/Host.csproj"], buildOnly: ["lib/Analyzer/Analyzer.csproj"]),
+            Project(tests, references: ["lib/Host/Host.csproj", "lib/Runtime/Runtime.csproj"], buildOnly: ["lib/Analyzer/Analyzer.csproj"]));
+
+        var generation = ScopedCoverageRoutes.Generate(
+            [new("analyzer", ["lib/Analyzer"], []), new("host", ["lib/Host"], []), new("runtime", ["lib/Runtime"], [])],
+            graph, JsonNode.Parse(PackagesProfile)!);
+
+        var route = generation.Profiles.Single(profile => profile!["id"]!.GetValue<string>() == "scoped-tests-t-tests")!;
+        Assert.Equal("Runtime", Assert.Single(route["producers"]![0]!["coverageScope"]!["sources"]!.AsArray())!["assembly"]!.GetValue<string>());
+        Assert.Equal(["analyzer: no test in the route can report coverage for lib/Analyzer/Analyzer.csproj.",
+                "host: no test in the route can report coverage for lib/Host/Host.csproj.",
+                "lib/OnlyHidden.Tests/OnlyHidden.Tests.csproj: a test-only route needs a referenced source project that its coverage report can name."],
+            generation.Problems);
+        // A build-only reference still makes the test affected by a change to that project.
+        Assert.Contains(tests, graph.RequiredTests(["lib/Analyzer"]));
+    }
+
+    [Fact]
+    public void Render_ReportsHandWrittenEntriesThatReuseAGeneratedRoute()
+    {
+        var policy = $$"""
+            {"id":"p","profiles":[{{PackagesProfile}},{"id":"mine","producers":[{"id":"scoped-a"}]},{"id":"bare"}],
+             "rules":[{"id":"extra-route","pattern":"unrouted/**","profileId":"scoped-a","precedence":60}]}
+            """;
+        var graph = Graph(Project("lib/A/A.csproj"), Project("lib/A.Tests/A.Tests.csproj", references: ["lib/A/A.csproj"]));
+
+        var (_, generation) = ScopedCoverageRoutes.Render(Encoding.UTF8.GetBytes(policy), [new("a", ["lib/A"], [])], graph);
+
+        Assert.Equal(["rule extra-route: only generated rules may select scoped-a.", "profile mine: only generated profiles may run scoped-a."],
+            generation.Problems);
     }
 
     [Fact]
@@ -169,7 +224,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
 
         var generation = ScopedCoverageRoutes.Generate([], graph, JsonNode.Parse(PackagesProfile)!);
 
-        Assert.Equal(["lib/Untracked.Tests/Untracked.Tests.csproj: a test-only route needs a referenced source project to anchor it."],
+        Assert.Equal(["lib/Untracked.Tests/Untracked.Tests.csproj: a test-only route needs a referenced source project that its coverage report can name."],
             generation.Problems);
     }
 
@@ -231,6 +286,12 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
             <Project Sdk="Microsoft.NET.Sdk">
               <ItemGroup>
                 <ProjectReference Include="..\A\A.csproj" />
+                <ProjectReference Include="../Tool/Tool.csproj" ReferenceOutputAssembly="False" />
+                <ProjectReference Include="../Analyzer/Analyzer.csproj">
+                  <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+                </ProjectReference>
+                <ProjectReference Include="../Kept/Kept.csproj" ReferenceOutputAssembly="true" />
+                <ProjectReference Remove="../Gone/Gone.csproj" />
                 <Compile Include="../Shared/**/*.cs" />
                 <Content Include="local.json" />
               </ItemGroup>
@@ -243,7 +304,8 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
 
         var project = RepositoryProjectGraph.ReadProject(root, "lib/A.Tests/A.Tests.csproj");
 
-        Assert.Equal(["lib/A/A.csproj"], project.References);
+        Assert.Equal(["lib/A/A.csproj", "lib/Tool/Tool.csproj", "lib/Analyzer/Analyzer.csproj", "lib/Kept/Kept.csproj"], project.References);
+        Assert.Equal(["lib/Tool/Tool.csproj", "lib/Analyzer/Analyzer.csproj"], project.BuildOnlyReferences);
         Assert.Equal(["lib/Shared/**/*.cs"], project.LinkedItems);
         Assert.Equal("A.Tests", project.AssemblyName);
         Assert.Equal("Custom.Name", RepositoryProjectGraph.ReadProject(root, "lib/A.Tests/Named.csproj").AssemblyName);
@@ -285,6 +347,28 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => ScopedCoverageRoutes.RunAsync(unknown, CancellationToken.None));
     }
 
+    [Fact]
+    public async Task LoadAsync_MarksProjectsWhoseTrackedSourceExcludesTheAssembly()
+    {
+        var repository = await CreateRepositoryAsync();
+        async Task WriteAsync(string project, string file, string text, bool track = true)
+        {
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository, "lib", project, file), text);
+            if (track) await GitAsync(repository, "add", $"lib/{project}/{file}");
+        }
+
+        await WriteAsync("A", "AssemblyInfo.cs", "using X;\n[assembly: System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]\n");
+        await WriteAsync("A.Tests", "Type.cs", "[ExcludeFromCodeCoverage]\nclass C;\n");
+        await WriteAsync("A.Tests", "Untracked.cs", "[assembly: ExcludeFromCodeCoverage]\n", track: false);
+        await WriteAsync("A.Tests", "Deleted.cs", "[assembly: ExcludeFromCodeCoverage]\n");
+        File.Delete(TestPathUtils.PathUnder(repository, "lib", "A.Tests", "Deleted.cs"));
+
+        var graph = await RepositoryProjectGraph.LoadAsync(repository, CancellationToken.None);
+
+        Assert.True(graph["lib/A/A.csproj"].ExcludedFromCoverage);
+        Assert.False(graph["lib/A.Tests/A.Tests.csproj"].ExcludedFromCoverage);
+    }
+
     private async Task<string> CreateRepositoryAsync()
     {
         var repository = TestPathUtils.PathUnder(_root, "repository");
@@ -311,8 +395,9 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
     private static RepositoryProjectGraph Graph(params RepositoryProject[] projects) =>
         new(projects, projects.Select(project => project.Path).Where(RepositorySolution.IsTestProject));
 
-    private static RepositoryProject Project(string path, string[]? references = null, string[]? links = null, string? assembly = null) =>
-        new(path, references ?? [], links ?? [], assembly ?? Path.GetFileNameWithoutExtension(path));
+    private static RepositoryProject Project(string path, string[]? references = null, string[]? links = null, string? assembly = null,
+        string[]? buildOnly = null, bool excluded = false) =>
+        new(path, [.. references ?? [], .. buildOnly ?? []], links ?? [], assembly ?? Path.GetFileNameWithoutExtension(path), buildOnly ?? [], excluded);
 
     private static async Task GitAsync(string workingDirectory, params string[] arguments)
     {

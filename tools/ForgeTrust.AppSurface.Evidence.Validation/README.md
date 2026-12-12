@@ -55,8 +55,8 @@ archive. Executions use `latest.zip`, `latest-failure.zip`, and `latest-cancelle
 the corresponding `latest-plan` names. An empty change inventory or an error before output exists
 leaves the previous archives intact. Managed planning and both execution modes share a per-worktree
 lock in the worktree's Git metadata directory, including when `--output` is supplied.
-The archives keep the source identity, plan, manifest and its files, validation logs and coverage
-diagnostics. Before replacing a successful archive, the validator verifies the original resolved
+The archives keep the source identity, plan, manifest and its files, validation logs, coverage
+diagnostics and each scoped route's command logs. Before replacing a successful archive, the validator verifies the original resolved
 policy, source identity record, changed-path inventory, plan, and any verified manifest and declared
 artifacts inside the staged ZIP. Replacing the archive commits the result. The validator then attempts
 to print its path and the gate result. A cancellation observed before replacement preserves the previous
@@ -230,8 +230,10 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 The default `--mode check` exits 1 when the checked-in policy differs from the generated one, and
 `ScopedCoverageRoutesTests.CheckedInPolicy_IsExactlyTheGeneratedRoutes` enforces the same thing in the test suite.
 Generation fails without writing when an area directory is not exactly one project, contains another
-project, or has no affected test project, when an `extraTests` entry is not a solution test project or is
-already derived, or when a solution test project references no source project.
+project, has no affected test project, or holds an assembly its tests cannot put in the coverage report. It also
+fails when an `extraTests` entry is not a solution test project or is already derived, when a solution test project
+references no source project that its coverage report can name, or when a hand-written rule or profile uses a
+generated route.
 
 Each area has an `id`, its `directories`, and an optional `extraTests` list. Use `extraTests` for a test project
 that opens or runs an area file by path, which no project reference shows. For example,
@@ -251,14 +253,15 @@ The policy has two kinds of route:
   README edit on package checks alone.
 - `scoped-tests-<project>` covers one solution test project directory, such as `scoped-tests-cli-tests`.
   It runs that project and any test project that references it. As an anchor it declares the first
-  non-test project the tests reference. A change confined to tests usually has no measurable source
+  non-test project the tests reference whose assembly can appear in the coverage report. Build-only references
+  (`ReferenceOutputAssembly="false"`) and assemblies marked `ExcludeFromCodeCoverage` cannot. A change confined to tests usually has no measurable source
   lines, and the contract accepts that only because the changed path lies inside a declared test
   project. Project and lock files in the directory use the `coverage` profile instead, because
   repository-wide tests read every one of them.
 
 Each route is a `coverage` producer whose ID starts with `scoped-` and that declares a `coverageScope`.
-`ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding exactly that
-declaration, pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
+`ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding that
+declaration with a deadline five minutes shorter than its own, pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
 `appsurface evidence run` then `evidence verify --for-gate` with the installed candidate CLI on CI, or the
 repository CLI project locally. It then republishes the verified `scoped-coverage-receipt.json`. Logs for
 each nested command stay under `coverage-scoped/<producer-id>/`. A failure names its stage (`settings`,
@@ -296,13 +299,16 @@ plan and run that disagree derive different lane policy IDs. Locally, `--operati
 - The generator reads only tracked project files, so `git add` a new project before regenerating. It reads
   project XML literally: references, linked items and `AssemblyName` that depend on MSBuild conditions or
   properties are not evaluated, so keep such projects out of the area list.
+- Do not point a hand-written rule or profile at a `scoped-` route. A route passes when its own sources do, so
+  other paths sent to it would go unchecked; `scoped-routes` rejects the policy.
 - Source patterns must be `<project directory>/**` for one non-nested project, and the declared
   `assembly` must equal the project's `AssemblyName`. A scoped run counts only that assembly's
   instrumented lines, and Coverlet excludes `*.Tests` assemblies by default.
 - `--full-coverage` is accepted only as `true` or `false`, and only with `--scope coverage`. Pass the same
   value to `plan`, `run` and `verify`, because it changes the derived policy ID that verification rederives.
 - A scoped-only pull request skips Codecov coverage and test-result uploads, because no repository-wide
-  report exists. The scoped receipts and logs are uploaded with the coverage gate reports.
+  report exists. The scoped receipts and logs are uploaded with the coverage gate reports. Browser failure
+  files keep the `docs-outline-layout-evidence` artifact name.
 - Scoped routes run their tests inside the `build` job, so that job installs pnpm, Node.js and the pinned
   Aspire CLI bundle when `requires_scoped_coverage` is true.
 
@@ -569,7 +575,8 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 `evidence-summary.md` into a fresh directory. `requiresNativeCoverage` reflects the root policy selection:
 it is true when `solution-coverage` and at least one other producer are selected, except for the
 [tool-manifest-only inventory](#tool-manifest-coverage-selection). CI uses it to select the
-native matrix and PR fan-in; test-only coverage and qualifying tool updates use the direct patch gate. `run` requires
+native matrix and PR fan-in. `--full-coverage` does not change it, so a push to `main` keeps the matrix for the
+same changes that select it on a pull request. Test-only coverage and qualifying tool updates use the direct patch gate. `run` requires
 that exact plan and independently resolves
 the policy and paths again before executing only its selected registrations through EvidenceHost. It
 writes the same plan/selection/summary plus `evidence-manifest.json` and declared artifacts. For an explicit

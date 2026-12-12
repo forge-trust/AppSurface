@@ -1153,13 +1153,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
-    public void FullSolutionCollectionUsesTheSupportedPlaywrightUbuntuImage()
+    public void BrowserCoverageJobsUseTheSupportedPlaywrightUbuntuImage()
     {
         // Protects real browser execution when ubuntu-latest advances beyond the pinned Playwright host table.
         // The native security matrix still exercises its declared platforms; no test or gate is omitted.
-        var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
+        // The build job runs the same browser suites when a pull request takes a scoped route.
+        var jobs = _buildWorkflow["jobs"].AsMapping();
 
-        Assert.Equal("ubuntu-24.04", collection["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs["coverage-collection"].AsMapping()["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs["build"].AsMapping()["runs-on"].AsScalar());
     }
 
     [Fact]
@@ -1196,9 +1198,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             foreach (var (_, job) in workflow["jobs"].AsMapping().Children)
             {
                 if (!job.AsMapping().Children.TryGetValue(new YamlScalarNode("steps"), out var steps)) continue;
-                foreach (var step in steps.AsSequence().Select(node => node.AsMapping()))
+                foreach (var step in steps.AsSequence().Select(node => node.AsMapping())
+                    .Where(step => step.Children.ContainsKey(new YamlScalarNode("uses"))))
                 {
-                    if (!step.Children.TryGetValue(new YamlScalarNode("uses"), out var uses)) continue;
+                    var uses = step["uses"];
                     var with = step.Children.TryGetValue(new YamlScalarNode("with"), out var inputs) ? inputs.AsMapping() : new YamlMappingNode();
                     var name = step.Children.TryGetValue(new YamlScalarNode("name"), out var named) ? named.AsScalar() : uses.AsScalar();
                     var location = $"{Path.GetFileName(file)} step '{name}'";

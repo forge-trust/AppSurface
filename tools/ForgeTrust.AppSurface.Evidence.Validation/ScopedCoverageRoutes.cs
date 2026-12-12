@@ -24,8 +24,9 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// Run <c>--operation scoped-routes --mode write</c> after editing the area list or any project reference, and commit the
 /// regenerated policy. <c>--mode check</c>, the default, fails when the checked-in policy differs from the generated one.
 /// Generation also fails when an area directory is not exactly one project, contains another project, has no affected
-/// test project, when an <c>extraTests</c> entry is not a solution test project or is already derived, or when a solution
-/// test project references no source project to anchor its route.
+/// test project or holds an assembly its tests cannot instrument, when an <c>extraTests</c> entry is not a solution test
+/// project or is already derived, when a solution test project references no instrumentable source project to anchor its
+/// route, or when a hand-written rule or profile uses a generated route.
 /// </para>
 /// </remarks>
 internal static partial class ScopedCoverageRoutes
@@ -136,6 +137,7 @@ internal static partial class ScopedCoverageRoutes
         var generation = Generate(areas, graph, packages);
         RemoveGenerated(profiles);
         RemoveGenerated(rules);
+        generation = generation with { Problems = [.. generation.Problems, .. FindHandWrittenRouteUses(profiles, rules)] };
         foreach (var profile in generation.Profiles) profiles.Add(profile!.DeepClone());
         foreach (var rule in generation.Rules) rules.Add(rule!.DeepClone());
         // Match the checked-in file: two-space indentation, LF line endings and one trailing newline.
@@ -157,8 +159,9 @@ internal static partial class ScopedCoverageRoutes
         {
             var id = ScopedCoverageProducer.IdPrefix + area.Id;
             var sources = sourceProjects.Where(project => area.Directories.Contains(RepositoryProjectGraph.DirectoryOf(project))).ToArray();
-            if (sources.Length != area.Directories.Count)
-                problems.Add($"{area.Id}: every directory must hold exactly one source project ({string.Join(", ", area.Directories)}).");
+            foreach (var directory in area.Directories.Where(directory =>
+                         sources.Count(project => RepositoryProjectGraph.DirectoryOf(project) == directory) != 1))
+                problems.Add($"{area.Id}: {directory} must hold exactly one source project.");
             foreach (var nested in graph.Projects.Where(project => area.Directories.Any(directory =>
                          RepositoryProjectGraph.IsUnder(RepositoryProjectGraph.DirectoryOf(project), directory)
                          && RepositoryProjectGraph.DirectoryOf(project) != directory)))
@@ -172,6 +175,9 @@ internal static partial class ScopedCoverageRoutes
 
             var tests = derived.Union(area.ExtraTests, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             if (tests.Length == 0) problems.Add($"{area.Id}: no solution test project covers it.");
+            else
+                foreach (var source in sources.Where(source => !graph.IsInstrumentedBy(source, tests)))
+                    problems.Add($"{area.Id}: no test in the route can report coverage for {source}.");
 
             var profile = Profile(id, tests, sources.Select(project => graph[project]));
             foreach (var producer in packagesProfile["producers"]!.AsArray()) profile["producers"]!.AsArray().Add(producer!.DeepClone());
@@ -188,12 +194,13 @@ internal static partial class ScopedCoverageRoutes
         foreach (var test in graph.SolutionTests)
         {
             var anchor = graph.Contains(test)
-                ? graph[test].References.Where(reference => !RepositorySolution.IsTestProject(reference) && graph.Contains(reference))
+                ? graph[test].References.Where(reference => !RepositorySolution.IsTestProject(reference) && graph.Contains(reference)
+                        && graph.IsInstrumentedBy(reference, [test]))
                     .Order(StringComparer.Ordinal).FirstOrDefault()
                 : null;
             if (anchor is null)
             {
-                problems.Add($"{test}: a test-only route needs a referenced source project to anchor it.");
+                problems.Add($"{test}: a test-only route needs a referenced source project that its coverage report can name.");
                 continue;
             }
 
@@ -291,11 +298,24 @@ internal static partial class ScopedCoverageRoutes
         ["precedence"] = precedence,
     };
 
+    // A scoped run passes when its own sources do, whatever else changed. A hand-written rule or profile that reuses a route
+    // could therefore send unrelated paths to it and leave them unchecked.
+    private static IEnumerable<string> FindHandWrittenRouteUses(JsonArray profiles, JsonArray rules)
+    {
+        foreach (var rule in rules.Where(rule => IsGenerated(rule!["profileId"]!)))
+            yield return $"rule {rule!["id"]}: only generated rules may select {rule["profileId"]}.";
+        foreach (var profile in profiles)
+            foreach (var producer in (profile!["producers"] as JsonArray ?? []).Where(producer => IsGenerated(producer!["id"]!)))
+                yield return $"profile {profile["id"]}: only generated profiles may run {producer!["id"]}.";
+    }
+
+    private static bool IsGenerated(JsonNode id) => id.GetValue<string>().StartsWith(ScopedCoverageProducer.IdPrefix, StringComparison.Ordinal);
+
     // A generated profile or rule is exactly one whose id starts with the scoped prefix.
     private static void RemoveGenerated(JsonArray entries)
     {
         for (var index = entries.Count - 1; index >= 0; index--)
-            if (entries[index]!["id"]!.GetValue<string>().StartsWith(ScopedCoverageProducer.IdPrefix, StringComparison.Ordinal))
+            if (IsGenerated(entries[index]!["id"]!))
                 entries.RemoveAt(index);
     }
 

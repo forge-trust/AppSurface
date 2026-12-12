@@ -96,6 +96,29 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         Assert.NotEqual(scoped.PolicyId, full.PolicyId);
     }
 
+    [Theory]
+    [InlineData("ForgeTrust.AppSurface.Core/X.cs", true)]
+    [InlineData("Web/ForgeTrust.AppSurface.Web.Push/X.cs", false)]
+    public async Task FullCoverage_KeepsTheNativeMatrixTheChangeSelects(string path, bool expected)
+    {
+        foreach (var fullCoverage in new[] { "true", "false" })
+        {
+            var (_, selection) = await PlanAsync([path], "coverage", fullCoverage);
+            Assert.Equal(expected, selection.GetProperty("requiresNativeCoverage").GetBoolean());
+        }
+    }
+
+    [Theory]
+    [InlineData("Web/ForgeTrust.RazorWire.IntegrationTests/X.cs", "ForgeTrust.AppSurface.Cli")]
+    [InlineData("Flow/ForgeTrust.AppSurface.Flow.Tests/X.cs", "ForgeTrust.AppSurface.Flow.Generators")]
+    [InlineData("Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/X.cs", "ForgeTrust.AppSurface.Durable.PostgreSql.TestHost")]
+    public async Task TestOnlyRoute_DoesNotDeclareAnAssemblyItsReportCannotName(string path, string hidden)
+    {
+        var (plan, _) = await PlanAsync([path], "coverage");
+
+        Assert.NotEqual(hidden, Assert.Single(Assert.Single(plan.Profile.Producers).CoverageScope!.Sources).Assembly);
+    }
+
     [Fact]
     public async Task FullCoverage_FalseKeepsThePathSelectedRoute()
     {
@@ -137,7 +160,8 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         var path = TestPathUtils.PathUnder(_temporaryRoot, "weakened-policy.json");
         await File.WriteAllBytesAsync(path, EvidenceCanonicalJson.Serialize(edited));
 
-        await Assert.ThrowsAnyAsync<Exception>(() => PlanAsync(["docs/x.md"], null, policyPath: path));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => PlanAsync(["docs/x.md"], null, policyPath: path));
+        Assert.Contains("repository producer contract matches implementation", failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]

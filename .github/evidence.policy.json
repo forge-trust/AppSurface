@@ -4319,8 +4319,8 @@
             ],
             "sources": [
               {
-                "pattern": "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.TestHost/**",
-                "assembly": "ForgeTrust.AppSurface.Durable.PostgreSql.TestHost"
+                "pattern": "Durable/ForgeTrust.AppSurface.Durable.PostgreSql/**",
+                "assembly": "ForgeTrust.AppSurface.Durable.PostgreSql"
               }
             ],
             "minPatchLinePercent": 95,
@@ -4735,8 +4735,8 @@
             ],
             "sources": [
               {
-                "pattern": "Flow/ForgeTrust.AppSurface.Flow.Generators/**",
-                "assembly": "ForgeTrust.AppSurface.Flow.Generators"
+                "pattern": "Flow/ForgeTrust.AppSurface.Flow/**",
+                "assembly": "ForgeTrust.AppSurface.Flow"
               }
             ],
             "minPatchLinePercent": 95,
@@ -5463,8 +5463,8 @@
             ],
             "sources": [
               {
-                "pattern": "Cli/ForgeTrust.AppSurface.Cli/**",
-                "assembly": "ForgeTrust.AppSurface.Cli"
+                "pattern": "ForgeTrust.AppSurface.Core/**",
+                "assembly": "ForgeTrust.AppSurface.Core"
               }
             ],
             "minPatchLinePercent": 95,

@@ -81,7 +81,7 @@ public sealed class ScopedCoverageProducerTests : IDisposable
         Assert.Throws<ArgumentNullException>(() => new ScopedCoverageProducer(ProducerId, null!));
 
     [Fact]
-    public void NestedPolicy_RoutesEveryPathToTheIdenticalDeclaration()
+    public void NestedPolicy_RoutesEveryPathToTheSameDeclarationWithAnEarlierDeadline()
     {
         var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope);
 
@@ -89,7 +89,9 @@ public sealed class ScopedCoverageProducerTests : IDisposable
         var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("anything/at/all.cs")]);
 
         var producer = Assert.Single(plan.Profile.Producers);
-        Assert.Equal(EvidenceDigest.CanonicalSha256(declaration), EvidenceDigest.CanonicalSha256(producer));
+        Assert.True(producer.TimeoutSeconds < declaration.TimeoutSeconds);
+        Assert.Equal(EvidenceDigest.CanonicalSha256(declaration),
+            EvidenceDigest.CanonicalSha256(producer with { TimeoutSeconds = declaration.TimeoutSeconds }));
         var obligation = Assert.Single(plan.Profile.Obligations);
         Assert.Equal(EvidenceScopedCoverageContract.AssertionId, obligation.RequiredAssertionId);
         Assert.Equal([ProducerId], obligation.RequiredProducerIds);

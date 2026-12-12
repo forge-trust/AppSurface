@@ -1095,7 +1095,8 @@ jobs:
   build:
     needs: [coverage-evidence-plan, coverage-cli-candidate, coverage-security-platform, packed-durable-consumers, coverage-collection]
     if: ${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' && needs.packed-durable-consumers.result == 'success' && needs.coverage-collection.result == 'success' && ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) && ((needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && needs.coverage-security-platform.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_native_coverage != 'true' && needs.coverage-security-platform.result == 'skipped')) }}
-    runs-on: ubuntu-latest
+    # Scoped routes run the Playwright suites here; keep the image that coverage-collection pins for them.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CODECOV_TOKEN_PRESENT: ${{ secrets.CODECOV_TOKEN != '' }}
@@ -1386,6 +1387,14 @@ jobs:
           else
             printf '## Combined patch coverage\n\nThe combined patch result is unavailable for this attempt. See the coverage job logs and the `coverage-gate-reports` artifact.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Upload docs outline layout evidence from scoped coverage
+        if: ${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: docs-outline-layout-evidence
+          path: ${{ runner.temp }}/docs-outline-layout-evidence
+          if-no-files-found: ignore
 
       - name: Upload coverage gate reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

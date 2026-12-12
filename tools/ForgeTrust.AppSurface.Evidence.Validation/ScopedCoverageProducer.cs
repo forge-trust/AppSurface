@@ -37,6 +37,12 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
     /// <summary>The fixed producer timeout: one scoped run never needs the full solution budget.</summary>
     internal const int TimeoutSeconds = 3600;
 
+    /// <summary>
+    /// The nested run's own deadline. It ends before <see cref="TimeoutSeconds"/>, which the host starts earlier, so a slow
+    /// run stops with a receipt that names the reason and there is time left to capture the patch and verify the result.
+    /// </summary>
+    internal const int NestedTimeoutSeconds = TimeoutSeconds - 300;
+
     /// <summary>The fixed receipt slot bound, comfortably above the planner-derived minimum for 32 projects and sources.</summary>
     internal const long ReceiptMaximumBytes = 256 * 1024;
 
@@ -163,12 +169,15 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         }
     }
 
-    /// <summary>Builds the one-profile policy that routes every changed path to the identical scoped declaration.</summary>
+    /// <summary>
+    /// Builds the one-profile policy that routes every changed path to the scoped declaration, identical except for the
+    /// shorter <see cref="NestedTimeoutSeconds"/>.
+    /// </summary>
     /// <param name="producer">The selected scoped declaration.</param>
     /// <returns>A policy whose plan the shipped CLI resolves to exactly this producer and its obligation.</returns>
     internal static EvidencePolicy NestedPolicy(EvidenceProducerDeclaration producer)
     {
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [producer],
+        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [producer with { TimeoutSeconds = NestedTimeoutSeconds }],
             [new(producer.Id + "-0", "repository-change",
                 "Require the declared affected test projects to pass and changed lines in the declared sources to meet the patch gates.",
                 [producer.Id], EvidenceScopedCoverageContract.AssertionId)]);
