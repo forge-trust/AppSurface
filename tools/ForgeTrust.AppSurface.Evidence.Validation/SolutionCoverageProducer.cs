@@ -247,11 +247,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var installedCli = _settings.CoverageCliPath;
         List<string> runArgs = installedCli is null
             ? [
-                "run", "--project", Path.Join(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--", "coverage", "run", "--solution", Path.Join(root, "ForgeTrust.AppSurface.slnx"),
+                "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
+                "--configuration", "Release", "--", "coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
                 "--output", coverage, "--configuration", "Release", "--parallelism", "2",
             ]
-            : ["coverage", "run", "--solution", Path.Join(root, "ForgeTrust.AppSurface.slnx"),
+            : ["coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
                 "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
@@ -261,8 +261,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath, commandTimeout).ConfigureAwait(false);
-        ValidateTimings(Path.Join(coverage, "timings.json"), ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx")), cancellationToken);
-        var report = Path.Join(coverage, "coverage.cobertura.xml");
+        ValidateTimings(PathUtils.PathUnder(coverage, "timings.json"), ReadInventory(PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx")), cancellationToken);
+        var report = PathUtils.PathUnder(coverage, "coverage.cobertura.xml");
         if (!File.Exists(report) || new FileInfo(report).Length == 0)
             throw new InvalidDataException("The merged solution coverage report is missing.");
     }
@@ -273,7 +273,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var result = await _command(new EvidenceCommandRequest(executable ?? _settings.DotnetPath, args, root, timeout ?? ProducerCommandTimeout)
         { MaximumOutputBytes = 16 * 1024 * 1024, Environment = _settings.CommandEnvironment }, ct).ConfigureAwait(false);
         proof.Add(new(name, result.ExitCode, result.ElapsedMilliseconds, result.OutputTruncated, Hash(result.StandardOutput), Hash(result.StandardError)));
-        await File.WriteAllTextAsync(Path.Join(_settings.OutputDirectory, "coverage", name + ".log"),
+        await File.WriteAllTextAsync(PathUtils.PathUnder(_settings.OutputDirectory, "coverage", name + ".log"),
             result.StandardOutput + "\n" + result.StandardError, ct).ConfigureAwait(false);
         if (result.ExitCode != 0 || result.OutputTruncated) throw new InvalidOperationException("A solution coverage command failed or exceeded its output bound.");
     }
