@@ -59,6 +59,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePackedReuseJourneyTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeEvidenceProgramTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceValidationCommandTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceValidationOptionTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicyCompilerContextTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicyInfrastructureTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicySemanticRuleTests",
@@ -897,6 +898,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var job = jobs["path-policy"].AsMapping();
         Assert.Equal("${{ github.event_name == 'pull_request' }}", job["if"].AsScalar());
+        Assert.Equal("30", job["timeout-minutes"].AsScalar());
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("needs")));
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var permissions = job["permissions"].AsMapping();
