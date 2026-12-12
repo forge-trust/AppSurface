@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using YamlDotNet.RepresentationModel;
 
@@ -760,7 +762,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var captureOutput = captureStep["env"].AsMapping()["COVERAGE_DOGFOOD_OUTPUT"].AsScalar();
         Assert.Equal("${{ steps.native-coverage-paths.outputs.capture-path }}", captureOutput);
         var nativeUpload = FindStep(securitySteps, "Upload attested native coverage")["with"].AsMapping();
-        Assert.Equal("coverage-native-${{ matrix.os }}-${{ github.run_attempt }}", nativeUpload["name"].AsScalar());
+        Assert.Equal("coverage-native-${{ matrix.os }}-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", nativeUpload["name"].AsScalar());
         Assert.Equal("${{ steps.capture-native-coverage.outputs.capture-path }}", nativeUpload["path"].AsScalar());
         var failureUpload = FindStep(securitySteps, "Upload failed native capture result");
         Assert.Equal("${{ !cancelled() && steps.capture-native-coverage.outcome == 'failure' }}", failureUpload["if"].AsScalar());
@@ -789,7 +791,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("github.event_name == 'pull_request'", download["if"].AsScalar());
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", download["if"].AsScalar());
         var nativeDownloadInputs = download["with"].AsMapping();
-        Assert.Equal("coverage-native-*-${{ github.run_attempt }}", nativeDownloadInputs["pattern"].AsScalar());
+        Assert.Equal("coverage-native-*-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", nativeDownloadInputs["pattern"].AsScalar());
         Assert.Equal("${{ runner.temp }}/coverage-native-inputs", nativeDownloadInputs["path"].AsScalar());
 
         var buildStepNames = string.Join("\n", steps.Select(step => step.AsMapping()["name"].AsScalar()));
@@ -1100,7 +1102,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ github.event.repository.default_branch }}", history["env"].AsMapping()["GITHUB_DEFAULT_BRANCH"].AsScalar());
         var upload = FindStep(steps, "Preserve same-attempt coverage collection");
         Assert.Contains("success()", upload["if"].AsScalar());
-        Assert.Equal("solution-coverage-collection-${{ github.run_attempt }}", upload["with"].AsMapping()["name"].AsScalar());
+        Assert.Equal("solution-coverage-collection-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", upload["with"].AsMapping()["name"].AsScalar());
         var build = jobs["build"].AsMapping();
         Assert.Contains("coverage-collection", build["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("needs.coverage-collection.result == 'success'", build["if"].AsScalar());
@@ -1118,6 +1120,67 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var timings = FindStep(steps, "Publish advisory coverage scheduling timings");
         Assert.Contains("github.event_name == 'push'", timings["if"].AsScalar());
         Assert.Contains("github.ref == 'refs/heads/main'", timings["if"].AsScalar());
+    }
+
+    [Fact]
+    public void CoverageJobsShareThePlanningAttemptSoFailedJobsCanBeRerun()
+    {
+        // "Re-run failed jobs" advances github.run_attempt but keeps successful jobs and their outputs. Every identity
+        // that crosses a coverage job boundary must therefore come from the planning job.
+        const string planned = "${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}";
+        Assert.DoesNotContain(new YamlScalarNode("COVERAGE_CLI_CANDIDATE_VERSION"), _buildWorkflow["env"].AsMapping().Children.Keys);
+        var jobs = _buildWorkflow["jobs"].AsMapping();
+        Assert.Equal("${{ github.run_attempt }}",
+            jobs["coverage-evidence-plan"].AsMapping()["outputs"].AsMapping()["evidence_attempt"].AsScalar());
+        foreach (var name in new[] { "coverage-cli-candidate", "coverage-security-platform", "coverage-collection", "build" })
+        {
+            var job = jobs[name].AsMapping();
+            Assert.Contains("coverage-evidence-plan", job["needs"].AsSequence().Select(node => node.AsScalar()));
+            var environment = job["env"].AsMapping();
+            Assert.Equal("0.1.0-ci.${{ github.run_id }}." + planned, environment["COVERAGE_CLI_CANDIDATE_VERSION"].AsScalar());
+            if (name != "coverage-cli-candidate") Assert.Equal(planned, environment["COVERAGE_RUN_ATTEMPT"].AsScalar());
+
+            foreach (var step in job["steps"].AsSequence().Select(node => node.AsMapping()))
+            {
+                if (!step.Children.TryGetValue("uses", out var action)) continue;
+                if (action.AsScalar().StartsWith("actions/download-artifact@", StringComparison.Ordinal))
+                {
+                    var inputs = step["with"].AsMapping();
+                    var selector = inputs.Children.TryGetValue("name", out var exact) ? exact : inputs["pattern"];
+                    Assert.EndsWith("-" + planned, selector.AsScalar(), StringComparison.Ordinal);
+                    Assert.DoesNotContain(new YamlScalarNode("run-id"), inputs.Children.Keys);
+                }
+                else if (action.AsScalar().StartsWith("actions/upload-artifact@", StringComparison.Ordinal))
+                {
+                    // A rerun job publishes the same name again unless the name carries its own attempt.
+                    var inputs = step["with"].AsMapping();
+                    if (!inputs["name"].AsScalar().EndsWith("-${{ github.run_attempt }}", StringComparison.Ordinal))
+                        Assert.Equal("true", inputs["overwrite"].AsScalar());
+                }
+            }
+        }
+
+        var candidateUpload = FindStep(jobs["coverage-cli-candidate"].AsMapping()["steps"].AsSequence(), "Upload same-run candidate CLI package");
+        var collectionSteps = jobs["coverage-collection"].AsMapping()["steps"].AsSequence();
+        Assert.Equal(FindStep(collectionSteps, "Preserve same-attempt coverage collection")["with"].AsMapping()["retention-days"].AsScalar(),
+            candidateUpload["with"].AsMapping()["retention-days"].AsScalar());
+        Assert.Contains("--evidence-attempt \"$COVERAGE_RUN_ATTEMPT\"", FindStep(collectionSteps, "Collect solution coverage")["run"].AsScalar());
+        var buildSteps = jobs["build"].AsMapping()["steps"].AsSequence();
+        Assert.Contains("--evidence-attempt \"$COVERAGE_RUN_ATTEMPT\"", FindStep(buildSteps, "Run solution coverage and gate")["run"].AsScalar());
+        var qualification = FindStep(buildSteps, "Verify retained v3 fan-in qualification")["run"].AsScalar();
+        Assert.DoesNotContain("GITHUB_RUN_ATTEMPT", qualification, StringComparison.Ordinal);
+        Assert.Equal(2, qualification.Split("--arg attempt \"$COVERAGE_RUN_ATTEMPT\"", StringSplitOptions.None).Length - 1);
+    }
+
+    [Fact]
+    public void CollectionJobOutlastsItsCommandDeadlineSoDiagnosticsCanUpload()
+    {
+        var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
+        var jobLimit = TimeSpan.FromMinutes(int.Parse(collection["timeout-minutes"].AsScalar(), CultureInfo.InvariantCulture));
+
+        Assert.Equal(TimeSpan.FromMinutes(90), jobLimit);
+        Assert.True(jobLimit - SolutionCoverageProducer.CollectionCommandTimeout >= TimeSpan.FromMinutes(10));
+        Assert.True(SolutionCoverageProducer.CollectionCommandTimeout > TimeSpan.FromMinutes(60));
     }
 
     [Fact]

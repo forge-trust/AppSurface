@@ -22,6 +22,15 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <summary>The fixed repository gate policy used for declaration, CLI arguments and report validation.</summary>
     internal static EvidenceCoverageGateRequirements GateRequirements { get; } = new(95, 85, 95, 85, "codecov", 0.5m);
 
+    /// <summary>
+    /// Limit for the CI collection command. It must stay below the <c>coverage-collection</c> job limit in
+    /// <c>build.yml</c>, so an overrun fails here and the job can still upload diagnostics before it is cancelled.
+    /// </summary>
+    internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(80);
+
+    /// <summary>Limit for other coverage commands, including collection inside a producer run, which policy also bounds.</summary>
+    internal static TimeSpan ProducerCommandTimeout { get; } = TimeSpan.FromMinutes(90);
+
     /// <summary>Creates a solution coverage producer with an optional bounded command seam.</summary>
     public SolutionCoverageProducer(RepositoryCheckSettings settings,
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? command = null)
@@ -81,7 +90,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(), cancellationToken).ConfigureAwait(false);
             }
             else
-                await CollectCoverageAsync(root, coverage, proof, cancellationToken).ConfigureAwait(false);
+                await CollectCoverageAsync(root, coverage, proof, ProducerCommandTimeout, cancellationToken).ConfigureAwait(false);
             var report = Path.Join(coverage, "coverage.cobertura.xml");
             var timings = Path.Join(coverage, "timings.json");
             ValidateTimings(timings, expected, cancellationToken);
@@ -219,7 +228,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
-        await CollectCoverageAsync(root, coverage, proof, cancellationToken).ConfigureAwait(false);
+        await CollectCoverageAsync(root, coverage, proof, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken).ConfigureAwait(false);
     }
@@ -233,7 +242,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     }
 
     private async Task CollectCoverageAsync(string root, string coverage, List<CommandProof> proof,
-        CancellationToken cancellationToken)
+        TimeSpan commandTimeout, CancellationToken cancellationToken)
     {
         var installedCli = _settings.CoverageCliPath;
         List<string> runArgs = installedCli is null
@@ -251,7 +260,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
 
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
-            installedCli ?? _settings.DotnetPath).ConfigureAwait(false);
+            installedCli ?? _settings.DotnetPath, commandTimeout).ConfigureAwait(false);
         ValidateTimings(Path.Join(coverage, "timings.json"), ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx")), cancellationToken);
         var report = Path.Join(coverage, "coverage.cobertura.xml");
         if (!File.Exists(report) || new FileInfo(report).Length == 0)
@@ -259,9 +268,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,
-        CancellationToken ct, string? executable = null)
+        CancellationToken ct, string? executable = null, TimeSpan? timeout = null)
     {
-        var result = await _command(new EvidenceCommandRequest(executable ?? _settings.DotnetPath, args, root, TimeSpan.FromMinutes(90))
+        var result = await _command(new EvidenceCommandRequest(executable ?? _settings.DotnetPath, args, root, timeout ?? ProducerCommandTimeout)
         { MaximumOutputBytes = 16 * 1024 * 1024, Environment = _settings.CommandEnvironment }, ct).ConfigureAwait(false);
         proof.Add(new(name, result.ExitCode, result.ElapsedMilliseconds, result.OutputTruncated, Hash(result.StandardOutput), Hash(result.StandardError)));
         await File.WriteAllTextAsync(Path.Join(_settings.OutputDirectory, "coverage", name + ".log"),
@@ -531,8 +540,29 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     { await using var stream = File.OpenRead(path); return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)); }
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
     private static bool IsContained(string root, string path) => path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal);
-    private static IReadOnlyDictionary<string, string?> WorkflowRun() => new Dictionary<string, string?>(StringComparer.Ordinal)
-    { ["GITHUB_REPOSITORY"] = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY"), ["GITHUB_RUN_ID"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), ["GITHUB_RUN_ATTEMPT"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") };
+
+    /// <summary>
+    /// Reads the workflow identity that binds collection, native captures and acceptance. A selected evidence attempt
+    /// replaces the current attempt, and is rejected unless it is this run's current attempt or an earlier one.
+    /// </summary>
+    private IReadOnlyDictionary<string, string?> WorkflowRun()
+    {
+        var attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT");
+        if (_settings.EvidenceAttempt is { } evidenceAttempt)
+        {
+            if (!int.TryParse(attempt, NumberStyles.None, CultureInfo.InvariantCulture, out var current)
+                || evidenceAttempt < 1 || evidenceAttempt > current)
+                throw new InvalidDataException("The evidence attempt must be the current workflow attempt or an earlier one.");
+            attempt = evidenceAttempt.ToString(CultureInfo.InvariantCulture);
+        }
+        return new Dictionary<string, string?>(StringComparer.Ordinal)
+        {
+            ["GITHUB_REPOSITORY"] = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY"),
+            ["GITHUB_RUN_ID"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            ["GITHUB_RUN_ATTEMPT"] = attempt,
+        };
+    }
+
     private static EvidenceProducerResult Failed(string message) => new(ProducerId, EvidenceProducerOutcome.Failed, [], message);
     private static EvidenceProducerResult Invalid(string message) => new(ProducerId, EvidenceProducerOutcome.Invalid, [], message);
     private sealed record NativeGateProof(string ReceiptSha256, ReadOnlyMemory<byte> Primary, ReadOnlyMemory<byte> Composed);

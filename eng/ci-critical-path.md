@@ -6,7 +6,7 @@ This note is the CI-000 baseline for build-time work. Historical timing samples 
 
 AppSurface currently runs these workflows for ordinary pull requests to `main`:
 
-- `build.yml`: changed-path planning; when native coverage is selected for a PR, C# captures on Linux, Windows, and macOS feed the full-solution coverage producer and installed fan-in acceptance plus separate read-only verification. The PR-native path explicitly selects contract v3 with `--native-coverage-contract-version 3`, the full pinned event PR base and captures from the current workflow attempt; its typed patch applicability and bound diff proof remain in producer evidence. See the [coverage rollout section](../guides/coverage-fan-in.md#rollout-qualification) for deployment qualification requirements and status. Test-only coverage selections continue to run full-solution coverage with the direct patch gate and skip the native matrix; aggregate-only main runs have no patch baseline. Generated verification, web assets, Codecov reporting, and AppSurface Docs export also remain in this workflow.
+- `build.yml`: changed-path planning; when native coverage is selected for a PR, C# captures on Linux, Windows, and macOS feed the full-solution coverage producer and installed fan-in acceptance plus separate read-only verification. The PR-native path explicitly selects contract v3 with `--native-coverage-contract-version 3`, the full pinned event PR base and captures from the run's [evidence attempt](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#rerunning-failed-coverage-jobs); its typed patch applicability and bound diff proof remain in producer evidence. See the [coverage rollout section](../guides/coverage-fan-in.md#rollout-qualification) for deployment qualification requirements and status. Test-only coverage selections continue to run full-solution coverage with the direct patch gate and skip the native matrix; aggregate-only main runs have no patch baseline. Generated verification, web assets, Codecov reporting, and AppSurface Docs export also remain in this workflow.
 - `package-gate.yml`: policy-scoped package checks, including isolated package validation when selected.
 - `package-artifacts.yml`: package artifact verification and upload.
 - `code-quality.yml`: locked restore, release build, generated verification, and `dotnet format --verify-no-changes`.
@@ -15,6 +15,18 @@ AppSurface currently runs these workflows for ordinary pull requests to `main`:
 - `vcs-ignore-parity.yml`: docs VCS ignore parity tests only for docs/package-lock related paths.
 
 GitHub returned `Branch not protected` for `main` on 2026-06-02, so there is no GitHub-enforced required-check set at this snapshot. The trusted PR decision path is therefore the practical all-green convention across the workflows above, not a branch-protection rule.
+
+### Collection time limit and failed-job reruns
+
+The `coverage-collection` job has a 90-minute limit and its coverage command stops after 80 minutes. On
+2026-12-09 and 2026-12-11, successful collection jobs took 59m40s and 53m25s, and others were cancelled at the
+previous 60-minute limit. See [collection limits](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
+before changing either value. The limit is headroom, not a target: collection is
+one of the longest jobs in this workflow.
+
+If one coverage job fails for an unrelated reason, **Re-run failed jobs** reuses the jobs that passed. See
+[rerunning failed coverage jobs](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#rerunning-failed-coverage-jobs)
+for what is reused and when a full rerun is needed.
 
 ### Browser and cold-Docker prerequisites
 
@@ -55,7 +67,7 @@ Future CI performance changes should compare:
 - Keep all current PR workflows active.
 - Keep coverage as PR confidence unless a measured follow-up proves Codecov coverage and test-result reporting still work under a different policy.
 - Use `concurrency.cancel-in-progress` on long PR workflows so superseded commits stop consuming runner capacity.
-- Keep full-solution coverage for every selected coverage profile. Test-only PRs and changes covered by the [tool manifest exception](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#tool-manifest-coverage-selection) use the [direct patch gate](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate) and its documented no-measurable-patch behavior. For other PRs where the root policy selects coverage and at least one other producer, require [native fan-in](../guides/coverage-fan-in.md#current-ci-path) from all three operating systems in the same workflow run and attempt. The v3 gate accepts verified `notApplicable` dimensions with zero reported patch points. V2 retains its positive line denominator and its existing branch rules.
+- Keep full-solution coverage for every selected coverage profile. Test-only PRs and changes covered by the [tool manifest exception](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#tool-manifest-coverage-selection) use the [direct patch gate](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate) and its documented no-measurable-patch behavior. For other PRs where the root policy selects coverage and at least one other producer, require [native fan-in](../guides/coverage-fan-in.md#current-ci-path) from all three operating systems in the same workflow run and [evidence attempt](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#rerunning-failed-coverage-jobs). The v3 gate accepts verified `notApplicable` dimensions with zero reported patch points. V2 retains its positive line denominator and its existing branch rules.
 - Keep the shared evidence policy as the source of truth for local and CI producer selection. The current `build.yml` coverage path uses the C# validation DLL and writes evidence under `TestResults/coverage-evidence/coverage/`, with `coverage-fanin/` (containing `primary/`, `native-*`, `composed/`, and `accepted/`) alongside it. The historical `coverage-merged/` layout remains relevant to the unconditional compatibility scripts, not this workflow path.
 
 ## NuGet cache policy

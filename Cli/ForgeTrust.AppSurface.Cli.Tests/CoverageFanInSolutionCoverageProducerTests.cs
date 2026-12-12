@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Aspire;
@@ -139,6 +140,69 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             Assert.DoesNotContain(commands, command => command.Arguments.Contains("--solution"));
             Assert.Single(commands, command => command.Arguments.Contains("gate"));
             Assert.Contains(fixture.Writer.WrittenArtifacts, artifact => artifact.LogicalName == "aggregate-gate");
+        });
+    }
+
+    [Theory]
+    [InlineData(1, 1, true)]
+    [InlineData(2, 1, false)]
+    [InlineData(1, null, false)]
+    public async Task ProduceAsync_AcceptsCollectionOnlyFromTheSelectedEvidenceAttempt(int collected, int? selected, bool accepted)
+    {
+        // The gate job runs in attempt 2. Its inputs may come from the attempt that planned the evidence, but only when selected.
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            Environment.SetEnvironmentVariable("GITHUB_RUN_ATTEMPT", "2");
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var collectionTimeouts = new List<TimeSpan>();
+            var collector = fixture.CreateWithSettings(new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
+            { EvidenceAttempt = collected }, async (request, _) =>
+            {
+                collectionTimeouts.Add(request.Timeout);
+                await fixture.CompleteCommandAsync(request);
+                return Success();
+            });
+            await collector.CollectAsync(CancellationToken.None);
+            Assert.Equal(SolutionCoverageProducer.CollectionCommandTimeout, Assert.Single(collectionTimeouts));
+            using var receipt = JsonDocument.Parse(await File.ReadAllTextAsync(
+                TestPathUtils.PathUnder(collection, "coverage", "collection-receipt.json")));
+            Assert.Equal(collected.ToString(CultureInfo.InvariantCulture),
+                receipt.RootElement.GetProperty("Run").GetProperty("GITHUB_RUN_ATTEMPT").GetString());
+            var producer = fixture.CreateWithSettings(new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, fixture.Output)
+            { CoverageCollectionDirectory = collection, EvidenceAttempt = selected }, async (request, _) =>
+            {
+                Assert.Equal(SolutionCoverageProducer.ProducerCommandTimeout, request.Timeout);
+                await fixture.CompleteCommandAsync(request);
+                return Success();
+            });
+
+            var result = await producer.ProduceAsync(fixture.Context, CancellationToken.None);
+
+            if (accepted) Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+            else await AssertFailedWithoutClaimsAsync(fixture, result, "collection");
+        });
+    }
+
+    [Theory]
+    [InlineData("1", 2)]
+    [InlineData("1", 0)]
+    [InlineData(null, 1)]
+    [InlineData("latest", 1)]
+    public async Task CollectAsync_RejectsAnEvidenceAttemptOutsideTheCurrentRun(string? current, int selected)
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            Environment.SetEnvironmentVariable("GITHUB_RUN_ATTEMPT", current);
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var collector = fixture.CreateWithSettings(new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
+            { EvidenceAttempt = selected }, (_, _) => throw new Xunit.Sdk.XunitException("An invalid attempt must not start collection."));
+
+            var exception = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+
+            Assert.Contains("evidence attempt", exception.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(collection));
         });
     }
 
