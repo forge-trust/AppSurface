@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Explicit execution inputs for solution coverage and package validation selected by repository policy.</summary>
@@ -19,6 +21,22 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
 
     /// <summary>Optional same-run CI collection to verify and gate instead of collecting again. Never used for local patches.</summary>
     internal string? CoverageCollectionDirectory { get; init; }
+
+    /// <summary>
+    /// Optional workflow attempt that planned this coverage evidence, at most the current <c>GITHUB_RUN_ATTEMPT</c>.
+    /// A failed-jobs rerun keeps it, so evidence from jobs that were not rerun still matches. Null uses the current attempt.
+    /// </summary>
+    internal int? EvidenceAttempt { get; init; }
+
+    /// <summary>Reads the optional <c>--evidence-attempt</c> value.</summary>
+    /// <exception cref="ArgumentException">The value is present but is not a positive decimal integer.</exception>
+    internal static int? ParseEvidenceAttempt(IReadOnlyDictionary<string, string> options)
+    {
+        if (!options.TryGetValue("--evidence-attempt", out var value)) return null;
+        return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var attempt) && attempt > 0
+            ? attempt
+            : throw new ArgumentException("--evidence-attempt must be a positive workflow attempt number.");
+    }
 
     /// <summary>Optional prior timings used only to order non-exclusive projects in the longest-first schedule.</summary>
     internal string? CoverageScheduleTimingsPath { get; init; }
