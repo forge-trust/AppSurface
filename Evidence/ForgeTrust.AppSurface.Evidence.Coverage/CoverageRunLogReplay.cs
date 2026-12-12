@@ -56,7 +56,7 @@ internal static partial class CoverageRunLogReplay
     internal const string TruncationMarker = "[log truncated; see full log on disk]";
 
     /// <summary>Text kept from the end of an overlong line, enough to hold any VSTest duration suffix.</summary>
-    private const int LineEndCharacters = 64;
+    private const int LineSuffixCharacters = 64;
 
     private const string LineTruncationMarker = " [line truncated]";
     private const string BlockTruncationMarker = "  [failure detail truncated; see full log on disk]";
@@ -156,7 +156,7 @@ internal static partial class CoverageRunLogReplay
     /// <summary>
     /// Classifies one line of VSTest console output. All knowledge of that format belongs here.
     /// </summary>
-    /// <param name="text">Line text that includes the original line ending text, such as a duration.</param>
+    /// <param name="text">Line text without its line terminator. A clipped line must still include its original suffix, which holds the duration.</param>
     /// <returns>The line's role. Untimed results are only candidates, because assertion text can look the same.</returns>
     private static LogLineKind Classify(string text)
     {
@@ -219,7 +219,7 @@ internal static partial class CoverageRunLogReplay
     private sealed class LogLineSplitter(Action<LogLine> onLine)
     {
         private readonly StringBuilder _line = new(FailureLineCharacters);
-        private string _lineEnd = string.Empty;
+        private string _lineSuffix = string.Empty;
         private bool _truncated;
         private long _start;
         private long _position;
@@ -239,8 +239,8 @@ internal static partial class CoverageRunLogReplay
                 {
                     // A CRLF carriage return that falls just past the limit is not lost text.
                     _truncated |= !overflow.TrimEnd('\r').IsEmpty;
-                    var lineEnd = string.Concat(_lineEnd, overflow[^Math.Min(overflow.Length, LineEndCharacters)..]);
-                    _lineEnd = lineEnd[^Math.Min(lineEnd.Length, LineEndCharacters)..];
+                    var suffix = string.Concat(_lineSuffix, overflow[^Math.Min(overflow.Length, LineSuffixCharacters)..]);
+                    _lineSuffix = suffix[^Math.Min(suffix.Length, LineSuffixCharacters)..];
                 }
 
                 _position += segment.Length;
@@ -259,8 +259,8 @@ internal static partial class CoverageRunLogReplay
         public void Complete()
         {
             var line = _line.ToString();
-            // Classify with the original line ending, because a long test name pushes its duration past the kept text.
-            var kind = Classify(string.Concat(line, _lineEnd).TrimEnd('\r'));
+            // Classify with the original suffix, because a long test name pushes its duration past the kept text.
+            var kind = Classify(string.Concat(line, _lineSuffix).TrimEnd('\r'));
             var text = _truncated
                 ? string.Concat(line.AsSpan(0, FailureLineCharacters - LineTruncationMarker.Length), LineTruncationMarker)
                 : line.TrimEnd('\r');
@@ -268,7 +268,7 @@ internal static partial class CoverageRunLogReplay
 
             _start = _position;
             _truncated = false;
-            _lineEnd = string.Empty;
+            _lineSuffix = string.Empty;
             _line.Clear();
         }
     }
