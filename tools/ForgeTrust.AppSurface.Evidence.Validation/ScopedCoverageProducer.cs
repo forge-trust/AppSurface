@@ -218,11 +218,11 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
             && result is { Outcome: EvidenceProducerOutcome.Passed }
             && result.SatisfiedAssertionIds.SequenceEqual([EvidenceScopedCoverageContract.AssertionId]),
             "nested scoped coverage claim passed for this producer");
-        var artifact = result!.Artifacts?.SingleOrDefault(item => item.LogicalName == EvidenceScopedCoverageContract.ReceiptSlotLogicalName);
+        var artifact = result.Artifacts?.SingleOrDefault(item => item.LogicalName == EvidenceScopedCoverageContract.ReceiptSlotLogicalName);
         ValidationProof.Require(artifact is not null && artifact.RelativePath == ReceiptRelativePath, "nested scoped receipt recorded");
         var bytes = ValidationProof.ReadBoundedFile(ReceiptPath(run),
             (int)ReceiptMaximumBytes, cancellationToken);
-        ValidationProof.Require(bytes.Length == artifact!.LengthBytes
+        ValidationProof.Require(bytes.Length == artifact.LengthBytes
             && Convert.ToHexStringLower(SHA256.HashData(bytes.Span)) == artifact.Sha256.ToLowerInvariant(),
             "nested scoped receipt digest");
         return bytes;

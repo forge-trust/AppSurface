@@ -822,9 +822,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("full_coverage=\"$FULL_COVERAGE\"", command);
         Assert.DoesNotContain("full_coverage=false", command, StringComparison.Ordinal);
         Assert.Equal("${{ needs.coverage-evidence-plan.outputs.full_coverage }}", run["env"].AsMapping()["FULL_COVERAGE"].AsScalar());
-        foreach (var name in new[] { "Setup pnpm for scoped coverage", "Setup Node.js for scoped coverage", "Prepare pinned Aspire CLI bundle for scoped coverage" })
+        foreach (var step in new[] { "Setup pnpm for scoped coverage", "Setup Node.js for scoped coverage", "Prepare pinned Aspire CLI bundle for scoped coverage" }
+            .Select(name => FindStep(steps, name)))
         {
-            var step = FindStep(steps, name);
             Assert.Contains("needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true'", step["if"].AsScalar());
             Assert.True(IndexOf(steps, step) < IndexOf(steps, run));
         }
