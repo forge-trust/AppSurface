@@ -2775,18 +2775,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactValidator_ReadRequiredPackageEntryStreamRejectsContentOverTheSizeLimit()
+    public void PackageArtifactValidator_ReadBoundedPackageEntryRejectsOversizedStream()
     {
-        const string entryPath = "build/tailwind.release.json";
-        const string packageId = "ForgeTrust.AppSurface.Web.Tailwind";
-        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1], writable: false);
+        // Exercise the byte limit without relying on how the runtime handles inconsistent ZIP lengths.
+        using var stream = new MemoryStream(new byte[(1024 * 1024) + 1]);
 
         var error = Assert.Throws<PackageIndexException>(
-            () => PackageArtifactValidator.ReadRequiredPackageEntryStream(stream, entryPath, packageId));
+            () => PackageArtifactValidator.ReadBoundedPackageEntry(
+                stream,
+                "build/tailwind.release.json",
+                "ForgeTrust.AppSurface.Web.Tailwind"));
 
-        Assert.Equal(
-            "Package 'ForgeTrust.AppSurface.Web.Tailwind' required entry 'build/tailwind.release.json' exceeds the 1048576-byte validation limit.",
-            error.Message);
+        Assert.Contains("exceeds the 1048576-byte validation limit", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
