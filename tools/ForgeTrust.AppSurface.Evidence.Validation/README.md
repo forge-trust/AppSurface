@@ -97,8 +97,9 @@ Volatile shell bookkeeping and the per-invocation Codex tool call ID are exclude
 Plans with producers also bind the selected .NET host and SDK, the name, version, and path of each reported
 shared runtime, inherited build configuration, and recognized ignored inputs outside the normal generated
 output directories. Spacing, field order, and blank lines within the host and runtime sections preserve that
-part of the fingerprint. A repeated identity section, missing core runtime entry, malformed runtime row, or
-invalid host or runtime version makes the toolchain identity unavailable, so validation runs fresh.
+part of the fingerprint. The validator reads workload provenance wherever its section appears in the report.
+A repeated identity section, missing core runtime entry, malformed runtime row, or invalid host or runtime
+version makes the toolchain identity unavailable, so validation runs fresh.
 
 The bounded reuse inventory includes files and in-worktree link targets in ignored `.gstack/` and `node_modules/` trees.
 Each resolved file counts once toward the byte limit, and each link path and target still contributes to the identity.

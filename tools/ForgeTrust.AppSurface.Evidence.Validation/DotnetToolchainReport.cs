@@ -40,8 +40,7 @@ internal static class DotnetToolchainReport
         if (runtimes is null)
             return null;
 
-        var installedWorkloads = sections.TryGetValue(WorkloadsHeading, out var workloadsSection) &&
-            workloadsSection.Start.Value < hostSection.Start.Value
+        var installedWorkloads = sections.TryGetValue(WorkloadsHeading, out var workloadsSection)
             ? ReadSection(workloadsSection).Where(IsWorkloadIdentityLine).ToArray()
             : [];
         var hostIdentity = new DotnetHostIdentity(hostVersion, ReadValue(host, "Architecture:"), ReadValue(host, "Commit:"));

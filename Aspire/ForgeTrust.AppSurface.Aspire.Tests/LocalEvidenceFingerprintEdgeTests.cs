@@ -9,6 +9,7 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 public sealed partial class LocalEvidenceFingerprintEdgeTests
 {
     private const long MaximumIgnoredInputBytes = 128L * 1024 * 1024;
+    private const string RecheckCoreRuntimeRow = " Microsoft.NETCore.App 10.0.13 [{frameworks}]";
 
     [Theory]
     [InlineData("levels/jump/../Bin")]
@@ -253,14 +254,29 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Theory]
-    [InlineData("runtime-updated", false)]
-    [InlineData("host-updated-after-blank", false)]
-    [InlineData("failed", true)]
-    [InlineData("incomplete", true)]
-    [InlineData("invalid-version", true)]
-    [InlineData("malformed-after-blank", true)]
-    [InlineData("duplicate-runtime-section", true)]
-    public async Task BeginAsync_DeclinesMatchingReceiptWhenToolchainChangesDuringRecheck(string nextResponse, bool sdkUnavailable)
+    [InlineData("Microsoft.NETCore.App 10.0.13", "Microsoft.NETCore.App 10.0.16")]
+    [InlineData("Commit: 4099f83977", "Commit: 52d87c9049")]
+    [InlineData("Manifest Version: 10.0.1/10.0.400", "Manifest Version: 10.0.2/10.0.400")]
+    public Task BeginAsync_DeclinesMatchingReceiptWhenToolchainInputsChangeDuringRecheck(string previous, string replacement) =>
+        AssertReceiptDeclinedOnRecheckAsync(report => report.Replace(previous, replacement, StringComparison.Ordinal),
+            LocalEvidenceReuse.Decision.InputsChanged);
+
+    [Theory]
+    [InlineData(RecheckCoreRuntimeRow, " Microsoft.NETCore.App unavailable")]
+    [InlineData("Microsoft.NETCore.App 10.0.13", "Microsoft.NETCore.App 10.0.13-preview..1")]
+    [InlineData(RecheckCoreRuntimeRow, RecheckCoreRuntimeRow + "\n\n Microsoft.AspNetCore.App unavailable")]
+    [InlineData(RecheckCoreRuntimeRow, RecheckCoreRuntimeRow +
+        "\n\n.NET runtimes installed:\n Microsoft.AspNetCore.App 10.0.16 [{frameworks}]")]
+    public Task BeginAsync_DeclinesMatchingReceiptWhenToolchainReportBecomesUnusableDuringRecheck(string previous, string replacement) =>
+        AssertReceiptDeclinedOnRecheckAsync(report => report.Replace(previous, replacement, StringComparison.Ordinal),
+            LocalEvidenceReuse.Decision.SdkUnavailable);
+
+    [Fact]
+    public Task BeginAsync_DeclinesMatchingReceiptWhenToolchainProbeFailsDuringRecheck() =>
+        AssertReceiptDeclinedOnRecheckAsync(_ => string.Empty, LocalEvidenceReuse.Decision.SdkUnavailable, recheckExitCode: 9);
+
+    private static async Task AssertReceiptDeclinedOnRecheckAsync(
+        Func<string, string> changeReport, LocalEvidenceReuse.Decision expectedDecision, int recheckExitCode = 0)
     {
         if (!SupportsUnixInputInspection)
             return;
@@ -268,51 +284,61 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         using var repository = await RepositoryFixture.CreateAsync();
         var sdk = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "sdk")).FullName;
         var compiler = Directory.CreateDirectory(TestPathUtils.PathUnder(sdk, "Roslyn", "bincore")).FullName;
+        var frameworks = TestPathUtils.PathUnder(repository.Root, "frameworks");
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "dotnet.dll"), "host");
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "MSBuild.dll"), "build");
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(compiler, "csc.dll"), "compiler");
-        var dotnet = WriteFakeDotnet(repository.Root, """
-            runtime="10.0.13 [$PWD/frameworks]"
-            host_commit=4099f83977
-            if [ -f .git/sdk-probe-response ]; then
-                touch .git/sdk-probe-rechecked
-                case "$(cat .git/sdk-probe-response)" in
-                    failed) exit 9 ;;
-                    incomplete) runtime=unavailable ;;
-                    invalid-version) runtime="10.0.13-preview..1 [$PWD/frameworks]" ;;
-                    malformed-after-blank) runtime=$(printf '%s\n\n Microsoft.AspNetCore.App unavailable' "$runtime") ;;
-                    duplicate-runtime-section)
-                        runtime=$(printf '%s\n\n.NET runtimes installed:\n Microsoft.AspNetCore.App 10.0.16 [%s/frameworks]' "$runtime" "$PWD")
-                        ;;
-                    runtime-updated) runtime="10.0.16 [$PWD/frameworks]" ;;
-                    host-updated-after-blank) host_commit=52d87c9049 ;;
-                esac
+        var baseline = $"""
+            .NET SDK:
+             Version: 10.0.402
+
+            Runtime Environment:
+             Base Path: {sdk}
+
+            Host:
+             Version: 10.0.13
+
+             Commit: 4099f83977
+
+            .NET workloads installed:
+             [wasm-tools]
+             Manifest Version: 10.0.1/10.0.400
+
+            .NET runtimes installed:
+            {RecheckCoreRuntimeRow}
+            """;
+        var git = TestPathUtils.PathUnder(repository.Root, ".git");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(git, "sdk-probe-baseline"),
+            baseline.Replace("{frameworks}", frameworks, StringComparison.Ordinal));
+        // The first probe after arming still serves the baseline, then queues the response for the recheck.
+        var dotnet = WriteFakeDotnet(repository.Root, $$"""
+            if [ -f .git/sdk-probe-recheck ]; then
+                touch .git/sdk-probe-rechecked || exit 1
+                cat .git/sdk-probe-recheck || exit 1
+                exit {{recheckExitCode}}
             fi
-            if [ -f .git/next-sdk-probe-response ]; then
-                cp .git/next-sdk-probe-response .git/sdk-probe-response
+            cat .git/sdk-probe-baseline || exit 1
+            if [ -f .git/sdk-probe-next ]; then
+                mv .git/sdk-probe-next .git/sdk-probe-recheck
             fi
-            printf '%s\n' \
-                '.NET SDK:' ' Version: 10.0.402' '' \
-                'Runtime Environment:' " Base Path: $PWD/sdk" '' \
-                'Host:' ' Version: 10.0.13' '' " Commit: $host_commit" '' \
-                '.NET runtimes installed:' " Microsoft.NETCore.App $runtime"
             """);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
             "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false);
         var before = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
         Assert.NotNull(before.Digest);
 
-        var control = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, ".git", "appsurface-local-evidence"));
+        var control = Directory.CreateDirectory(TestPathUtils.PathUnder(git, "appsurface-local-evidence"));
         var reuse = new LocalEvidenceReuse(control.FullName, TestPathUtils.PathUnder(control.FullName, "latest.zip"));
         reuse.RecordSuccess(before.Digest, new string('a', 64));
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, ".git", "next-sdk-probe-response"), nextResponse);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(git, "sdk-probe-next"),
+            changeReport(baseline).Replace("{frameworks}", frameworks, StringComparison.Ordinal));
 
         var result = await reuse.BeginAsync(inputs, false, new RepositoryCommandSettlement(),
             _ => throw new Xunit.Sdk.XunitException("A changed toolchain must prevent source admission."),
             CancellationToken.None);
 
-        Assert.Equal(sdkUnavailable ? LocalEvidenceReuse.Decision.SdkUnavailable : LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
-        Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, ".git", "sdk-probe-rechecked")));
+        Assert.Equal(expectedDecision, result.Decision);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(git, "sdk-probe-rechecked")));
         Assert.False(File.Exists(TestPathUtils.PathUnder(control.FullName, "latest-pass.json")));
     }
 

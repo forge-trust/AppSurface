@@ -100,6 +100,21 @@ public sealed class LocalEvidenceSdkIdentityTests
     }
 
     [Fact]
+    public void SelectedSdkIdentity_TracksWorkloadChangesAfterHost()
+    {
+        var before = SdkReport();
+        var workloadsStart = before.IndexOf(".NET workloads installed:", StringComparison.Ordinal);
+        var hostStart = before.IndexOf("Host:", workloadsStart, StringComparison.Ordinal);
+        var installedSdksStart = before.IndexOf(".NET SDKs installed:", hostStart, StringComparison.Ordinal);
+        var moved = before[..workloadsStart] + before[hostStart..installedSdksStart] +
+            before[workloadsStart..hostStart] + before[installedSdksStart..];
+        var updated = moved.Replace("Manifest Version: 10.0.1/10.0.400", "Manifest Version: 10.0.2/10.0.400", StringComparison.Ordinal);
+
+        Assert.Equal(IdentityDigest(before), IdentityDigest(moved));
+        Assert.NotEqual(IdentityDigest(moved), IdentityDigest(updated));
+    }
+
+    [Fact]
     public void SelectedSdkIdentity_IgnoresTheOrderOfInstalledRuntimes()
     {
         var core = "  " + RuntimeRow(CoreRuntimeName);
