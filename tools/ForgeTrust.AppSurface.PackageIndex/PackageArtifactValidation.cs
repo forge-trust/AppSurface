@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.IO.Hashing;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
@@ -1472,11 +1473,12 @@ internal sealed class PackageArtifactValidator
     /// <param name="packageId">Package identifier used in a validation failure message.</param>
     /// <returns>The archive entry bytes.</returns>
     /// <remarks>
-    /// The entry is refused before it is read when its compressed size is larger than any well-formed entry of
-    /// its declared uncompressed size could be (see <see cref="MaxCompressedLength"/>). Such metadata understates
-    /// the real data, and runtimes disagree on how to read it, so the archive is treated as malformed.
+    /// The decoded bytes must match both the size and the CRC-32 checksum declared in the archive. Runtimes
+    /// disagree on an entry that understates its size: before .NET 10.0.16 the stream returns the extra bytes,
+    /// and from 10.0.16 it stops at the declared size. Checking the decoded bytes refuses the entry either way,
+    /// without limiting compressed size, which has no useful upper bound for valid Deflate data.
     /// </remarks>
-    /// <exception cref="PackageIndexException">Thrown when the archive does not contain the required entry, its size metadata is inconsistent, or its uncompressed contents exceed the validation limit.</exception>
+    /// <exception cref="PackageIndexException">Thrown when the archive does not contain the required entry, the entry cannot be decoded or does not match its declared size and checksum, or its uncompressed contents exceed the validation limit.</exception>
     internal static byte[] ReadPackageEntryBytes(string packagePath, string entryPath, string packageId)
     {
         using var archive = ZipFile.OpenRead(packagePath);
@@ -1493,18 +1495,27 @@ internal sealed class PackageArtifactValidator
                 $"Package '{packageId}' required entry '{entryPath}' exceeds the {MaxRequiredPackageEntryBytes}-byte validation limit.");
         }
 
-        // A declared uncompressed size can understate the real data. Runtimes before .NET 10.0.16 stream the
-        // stored bytes anyway, which the read loop below rejects; from 10.0.16 the runtime stops at the declared
-        // size and would return truncated content. Rejecting impossible size metadata first gives every runtime
-        // the same outcome: the malformed package is refused instead of being read as shorter data.
-        if (entry.CompressedLength > MaxCompressedLength(entry.Length))
+        byte[] bytes;
+        try
+        {
+            using var stream = entry.Open();
+            bytes = ReadBoundedPackageEntry(stream, entryPath, packageId);
+        }
+        catch (InvalidDataException exception)
         {
             throw new PackageIndexException(
-                $"Package '{packageId}' required entry '{entryPath}' has inconsistent size metadata: {entry.CompressedLength} compressed bytes cannot hold only the declared {entry.Length} bytes.");
+                $"Package '{packageId}' required entry '{entryPath}' could not be decoded: {exception.Message}",
+                exception);
         }
 
-        using var stream = entry.Open();
-        return ReadBoundedPackageEntry(stream, entryPath, packageId);
+        // The runtime may stop at an understated size and return truncated data, so length alone is not enough.
+        if (bytes.Length != entry.Length || Crc32.HashToUInt32(bytes) != entry.Crc32)
+        {
+            throw new PackageIndexException(
+                $"Package '{packageId}' required entry '{entryPath}' does not match its declared size and CRC-32 checksum.");
+        }
+
+        return bytes;
     }
 
     /// <summary>Enforces the required-entry size limit on the actual bytes returned by the archive stream.</summary>
@@ -1531,20 +1542,6 @@ internal sealed class PackageArtifactValidator
 
         return buffer.ToArray();
     }
-
-    /// <summary>
-    /// Returns the largest compressed size a well-formed archive entry of the given uncompressed size can have.
-    /// </summary>
-    /// <param name="uncompressedLength">The entry's declared uncompressed size in bytes.</param>
-    /// <returns>The inclusive compressed-size bound.</returns>
-    /// <remarks>
-    /// A stored entry's compressed size equals its uncompressed size. Deflate can expand incompressible data only
-    /// by its block framing: five bytes per stored block of at most 65,535 bytes, plus a small end marker. The
-    /// bound adds one byte per KiB and a fixed 1 KiB on top, which is far above that framing, so no real encoder
-    /// is rejected; it is still small enough that a declared size far below the archived data is caught.
-    /// </remarks>
-    internal static long MaxCompressedLength(long uncompressedLength)
-        => uncompressedLength + (uncompressedLength / 1024) + 1024;
 
     private static string NormalizePackagePath(string entryPath)
     {
