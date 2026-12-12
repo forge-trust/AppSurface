@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.IO.Hashing;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
@@ -1471,7 +1472,13 @@ internal sealed class PackageArtifactValidator
     /// <param name="entryPath">Repository-style path of the required archive entry.</param>
     /// <param name="packageId">Package identifier used in a validation failure message.</param>
     /// <returns>The archive entry bytes.</returns>
-    /// <exception cref="PackageIndexException">Thrown when the archive does not contain the required entry or its uncompressed contents exceed the validation limit.</exception>
+    /// <remarks>
+    /// The decoded bytes must match both the size and the CRC-32 checksum declared in the archive. Runtimes
+    /// disagree on an entry that understates its size: before .NET 10.0.16 the stream returns the extra bytes,
+    /// and from 10.0.16 it stops at the declared size. Checking the decoded bytes refuses the entry either way,
+    /// without limiting compressed size, which has no useful upper bound for valid Deflate data.
+    /// </remarks>
+    /// <exception cref="PackageIndexException">Thrown when the archive does not contain the required entry, the entry cannot be decoded or does not match its declared size and checksum, or its uncompressed contents exceed the validation limit.</exception>
     internal static byte[] ReadPackageEntryBytes(string packagePath, string entryPath, string packageId)
     {
         using var archive = ZipFile.OpenRead(packagePath);
@@ -1488,8 +1495,27 @@ internal sealed class PackageArtifactValidator
                 $"Package '{packageId}' required entry '{entryPath}' exceeds the {MaxRequiredPackageEntryBytes}-byte validation limit.");
         }
 
-        using var stream = entry.Open();
-        return ReadBoundedPackageEntry(stream, entryPath, packageId);
+        byte[] bytes;
+        try
+        {
+            using var stream = entry.Open();
+            bytes = ReadBoundedPackageEntry(stream, entryPath, packageId);
+        }
+        catch (InvalidDataException exception)
+        {
+            throw new PackageIndexException(
+                $"Package '{packageId}' required entry '{entryPath}' could not be decoded: {exception.Message}",
+                exception);
+        }
+
+        // The runtime may stop at an understated size and return truncated data, so length alone is not enough.
+        if (bytes.Length != entry.Length || Crc32.HashToUInt32(bytes) != entry.Crc32)
+        {
+            throw new PackageIndexException(
+                $"Package '{packageId}' required entry '{entryPath}' does not match its declared size and CRC-32 checksum.");
+        }
+
+        return bytes;
     }
 
     /// <summary>Enforces the required-entry size limit on the actual bytes returned by the archive stream.</summary>
