@@ -13,7 +13,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// and verifies gate eligibility against the original plan and retained artifact bytes.
 /// </summary>
 /// <remarks>
-/// This internal adapter accepts the native, solution coverage and package-check producer contracts.
+/// This internal adapter accepts the native, solution coverage, scoped coverage and package-check producer contracts.
 /// It does not provision resources, aggregate job manifests, or authenticate provenance. Inputs and outputs
 /// must come from the current trusted workflow workspace. See this tool's README for command contracts.
 /// </remarks>
@@ -78,7 +78,8 @@ internal static class RepositoryEvidenceWorkflow
                 || path.PreviousPath == ".github/evidence.policy.json")
             || conservative.Producers.All(producer => rootPlan.Profile.Producers.Any(selected => selected.Id == producer.Id)), "policy changes require conservative evidence");
         var scope = options.GetValueOrDefault("--scope", "all");
-        var plan = ResolveScope(policy, paths, scope);
+        var fullCoverage = ReadFullCoverage(options, scope);
+        var plan = ResolveScope(policy, paths, scope, fullCoverage);
         Console.WriteLine($"Evidence profile: {plan.Profile.Id}; rules: {string.Join(", ", plan.MatchedRuleIds)}");
         Console.WriteLine("Required producers: " + string.Join(", ", plan.Profile.Producers.Select(producer => producer.Id)));
 
@@ -104,7 +105,7 @@ internal static class RepositoryEvidenceWorkflow
         if (options.TryGetValue("--native-coverage-contract-version", out var nativeContract))
         {
             if (string.IsNullOrWhiteSpace(nativeCoverageDirectory) || nativeContract is not ("2" or "3")
-                || !plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"))
+                || !plan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId))
                 throw new ArgumentException("Select native coverage contract 2 or 3 only for a selected solution coverage producer with native captures.");
             nativeCoverageContractVersion = nativeContract == "3" ? 3 : 2;
         }
@@ -148,10 +149,10 @@ internal static class RepositoryEvidenceWorkflow
             profileId = plan.Profile.Id,
             requiresPackage = RequiresPackage(plan.Profile),
             hasProducers = plan.Profile.Producers.Count > 0,
-            requiresCoverage = plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"),
-            requiresNativeCoverage = rootPlan.Profile.Producers.Any(producer => producer.Id == "solution-coverage")
-                && rootPlan.Profile.Producers.Any(producer => producer.Id != "solution-coverage")
-                && !IsToolManifestOnlyChange(rootPlan.ChangedPaths),
+            requiresCoverage = RequiresCoverage(plan.Profile),
+            requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId),
+            requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
+            requiresNativeCoverage = RequiresNativeCoverage(rootPlan),
             requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == "package-checks"),
             producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
         }, Program.JsonOptions), cancellationToken);
@@ -170,8 +171,9 @@ internal static class RepositoryEvidenceWorkflow
                 {
                     "packed-storage" => new PackedStorageProducer(settings!, command),
                     "installed-consumer" => new InstalledConsumerProducer(settings!, command),
-                    "solution-coverage" => new SolutionCoverageProducer(checks!, command),
+                    SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
                     "package-checks" => new PackageChecksProducer(checks!, command),
+                    _ when ScopedCoverageProducer.IsScoped(declaration) => new ScopedCoverageProducer(declaration.Id, checks!, command),
                     _ => throw new InvalidOperationException("Unsupported repository evidence producer."),
                 };
                 registration.AddProducer(producer);
@@ -272,7 +274,22 @@ internal static class RepositoryEvidenceWorkflow
         }
     }
 
-    /// <summary>Returns the closed declaration implemented by each repository producer; unknown IDs fail closed.</summary>
+    /// <summary>The repository-wide coverage producer id; it closes the aggregate and patch gates for the whole solution.</summary>
+    internal const string SolutionCoverageId = "solution-coverage";
+
+    /// <summary>
+    /// Returns the declaration this tool implements for a policy producer: the closed fixed declaration for a fixed id,
+    /// or, for a <c>scoped-</c> coverage producer, the canonical scoped declaration of its own projects and sources.
+    /// </summary>
+    /// <param name="producer">The policy declaration to match.</param>
+    /// <returns>The declaration the policy entry must equal exactly.</returns>
+    /// <exception cref="ArgumentException">The id is neither a fixed producer nor a scoped coverage producer.</exception>
+    internal static EvidenceProducerDeclaration ExpectedDeclaration(EvidenceProducerDeclaration producer) =>
+        ScopedCoverageProducer.IsScoped(producer)
+            ? ScopedCoverageProducer.Declaration(producer.Id, producer.CoverageScope!)
+            : Declaration(producer.Id);
+
+    /// <summary>Returns the closed declaration implemented by each fixed repository producer; unknown IDs fail closed.</summary>
     internal static EvidenceProducerDeclaration Declaration(string id) => id switch
     {
         "packed-storage" => Program.Declaration(id, 600,
@@ -328,7 +345,7 @@ internal static class RepositoryEvidenceWorkflow
         ValidationProof.Require(profile.Scope == EvidenceProfileScope.Targeted && profile.Resources.Count == 0, "native targeted profile without resources");
         foreach (var producer in profile.Producers)
         {
-            ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(Declaration(producer.Id)),
+            ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(ExpectedDeclaration(producer)),
                 "repository producer contract matches implementation");
             foreach (var assertion in producer.AssertionIds)
                 ValidationProof.Require(profile.Obligations.Any(obligation => obligation.RequiredAssertionId == assertion
@@ -365,34 +382,72 @@ internal static class RepositoryEvidenceWorkflow
                         && !path.Path[entries.Length..].Contains('/'))));
     }
 
+    /// <summary>Whether a selected profile needs any coverage producer: the repository-wide gate or a scoped route.</summary>
+    internal static bool RequiresCoverage(EvidenceProfile profile) =>
+        profile.Producers.Any(producer => producer.Id == SolutionCoverageId || ScopedCoverageProducer.IsScoped(producer));
+
+    /// <summary>
+    /// Whether the cross-platform native coverage matrix is required: only when the shared decision selects the
+    /// repository-wide gate together with another producer. Scoped routes never select it.
+    /// </summary>
+    /// <remarks>
+    /// <c>--full-coverage</c> neither adds nor removes the matrix. It changes only the coverage lane, while
+    /// <paramref name="rootPlan"/> is the unforced decision for the change itself, so a push to <c>main</c> keeps the matrix
+    /// for the same changes that select it on a pull request.
+    /// </remarks>
+    /// <param name="rootPlan">The shared plan resolved from the whole policy, before any lane projection.</param>
+    internal static bool RequiresNativeCoverage(EvidencePlan rootPlan) =>
+        rootPlan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId)
+        && rootPlan.Profile.Producers.Any(producer => producer.Id != SolutionCoverageId && !ScopedCoverageProducer.IsScoped(producer))
+        && !IsToolManifestOnlyChange(rootPlan.ChangedPaths);
+
     /// <summary>Projects a validated shared policy into one execution lane without reclassifying changed paths.</summary>
-    internal static EvidencePlan ResolveScope(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> paths, string scope)
+    /// <remarks>
+    /// When the shared decision already selects <c>solution-coverage</c>, every scoped coverage producer is dropped:
+    /// the repository-wide gate runs every test project and scores every changed line, so a scoped run would only
+    /// repeat a subset of it. <paramref name="fullCoverage"/> replaces the coverage lane's selection with the
+    /// conservative profile's <c>solution-coverage</c> whatever the changed paths select, so a push to <c>main</c>
+    /// always runs the repository-wide gate even after a pull request passed on a scoped route.
+    /// </remarks>
+    /// <param name="policy">The validated shared repository policy.</param>
+    /// <param name="paths">The complete normalized changed-path inventory.</param>
+    /// <param name="scope"><c>all</c>, <c>native</c>, <c>coverage</c> or <c>packages</c>.</param>
+    /// <param name="fullCoverage">Force the repository-wide gate; valid only with the <c>coverage</c> scope.</param>
+    /// <returns>A plan whose policy snapshot rederives exactly this projection during verification.</returns>
+    internal static EvidencePlan ResolveScope(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> paths, string scope,
+        bool fullCoverage = false)
     {
-        if (scope == "all") return new EvidencePlanner().Resolve(policy, paths);
-        if (scope is not ("native" or "coverage" or "packages")) throw new ArgumentException("Scope must be all, native, coverage or packages.");
-        bool Includes(string id) => scope switch
+        if (scope is not ("all" or "native" or "coverage" or "packages")) throw new ArgumentException("Scope must be all, native, coverage or packages.");
+        if (fullCoverage && scope != "coverage") throw new ArgumentException("--full-coverage requires --scope coverage.");
+        var root = new EvidencePlanner().Resolve(policy, paths);
+        var redundantScoped = root.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId)
+            && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
+        if (scope == "all" && !redundantScoped) return root;
+        bool Includes(EvidenceProducerDeclaration producer) => scope switch
         {
-            "native" => id is "packed-storage" or "installed-consumer",
-            "coverage" => id == "solution-coverage",
-            _ => id == "package-checks",
+            "all" => !ScopedCoverageProducer.IsScoped(producer),
+            "native" => producer.Id is "packed-storage" or "installed-consumer",
+            "coverage" when fullCoverage => producer.Id == SolutionCoverageId,
+            "coverage" => producer.Id == SolutionCoverageId || (!redundantScoped && ScopedCoverageProducer.IsScoped(producer)),
+            _ => producer.Id == "package-checks",
         };
         // Resolve the shared decision first, then represent its projection as a deterministic
         // one-profile policy so the normal planner and manifest verifier can rederive it later.
-        var root = new EvidencePlanner().Resolve(policy, paths);
-        var selected = Project(root.Profile, Includes);
-        var fallback = Project(policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId), Includes);
+        var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
+        var selected = Project(fullCoverage ? conservative : root.Profile, Includes);
+        var fallback = Project(conservative, Includes);
         var profiles = selected.Id == fallback.Id ? new[] { fallback } : new[] { selected, fallback };
         // Every path has already participated in the shared decision. Bind the actual inventory
         // through the plan's diff digest without interpreting file names as bounded rule patterns.
         EvidencePolicyRule[] rules = [new("selected", "**", selected.Id)];
-        var derived = new EvidencePolicy("lane-" + EvidenceDigest.CanonicalSha256(policy)[..32] + "-" + scope,
+        var derived = new EvidencePolicy("lane-" + EvidenceDigest.CanonicalSha256(policy)[..32] + "-" + scope + (fullCoverage ? "-full" : ""),
             policy.Version, fallback.Id, profiles, rules);
         return new EvidencePlanner().Resolve(derived, paths);
     }
 
-    private static EvidenceProfile Project(EvidenceProfile profile, Func<string, bool> includes)
+    private static EvidenceProfile Project(EvidenceProfile profile, Func<EvidenceProducerDeclaration, bool> includes)
     {
-        var producers = profile.Producers.Where(producer => includes(producer.Id)).ToArray();
+        var producers = profile.Producers.Where(includes).ToArray();
         var ids = producers.Select(producer => producer.Id).ToHashSet(StringComparer.Ordinal);
         return profile with
         {
@@ -406,7 +461,7 @@ internal static class RepositoryEvidenceWorkflow
 
     private static void ValidateOptions(IReadOnlyDictionary<string, string> options, string operation)
     {
-        string[] common = ["--operation", "--policy", "--changed-paths", "--scope"];
+        string[] common = ["--operation", "--policy", "--changed-paths", "--scope", "--full-coverage"];
         string[] selected = operation switch
         {
             "plan" => ["--output"],
@@ -415,6 +470,15 @@ internal static class RepositoryEvidenceWorkflow
         };
         if (options.Keys.Except(common.Concat(selected), StringComparer.Ordinal).Any())
             throw new ArgumentException("Option is not supported by this repository evidence operation.");
+    }
+
+    /// <summary>Reads the optional <c>--full-coverage</c> flag; only <c>true</c> or <c>false</c> with the coverage scope.</summary>
+    private static bool ReadFullCoverage(IReadOnlyDictionary<string, string> options, string scope)
+    {
+        if (!options.TryGetValue("--full-coverage", out var value)) return false;
+        if (value is not ("true" or "false")) throw new ArgumentException("--full-coverage must be true or false.");
+        if (value == "true" && scope != "coverage") throw new ArgumentException("--full-coverage requires --scope coverage.");
+        return value == "true";
     }
 
     private static string Summary(EvidencePlan plan) =>

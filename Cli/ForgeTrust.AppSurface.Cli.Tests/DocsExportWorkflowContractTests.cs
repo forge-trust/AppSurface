@@ -197,6 +197,18 @@ public sealed class DocsExportWorkflowContractTests
         Assert.Equal("docs-outline-layout-evidence", GetScalar(docsOutlineEvidenceUploadWith, "name"));
         Assert.Equal("${{ runner.temp }}/docs-outline-layout-evidence", GetScalar(docsOutlineEvidenceUploadWith, "path"));
         Assert.Equal("warn", GetScalar(docsOutlineEvidenceUploadWith, "if-no-files-found"));
+
+        // Scoped routes run the browser tests in the build job. Solution and scoped coverage never run together, so only
+        // one of the two uploads can create the artifact in a run.
+        var scopedSteps = GetSequence(GetMapping(jobs, "build"), "steps").Cast<YamlMappingNode>().ToArray();
+        Assert.Equal(GetScalar(coverageEnv, "APP_SURFACE_TEST_ARTIFACTS_DIR"),
+            GetScalar(GetMapping(FindStep(scopedSteps, "Run solution coverage and gate"), "env"), "APP_SURFACE_TEST_ARTIFACTS_DIR"));
+        var scopedUpload = FindStep(scopedSteps, "Upload docs outline layout evidence from scoped coverage");
+        Assert.Equal("${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}",
+            GetScalar(scopedUpload, "if"));
+        var scopedUploadWith = GetMapping(scopedUpload, "with");
+        Assert.Equal(GetScalar(docsOutlineEvidenceUploadWith, "name"), GetScalar(scopedUploadWith, "name"));
+        Assert.Equal(GetScalar(docsOutlineEvidenceUploadWith, "path"), GetScalar(scopedUploadWith, "path"));
     }
 
     private static YamlStream LoadBuildWorkflow()
