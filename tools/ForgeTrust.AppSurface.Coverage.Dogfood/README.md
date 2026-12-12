@@ -31,7 +31,16 @@ The [ordered project inventory](https://github.com/forge-trust/AppSurface/blob/m
 The native selection includes Memo and Docs lifecycle tests. The raw reports retain compiler-generated
 async branch points for these paths, so the native tests exercise them before coverage is composed.
 
-The adapter embeds the [ordered selector inventory](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-coverage-test-selectors.txt) for test selection and attestation. The native filter includes the worktree-local proof lifecycle, repository execution, and command cleanup regressions from the Aspire test project. Once the adapter is built, pass `--print-test-filter native` for the complete native coverage filter, `--print-test-filter lifecycle-cli` for the native lifecycle workflow's CLI filter, or `--print-test-filter shared-cli` for the terms used by both lanes. Each command writes its filter to standard output. Lifecycle-specific rows precede shared rows in the lifecycle filter. Keep the row order because native filter order contributes to coverage policy identity.
+When a change adds a test class for code in an assembly that the native captures instrument, add the class to
+the selector inventory in the same change. The Windows and macOS captures run only the listed classes; the
+[Linux capture](#linux-solution-collection) runs every test. Without the class, code that only Windows or macOS
+can reach stays uncovered in the composed patch gate. Async methods and lambdas are recorded separately from the
+primary report, so for them the gate relies on the native captures even when the primary report covers every
+line. The
+[single-profile design](https://github.com/forge-trust/AppSurface/blob/main/docs/designs/coverage-single-profile.md)
+explains the double count and proposes a merge that removes it.
+
+The adapter embeds the [ordered selector inventory](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-coverage-test-selectors.txt) for test selection and attestation. The native filter includes the worktree-local proof lifecycle, repository execution, scoped coverage routing, and command cleanup regressions from the Aspire test project. Once the adapter is built, pass `--print-test-filter native` for the complete native coverage filter, `--print-test-filter lifecycle-cli` for the native lifecycle workflow's CLI filter, or `--print-test-filter shared-cli` for the terms used by both lanes. Each command writes its filter to standard output. Lifecycle-specific rows precede shared rows in the lifecycle filter. Keep the row order because native filter order contributes to coverage policy identity.
 
 The current scope is AppSurface dogfooding. Separate downstream consumers and their onboarding measurements were deferred by the user; successful fixture or dogfood execution must not be described as downstream adoption proof.
 

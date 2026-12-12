@@ -128,9 +128,13 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             }
             finally
             {
-                fixture.Dispose();
+                fixture.RestoreProcessState();
                 child?.Dispose();
-                if (settled) repository.Dispose();
+                if (settled)
+                {
+                    fixture.Dispose();
+                    repository.Dispose();
+                }
             }
         }
     }
@@ -397,10 +401,14 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             }
             finally
             {
-                fixture.Dispose();
+                fixture.RestoreProcessState();
                 query?.Dispose();
                 // A failed actual join retains the private fixture for the independently bounded probe.
-                if (settled) repository.Dispose();
+                if (settled)
+                {
+                    fixture.Dispose();
+                    repository.Dispose();
+                }
             }
         }
     }
@@ -471,10 +479,23 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             catch { Dispose(); throw; }
         }
 
-        public void Dispose()
+        /// <summary>Restores the working directory and environment, and leaves the staged executable in place.</summary>
+        /// <remarks>Use this instead of <see cref="Dispose"/> while a probe may still be running.</remarks>
+        internal void RestoreProcessState()
         {
             Directory.SetCurrentDirectory(_directory);
             foreach (var (name, value) in _environment) Environment.SetEnvironmentVariable(name, value);
+        }
+
+        /// <summary>Restores process state and deletes the staged executable. Call only after every probe has exited.</summary>
+        /// <remarks>
+        /// Windows can deny deletion of an executable for a short time after its process exits. Deleting it here, with
+        /// the stager's bounded retry, keeps that delay from failing the repository cleanup that follows.
+        /// </remarks>
+        public void Dispose()
+        {
+            RestoreProcessState();
+            CoverageLeaseProbeStager.DeleteAfterExit(ExecutablePath);
         }
 
         internal void SetMode(string mode) => Environment.SetEnvironmentVariable("APPSURFACE_IDENTITY_SDK_PROBE_MODE", mode);
