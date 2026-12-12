@@ -26,8 +26,9 @@ internal enum RepositoryEvidenceOperation
 /// <param name="Policy">Evidence policy JSON path.</param>
 /// <param name="ChangedPaths">Normalized changed-path JSON path.</param>
 /// <remarks>
-/// Optional members are required only by some operations or producers. Host and package inputs are checked after policy
-/// resolution because an empty profile does not need them.
+/// Optional members are required only by some operations or producers. <see cref="Validate"/> checks the format of every
+/// supplied value. The workflow requires host and package inputs only after policy resolution because an empty profile
+/// does not need them.
 /// </remarks>
 internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Operation, string Policy, string ChangedPaths)
 {
@@ -52,7 +53,7 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
     /// <summary>Gets the checkout; null selects the current directory.</summary>
     internal string? Repository { get; init; }
 
-    /// <summary>Gets the SDK host. Required when the plan selects a producer.</summary>
+    /// <summary>Gets the absolute SDK host. Required when the plan selects a producer.</summary>
     internal string? Dotnet { get; init; }
 
     /// <summary>Gets the candidate CLI archive. Required by native producers.</summary>
@@ -90,6 +91,32 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
 
     /// <summary>Gets prior timings used only to order coverage projects.</summary>
     internal string? CoverageScheduleTimings { get; init; }
+
+    /// <summary>Rejects invalid option values and combinations without reading the policy or any other input file.</summary>
+    /// <remarks>
+    /// The workflow calls this first for every caller. It checks each supplied value even when the plan will not use it.
+    /// Requirements that depend on the resolved plan stay in the workflow.
+    /// </remarks>
+    /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
+    internal void Validate()
+    {
+        ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
+        if (ValidationInputs.OptionalPath(Output, "--output") is { } output) ValidationInputs.FreshOutput(output);
+        if (Dotnet is not null) DotnetHost.Resolve(Dotnet);
+        if (PackageVersion is not null) ValidationInputs.CandidateVersion(PackageVersion);
+        if (SourceCommit is not null) ValidationInputs.CandidateCommit(SourceCommit);
+        ValidationInputs.InstalledCoverageCli(CoverageCli);
+        if (DiffBase is not null) ValidationInputs.Revision(DiffBase, "--diff-base");
+        if (NativeCoverageDirectory is not null && DiffBase is null)
+            throw new ValidationUsageException("--native-coverage-directory requires --diff-base with a pinned commit.");
+        if (NativeCoverageContractVersion is null) return;
+        if (NativeCoverageContractVersion is not (2 or 3))
+            throw new ValidationUsageException("--native-coverage-contract-version must be 2 or 3.");
+        if (string.IsNullOrWhiteSpace(NativeCoverageDirectory))
+            throw new ValidationUsageException("--native-coverage-contract-version requires --native-coverage-directory.");
+        if (NativeCoverageContractVersion == 3 && !SolutionCoverageProducer.IsRepositoryCommit(DiffBase))
+            throw new ValidationUsageException("--diff-base must be a full lowercase SHA-1 commit for --native-coverage-contract-version 3.");
+    }
 }
 
 /// <summary>
@@ -147,6 +174,7 @@ internal static class RepositoryEvidenceWorkflow
     private static async Task<EvidenceManifest?> RunCoreAsync(RepositoryEvidenceRequest request,
         CancellationToken cancellationToken, LocalExecutionContext? localExecution)
     {
+        request.Validate();
         var operation = request.Operation;
         var managedRun = localExecution?.ManagedRun;
         var policy = Read<EvidencePolicy>(ValidationInputs.Required(request.Policy, "--policy"), cancellationToken);
@@ -154,7 +182,7 @@ internal static class RepositoryEvidenceWorkflow
         var rootPlan = new EvidencePlanner().Resolve(policy, paths);
         foreach (var profile in policy.Profiles) ValidateProfile(profile);
         var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
-        ValidationProof.Require(new[] { "packed-storage", "installed-consumer", "solution-coverage", "package-checks" }.All(id =>
+        ValidationProof.Require(EvidenceProducerCatalog.RepositoryIds.All(id =>
             conservative.Producers.Any(producer => producer.Id == id)), "conservative profile retains all repository checks");
         ValidationProof.Require(!paths.Any(path => path.Path == ".github/evidence.policy.json"
                 || path.PreviousPath == ".github/evidence.policy.json")
@@ -179,23 +207,18 @@ internal static class RepositoryEvidenceWorkflow
             return null;
         }
 
-        var output = ValidationInputs.FreshOutput(ValidationInputs.Required(request.Output, "--output"));
+        var output = Path.GetFullPath(ValidationInputs.Required(request.Output, "--output"));
         var nativeCoverageDirectory = request.NativeCoverageDirectory;
-        var nativeCoverageContractVersion = 2;
-        if (request.NativeCoverageContractVersion is { } nativeContract)
-        {
-            if (string.IsNullOrWhiteSpace(nativeCoverageDirectory) || nativeContract is not (2 or 3)
-                || !plan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId))
-                throw new ValidationUsageException("Select native coverage contract 2 or 3 only for a selected solution coverage producer with native captures.");
-            nativeCoverageContractVersion = nativeContract;
-        }
+        if (request.NativeCoverageContractVersion is not null
+            && !plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId))
+            throw new ValidationUsageException("--native-coverage-contract-version requires a plan that selects solution coverage.");
         ValidationSettings? settings = null;
         RepositoryCheckSettings? checks = null;
         if (operation == RepositoryEvidenceOperation.Run && plan.Profile.Producers.Count > 0)
         {
-            var dotnet = ValidationInputs.ExistingHost(ValidationInputs.Required(request.Dotnet, "--dotnet"));
+            var dotnet = ValidationInputs.Required(request.Dotnet, "--dotnet");
             var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
-            var coverageCli = ValidationInputs.InstalledCoverageCli(request.CoverageCli);
+            var coverageCli = ValidationInputs.OptionalPath(request.CoverageCli, "--coverage-cli");
             if (!string.IsNullOrWhiteSpace(nativeCoverageDirectory) && coverageCli is null)
                 throw new ValidationUsageException("Native coverage requires --coverage-cli with the installed candidate executable.");
             if (RequiresPackage(plan.Profile))
@@ -205,7 +228,7 @@ internal static class RepositoryEvidenceWorkflow
             checks = new RepositoryCheckSettings(repository, dotnet, output,
                 request.DiffBase, nativeCoverageDirectory, request.DiffFile, coverageCli)
             {
-                NativeCoverageContractVersion = nativeCoverageContractVersion,
+                NativeCoverageContractVersion = request.NativeCoverageContractVersion ?? 2,
                 VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
                 PackageRestoreCache = managedRun?.PackageRestoreCache,
                 CoverageCollectionDirectory = ValidationInputs.OptionalPath(request.CoverageCollection, "--coverage-collection"),
@@ -223,10 +246,10 @@ internal static class RepositoryEvidenceWorkflow
             requiresPackage = RequiresPackage(plan.Profile),
             hasProducers = plan.Profile.Producers.Count > 0,
             requiresCoverage = RequiresCoverage(plan.Profile),
-            requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId),
+            requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId),
             requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
             requiresNativeCoverage = RequiresNativeCoverage(rootPlan),
-            requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == "package-checks"),
+            requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.PackageChecksId),
             producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
         }, Program.JsonOptions), cancellationToken);
         var summaryPath = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
@@ -242,10 +265,10 @@ internal static class RepositoryEvidenceWorkflow
             {
                 IEvidenceProducer producer = declaration.Id switch
                 {
-                    "packed-storage" => new PackedStorageProducer(settings!, command),
-                    "installed-consumer" => new InstalledConsumerProducer(settings!, command),
-                    SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
-                    "package-checks" => new PackageChecksProducer(checks!, command),
+                    EvidenceProducerCatalog.PackedStorageId => new PackedStorageProducer(settings!, command),
+                    EvidenceProducerCatalog.InstalledConsumerId => new InstalledConsumerProducer(settings!, command),
+                    EvidenceProducerCatalog.SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
+                    EvidenceProducerCatalog.PackageChecksId => new PackageChecksProducer(checks!, command),
                     _ when ScopedCoverageProducer.IsScoped(declaration) => new ScopedCoverageProducer(declaration.Id, checks!, command),
                     _ => throw new InvalidOperationException("Unsupported repository evidence producer."),
                 };
@@ -347,44 +370,6 @@ internal static class RepositoryEvidenceWorkflow
         }
     }
 
-    /// <summary>The repository-wide coverage producer id; it closes the aggregate and patch gates for the whole solution.</summary>
-    internal const string SolutionCoverageId = "solution-coverage";
-
-    /// <summary>
-    /// Returns the declaration this tool implements for a policy producer: the closed fixed declaration for a fixed id,
-    /// or, for a <c>scoped-</c> coverage producer, the canonical scoped declaration of its own projects and sources.
-    /// </summary>
-    /// <param name="producer">The policy declaration to match.</param>
-    /// <returns>The declaration the policy entry must equal exactly.</returns>
-    /// <exception cref="ArgumentException">The id is neither a fixed producer nor a scoped coverage producer.</exception>
-    internal static EvidenceProducerDeclaration ExpectedDeclaration(EvidenceProducerDeclaration producer) =>
-        ScopedCoverageProducer.IsScoped(producer)
-            ? ScopedCoverageProducer.Declaration(producer.Id, producer.CoverageScope!)
-            : Declaration(producer.Id);
-
-    /// <summary>Returns the closed declaration implemented by each fixed repository producer; unknown IDs fail closed.</summary>
-    internal static EvidenceProducerDeclaration Declaration(string id) => id switch
-    {
-        "packed-storage" => PackageRecipeWorkflow.Declaration(id, 600,
-            ["storage/published-cli@1", "storage/byte-preservation@1", "storage/explicit-retirement@1"], transcript: true),
-        "installed-consumer" => PackageRecipeWorkflow.Declaration(id, 1800,
-            ["consumer/package-identity@1", "consumer/executed-tests@1", "consumer/coverage-gate@1", "consumer/source-integrity@1"]),
-        "solution-coverage" => new(id, "repository-validation", "1.0.0", [],
-            ["coverage/solution-complete@1", "coverage/thresholds@1"],
-            [new("result", "proof", "application/json", true, 1024 * 1024),
-                new("transcript", "proof", "application/json", true, 16 * 1024 * 1024),
-                new("aggregate-gate", "proof", "application/json", true, 2 * 1024 * 1024),
-                new("patch-gate", "proof", "application/json", false, 2 * 1024 * 1024)], 5400,
-            SolutionCoverageProducer.GateRequirements),
-        "package-checks" => new(id, "repository-validation", "1.0.0", [],
-            ["package/manifest@1", "package/generated-docs@1", "package/archives-and-consumers@1"],
-            [new("result", "proof", "application/json", true, 1024 * 1024),
-                new("transcript", "proof", "application/json", true, 16 * 1024 * 1024),
-                new("package-manifest", "proof", "application/json", true, 2 * 1024 * 1024),
-                new("package-report", "proof", "text/markdown", true, 2 * 1024 * 1024)], 3600),
-        _ => throw new ArgumentException("Unsupported repository evidence producer."),
-    };
-
     /// <summary>Rejects edited claims, missing obligations, unsuccessful cleanup, and missing or altered retained artifacts.</summary>
     internal static async Task VerifyAsync(EvidencePlan plan, EvidenceManifest manifest, string artifactRoot, CancellationToken cancellationToken)
     {
@@ -418,7 +403,7 @@ internal static class RepositoryEvidenceWorkflow
         ValidationProof.Require(profile.Scope == EvidenceProfileScope.Targeted && profile.Resources.Count == 0, "native targeted profile without resources");
         foreach (var producer in profile.Producers)
         {
-            ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(ExpectedDeclaration(producer)),
+            ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(EvidenceProducerCatalog.ExpectedDeclaration(producer)),
                 "repository producer contract matches implementation");
             foreach (var assertion in producer.AssertionIds)
                 ValidationProof.Require(profile.Obligations.Any(obligation => obligation.RequiredAssertionId == assertion
@@ -436,7 +421,7 @@ internal static class RepositoryEvidenceWorkflow
 
     /// <summary>Whether the selected profile needs the separately packed CLI used by native acceptance journeys.</summary>
     internal static bool RequiresPackage(EvidenceProfile profile) =>
-        profile.Producers.Any(producer => producer.Id is "packed-storage" or "installed-consumer");
+        profile.Producers.Any(producer => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId);
 
     /// <summary>
     /// Identifies an existing local tool manifest update with optional new, direct Markdown release entries.
@@ -457,7 +442,7 @@ internal static class RepositoryEvidenceWorkflow
 
     /// <summary>Whether a selected profile needs any coverage producer: the repository-wide gate or a scoped route.</summary>
     internal static bool RequiresCoverage(EvidenceProfile profile) =>
-        profile.Producers.Any(producer => producer.Id == SolutionCoverageId || ScopedCoverageProducer.IsScoped(producer));
+        profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || ScopedCoverageProducer.IsScoped(producer));
 
     /// <summary>
     /// Whether the cross-platform native coverage matrix is required: only when the shared decision selects the
@@ -470,8 +455,8 @@ internal static class RepositoryEvidenceWorkflow
     /// </remarks>
     /// <param name="rootPlan">The shared plan resolved from the whole policy, before any lane projection.</param>
     internal static bool RequiresNativeCoverage(EvidencePlan rootPlan) =>
-        rootPlan.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId)
-        && rootPlan.Profile.Producers.Any(producer => producer.Id != SolutionCoverageId && !ScopedCoverageProducer.IsScoped(producer))
+        rootPlan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
+        && rootPlan.Profile.Producers.Any(producer => producer.Id != EvidenceProducerCatalog.SolutionCoverageId && !ScopedCoverageProducer.IsScoped(producer))
         && !IsToolManifestOnlyChange(rootPlan.ChangedPaths);
 
     /// <summary>Projects a validated shared policy into one execution lane without reclassifying changed paths.</summary>
@@ -492,16 +477,16 @@ internal static class RepositoryEvidenceWorkflow
     {
         ValidationInputs.FullCoverage(fullCoverage, ValidationInputs.Scope(scope));
         var root = new EvidencePlanner().Resolve(policy, paths);
-        var redundantScoped = root.Profile.Producers.Any(producer => producer.Id == SolutionCoverageId)
+        var redundantScoped = root.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
             && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
         if (scope == "all" && !redundantScoped) return root;
         bool Includes(EvidenceProducerDeclaration producer) => scope switch
         {
             "all" => !ScopedCoverageProducer.IsScoped(producer),
-            "native" => producer.Id is "packed-storage" or "installed-consumer",
-            "coverage" when fullCoverage => producer.Id == SolutionCoverageId,
-            "coverage" => producer.Id == SolutionCoverageId || (!redundantScoped && ScopedCoverageProducer.IsScoped(producer)),
-            _ => producer.Id == "package-checks",
+            "native" => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId,
+            "coverage" when fullCoverage => producer.Id == EvidenceProducerCatalog.SolutionCoverageId,
+            "coverage" => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || (!redundantScoped && ScopedCoverageProducer.IsScoped(producer)),
+            _ => producer.Id == EvidenceProducerCatalog.PackageChecksId,
         };
         // Resolve the shared decision first, then represent its projection as a deterministic
         // one-profile policy so the normal planner and manifest verifier can rederive it later.

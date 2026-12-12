@@ -3,7 +3,8 @@ using CliFx.Infrastructure;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
-/// <summary>Runs ordinary package recipes and routes policy-backed repository EvidenceHost operations.</summary>
+/// <summary>Starts the validator: owns process interrupts and passes the arguments to <see cref="EvidenceValidationCliApp"/>.</summary>
+/// <remarks>Each operation is a command under <c>Commands</c>; no option is parsed here.</remarks>
 internal static class Program
 {
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };

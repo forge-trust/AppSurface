@@ -1,6 +1,10 @@
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
-/// <summary>Checks path inputs shared by the validation commands before any output is written.</summary>
+/// <summary>Checks option values that commands, requests and workflows share, such as paths, lanes, events, versions and revisions.</summary>
+/// <remarks>
+/// Each method rejects an invalid value with a message that names its option. <see cref="DotnetHost"/> owns every
+/// <c>--dotnet</c> check. Rules that combine options belong to the request, such as <see cref="RepositoryEvidenceRequest.Validate"/>.
+/// </remarks>
 internal static class ValidationInputs
 {
     /// <summary>Returns the full output path, rejecting a path that already holds caller data.</summary>
@@ -10,16 +14,6 @@ internal static class ValidationInputs
         var output = Path.GetFullPath(path);
         if (Directory.Exists(output) || File.Exists(output)) throw new ValidationUsageException("--output must be fresh; the path already exists.");
         return output;
-    }
-
-    /// <summary>Returns the full path of an existing SDK host.</summary>
-    /// <remarks>Relative paths are accepted here. <see cref="DotnetHost"/> owns discovery when the host is optional.</remarks>
-    /// <exception cref="ValidationUsageException">The host does not exist.</exception>
-    internal static string ExistingHost(string path)
-    {
-        var dotnet = Path.GetFullPath(path);
-        if (!File.Exists(dotnet)) throw new ValidationUsageException("--dotnet must name an existing .NET host.");
-        return dotnet;
     }
 
     /// <summary>Returns the installed coverage CLI path, or null when the source CLI should be used.</summary>

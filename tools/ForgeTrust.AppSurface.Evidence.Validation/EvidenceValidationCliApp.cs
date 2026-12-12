@@ -38,8 +38,6 @@ internal static class EvidenceValidationCliApp
         var module = new EvidenceValidationModule();
         var context = new StartupContext(args, module) { ConsoleOutputMode = ConsoleOutputMode.CommandFirst };
         var invocation = new EvidenceValidationInvocation(cancellationToken);
-        var commandTypes = typeof(EvidenceValidationCliApp).Assembly.GetTypes()
-            .Where(type => !type.IsAbstract && typeof(ICommand).IsAssignableFrom(type)).ToArray();
 
         var services = new ServiceCollection();
         services.AddSingleton<IOptionSuggester, LevenshteinOptionSuggester>();
@@ -47,11 +45,7 @@ internal static class EvidenceValidationCliApp
         module.ConfigureServices(context, services);
         if (collectCoverage is not null) services.AddSingleton(collectCoverage);
         if (console is not null) services.AddSingleton(console);
-        foreach (var commandType in commandTypes)
-        {
-            services.AddTransient(typeof(ICommand), commandType);
-            services.AddTransient(commandType);
-        }
+        services.AddCommands(typeof(EvidenceValidationCliApp).Assembly);
 
         await using var provider = services.BuildServiceProvider();
         var runtime = new CommandService(provider.GetServices<ICommand>(), context,

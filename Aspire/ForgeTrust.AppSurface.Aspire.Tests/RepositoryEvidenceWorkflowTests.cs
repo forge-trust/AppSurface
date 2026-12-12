@@ -694,7 +694,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             Scope = "native",
             Package = TestPathUtils.PathUnder(_temporaryRoot, "missing-candidate.nupkg"),
             PackageVersion = "1.0.0-test",
-            SourceCommit = "test-source",
+            SourceCommit = new string('a', 40),
             Dotnet = ExistingProcessPath(),
             Repository = _repository,
             ScratchParent = _temporaryRoot,
@@ -847,7 +847,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             Dotnet = ExistingProcessPath(),
             Repository = NewPath("missing-repository"),
         };
-        if (input == "native-without-cli") options = options with { NativeCoverageDirectory = NewPath("native") };
+        if (input == "native-without-cli") options = options with { NativeCoverageDirectory = NewPath("native"), DiffBase = new string('a', 40) };
         else options = options with
         {
             CoverageCli = input switch
@@ -888,7 +888,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             CoverageCli = ExistingProcessPath(),
             NativeCoverageContractVersion = version,
         };
-        if (withCaptures) options = options with { NativeCoverageDirectory = NewPath("native") };
+        if (withCaptures) options = options with { NativeCoverageDirectory = NewPath("native"), DiffBase = new string('a', 40) };
 
         await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         Assert.False(Directory.Exists(output));
@@ -909,6 +909,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             CoverageCli = ExistingProcessPath(),
             Repository = NewPath("missing-repository"),
             NativeCoverageDirectory = NewPath("native"),
+            DiffBase = new string('a', 40),
             NativeCoverageContractVersion = version,
         };
 
@@ -998,7 +999,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     {
         var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
         var declaration = plan.Profile.Producers.Single();
-        Assert.Equal(EvidenceDigest.CanonicalSha256(RepositoryEvidenceWorkflow.Declaration(declaration.Id)),
+        Assert.Equal(EvidenceDigest.CanonicalSha256(EvidenceProducerCatalog.Declaration(declaration.Id)),
             EvidenceDigest.CanonicalSha256(declaration));
         var artifactRoot = NewPath("artifacts");
         var writer = new EvidenceArtifactWriter(declaration, Path.Join(artifactRoot, declaration.Id));

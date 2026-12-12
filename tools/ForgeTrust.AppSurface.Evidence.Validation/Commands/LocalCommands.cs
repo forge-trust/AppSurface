@@ -39,14 +39,8 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
     protected abstract bool PlanOnly { get; }
 
     /// <inheritdoc />
-    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
-    {
-        // Check every supplied value here because planning and an empty inventory never reach the code that uses some of them.
-        ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
-        ValidationInputs.Revision(Base, "--base");
-        if (Output is not null) ValidationInputs.FreshOutput(Output);
-        if (Dotnet is not null) DotnetHost.Resolve(Dotnet);
-        return new LocalEvidenceWorkflow().RunAsync(new LocalEvidenceRequest(PlanOnly)
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
+        new LocalEvidenceWorkflow().RunAsync(new LocalEvidenceRequest(PlanOnly)
         {
             Repository = Repository,
             Base = Base,
@@ -56,7 +50,6 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
             Scope = Scope,
             FullCoverage = FullCoverage,
         }, cancellationToken);
-    }
 }
 
 /// <summary>Runs the producers selected for local changes.</summary>

@@ -21,7 +21,7 @@ internal sealed partial class PackageRecipeCommand(EvidenceValidationInvocation 
     public required string SourceCommit { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = ".NET host used by every journey.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host used by every journey.")]
     public required string Dotnet { get; set; }
 
     /// <summary>Gets or sets the fresh evidence directory.</summary>
@@ -101,7 +101,7 @@ internal sealed partial class PackCandidateFeedCommand(EvidenceValidationInvocat
     public required string SourceCommit { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = ".NET host used to pack.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host used to pack.")]
     public required string Dotnet { get; set; }
 
     /// <summary>Gets or sets an existing CLI package.</summary>
@@ -125,7 +125,7 @@ internal sealed partial class PackCandidateFeedCommand(EvidenceValidationInvocat
         if (mode == PackedCandidateFeed.Mode.ExtendNeutral && Package is not null)
             throw new ValidationUsageException("--package cannot be used with --mode extend-neutral, which keeps the feed's CLI archive.");
         var package = ValidationInputs.OptionalPath(Package, "--package");
-        var dotnet = ValidationInputs.ExistingHost(Dotnet);
+        var dotnet = DotnetHost.Resolve(Dotnet);
         var output = mode == PackedCandidateFeed.Mode.ExtendNeutral ? Path.GetFullPath(Output) : ValidationInputs.FreshOutput(Output);
         var version = ValidationInputs.CandidateVersion(PackageVersion);
         var sourceCommit = ValidationInputs.CandidateCommit(SourceCommit);
@@ -171,7 +171,7 @@ internal sealed partial class ReusePackageProofCommand(EvidenceValidationInvocat
     public required string SourceCommit { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = ".NET host used by the proof.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host used by the proof.")]
     public required string Dotnet { get; set; }
 
     /// <summary>Gets or sets the fresh proof directory.</summary>
@@ -183,6 +183,6 @@ internal sealed partial class ReusePackageProofCommand(EvidenceValidationInvocat
         EvidenceReusePackageProof.RunAsync(Path.GetFullPath(Feed),
             ValidationInputs.CandidateVersion(PackageVersion),
             ValidationInputs.FreshOutput(Output),
-            ValidationInputs.ExistingHost(Dotnet),
+            DotnetHost.Resolve(Dotnet),
             ValidationInputs.CandidateCommit(SourceCommit), cancellationToken);
 }

@@ -23,7 +23,7 @@ internal static class PackageRecipeWorkflow
     /// <param name="PackagePath">Candidate CLI archive.</param>
     /// <param name="Version">Exact candidate version.</param>
     /// <param name="SourceCommit">Trusted source commit checked against package metadata.</param>
-    /// <param name="DotnetPath">Existing SDK host.</param>
+    /// <param name="DotnetPath">Absolute path of an existing SDK host.</param>
     /// <param name="OutputDirectory">Fresh caller-owned evidence directory.</param>
     internal sealed record Request(string PackagePath, string Version, string SourceCommit, string DotnetPath, string OutputDirectory)
     {
@@ -59,7 +59,7 @@ internal static class PackageRecipeWorkflow
     {
         var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
         var output = ValidationInputs.FreshOutput(request.OutputDirectory);
-        var dotnet = ValidationInputs.ExistingHost(request.DotnetPath);
+        var dotnet = DotnetHost.Resolve(request.DotnetPath);
         var mode = request.Mode;
         if (mode is not ("all" or "storage" or "consumer")) throw new ValidationUsageException("--mode must be all, storage or consumer.");
         var consumer = ValidationInputs.OptionalPath(request.ConsumerProfilePath, "--consumer-profile") is { } profile
@@ -72,12 +72,12 @@ internal static class PackageRecipeWorkflow
         var producers = new List<IEvidenceProducer>();
         if (mode is "all" or "storage")
         {
-            declarations.Add(RepositoryEvidenceWorkflow.Declaration("packed-storage"));
+            declarations.Add(EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.PackedStorageId));
             producers.Add(new PackedStorageProducer(settings));
         }
         if (mode is "all" or "consumer")
         {
-            declarations.Add(RepositoryEvidenceWorkflow.Declaration("installed-consumer"));
+            declarations.Add(EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.InstalledConsumerId));
             producers.Add(new InstalledConsumerProducer(settings));
         }
         EvidenceCoverageFanInRequest? fanIn = null;
@@ -85,7 +85,7 @@ internal static class PackageRecipeWorkflow
         {
             fanIn = JsonSerializer.Deserialize<EvidenceCoverageFanInRequest>(await File.ReadAllTextAsync(fanInPath, cancellationToken), Program.JsonOptions)
                 ?? throw new InvalidDataException("--fan-in-request must contain a JSON object.");
-            declarations.Add(Declaration("native-fan-in", 300, ["coverage/verified-native-fan-in@1"]));
+            declarations.Add(EvidenceProducerCatalog.NativeFanInDeclaration());
             producers.Add(new FanInProducer(fanIn));
         }
         var obligations = declarations.SelectMany(producer => producer.AssertionIds.Select((assertion, index) =>
@@ -117,15 +117,9 @@ internal static class PackageRecipeWorkflow
         return receipt.RunOutcome switch { "passed" => 0, "cancelled" => 130, _ => 1 };
     }
 
-    /// <summary>Declares a native journey with bounded proof artifacts and an optional command transcript.</summary>
-    internal static EvidenceProducerDeclaration Declaration(string id, int timeout, string[] assertions, bool transcript = false) =>
-        new(id, "native-validation", "1.0.0", [], assertions,
-            transcript ? [new("result", "proof", "application/json", true, 1024 * 1024), new("transcript", "proof", "application/json", true, 16 * 1024 * 1024)]
-                : [new("result", "proof", "application/json", true, 1024 * 1024)], timeout);
-
     private sealed class FanInProducer(EvidenceCoverageFanInRequest request) : IEvidenceProducer
     {
-        public string Id => "native-fan-in";
+        public string Id => EvidenceProducerCatalog.NativeFanInId;
 
         public async ValueTask<EvidenceProducerResult> ProduceAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
         {

@@ -110,6 +110,7 @@ Build first-party command-line tools, including executables under `tools/`, on [
 
 - Give each task a named command with typed options. Do not select behavior with an `--operation` option or infer it from which options are present.
 - Keep commands thin. Bind options, pass a typed request to a workflow type, and test that type directly.
+- When a tool builds its own command runtime instead of using `ConsoleApp`, register commands with the shared `services.AddCommands(assembly)` helper rather than copying the discovery loop. It is internal, so the console package must grant the tool `InternalsVisibleTo`.
 - Document exit codes in the tool README. CliFx returns `1` for usage errors; when callers need to tell those apart from a domain failure, map them at the runner as the [validation tool](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#commands-and-exit-codes) does.
 - When renaming commands, update workflows, scripts and docs in the same change. Leave callers that check out a pinned older commit on that commit's syntax.
 

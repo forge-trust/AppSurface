@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the complete repository solution coverage workflow and closes its aggregate and optional patch gates.</summary>
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
-    private const string ProducerId = "solution-coverage";
+    private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
     private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];

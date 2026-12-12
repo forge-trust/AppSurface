@@ -24,7 +24,7 @@ The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeT
 | --- | --- |
 | `0` | The command succeeded, or help was requested. |
 | `1` | Validation failed, including an input file or checkout that is missing, unreadable or has invalid contents, or a revision Git cannot resolve. For `path-policy`, a violation was found. |
-| `2` | Usage error, reported before any work starts: no command, an unknown command or option, or an option value or combination that is invalid on its face. This includes a blank or absent value, malformed syntax, a `--dotnet` or `--coverage-cli` executable that does not exist, an `--output` path that must be fresh but exists, and a local `--repository` that is not a worktree root. `run` also returns `2` when the plan selects a producer whose options are missing. For `path-policy`, any check error. |
+| `2` | Usage error, reported before any work starts: no command, an unknown command or option, or an option value or combination that is invalid on its face. This includes a blank or absent value, malformed syntax, a `--dotnet` or `--coverage-cli` path that is relative or does not exist, an `--output` path that must be fresh but exists, and a local `--repository` that is not a worktree root. `run` also returns `2` when the plan selects a producer whose options are missing. For `path-policy`, any check error. |
 | `130` | The run was cancelled. |
 
 Pitfalls:
@@ -35,7 +35,7 @@ Pitfalls:
 - Unexpected failures print only the exception type, because messages can contain child-process output. Use the retained receipt, manifest or journey artifacts for detail. Usage errors print the option at fault.
 - Workflows that check out an older commit must use the syntax of that commit's validator.
 
-Commands bind options and delegate to a workflow type. Add new options to the command and its typed request together, and keep planning or execution logic out of the command. `EvidenceValidationCliApp` owns the exit contract: commands return an outcome and do not throw CliFx exceptions, so a parser failure can't be mistaken for a validation failure. Put `NonblankOptionValidator` on every string option, check syntax before doing any work, and add an invalid value to `EvidenceValidationOptionTests`, which fails when an option has no entry.
+Commands bind options and delegate to a workflow type. Add new options to the command and its typed request together, and keep planning or execution logic out of the command. For `plan`, `run`, `verify`, `local` and `local-plan`, put option rules in the request's `Validate()` method. The workflow calls it first, so direct callers get the same checks. `DotnetHost` owns the `--dotnet` rule for every command, and `EvidenceProducerCatalog` owns producer ids and declarations. `EvidenceValidationCliApp` owns the exit contract: commands return an outcome and do not throw CliFx exceptions, so a parser failure can't be mistaken for a validation failure. Put `NonblankOptionValidator` on every string option, check syntax before doing any work, and add an invalid value to `EvidenceValidationOptionTests`, which fails when an option has no entry.
 
 ## Repository filesystem path policy
 

@@ -169,10 +169,10 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         var scoped = ScopedCoverageProducer.Declaration("scoped-x", new(["a/A.Tests/A.Tests.csproj"], [new("a/A/**", "A")]));
 
         Assert.Equal(EvidenceDigest.CanonicalSha256(scoped),
-            EvidenceDigest.CanonicalSha256(RepositoryEvidenceWorkflow.ExpectedDeclaration(scoped)));
-        Assert.Equal(RepositoryEvidenceWorkflow.Declaration("package-checks"),
-            RepositoryEvidenceWorkflow.ExpectedDeclaration(RepositoryEvidenceWorkflow.Declaration("package-checks")), DeclarationComparer.Instance);
-        Assert.Throws<ArgumentException>(() => RepositoryEvidenceWorkflow.ExpectedDeclaration(scoped with { Id = "x", CoverageScope = null }));
+            EvidenceDigest.CanonicalSha256(EvidenceProducerCatalog.ExpectedDeclaration(scoped)));
+        Assert.Equal(EvidenceProducerCatalog.Declaration("package-checks"),
+            EvidenceProducerCatalog.ExpectedDeclaration(EvidenceProducerCatalog.Declaration("package-checks")), DeclarationComparer.Instance);
+        Assert.Throws<ArgumentException>(() => EvidenceProducerCatalog.ExpectedDeclaration(scoped with { Id = "x", CoverageScope = null }));
     }
 
     private EvidencePolicy ReadPolicy() =>

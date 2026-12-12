@@ -26,17 +26,9 @@ internal abstract class RepositoryEvidenceCommandBase(EvidenceValidationInvocati
     /// <summary>Creates the typed workflow request.</summary>
     internal abstract RepositoryEvidenceRequest CreateRequest();
 
-    /// <summary>Rejects invalid option values before the policy or any other input file is read.</summary>
-    /// <remarks>An override must call this implementation. Every supplied value is checked, even when the plan will not use it.</remarks>
-    /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
-    protected virtual void ValidateOptions() => ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
-
     /// <inheritdoc />
-    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
-    {
-        ValidateOptions();
-        return RepositoryEvidenceWorkflow.RunAsync(CreateRequest(), cancellationToken);
-    }
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
+        RepositoryEvidenceWorkflow.RunAsync(CreateRequest(), cancellationToken);
 }
 
 /// <summary>Resolves repository policy without executing a producer.</summary>
@@ -47,13 +39,6 @@ internal sealed partial class PlanCommand(EvidenceValidationInvocation invocatio
     /// <summary>Gets or sets the fresh plan directory.</summary>
     [CommandOption("output", Validators = [typeof(NonblankOptionValidator)], Description = "Fresh plan directory.")]
     public required string Output { get; set; }
-
-    /// <inheritdoc />
-    protected override void ValidateOptions()
-    {
-        base.ValidateOptions();
-        ValidationInputs.FreshOutput(Output);
-    }
 
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>
@@ -79,7 +64,7 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
     public string? Repository { get; set; }
 
     /// <summary>Gets or sets the SDK host.</summary>
-    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = ".NET host. Required when the plan selects a producer.")]
+    [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host. Required when the plan selects a producer.")]
     public string? Dotnet { get; set; }
 
     /// <summary>Gets or sets the candidate package.</summary>
@@ -125,24 +110,6 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
     /// <summary>Gets or sets prior scheduling timings.</summary>
     [CommandOption("coverage-schedule-timings", Validators = [typeof(NonblankOptionValidator)], Description = "Prior timings used only to order coverage projects.")]
     public string? CoverageScheduleTimings { get; set; }
-
-    /// <inheritdoc />
-    protected override void ValidateOptions()
-    {
-        base.ValidateOptions();
-        ValidationInputs.FreshOutput(Output);
-        if (Dotnet is not null) ValidationInputs.ExistingHost(Dotnet);
-        if (PackageVersion is not null) ValidationInputs.CandidateVersion(PackageVersion);
-        if (SourceCommit is not null) ValidationInputs.CandidateCommit(SourceCommit);
-        ValidationInputs.InstalledCoverageCli(CoverageCli);
-        if (DiffBase is not null) ValidationInputs.Revision(DiffBase, "--diff-base");
-        if (NativeCoverageDirectory is not null && DiffBase is null)
-            throw new ValidationUsageException("--native-coverage-directory requires --diff-base with a pinned commit.");
-        if (NativeCoverageContractVersion is not null && NativeCoverageDirectory is null)
-            throw new ValidationUsageException("--native-coverage-contract-version requires --native-coverage-directory.");
-        if (NativeCoverageContractVersion == 3 && !SolutionCoverageProducer.IsRepositoryCommit(DiffBase))
-            throw new ValidationUsageException("--diff-base must be a full lowercase SHA-1 commit for --native-coverage-contract-version 3.");
-    }
 
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>

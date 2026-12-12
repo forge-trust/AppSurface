@@ -29,6 +29,17 @@ internal sealed record LocalEvidenceRequest(bool PlanOnly)
 
     /// <summary>Gets whether to force the repository-wide coverage gate. Requires the coverage lane.</summary>
     internal bool FullCoverage { get; init; }
+
+    /// <summary>Rejects invalid option values before the worktree is inspected.</summary>
+    /// <remarks>Every supplied value is checked because planning and an empty inventory never reach the code that uses some of them.</remarks>
+    /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
+    internal void Validate()
+    {
+        ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
+        ValidationInputs.Revision(Base, "--base");
+        if (ValidationInputs.OptionalPath(Output, "--output") is { } output) ValidationInputs.FreshOutput(output);
+        if (Dotnet is not null) DotnetHost.Resolve(Dotnet);
+    }
 }
 
 /// <summary>
@@ -63,8 +74,7 @@ internal sealed class LocalEvidenceWorkflow
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
     internal async Task<int> RunAsync(LocalEvidenceRequest request, CancellationToken cancellationToken)
     {
-        // An empty inventory returns before planning, so planning alone would accept an invalid lane.
-        ValidationInputs.FullCoverage(request.FullCoverage, ValidationInputs.Scope(request.Scope));
+        request.Validate();
         var operation = request.PlanOnly ? "local-plan" : "local";
         var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
         cancellationToken.ThrowIfCancellationRequested();

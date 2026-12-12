@@ -133,6 +133,15 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root}", "--native-coverage-directory requires --diff-base")]
     [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-contract-version 2", "--native-coverage-contract-version requires")]
     [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root} --native-coverage-contract-version 3 --diff-base main", "--diff-base must be a full lowercase")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {root}", "--output must be fresh")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --version bad/version", "--version must be")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --source-commit abc", "--source-commit must be")]
+    [InlineData("package-recipe --package {file} --version 1.0.0 --source-commit {commit} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("pack-candidate-feed --repository {root} --output {new} --version 1.0.0 --source-commit {commit} --dotnet dotnet --mode neutral", "--dotnet must name")]
+    [InlineData("reuse-package-proof --feed {root} --version 1.0.0 --source-commit {commit} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("local-plan --repository {root} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("local-plan --repository {root} --output {root}", "--output must be fresh")]
     [InlineData("plan --policy {file} --changed-paths {file} --output {new} --full-coverage true", "--full-coverage requires --scope coverage")]
     [InlineData("local --repository {root} --scope packages --full-coverage", "--full-coverage requires --scope coverage")]
     [InlineData("local --repository {root} --scope typo", "--scope must be")]
@@ -157,6 +166,44 @@ public sealed class EvidenceValidationCommandTests : IDisposable
 
         Assert.Contains("Invalid option: " + diagnostic, console.ReadErrorString(), StringComparison.Ordinal);
         Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
+    public async Task DirectWorkflowRequests_ApplyTheSameRulesAsTheCommandsBeforeReadingInputs()
+    {
+        var missing = TestPathUtils.PathUnder(_root, "missing.json");
+        var run = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, missing, missing);
+        RepositoryEvidenceRequest[] requests =
+        [
+            run with { Scope = "typo" },
+            run with { FullCoverage = true },
+            run with { Output = _root },
+            run with { Dotnet = "dotnet" },
+            run with { PackageVersion = "bad/version" },
+            run with { SourceCommit = "abc" },
+            run with { CoverageCli = "appsurface" },
+            run with { DiffBase = "-x" },
+            run with { NativeCoverageDirectory = _root },
+            run with { NativeCoverageContractVersion = 2 },
+            run with { NativeCoverageContractVersion = 4, NativeCoverageDirectory = _root, DiffBase = "main" },
+            run with { NativeCoverageContractVersion = 3, NativeCoverageDirectory = _root, DiffBase = "main" },
+        ];
+
+        foreach (var request in requests)
+            await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(request, CancellationToken.None));
+        // A valid request gets past validation and only then fails on the missing policy.
+        await Assert.ThrowsAsync<InvalidDataException>(() => RepositoryEvidenceWorkflow.RunAsync(run, CancellationToken.None));
+        // The parser never binds a dash-prefixed value, so only a direct caller can supply one.
+        await Assert.ThrowsAsync<ValidationUsageException>(() => new LocalEvidenceWorkflow().RunAsync(
+            new LocalEvidenceRequest(PlanOnly: true) { Repository = _root, Base = "-x" }, CancellationToken.None));
+    }
+
+    [Fact]
+    public void ProducerCatalog_DeclaresEveryRepositoryProducerAndRejectsTheRecipeOnlyJourney()
+    {
+        Assert.All(EvidenceProducerCatalog.RepositoryIds, id => Assert.Equal(id, EvidenceProducerCatalog.Declaration(id).Id));
+        Assert.Equal(EvidenceProducerCatalog.NativeFanInId, EvidenceProducerCatalog.NativeFanInDeclaration().Id);
+        Assert.Throws<ArgumentException>(() => EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.NativeFanInId));
     }
 
     [Fact]
