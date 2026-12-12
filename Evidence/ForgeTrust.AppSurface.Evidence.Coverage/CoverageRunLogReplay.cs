@@ -14,7 +14,9 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// hide the reason a run failed.
 /// <para>
 /// Failures are recognized from the English VSTest console logger result lines (<c>  Failed Name [12 ms]</c>, or
-/// <c>  Failed Name</c> directly followed by <c>  Error Message:</c>). The console log is used rather than managed JUnit
+/// <c>  Failed Name</c> directly followed by <c>  Error Message:</c>). A failure ends at the next timed result, at the
+/// next untimed result that has an error message, at an untimed passed or skipped result after the stack trace, or at
+/// the run totals. The console log is used rather than managed JUnit
 /// results because it exists for every run; JUnit output is opt-in. Pitfall: localized output, custom loggers, and
 /// testhost crashes may contain no recognizable result line. The text then says so, and the head and tail are the only evidence.
 /// </para>
@@ -49,6 +51,9 @@ internal static partial class CoverageRunLogReplay
 
     /// <summary>Stable marker written where a truncated log starts omitting text.</summary>
     internal const string TruncationMarker = "[log truncated; see full log on disk]";
+
+    /// <summary>Text kept from the end of an overlong line, enough to hold any VSTest duration suffix.</summary>
+    private const int LineEndCharacters = 64;
 
     private const string LineTruncationMarker = " [line truncated]";
     private const string BlockTruncationMarker = "  [failure detail truncated; see full log on disk]";
@@ -88,16 +93,11 @@ internal static partial class CoverageRunLogReplay
         using (var reader = OpenLog(logFile))
         {
             long position = 0;
-            while (position < total)
+            int read;
+            while ((read = await reader.ReadAsync(
+                buffer.AsMemory(0, (int)Math.Min(buffer.Length, total - position)),
+                cancellationToken)) > 0)
             {
-                var read = await reader.ReadAsync(
-                    buffer.AsMemory(0, (int)Math.Min(buffer.Length, total - position)),
-                    cancellationToken);
-                if (read == 0)
-                {
-                    break;
-                }
-
                 var chunk = buffer.AsSpan(0, read);
                 head.Append(chunk[..Math.Min(read, HeadCharacters - head.Length)]);
                 tail.Append(chunk[(int)Math.Clamp(tailStart - position, 0, read)..]);
@@ -160,11 +160,12 @@ internal static partial class CoverageRunLogReplay
         private long _lineStart;
         private long _position;
         private bool _lineTruncated;
-        private string _previousLine = string.Empty;
-        private long _previousLineStart;
+        private string _lineEnd = string.Empty;
+        private string? _pendingResult;
+        private long _pendingResultStart;
         private string? _header;
-        private long _headerStart = -1;
         private bool _blockTruncated;
+        private bool _stackTraceSeen;
 
         /// <summary>Gets failed-test blocks that fit the detail budget.</summary>
         public StringBuilder Details { get; } = new();
@@ -191,8 +192,15 @@ internal static partial class CoverageRunLogReplay
                 var segment = newline < 0 ? characters : characters[..newline];
                 var kept = Math.Min(segment.Length, FailureLineCharacters - _line.Length);
                 _line.Append(segment[..kept]);
-                // A CRLF carriage return that falls just past the limit is not lost text.
-                _lineTruncated |= !segment[kept..].TrimEnd('\r').IsEmpty;
+                var overflow = segment[kept..];
+                if (!overflow.IsEmpty)
+                {
+                    // A CRLF carriage return that falls just past the limit is not lost text.
+                    _lineTruncated |= !overflow.TrimEnd('\r').IsEmpty;
+                    var lineEnd = string.Concat(_lineEnd, overflow[^Math.Min(overflow.Length, LineEndCharacters)..]);
+                    _lineEnd = lineEnd[^Math.Min(lineEnd.Length, LineEndCharacters)..];
+                }
+
                 _position += segment.Length;
                 if (newline < 0)
                 {
@@ -209,31 +217,43 @@ internal static partial class CoverageRunLogReplay
         public void Complete()
         {
             ProcessLine();
+            FlushPendingResult();
             EndBlock(_position);
         }
 
         private void ProcessLine()
         {
             var line = _line.ToString();
+            // Classify with the original line ending, because a long test name pushes its duration past the kept text.
+            var isTimedResult = TimedResultLine().IsMatch(string.Concat(line, _lineEnd).TrimEnd('\r'));
             line = _lineTruncated
                 ? string.Concat(line.AsSpan(0, FailureLineCharacters - LineTruncationMarker.Length), LineTruncationMarker)
                 : line.TrimEnd('\r');
 
-            if (TimedResultLine().IsMatch(line))
+            if (line is "  Error Message:" && _pendingResult is not null)
             {
-                EndBlock(_lineStart);
-                if (IsFailedLine(line))
-                {
-                    StartBlock(line, _lineStart);
-                }
+                StartResult(_pendingResult, _pendingResultStart);
+                _pendingResult = null;
             }
-            else if (line is "  Error Message:" && _previousLineStart != _headerStart && IsFailedLine(_previousLine))
+
+            FlushPendingResult();
+            if (isTimedResult)
             {
-                // VSTest omits the duration when the adapter reports none. Requiring the label that follows
-                // keeps assertion text such as "  Failed to connect" inside its own block.
-                EndBlock(_previousLineStart);
-                StartBlock(_previousLine, _previousLineStart);
-                AppendToBlock(line);
+                StartResult(line, _lineStart);
+            }
+            else if (IsFailedLine(line) || IsOtherResultLine(line))
+            {
+                if (_stackTraceSeen && IsOtherResultLine(line))
+                {
+                    EndBlock(_lineStart);
+                }
+                else
+                {
+                    // VSTest omits the duration when the adapter reports none. Only the next line tells such a result
+                    // from assertion text such as "  Failed to connect".
+                    _pendingResult = line;
+                    _pendingResultStart = _lineStart;
+                }
             }
             else if (line.StartsWith("Test Run ", StringComparison.Ordinal) || line.StartsWith("Total tests: ", StringComparison.Ordinal))
             {
@@ -241,17 +261,38 @@ internal static partial class CoverageRunLogReplay
             }
             else
             {
+                _stackTraceSeen |= _header is not null && line is "  Stack Trace:";
                 AppendToBlock(line);
             }
 
-            _previousLine = line;
-            _previousLineStart = _lineStart;
             _lineStart = _position;
             _lineTruncated = false;
+            _lineEnd = string.Empty;
             _line.Clear();
         }
 
+        private void FlushPendingResult()
+        {
+            if (_pendingResult is not null)
+            {
+                AppendToBlock(_pendingResult);
+                _pendingResult = null;
+            }
+        }
+
+        private void StartResult(string line, long start)
+        {
+            EndBlock(start);
+            if (IsFailedLine(line))
+            {
+                StartBlock(line, start);
+            }
+        }
+
         private static bool IsFailedLine(string line) => line.StartsWith("  Failed ", StringComparison.Ordinal);
+
+        private static bool IsOtherResultLine(string line) =>
+            line.StartsWith("  Passed ", StringComparison.Ordinal) || line.StartsWith("  Skipped ", StringComparison.Ordinal);
 
         private void StartBlock(string header, long start)
         {
@@ -261,7 +302,6 @@ internal static partial class CoverageRunLogReplay
             }
 
             _header = header;
-            _headerStart = start;
             AppendToBlock(header);
         }
 
@@ -302,6 +342,7 @@ internal static partial class CoverageRunLogReplay
 
             _header = null;
             _blockTruncated = false;
+            _stackTraceSeen = false;
             _block.Clear();
         }
 

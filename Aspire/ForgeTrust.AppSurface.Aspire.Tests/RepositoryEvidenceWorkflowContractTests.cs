@@ -44,6 +44,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     private static readonly string[] ExpectedCoverageSecurityOnlySelectors =
     [
         "FullyQualifiedName~CoverageRunArtifactReaderTests",
+        "FullyQualifiedName~CoverageRunLogReplayTests",
         "FullyQualifiedName~CoverageRunOutputGuardSecurityTests",
         "FullyQualifiedName~CoverageGateTests",
         "FullyQualifiedName~CoverageArtifact",
@@ -467,9 +468,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var inventory = ReadSelectorInventory(repository);
         var selectors = inventory.Where(entry => entry.Scope is "native" or "shared-cli")
             .Select(entry => entry.Selector).ToArray();
-        var expected = ExpectedCoverageSecurityOnlySelectors.Take(8)
+        var expected = ExpectedCoverageSecurityOnlySelectors.Take(9)
             .Concat(ExpectedSharedCliSelectors.Take(2))
-            .Concat(ExpectedCoverageSecurityOnlySelectors.Skip(8))
+            .Concat(ExpectedCoverageSecurityOnlySelectors.Skip(9))
             .Concat(ExpectedSharedCliSelectors.Skip(2))
             .Concat(ExpectedDocsAndCachingSelectors)
             .ToArray();

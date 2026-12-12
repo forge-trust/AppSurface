@@ -100,6 +100,78 @@ public sealed class CoverageRunLogReplayTests
         Assert.DoesNotContain("after the results", replay, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("Passed", 900)]
+    [InlineData("Passed", 5_000)]
+    [InlineData("Skipped", 983)]
+    [InlineData("Skipped", 1_000)]
+    public async Task ReadAsync_EndsFailureAtTimedResultWithLongName(string outcome, int nameLength)
+    {
+        var log = Passed(50_000) + Failure("Sample.Broken", "boom")
+            + $"  {outcome} Sample.Long({new string('n', nameLength)}) [1 m 2 s]\r\n  Error Message:\r\n   unrelated\r\n" + Passed(50_000);
+
+        var replay = await ReadAsync(log);
+
+        Assert.Contains("[failed test results from the omitted text: 1]", replay, StringComparison.Ordinal);
+        Assert.Contains("   boom", replay, StringComparison.Ordinal);
+        Assert.DoesNotContain("Sample.Long", replay, StringComparison.Ordinal);
+        Assert.DoesNotContain("unrelated", replay, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("  Skipped Sample.Other\n")]
+    [InlineData("  Passed Sample.Other\n")]
+    [InlineData("  Skipped Sample.Other\n  Error Message:\n   unrelated\n")]
+    public async Task ReadAsync_EndsFailureAtUntimedOtherResult(string result)
+    {
+        var replay = await ReadAsync(Passed(50_000) + Failure("Sample.Broken", "boom") + result + Passed(50_000));
+
+        Assert.Contains("     at Sample.Broken()", replay, StringComparison.Ordinal);
+        Assert.DoesNotContain("Sample.Other", replay, StringComparison.Ordinal);
+        Assert.DoesNotContain("unrelated", replay, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReadAsync_EndsFailureWithoutStackAtUntimedSkippedResultWithReason()
+    {
+        var replay = await ReadAsync(Passed(50_000)
+            + "  Failed Sample.Broken [1 ms]\n  Error Message:\n   boom\n  Skipped ahead in the message\n"
+            + "  Skipped Sample.Other\n  Error Message:\n   unrelated\n" + Passed(50_000));
+
+        Assert.Contains(Lines("   boom", "  Skipped ahead in the message"), replay, StringComparison.Ordinal);
+        Assert.DoesNotContain("Sample.Other", replay, StringComparison.Ordinal);
+        Assert.DoesNotContain("unrelated", replay, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReadAsync_DoesNotRepeatUntimedHeaderFromAdjacentFailureOrTail()
+    {
+        var adjacent = await ReadAsync(Passed(50_000) + Failure("Sample.First", "one")
+            + "  Failed Sample.Untimed\n  Error Message:\n   two\n" + Passed(50_000));
+        Assert.Equal(1, Occurrences(adjacent, "Failed Sample.Untimed"));
+
+        // The untimed result starts exactly at the tail, directly after a failure from the omitted text.
+        const string untimed = "  Failed Sample.Untimed\n  Error Message:\n   two\n";
+        var boundary = await ReadAsync(Passed(100_000) + Failure("Sample.First", "one")
+            + untimed + new string('x', Replay.TailCharacters - untimed.Length));
+        Assert.Contains("[failed test results from the omitted text: 1]", boundary, StringComparison.Ordinal);
+        Assert.Equal(1, Occurrences(boundary, "Failed Sample.Untimed"));
+    }
+
+    [Fact]
+    public async Task ReadAsync_KeepsUnfinishedResultLikeLineAtEndOfLog()
+    {
+        // The long message line moves the result header out of the tail while its block stays within the block limit.
+        var log = Passed(100_000) + "  Failed Sample.Broken [1 ms]\n  Error Message:\n   "
+            + new string('m', Replay.TailCharacters) + "\n  Failed to finish";
+
+        var replay = await ReadAsync(log);
+
+        Assert.Contains("[failed test results from the omitted text: 1]", replay, StringComparison.Ordinal);
+        // Once in the collected failure and once in the replayed tail.
+        Assert.Equal(2, Occurrences(replay, "  Failed to finish"));
+    }
+
     [Fact]
     public async Task ReadAsync_LimitsOneLargeFailureWithoutHidingTheNext()
     {
