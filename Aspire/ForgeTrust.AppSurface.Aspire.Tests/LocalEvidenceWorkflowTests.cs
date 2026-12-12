@@ -56,6 +56,25 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task LeafPackageChange_LocalPlanTakesTheScopedRouteUnlessFullCoverageIsRequested()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "Web/ForgeTrust.AppSurface.Web.Push/Feature.cs", "class Feature { }");
+        var workflow = new LocalEvidenceWorkflow((_, _) => throw new Xunit.Sdk.XunitException("Planning must not run producers."));
+
+        Assert.Equal(0, await workflow.RunAsync(Options(fixture, planOnly: true), CancellationToken.None));
+        Assert.Equal(["package-checks", "scoped-web-push"],
+            ReadPlan(LastOutput).Profile.Producers.Select(item => item.Id).OrderBy(id => id, StringComparer.Ordinal));
+
+        var full = Options(fixture, planOnly: true) with { Scope = "coverage", FullCoverage = true };
+        Assert.Equal(0, await workflow.RunAsync(full, CancellationToken.None));
+        Assert.Equal(["solution-coverage"], ReadPlan(LastOutput).Profile.Producers.Select(item => item.Id));
+
+        var rejected = Options(fixture, planOnly: true) with { FullCoverage = true };
+        await Assert.ThrowsAsync<ValidationUsageException>(() => workflow.RunAsync(rejected, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task SourceChange_DefaultLocalPlanSelectsCoverageAndPackageChecksWithoutPacking()
     {
         var fixture = await CreateFixtureAsync();

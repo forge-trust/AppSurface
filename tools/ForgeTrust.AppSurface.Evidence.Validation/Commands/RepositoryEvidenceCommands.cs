@@ -19,13 +19,17 @@ internal abstract class RepositoryEvidenceCommandBase(EvidenceValidationInvocati
     [CommandOption("scope", Validators = [typeof(NonblankOptionValidator)], Description = "Producers to select: all, native, coverage or packages.")]
     public string Scope { get; set; } = "all";
 
+    /// <summary>Gets or sets whether to force the repository-wide coverage gate.</summary>
+    [CommandOption("full-coverage", Converter = typeof(FullCoverageConverter), Description = "Run the repository-wide coverage gate instead of scoped routes. Requires --scope coverage; use the same value for plan, run and verify.")]
+    public bool FullCoverage { get; set; }
+
     /// <summary>Creates the typed workflow request.</summary>
     internal abstract RepositoryEvidenceRequest CreateRequest();
 
     /// <summary>Rejects invalid option values before the policy or any other input file is read.</summary>
     /// <remarks>An override must call this implementation. Every supplied value is checked, even when the plan will not use it.</remarks>
     /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
-    protected virtual void ValidateOptions() => ValidationInputs.Scope(Scope);
+    protected virtual void ValidateOptions() => ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
 
     /// <inheritdoc />
     protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
@@ -53,7 +57,7 @@ internal sealed partial class PlanCommand(EvidenceValidationInvocation invocatio
 
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>
-        new(RepositoryEvidenceOperation.Plan, Policy, ChangedPaths) { Scope = Scope, Output = Output };
+        new(RepositoryEvidenceOperation.Plan, Policy, ChangedPaths) { Scope = Scope, FullCoverage = FullCoverage, Output = Output };
 }
 
 /// <summary>Executes the producers in an existing plan.</summary>
@@ -145,6 +149,7 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
         new(RepositoryEvidenceOperation.Run, Policy, ChangedPaths)
         {
             Scope = Scope,
+            FullCoverage = FullCoverage,
             Plan = Plan,
             Output = Output,
             Repository = Repository,
@@ -185,6 +190,7 @@ internal sealed partial class VerifyCommand(EvidenceValidationInvocation invocat
         new(RepositoryEvidenceOperation.Verify, Policy, ChangedPaths)
         {
             Scope = Scope,
+            FullCoverage = FullCoverage,
             Plan = Plan,
             Manifest = Manifest,
             ArtifactRoot = ArtifactRoot,

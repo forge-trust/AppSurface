@@ -31,6 +31,10 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
     [CommandOption("scope", Validators = [typeof(NonblankOptionValidator)], Description = "Producers to select: all, native, coverage or packages.")]
     public string Scope { get; set; } = "all";
 
+    /// <summary>Gets or sets whether to force the repository-wide coverage gate.</summary>
+    [CommandOption("full-coverage", Converter = typeof(FullCoverageConverter), Description = "Run the repository-wide coverage gate instead of scoped routes. Requires --scope coverage.")]
+    public bool FullCoverage { get; set; }
+
     /// <summary>Gets whether to stop after resolving the plan.</summary>
     protected abstract bool PlanOnly { get; }
 
@@ -38,7 +42,7 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
     protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
         // Check every supplied value here because planning and an empty inventory never reach the code that uses some of them.
-        ValidationInputs.Scope(Scope);
+        ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
         ValidationInputs.Revision(Base, "--base");
         if (Output is not null) ValidationInputs.FreshOutput(Output);
         if (Dotnet is not null) DotnetHost.Resolve(Dotnet);
@@ -50,6 +54,7 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
             Output = Output,
             Dotnet = Dotnet,
             Scope = Scope,
+            FullCoverage = FullCoverage,
         }, cancellationToken);
     }
 }

@@ -362,33 +362,36 @@ public sealed class EvidenceReceiptQuotaCapacityTests
             var ownedTasks = new List<Task>();
             try
             {
-                var budgetOperation = Task.Run(() => EvidenceReceiptQuota.ReserveEssential(root, repositoryNamespace,
+                var budgetOperation = RunBlocking(() => EvidenceReceiptQuota.ReserveEssential(root, repositoryNamespace,
                     [key], DateTimeOffset.UtcNow, TimeSpan.FromMilliseconds(80)));
                 ownedTasks.Add(budgetOperation);
                 var unavailable = await Assert.ThrowsAsync<EvidenceReceiptQuotaUnavailableException>(() => budgetOperation);
                 Assert.Equal("receipt-index-busy", unavailable.Message);
 
+                // Blocked pool workers can delay this test's cancellation by several seconds, so the operation's own
+                // budget and the signal bound sit well above that. Ignored cancellation still fails, because the
+                // operation then reports a busy index instead of cancellation.
                 var reserveContended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var cancellationOperation = Task.Run(() => EvidenceReceiptQuota.ReserveEssential(root, repositoryNamespace,
-                    [key], DateTimeOffset.UtcNow, TimeSpan.FromSeconds(5), cancellation.Token,
+                var cancellationOperation = RunBlocking(() => EvidenceReceiptQuota.ReserveEssential(root, repositoryNamespace,
+                    [key], DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), cancellation.Token,
                     onIndexContentionForTests: () => reserveContended.TrySetResult()));
                 ownedTasks.Add(cancellationOperation);
-                await reserveContended.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await reserveContended.Task.WaitAsync(TimeSpan.FromSeconds(30));
                 cancellation.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancellationOperation);
 
-                var confirmBudgetOperation = Task.Run(() => EvidenceReceiptQuota.ConfirmEssentialReservation(root,
+                var confirmBudgetOperation = RunBlocking(() => EvidenceReceiptQuota.ConfirmEssentialReservation(root,
                     repositoryNamespace, key, reservationId, DateTimeOffset.UtcNow, TimeSpan.FromMilliseconds(80)));
                 ownedTasks.Add(confirmBudgetOperation);
                 var confirmUnavailable = await Assert.ThrowsAsync<EvidenceReceiptQuotaUnavailableException>(() => confirmBudgetOperation);
                 Assert.Equal("receipt-index-busy", confirmUnavailable.Message);
 
                 var confirmContended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var confirmCancellationOperation = Task.Run(() => EvidenceReceiptQuota.ConfirmEssentialReservation(root,
-                    repositoryNamespace, key, reservationId, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(5),
+                var confirmCancellationOperation = RunBlocking(() => EvidenceReceiptQuota.ConfirmEssentialReservation(root,
+                    repositoryNamespace, key, reservationId, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30),
                     confirmCancellation.Token, () => confirmContended.TrySetResult()));
                 ownedTasks.Add(confirmCancellationOperation);
-                await confirmContended.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await confirmContended.Task.WaitAsync(TimeSpan.FromSeconds(30));
                 confirmCancellation.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => confirmCancellationOperation);
             }
@@ -423,21 +426,20 @@ public sealed class EvidenceReceiptQuotaCapacityTests
             var ownedTasks = new List<Task<IReadOnlyList<EvidenceReceiptStore.EvidenceReceiptKeyLease>>>();
             try
             {
-                var budgetOperation = Task.Run(() => store.AcquireAsync(keys,
+                var budgetOperation = RunBlockingAsync(() => store.AcquireAsync(keys,
                     TimeSpan.FromMilliseconds(80), CancellationToken.None));
                 ownedTasks.Add(budgetOperation);
                 var unavailable = await Assert.ThrowsAsync<EvidenceReceiptQuotaUnavailableException>(() => budgetOperation);
                 Assert.Equal("receipt-index-busy", unavailable.Message);
 
                 var acquisitionContended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var cancellationOperation = Task.Run(() => store.AcquireAsync(keys,
-                    TimeSpan.FromSeconds(5), cancellation.Token,
+                var cancellationOperation = RunBlockingAsync(() => store.AcquireAsync(keys,
+                    TimeSpan.FromSeconds(30), cancellation.Token,
                     onIndexContentionForTests: () => acquisitionContended.TrySetResult()));
                 ownedTasks.Add(cancellationOperation);
 
-                // A loaded runner can delay Task.Run past a short fixed wait, and an operation that fails before it
-                // reaches the index lock never signals. Wait for whichever comes first, so a delay gets a generous
-                // budget and an early failure surfaces as itself instead of as a timeout.
+                // An operation that fails before it reaches the index lock never signals. Wait for whichever comes
+                // first, so an early failure surfaces as itself instead of as a timeout.
                 var first = await Task.WhenAny(acquisitionContended.Task, cancellationOperation)
                     .WaitAsync(TimeSpan.FromSeconds(30));
                 if (first != acquisitionContended.Task)
@@ -583,6 +585,16 @@ public sealed class EvidenceReceiptQuotaCapacityTests
         => new(1, key, inFlightExecutionId, auditIntentExecutionId, Hash("quota-origin-manifest"), completedAt,
             payloadName, passedProducerRecord, lastSuccessfulUse ?? completedAt, auditMismatch,
             auditMismatch ? "assertion:expected" : null);
+
+    // Index-lock waits block synchronously. A dedicated thread lets them start while the shared pool is exhausted and
+    // keeps them from occupying a worker that neighbouring tests need.
+    private static Task<T> RunBlocking<T>(Func<T> operation)
+        => Task.Factory.StartNew(operation, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    private static Task RunBlocking(Action operation)
+        => Task.Factory.StartNew(operation, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    private static Task<T> RunBlockingAsync<T>(Func<Task<T>> operation) => RunBlocking(operation).Unwrap();
 
     private static EvidenceReceiptStore OpenStore(string root, string repositoryNamespace)
         => EvidenceReceiptStore.Open(new EvidenceReceiptStoreOptions

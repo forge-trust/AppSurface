@@ -26,6 +26,9 @@ internal sealed record LocalEvidenceRequest(bool PlanOnly)
 
     /// <summary>Gets the execution lane: all, native, coverage or packages.</summary>
     internal string Scope { get; init; } = "all";
+
+    /// <summary>Gets whether to force the repository-wide coverage gate. Requires the coverage lane.</summary>
+    internal bool FullCoverage { get; init; }
 }
 
 /// <summary>
@@ -60,8 +63,8 @@ internal sealed class LocalEvidenceWorkflow
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
     internal async Task<int> RunAsync(LocalEvidenceRequest request, CancellationToken cancellationToken)
     {
-        // An empty inventory returns before planning, so planning alone would accept an unknown lane.
-        ValidationInputs.Scope(request.Scope);
+        // An empty inventory returns before planning, so planning alone would accept an invalid lane.
+        ValidationInputs.FullCoverage(request.FullCoverage, ValidationInputs.Scope(request.Scope));
         var operation = request.PlanOnly ? "local-plan" : "local";
         var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
         cancellationToken.ThrowIfCancellationRequested();
@@ -120,6 +123,7 @@ internal sealed class LocalEvidenceWorkflow
         {
             Output = planDirectory,
             Scope = request.Scope,
+            FullCoverage = request.FullCoverage,
         }, cancellationToken);
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(planPath, cancellationToken));
@@ -137,12 +141,14 @@ internal sealed class LocalEvidenceWorkflow
             Output = proof,
             Plan = planPath,
             Scope = request.Scope,
+            FullCoverage = request.FullCoverage,
         };
         if (plan.Profile.Producers.Count > 0)
         {
             var dotnet = DotnetHost.Resolve(request.Dotnet);
             run = run with { Dotnet = dotnet, Repository = repository, DiffBase = changes.BaseCommit };
-            if (plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"))
+            // Both the repository-wide gate and scoped routes score the same pinned local patch.
+            if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
             {
                 var patch = PathUtils.PathUnder(output, "changed.patch");
                 await git.WriteLocalPatchAsync(repository, changes.BaseCommit, changes.Paths, patch, cancellationToken);

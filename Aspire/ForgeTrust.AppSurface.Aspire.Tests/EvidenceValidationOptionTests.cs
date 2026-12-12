@@ -29,6 +29,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["pack-candidate-feed"] = "--mode neutral --repository {root} --output {new} --version 1.0.0 --source-commit {commit} --dotnet {file}",
         ["reuse-package-proof"] = "--feed {root} --version 1.0.0 --source-commit {commit} --dotnet {file} --output {new}",
         ["path-policy"] = "--repository {root} --base main",
+        ["scoped-routes"] = "--repository {root}",
     };
 
     private static readonly Dictionary<string, string?> InvalidValues = new()
@@ -52,10 +53,12 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["plan --policy"] = AnyNonblank,
         ["plan --changed-paths"] = AnyNonblank,
         ["plan --scope"] = "typo",
+        ["plan --full-coverage"] = "yes",
         ["plan --output"] = "{root}",
         ["run --policy"] = AnyNonblank,
         ["run --changed-paths"] = AnyNonblank,
         ["run --scope"] = "typo",
+        ["run --full-coverage"] = "yes",
         ["run --plan"] = AnyNonblank,
         ["run --output"] = "{root}",
         ["run --repository"] = AnyNonblank,
@@ -74,6 +77,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["verify --policy"] = AnyNonblank,
         ["verify --changed-paths"] = AnyNonblank,
         ["verify --scope"] = "typo",
+        ["verify --full-coverage"] = "yes",
         ["verify --plan"] = AnyNonblank,
         ["verify --manifest"] = AnyNonblank,
         ["verify --artifact-root"] = AnyNonblank,
@@ -83,12 +87,14 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["local --output"] = "{root}",
         ["local --dotnet"] = "{missing}",
         ["local --scope"] = "typo",
+        ["local --full-coverage"] = "yes",
         ["local-plan --repository"] = "{root}",
         ["local-plan --base"] = "main\nHEAD",
         ["local-plan --policy"] = AnyNonblank,
         ["local-plan --output"] = "{root}",
         ["local-plan --dotnet"] = "{missing}",
         ["local-plan --scope"] = "typo",
+        ["local-plan --full-coverage"] = "yes",
         ["package-recipe --package"] = AnyNonblank,
         ["package-recipe --version"] = "bad/version",
         ["package-recipe --source-commit"] = "abc",
@@ -119,6 +125,8 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["path-policy --event-file"] = AnyNonblank,
         ["path-policy --event-name"] = "push",
         ["path-policy --dotnet"] = "{missing}",
+        ["scoped-routes --repository"] = AnyNonblank,
+        ["scoped-routes --mode"] = "fix",
     };
 
     private readonly string _root = Directory.CreateTempSubdirectory("appsurface-validation-options-").FullName;
@@ -143,7 +151,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         await AssertUsageErrorAsync(command, option, "");
         await AssertUsageErrorAsync(command, option, " ");
         // A bare switch is the documented spelling of true.
-        if (option != "--no-restore") await AssertUsageErrorAsync(command, option);
+        if (option is not ("--no-restore" or "--full-coverage")) await AssertUsageErrorAsync(command, option);
     }
 
     [Theory]

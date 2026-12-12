@@ -37,6 +37,15 @@ internal static class ValidationInputs
     internal static string Scope(string scope) => scope is "all" or "native" or "coverage" or "packages" ? scope
         : throw new ValidationUsageException("--scope must be all, native, coverage or packages.");
 
+    /// <summary>Checks that the repository-wide coverage gate is forced only on the coverage lane.</summary>
+    /// <param name="fullCoverage">Whether the gate is forced.</param>
+    /// <param name="scope">The selected execution lane.</param>
+    /// <exception cref="ValidationUsageException">The gate is forced on another lane.</exception>
+    internal static void FullCoverage(bool fullCoverage, string scope)
+    {
+        if (fullCoverage && scope != "coverage") throw new ValidationUsageException("--full-coverage requires --scope coverage.");
+    }
+
     /// <summary>Returns an event name that change collection supports.</summary>
     /// <exception cref="ValidationUsageException">The event is not pull_request, push or workflow_dispatch.</exception>
     internal static string EventName(string name) => name is "pull_request" or "push" or "workflow_dispatch" ? name

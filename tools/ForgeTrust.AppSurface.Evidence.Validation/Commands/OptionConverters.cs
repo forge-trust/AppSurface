@@ -35,14 +35,21 @@ internal sealed class EvidenceAttemptConverter : ScalarInputConverter<int?>
             : throw new CommandException("--evidence-attempt must be a positive workflow attempt number.");
 }
 
-/// <summary>Converts a restore switch; a bare switch means true.</summary>
-internal sealed class NoRestoreConverter : ScalarInputConverter<bool>
+/// <summary>Converts a switch; a bare switch means true.</summary>
+/// <param name="option">The option name, including its leading dashes.</param>
+internal abstract class SwitchConverter(string option) : ScalarInputConverter<bool>
 {
     /// <inheritdoc />
     public override bool Convert(string? rawValue) =>
         rawValue is null || (bool.TryParse(rawValue, out var value) ? value
-            : throw new CommandException("--no-restore must be true or false."));
+            : throw new CommandException(option + " must be true or false."));
 }
+
+/// <summary>Converts the restore switch.</summary>
+internal sealed class NoRestoreConverter() : SwitchConverter("--no-restore");
+
+/// <summary>Converts the repository-wide coverage switch.</summary>
+internal sealed class FullCoverageConverter() : SwitchConverter("--full-coverage");
 
 /// <summary>Rejects an option that was supplied without a value or with a blank one.</summary>
 /// <remarks>

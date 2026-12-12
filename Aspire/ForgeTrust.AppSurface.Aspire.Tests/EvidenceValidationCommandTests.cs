@@ -37,6 +37,7 @@ public sealed class EvidenceValidationCommandTests : IDisposable
             Policy = "policy",
             ChangedPaths = "paths",
             Scope = "coverage",
+            FullCoverage = true,
             Plan = "plan",
             Output = "output",
             Repository = "repository",
@@ -57,6 +58,7 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         Assert.Equal(new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, "policy", "paths")
         {
             Scope = "coverage",
+            FullCoverage = true,
             Plan = "plan",
             Output = "output",
             Repository = "repository",
@@ -90,6 +92,9 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         Assert.True(new NoRestoreConverter().Convert("true"));
         Assert.False(new NoRestoreConverter().Convert("false"));
         Assert.Throws<CommandException>(() => new NoRestoreConverter().Convert("yes"));
+        Assert.True(new FullCoverageConverter().Convert(null));
+        Assert.True(new FullCoverageConverter().Convert("true"));
+        Assert.False(new FullCoverageConverter().Convert("false"));
     }
 
     [Theory]
@@ -107,6 +112,8 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root}", "--native-coverage-directory requires --diff-base")]
     [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-contract-version 2", "--native-coverage-contract-version requires")]
     [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root} --native-coverage-contract-version 3 --diff-base main", "--diff-base must be a full lowercase")]
+    [InlineData("plan --policy {file} --changed-paths {file} --output {new} --full-coverage true", "--full-coverage requires --scope coverage")]
+    [InlineData("local --repository {root} --scope packages --full-coverage", "--full-coverage requires --scope coverage")]
     [InlineData("local --repository {root} --scope typo", "--scope must be")]
     [InlineData("local-plan --repository {root} --scope typo", "--scope must be")]
     public async Task InvalidOptionValues_AreUsageErrorsThatNameTheOption(string commandLine, string diagnostic)
