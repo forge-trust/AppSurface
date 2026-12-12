@@ -38,6 +38,7 @@ internal static class Program
                 Local development: --operation local|local-plan [--base origin/main]
                 [--repository <checkout>] [--output <fresh-directory>] [--dotnet <absolute-host>]
                 [--policy <policy.json>] [--scope all|native|coverage|packages] [--fresh true|false]
+                [--full-coverage true (coverage scope only)]
                 Local includes committed, staged, unstaged and untracked changes; only selected producers run.
                 Default local results are compact archives under TestResults/repository-evidence/local in the worktree.
                 Managed local runs reuse an unchanged verified pass. Use --fresh true to rerun.
@@ -46,6 +47,8 @@ internal static class Program
                 CI diff: --operation collect --repository <checkout> --event-file <event.json>
                 --event-name pull_request|push|workflow_dispatch --workflow-sha <sha> --output <fresh-directory>
 
+                Scoped coverage routes: --operation scoped-routes [--repository <checkout>] [--mode check|write]
+                  Regenerates or checks the scoped- routes in .github/evidence.policy.json from .github/scoped-coverage-areas.json.
                 C# path policy: --operation path-policy --repository <checkout>
                 --base <target-ref> OR --event-file <event.json> --event-name pull_request
                 [--dotnet <absolute-host>]
@@ -53,7 +56,8 @@ internal static class Program
 
                 Repository evidence: --operation plan|run|verify --policy <policy.json>
                 --changed-paths <git-paths.json> [--plan <planned/evidence-plan.json>]
-                [--scope all|native|coverage|packages]
+                [--scope all|native|coverage|packages] [--full-coverage true (coverage scope only)]
+                --full-coverage forces the repository-wide solution-coverage gate instead of path-selected scoped routes.
                 plan/run: --output <fresh-directory>
                 run: [--repository <checkout>] [--dotnet <absolute-host>]
                 [--coverage-cli <absolute-installed-appsurface>]
@@ -116,6 +120,7 @@ internal static class Program
                 }
                 if (operation is "local" or "local-plan") return await new LocalEvidenceWorkflow().RunAsync(options, cancellationToken);
                 if (operation == "path-policy") return await PathPolicyVerifier.RunAsync(options, cancellationToken);
+                if (operation == "scoped-routes") return await ScopedCoverageRoutes.RunAsync(options, cancellationToken);
                 if (operation == "collect-coverage") return await CollectCoverageAsync(options, cancellationToken, collectCoverage);
                 if (operation == "collect") return await CollectChangesAsync(options, cancellationToken);
                 if (operation == "capture-native") return await CaptureNativeAsync(options, cancellationToken);
@@ -214,7 +219,7 @@ internal static class Program
 
     private static Dictionary<string, string> Parse(string[] args)
     {
-        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--evidence-attempt", "--no-restore", "--fresh"];
+        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--full-coverage", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--evidence-attempt", "--no-restore", "--fresh"];
         if (args.Length % 2 != 0) throw new ArgumentException("Options require values.");
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i += 2)
@@ -317,10 +322,7 @@ internal static class Program
         var dotnet = Required(options, "--dotnet");
         var sdk = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(dotnet, ["--version"], repository, TimeSpan.FromSeconds(30)), cancellationToken);
         ValidationProof.Require(sdk.ExitCode == 0 && !sdk.OutputTruncated, "native capture SDK identity");
-        var expected = System.Xml.Linq.XDocument.Load(Path.Join(repository, "ForgeTrust.AppSurface.slnx"))
-            .Descendants("Project").Select(project => project.Attribute("Path")?.Value)
-            .Where(path => path is not null && (path.EndsWith(".Tests.csproj", StringComparison.Ordinal) || path.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-            .Select(path => path!.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+        var expected = RepositorySolution.ReadTestProjects(repository).ToHashSet(StringComparer.Ordinal);
         var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
             .ToDictionary(key => key, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
         await EvidenceCoverageFanIn.CaptureAsync(new EvidenceCoverageCaptureRequest(repository,
