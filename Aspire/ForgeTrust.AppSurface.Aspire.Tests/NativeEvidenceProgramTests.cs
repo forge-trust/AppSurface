@@ -436,6 +436,7 @@ public sealed class NativeEvidenceProgramTests
         Assert.Equal(history ? timings : null, observed.CoverageScheduleTimingsPath);
         Assert.Null(observed.NativeCoverageDirectory);
         Assert.Null(observed.DiffFile);
+        Assert.Null(observed.EvidenceAttempt);
         Assert.False(Directory.Exists(output));
     }
 
@@ -449,7 +450,7 @@ public sealed class NativeEvidenceProgramTests
         var host = TestDotnetHost.Resolve();
         var observation = includeObservation ? TestPathUtils.PathUnder(fixture.Root, "observation") : null;
         var args = new List<string> { "--operation", "collect-coverage", "--repository", fixture.Repository,
-            "--dotnet", host, "--coverage-cli", host, "--output", output };
+            "--dotnet", host, "--coverage-cli", host, "--output", output, "--evidence-attempt", "2" };
         if (observation is not null)
         {
             Directory.CreateDirectory(observation);
@@ -466,6 +467,7 @@ public sealed class NativeEvidenceProgramTests
         Assert.Equal(0, result);
         Assert.NotNull(observed);
         Assert.Equal(host, observed.CoverageCliPath);
+        Assert.Equal(2, observed.EvidenceAttempt);
         Assert.Equal(observation, observed.ObservationCoverageDirectory);
         Assert.False(Directory.Exists(output));
     }
@@ -503,6 +505,9 @@ public sealed class NativeEvidenceProgramTests
 
     [Theory]
     [InlineData("unsupported-option")]
+    [InlineData("zero-attempt")]
+    [InlineData("signed-attempt")]
+    [InlineData("text-attempt")]
     [InlineData("missing-repository")]
     [InlineData("missing-host")]
     [InlineData("missing-output")]
@@ -515,6 +520,9 @@ public sealed class NativeEvidenceProgramTests
         if (failure != "missing-host") args.AddRange(["--dotnet", TestDotnetHost.Resolve()]);
         if (failure != "missing-output") args.AddRange(["--output", output]);
         if (failure == "unsupported-option") args.AddRange(["--diff-file", "local.patch"]);
+        if (failure == "zero-attempt") args.AddRange(["--evidence-attempt", "0"]);
+        if (failure == "signed-attempt") args.AddRange(["--evidence-attempt", "+1"]);
+        if (failure == "text-attempt") args.AddRange(["--evidence-attempt", "latest"]);
 
         var result = await Program.RunAsync(args.ToArray(), collectCoverage: (_, _) =>
             throw new Xunit.Sdk.XunitException("Invalid input must not start collection."));

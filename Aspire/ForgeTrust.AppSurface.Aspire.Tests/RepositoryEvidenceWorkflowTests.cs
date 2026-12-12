@@ -585,6 +585,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         {
             runOptions["--coverage-collection"] = NewPath("unused-collection");
             runOptions["--coverage-schedule-timings"] = NewPath("unused-timings.json");
+            runOptions["--evidence-attempt"] = "1";
         }
         Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(runOptions, CancellationToken.None));
         var manifestPath = Path.Join(runOutput, "evidence-manifest.json");
