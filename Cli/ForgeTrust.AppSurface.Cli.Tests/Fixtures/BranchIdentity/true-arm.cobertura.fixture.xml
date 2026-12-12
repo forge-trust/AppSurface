@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="1" branch-rate="0.6" version="1.9" timestamp="1796969576" lines-covered="6" lines-valid="6" branches-covered="6" branches-valid="10">
+  <sources>
+    <source>{{SOURCE_ROOT}}</source>
+  </sources>
+  <packages>
+    <package name="Fixture" line-rate="1" branch-rate="0.6" complexity="10">
+      <classes>
+        <class name="Fixture.Arms" filename="src/Fixture/Arms.cs" line-rate="1" branch-rate="0.5" complexity="6">
+          <methods>
+            <method name="Pick" signature="(System.Boolean)" line-rate="1" branch-rate="0.5" complexity="2">
+              <lines>
+                <line number="5" hits="1" branch="True" condition-coverage="50% (1/2)">
+                  <conditions>
+                    <condition number="19" type="jump" coverage="50%" />
+                  </conditions>
+                </line>
+              </lines>
+            </method>
+            <method name="Both" signature="(System.Boolean,System.Boolean)" line-rate="1" branch-rate="0.5" complexity="4">
+              <lines>
+                <line number="7" hits="1" branch="True" condition-coverage="50% (2/4)">
+                  <conditions>
+                    <condition number="19" type="jump" coverage="50%" />
+                    <condition number="62" type="jump" coverage="50%" />
+                  </conditions>
+                </line>
+              </lines>
+            </method>
+          </methods>
+          <lines>
+            <line number="5" hits="1" branch="True" condition-coverage="50% (1/2)">
+              <conditions>
+                <condition number="19" type="jump" coverage="50%" />
+              </conditions>
+            </line>
+            <line number="7" hits="1" branch="True" condition-coverage="50% (2/4)">
+              <conditions>
+                <condition number="19" type="jump" coverage="50%" />
+                <condition number="62" type="jump" coverage="50%" />
+              </conditions>
+            </line>
+          </lines>
+        </class>
+        <class name="Fixture.Arms/&lt;PickAsync&gt;d__2" filename="src/Fixture/Arms.cs" line-rate="1" branch-rate="0.75" complexity="4">
+          <methods>
+            <method name="MoveNext" signature="()" line-rate="1" branch-rate="0.75" complexity="4">
+              <lines>
+                <line number="10" hits="1" branch="False" />
+                <line number="11" hits="1" branch="True" condition-coverage="100% (2/2)">
+                  <conditions>
+                    <condition number="75" type="jump" coverage="100%" />
+                  </conditions>
+                </line>
+                <line number="12" hits="1" branch="True" condition-coverage="50% (1/2)">
+                  <conditions>
+                    <condition number="222" type="jump" coverage="50%" />
+                  </conditions>
+                </line>
+                <line number="13" hits="1" branch="False" />
+              </lines>
+            </method>
+          </methods>
+          <lines>
+            <line number="10" hits="1" branch="False" />
+            <line number="11" hits="1" branch="True" condition-coverage="100% (2/2)">
+              <conditions>
+                <condition number="75" type="jump" coverage="100%" />
+              </conditions>
+            </line>
+            <line number="12" hits="1" branch="True" condition-coverage="50% (1/2)">
+              <conditions>
+                <condition number="222" type="jump" coverage="50%" />
+              </conditions>
+            </line>
+            <line number="13" hits="1" branch="False" />
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>
