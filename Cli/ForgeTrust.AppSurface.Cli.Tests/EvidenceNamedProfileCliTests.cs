@@ -72,7 +72,7 @@ public sealed class EvidenceNamedProfileCliTests
             []);
         var plan = new EvidencePlanner().ResolveProfile(policy with { Profiles = [.. policy.Profiles, profile] }, profile.Id);
 
-        var summary = EvidenceCliWorkflow.FormatSummary(plan);
+        var summary = EvidenceSummaryFormatter.FormatSummary(plan);
 
         Assert.Contains(expectedLine, summary.Split(Environment.NewLine));
     }
@@ -353,7 +353,7 @@ public sealed class EvidenceNamedProfileCliTests
         };
         var plan = new EvidencePlanner().ResolveProfile(controlPolicy, controlProfileId);
 
-        var summary = EvidenceCliWorkflow.FormatSummary(plan);
+        var summary = EvidenceSummaryFormatter.FormatSummary(plan);
 
         Assert.Contains("Evidence plan: \"full\\nprofile\" (release)", summary, StringComparison.Ordinal);
         Assert.Contains("Overall coverage thresholds for \"coverage\": line 95.125%, branch 85.375%", summary, StringComparison.Ordinal);
@@ -370,7 +370,7 @@ public sealed class EvidenceNamedProfileCliTests
             : profile).ToArray();
         var plan = new EvidencePlanner().ResolveProfile(policy with { Profiles = profiles }, "full");
 
-        var summary = EvidenceCliWorkflow.FormatSummary(plan);
+        var summary = EvidenceSummaryFormatter.FormatSummary(plan);
 
         Assert.Contains("Required producers: inspection", summary, StringComparison.Ordinal);
         Assert.Equal(showThresholds, summary.Contains(

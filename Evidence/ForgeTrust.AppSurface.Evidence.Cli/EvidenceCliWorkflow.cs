@@ -1,8 +1,6 @@
-using System.Globalization;
 using System.Security;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -14,11 +12,7 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// </summary>
 internal sealed class EvidenceCliWorkflow
 {
-    /// <summary>The separate provenance and gate checks to perform after reading an evidence report.</summary>
-    internal const string ManifestProvenanceNotice = "Check manifest provenance and gate requirements separately.";
-
     private const string GeneratedMarker = "appsurface-evidence-starter-v1";
-    private const string LocalReusedNextAction = "Local reused evidence is complete for this invocation, but it is informational and cannot satisfy a gate. Run fresh evidence for gate admission.";
     private readonly EvidencePlanner _planner;
     private readonly IEvidenceInputFileAccess _inputFileAccess;
 
@@ -231,7 +225,7 @@ internal sealed class EvidenceCliWorkflow
             outputDirectory,
             Path.Join(outputDirectory, "evidence-plan.json"),
             json,
-            () => CreateSummary(plan, reuseDecisions),
+            () => EvidenceSummaryFormatter.FormatPlanJson(plan, reuseDecisions),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -261,7 +255,7 @@ internal sealed class EvidenceCliWorkflow
             outputDirectory,
             Path.Join(outputDirectory, "evidence-manifest.json"),
             SerializeBoundedOutput(manifest, "manifest"),
-            () => CreateSummary(manifest, reuseDecisions, plan),
+            () => EvidenceSummaryFormatter.FormatManifestJson(manifest, reuseDecisions, plan),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -427,56 +421,6 @@ internal sealed class EvidenceCliWorkflow
         return (plan, manifest);
     }
 
-    /// <summary>
-    /// Formats a deterministic, human-readable summary of a resolved plan.
-    /// </summary>
-    /// <remarks>
-    /// The summary labels a profile as no evidence only when it declares no resources, producers, or obligations.
-    /// Named summaries show the overall thresholds applied by the built-in coverage producer.
-    /// </remarks>
-    public static string FormatSummary(EvidencePlan plan)
-    {
-        ArgumentNullException.ThrowIfNull(plan);
-        var obligations = plan.Profile.Obligations.Count == 0
-            ? (plan.Profile.IsEmpty() ? "none (explicit no-evidence profile)" : "none")
-            : string.Join(", ", plan.Profile.Obligations.Select(static obligation => obligation.Id));
-        var displayedProfileId = plan.RequestedProfileId is null
-            ? plan.Profile.Id
-            : JsonSerializer.Serialize(plan.Profile.Id);
-        var lines = new List<string>
-        {
-            $"Evidence plan: {displayedProfileId} ({plan.Profile.Scope.ToString().ToLowerInvariant()})",
-        };
-        if (plan.RequestedProfileId is { } requestedProfileId)
-        {
-            lines.Add($"Selection: named profile {JsonSerializer.Serialize(requestedProfileId)} from policy {JsonSerializer.Serialize(plan.PolicyId)}");
-            foreach (var producer in plan.Profile.Producers)
-            {
-                if (!producer.IsCoverageProducer() || producer.CoverageGate is not { } coverageGate)
-                {
-                    continue;
-                }
-
-                lines.Add(
-                    $"Overall coverage thresholds for {JsonSerializer.Serialize(producer.Id)}: line {coverageGate.MinLinePercent.ToString(CultureInfo.InvariantCulture)}%, branch {coverageGate.MinBranchPercent.ToString(CultureInfo.InvariantCulture)}%");
-            }
-        }
-        else
-        {
-            lines.Add($"Why: {string.Join(", ", plan.MatchedRuleIds)}");
-            lines.Add($"Changed paths: {string.Join(", ", plan.ChangedPaths.Select(static path => path.Path))}");
-        }
-
-        lines.Add($"Obligations: {obligations}");
-        lines.Add($"Required producers: {FormatIds(plan.Profile.Producers.Select(static producer => producer.Id))}");
-        lines.Add($"Required resources: {FormatIds(plan.Profile.Resources.Select(static resource => resource.Id))}");
-        // Test producers list their projects, filters and minimums so a reviewer sees the selection before it runs.
-        lines.AddRange(TestEvidenceRunSupport.FormatPlan(plan));
-        // Scoped coverage producers list their projects and sources, since the claim covers nothing outside them.
-        lines.AddRange(ScopedCoverageReceipt.FormatPlan(plan));
-        return string.Join(Environment.NewLine, lines);
-    }
-
     private static EvidenceCliException CreateExpectedPlanMismatch(EvidencePlan expectedPlan, EvidenceManifest manifest)
     {
         var selection = expectedPlan.RequestedProfileId is { } profileId
@@ -493,53 +437,6 @@ internal sealed class EvidenceCliWorkflow
 
     private static string FormatSafeDigest(string? value) =>
         value is { Length: 64 } && value.All(Uri.IsHexDigit) ? value : "unavailable";
-
-    internal static string FormatSummary(EvidencePlan plan, IReadOnlyList<EvidenceReuseSummaryDecision> decisions)
-    {
-        ArgumentNullException.ThrowIfNull(decisions);
-        return string.Join(Environment.NewLine, new[] { FormatSummary(plan) }.Concat(
-            decisions.Select(decision => $"Reuse {decision.ProducerId}: {decision.Status} ({decision.Reason}) {decision.Diagnostic}")));
-    }
-
-    /// <summary>
-    /// Formats a deterministic, human-readable summary of an evidence claim and any remaining obligations.
-    /// </summary>
-    /// <remarks>The final line directs readers to verify provenance and apply gate requirements separately.</remarks>
-    public static string FormatSummary(EvidenceManifest manifest)
-    {
-        ArgumentNullException.ThrowIfNull(manifest);
-        var guidance = GetManifestGuidance(manifest.ClaimKind);
-        return string.Join(
-            Environment.NewLine,
-            $"Evidence result: {manifest.ClaimKind}",
-            $"Execution: {manifest.ExecutionVerdict}",
-            $"Closed obligations: {FormatIds(manifest.ClosedObligationIds)}",
-            $"Unmediated obligations: {FormatIds(manifest.UnmediatedObligationIds)}",
-            $"Next: {guidance.Console}",
-            ManifestProvenanceNotice);
-    }
-
-    internal static string FormatSummary(EvidenceManifest manifest, IReadOnlyList<EvidenceReuseSummaryDecision> decisions)
-    {
-        ArgumentNullException.ThrowIfNull(decisions);
-        var baseSummary = FormatSummary(manifest);
-        var rows = decisions.Select(decision =>
-        {
-            var result = manifest.ProducerResults.SingleOrDefault(item => item.ProducerId == decision.ProducerId);
-            var reused = result?.Outcome == EvidenceProducerOutcome.Reused;
-            var originAge = decision.OriginCompletedAt is { } completed
-                ? Math.Max(0, (DateTimeOffset.UtcNow - completed).TotalSeconds).ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "s ago"
-                : "n/a";
-            var restore = reused ? $"; invocation restore {manifest.Metrics.ArtifactRestoreMilliseconds}ms" : string.Empty;
-            var historical = reused ? decision.OriginElapsedMilliseconds is { } elapsed
-                ? $"; historical elapsed {elapsed}ms" : "; historical elapsed unavailable" : string.Empty;
-            var publication = string.IsNullOrWhiteSpace(decision.Publication) ? string.Empty : $"; receipt {decision.Publication}";
-            var roots = decision.ArtifactRoot is null ? string.Empty
-                : $"; artifact root {decision.ArtifactRoot}" + (decision.ExecutionRoot is null ? string.Empty : $"; execution root {decision.ExecutionRoot}");
-            return $"Reuse {decision.ProducerId}: {decision.Status} ({decision.Reason}) {decision.Diagnostic}{(reused ? $"; origin {originAge}{historical}{restore}" : publication)}{roots}";
-        });
-        return string.Join(Environment.NewLine, new[] { baseSummary }.Concat(rows));
-    }
 
     private async Task<(IReadOnlyList<NormalizedDiffPath> Paths, EvidenceDiffSnapshot? Snapshot)> ReadPathsAndSnapshotAsync(
         EvidencePlanningRequest.Selection.ChangedPaths selection,
@@ -632,14 +529,14 @@ internal sealed class EvidenceCliWorkflow
         string outputDirectory,
         string canonicalPath,
         byte[] canonicalJson,
-        Func<object> createSummary,
+        Func<string> formatSummary,
         CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(outputDirectory);
         await File.WriteAllBytesAsync(canonicalPath, canonicalJson, cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(
             Path.Join(outputDirectory, "evidence-summary.json"),
-            JsonSerializer.Serialize(createSummary(), new JsonSerializerOptions { WriteIndented = true }),
+            formatSummary(),
             new UTF8Encoding(false),
             cancellationToken).ConfigureAwait(false);
     }
@@ -740,75 +637,6 @@ internal sealed class EvidenceCliWorkflow
     }
 
     private static bool ContainsGeneratedMarker(string path) => File.ReadAllText(path).Contains(GeneratedMarker, StringComparison.Ordinal);
-
-    private static PlanSummary CreateSummary(EvidencePlan plan, IReadOnlyList<EvidenceReuseSummaryDecision>? reuseDecisions)
-    {
-        var obligations = plan.Profile.Obligations.Select(static obligation => obligation.Id).ToArray();
-        var testProducers = reuseDecisions is null ? TestEvidenceRunSupport.DescribePlan(plan) : null;
-        var scopedProducers = ScopedCoverageReceipt.DescribePlan(plan);
-
-        return new("plan", plan.Profile.Id, plan.Profile.Scope.ToString(), plan.MatchedRuleIds, obligations,
-            testProducers is { Length: > 0 } ? testProducers : null,
-            scopedProducers.Length > 0 ? scopedProducers : null, reuseDecisions,
-            "Run 'appsurface evidence run' only when the selected producer capabilities are ready.");
-    }
-
-    private static ManifestSummary CreateSummary(
-        EvidenceManifest manifest,
-        IReadOnlyList<EvidenceReuseSummaryDecision>? reuseDecisions,
-        EvidencePlan? plan)
-    {
-        var scopedProducers = plan is null ? [] : ScopedCoverageReceipt.DescribePlan(plan);
-        return new("manifest", manifest.ClaimKind.ToString(), manifest.ExecutionVerdict.ToString(),
-            manifest.Eligibility.ToString(), manifest.EnvelopeStatus.ToString(), manifest.ClosedObligationIds,
-            manifest.UnmediatedObligationIds, scopedProducers.Length > 0 ? scopedProducers : null, reuseDecisions,
-            GetManifestGuidance(manifest.ClaimKind).Json);
-    }
-
-    private sealed record PlanSummary(
-        [property: JsonPropertyName("kind")] string Kind,
-        [property: JsonPropertyName("profile")] string Profile,
-        [property: JsonPropertyName("scope")] string Scope,
-        [property: JsonPropertyName("matchedRules")] IReadOnlyList<string> MatchedRules,
-        [property: JsonPropertyName("obligations")] IReadOnlyList<string> Obligations,
-        [property: JsonPropertyName("testProducers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object[]? TestProducers,
-        [property: JsonPropertyName("scopedCoverageProducers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object[]? ScopedCoverageProducers,
-        [property: JsonPropertyName("reuseDecisions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceReuseSummaryDecision>? ReuseDecisions,
-        [property: JsonPropertyName("next")] string Next);
-
-    private sealed record ManifestSummary(
-        [property: JsonPropertyName("kind")] string Kind,
-        [property: JsonPropertyName("claim")] string Claim,
-        [property: JsonPropertyName("verdict")] string Verdict,
-        [property: JsonPropertyName("eligibility")] string Eligibility,
-        [property: JsonPropertyName("envelopeStatus")] string EnvelopeStatus,
-        [property: JsonPropertyName("closedObligations")] IReadOnlyList<string> ClosedObligations,
-        [property: JsonPropertyName("unmediatedObligations")] IReadOnlyList<string> UnmediatedObligations,
-        [property: JsonPropertyName("scopedCoverageProducers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object[]? ScopedCoverageProducers,
-        [property: JsonPropertyName("reuseDecisions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceReuseSummaryDecision>? ReuseDecisions,
-        [property: JsonPropertyName("next")] string Next);
-
-    private static (string Console, string Json) GetManifestGuidance(EvidenceClaimKind claim)
-    {
-        const string gateReady = "Evidence claim is ready for its declared eligible consumer.";
-        return claim switch
-        {
-            EvidenceClaimKind.ReleaseComplete => ("Release evidence is complete.", gateReady),
-            EvidenceClaimKind.TargetedComplete => ("Targeted evidence is complete.", gateReady),
-            EvidenceClaimKind.NoEvidenceRequired => ("No evidence is required by the selected profile.", gateReady),
-            EvidenceClaimKind.ObservationOnly => ("Observation recorded; it is not gate eligible.",
-                "Observation recorded as informational evidence. Run fresh evidence without --observation-only for gate admission."),
-            EvidenceClaimKind.LocalReusedComplete => (LocalReusedNextAction, LocalReusedNextAction),
-            _ => ("Evidence is incomplete. Review unmediated obligations and producer diagnostics.",
-                "Resolve the listed producer or obligation failure before gating."),
-        };
-    }
-
-    private static string FormatIds(IEnumerable<string> ids)
-    {
-        var values = ids.OrderBy(static id => id, StringComparer.Ordinal).ToArray();
-        return values.Length == 0 ? "none" : string.Join(", ", values);
-    }
 
     private static string CreateSamplePolicy() =>
         """

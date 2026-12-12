@@ -153,8 +153,8 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
                 : null;
             await Workflow.WritePlanAsync(plan, OutputDirectory, cancellationToken, decisions);
             await console.Output.WriteLineAsync(decisions is null
-                ? EvidenceCliWorkflow.FormatSummary(plan)
-                : EvidenceCliWorkflow.FormatSummary(plan, decisions));
+                ? EvidenceSummaryFormatter.FormatSummary(plan)
+                : EvidenceSummaryFormatter.FormatSummary(plan, decisions));
             await console.Output.WriteLineAsync($"Artifacts: {Path.Join(OutputDirectory, "evidence-plan.json")}, {Path.Join(OutputDirectory, "evidence-summary.json")}");
         }
         catch (EvidencePlanningException exception)
@@ -344,8 +344,8 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
 
             await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions, plan);
             await console.Output.WriteLineAsync(reuseDecisions is null
-                ? EvidenceCliWorkflow.FormatSummary(manifest)
-                : EvidenceCliWorkflow.FormatSummary(manifest, reuseDecisions));
+                ? EvidenceSummaryFormatter.FormatSummary(manifest)
+                : EvidenceSummaryFormatter.FormatSummary(manifest, reuseDecisions));
             foreach (var report in testReports)
             {
                 await console.Output.WriteLineAsync(report);
@@ -550,7 +550,7 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
                 : await _workflow.VerifyExpectedPlanAsync(
                     PlanPath, ManifestPath, ArtifactRoot, console.RegisterCancellationHandler(), ForGate);
             await console.Output.WriteLineAsync($"Evidence manifest verified: {manifest.ClaimKind} ({manifest.Eligibility})");
-            await console.Output.WriteLineAsync(EvidenceCliWorkflow.ManifestProvenanceNotice);
+            await console.Output.WriteLineAsync(EvidenceSummaryFormatter.ManifestProvenanceNotice);
         }
         catch (EvidenceCliException exception)
         {

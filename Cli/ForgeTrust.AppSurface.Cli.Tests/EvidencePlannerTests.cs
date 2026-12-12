@@ -454,8 +454,8 @@ public sealed class EvidencePlannerTests
 
         Assert.Equal(3, initialization.CreatedFiles.Count);
         Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, verified.Manifest.ClaimKind);
-        Assert.Contains("explicit no-evidence", EvidenceCliWorkflow.FormatSummary(plan), StringComparison.Ordinal);
-        Assert.Contains("No evidence is required", EvidenceCliWorkflow.FormatSummary(manifest), StringComparison.Ordinal);
+        Assert.Contains("explicit no-evidence", EvidenceSummaryFormatter.FormatSummary(plan), StringComparison.Ordinal);
+        Assert.Contains("No evidence is required", EvidenceSummaryFormatter.FormatSummary(manifest), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1143,7 +1143,7 @@ public sealed class EvidencePlannerTests
         var releasePlan = planner.Resolve(releasePolicy, [new NormalizedDiffPath("src/Feature.cs")]);
         var release = EvidenceManifestBuilder.Build(releasePlan, [targetResult], envelopeStatus: EvidenceEnvelopeStatus.ValidatedNotAttested);
 
-        Assert.Contains("Required producers: coverage", EvidenceCliWorkflow.FormatSummary(targetPlan), StringComparison.Ordinal);
+        Assert.Contains("Required producers: coverage", EvidenceSummaryFormatter.FormatSummary(targetPlan), StringComparison.Ordinal);
         const string gateReady = "Evidence claim is ready for its declared eligible consumer.";
         (EvidenceManifest Manifest, EvidenceClaimKind Claim, string Console, string Json)[] cases =
         [
@@ -1156,7 +1156,7 @@ public sealed class EvidencePlannerTests
         foreach (var (manifest, claim, console, json) in cases)
         {
             Assert.Equal(claim, manifest.ClaimKind);
-            Assert.Contains($"Next: {console}", EvidenceCliWorkflow.FormatSummary(manifest), StringComparison.Ordinal);
+            Assert.Contains($"Next: {console}", EvidenceSummaryFormatter.FormatSummary(manifest), StringComparison.Ordinal);
 
             await workflow.WriteManifestAsync(manifest, directory.Path, CancellationToken.None);
             using var summary = JsonDocument.Parse(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(directory.Path, "evidence-summary.json")));

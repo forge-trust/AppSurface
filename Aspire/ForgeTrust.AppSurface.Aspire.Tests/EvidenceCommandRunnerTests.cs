@@ -6,10 +6,11 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
-public sealed class EvidenceCommandRunnerTests
+public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
 {
     [Fact]
     public async Task ForegroundDescendantPid_IsPublishedOnlyAfterItsWriterCloses()
@@ -41,17 +42,7 @@ public sealed class EvidenceCommandRunnerTests
         }
         finally
         {
-            cancellation.Cancel();
-            try { await running; }
-            catch (OperationCanceledException)
-            {
-                // The test cancels the fixture before draining its task here.
-            }
-            catch (EvidenceCommandException)
-            {
-                // Teardown observes runner failures without masking an earlier assertion.
-            }
-            Directory.Delete(parent, recursive: true);
+            await StopForegroundFixtureAsync(parent, cancellation, running);
         }
     }
 
@@ -617,14 +608,27 @@ public sealed class EvidenceCommandRunnerTests
         }
         finally
         {
-            // Readiness can fail before the caller-cancellation assertion. Stop and
-            // observe the command before removing its marker files in that case.
-            cancellation.Cancel();
-            try { await running; }
-            catch (OperationCanceledException) { }
-            catch (EvidenceCommandException) { }
-            Directory.Delete(parent, recursive: true);
+            await StopForegroundFixtureAsync(parent, cancellation, running);
         }
+    }
+
+    private async Task StopForegroundFixtureAsync(string markerDirectory, CancellationTokenSource cancellation,
+        Task<EvidenceCommandResult> running)
+    {
+        // Readiness assertions can fail before shutdown begins. Settle the runner before removing its markers.
+        cancellation.Cancel();
+        try { await running; }
+        catch (OperationCanceledException)
+        {
+            output.WriteLine("Foreground fixture cancellation observed during teardown.");
+        }
+        catch (EvidenceCommandException exception)
+        {
+            // Keep the runner diagnosis without masking the original assertion.
+            output.WriteLine("Foreground fixture outcome during teardown: {0}. Cleanup unconfirmed: {1}.",
+                exception.Code, exception.CleanupUnconfirmed);
+        }
+        Directory.Delete(markerDirectory, recursive: true);
     }
 
     private static EvidenceCommandRequest CreateForegroundDescendantRequest(string pidPath, bool gatePublication = false)

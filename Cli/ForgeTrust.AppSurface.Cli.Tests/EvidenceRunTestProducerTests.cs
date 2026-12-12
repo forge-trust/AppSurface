@@ -268,8 +268,8 @@ public sealed class EvidenceRunTestProducerTests
 
         Assert.Empty(TestEvidenceRunSupport.FormatPlan(plan));
         Assert.Empty(TestEvidenceRunSupport.DescribePlan(plan));
-        Assert.DoesNotContain("Preview", EvidenceCliWorkflow.FormatSummary(plan), StringComparison.Ordinal);
-        Assert.Contains("filter: (none, every test) | minimumTests: 1", EvidenceCliWorkflow.FormatSummary(Fixture.Plan(Fixture.Policy())), StringComparison.Ordinal);
+        Assert.DoesNotContain("Preview", EvidenceSummaryFormatter.FormatSummary(plan), StringComparison.Ordinal);
+        Assert.Contains("filter: (none, every test) | minimumTests: 1", EvidenceSummaryFormatter.FormatSummary(Fixture.Plan(Fixture.Policy())), StringComparison.Ordinal);
     }
 
     [Fact]
