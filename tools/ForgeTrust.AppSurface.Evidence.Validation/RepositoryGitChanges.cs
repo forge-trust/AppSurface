@@ -459,6 +459,13 @@ internal sealed class RepositoryGitChanges
         await File.WriteAllBytesAsync(output, bytes.ToArray(), cancellationToken);
     }
 
+    /// <summary>Lists tracked files matching one Git pathspec, as validated repository-relative paths in index order.</summary>
+    /// <param name="repository">The checkout to read.</param>
+    /// <param name="pathspec">A Git pathspec such as <c>*.csproj</c>; untracked files are never listed.</param>
+    /// <param name="cancellationToken">Stops the bounded Git process.</param>
+    internal static async Task<IReadOnlyList<string>> ListTrackedFilesAsync(string repository, string pathspec, CancellationToken cancellationToken) =>
+        ParsePathList(await GitBytes(Path.GetFullPath(repository), cancellationToken, "ls-files", "-z", "--", pathspec));
+
     /// <summary>Reads a bounded scalar identity from Git without a shell.</summary>
     internal static Task<string> ReadIdentityAsync(string repository, CancellationToken cancellationToken, params string[] arguments) =>
         GitText(Path.GetFullPath(repository), cancellationToken, arguments);

@@ -68,6 +68,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceCommandRunnerTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowContractTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryScopedCoverageRoutingTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.ScopedCoverageProducerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.ScopedCoverageRoutesTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PackageChecksProducerTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeProducerCleanupTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
@@ -723,6 +726,13 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("source.baseCommit", preflightRun);
         Assert.Contains("--operation plan --scope coverage", preflightRun);
         Assert.Contains("selection.requiresCoverage", preflightRun);
+        Assert.Contains("requires_solution_coverage=$solutionRequired", preflightRun);
+        Assert.Contains("requires_scoped_coverage=$scopedRequired", preflightRun);
+        // Pull requests may take a scoped route; pushes, schedules and manual runs always run the repository-wide gate.
+        Assert.Contains("--full-coverage $fullCoverage", preflightRun);
+        Assert.Contains("\"full_coverage=$fullCoverage\"", preflightRun);
+        Assert.Equal("${{ steps.plan.outputs.full_coverage }}", preflight["outputs"].AsMapping()["full_coverage"].AsScalar());
+        Assert.Contains("$env:GITHUB_EVENT_NAME -eq 'pull_request') { 'false' } else { 'true' }", preflightRun);
         Assert.Contains("selection.requiresNativeCoverage", preflightRun);
         Assert.Contains("requires_native_coverage=$nativeRequired", preflightRun);
         Assert.Contains("\"diff_base=$diffBase\"", preflightRun);
@@ -810,6 +820,27 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", command);
         Assert.Contains("--coverage-collection \"$RUNNER_TEMP/solution-coverage-collection\"", command);
         Assert.Contains("jq -r '.requiresCoverage'", command);
+        // Only the repository-wide gate consumes the collection handoff; scoped routes run their own tests.
+        Assert.Contains("jq -r '.requiresSolutionCoverage'", command);
+        Assert.Equal(3, command.Split("--full-coverage \"$full_coverage\"", StringSplitOptions.None).Length - 1);
+        // The plan job alone decides the event rule; the build job must not re-derive it.
+        Assert.Contains("full_coverage=\"$FULL_COVERAGE\"", command);
+        Assert.DoesNotContain("full_coverage=false", command, StringComparison.Ordinal);
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.full_coverage }}", run["env"].AsMapping()["FULL_COVERAGE"].AsScalar());
+        foreach (var step in new[] { "Setup pnpm for scoped coverage", "Setup Node.js for scoped coverage", "Prepare pinned Aspire CLI bundle for scoped coverage" }
+            .Select(name => FindStep(steps, name)))
+        {
+            Assert.Contains("needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true'", step["if"].AsScalar());
+            Assert.True(IndexOf(steps, step) < IndexOf(steps, run));
+        }
+
+        // The collection job's Aspire step is pinned to the AppHost SDK; the scoped copy must stay identical to it.
+        var collectionSteps = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping()["steps"].AsSequence();
+        Assert.Equal(FindStep(collectionSteps, "Prepare pinned Aspire CLI bundle")["run"].AsScalar(),
+            FindStep(steps, "Prepare pinned Aspire CLI bundle for scoped coverage")["run"].AsScalar());
+
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'",
+            FindStep(steps, "Download same-attempt coverage collection")["if"].AsScalar());
         Assert.Contains("jq -r '.requiresNativeCoverage'", command);
         Assert.Contains("GITHUB_EVENT_NAME" + "\" == \"pull_request\"", command);
         Assert.Equal(1, command.Split("--diff-base", StringSplitOptions.None).Length - 1);
@@ -833,8 +864,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("evidence-plan.json", unselectedCoveragePaths);
         Assert.Contains("selection.json", unselectedCoveragePaths);
         Assert.Contains("evidence-manifest.json", unselectedCoveragePaths);
+        var gateReports = FindStep(steps, "Upload coverage gate reports")["with"].AsMapping()["path"].AsScalar();
+        Assert.Contains("TestResults/coverage-evidence/artifacts/scoped-*/**", gateReports);
+        Assert.Contains("TestResults/coverage-evidence/coverage-scoped/*/*.log", gateReports);
+        // Scoped routes publish no repository-wide report, so Codecov only receives full-gate coverage.
         var coverageUpload = FindStep(steps, "Upload coverage reports to Codecov");
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", coverageUpload["if"].AsScalar());
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'", coverageUpload["if"].AsScalar());
         var coverageUploadFiles = coverageUpload["with"].AsMapping()["files"].AsScalar();
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageUploadFiles);
         Assert.Contains("coverage-fanin/composed/coverage.cobertura.xml", coverageUploadFiles);
@@ -1083,8 +1118,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var candidateInstall = FindStep(steps, "Verify and install candidate CLI");
         var collect = FindStep(steps, "Collect solution coverage");
         Assert.True(IndexOf(steps, candidateInstall) < IndexOf(steps, collect));
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", candidateInstall["if"].AsScalar());
-        Assert.Contains("requires_coverage == 'true'", collect["if"].AsScalar());
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'", candidateInstall["if"].AsScalar());
+        Assert.Contains("requires_solution_coverage == 'true'", collect["if"].AsScalar());
         Assert.Contains("--operation collect-coverage", collect["run"].AsScalar());
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", collect["run"].AsScalar());
         const string timingFile = "\"$RUNNER_TEMP/coverage-schedule/timings.json\"";
@@ -1185,13 +1220,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
-    public void FullSolutionCollectionUsesTheSupportedPlaywrightUbuntuImage()
+    public void BrowserCoverageJobsUseTheSupportedPlaywrightUbuntuImage()
     {
         // Protects real browser execution when ubuntu-latest advances beyond the pinned Playwright host table.
         // The native security matrix still exercises its declared platforms; no test or gate is omitted.
-        var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
+        // The build job runs the same browser suites when a pull request takes a scoped route.
+        var jobs = _buildWorkflow["jobs"].AsMapping();
 
-        Assert.Equal("ubuntu-24.04", collection["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs["coverage-collection"].AsMapping()["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs["build"].AsMapping()["runs-on"].AsScalar());
     }
 
     [Fact]
@@ -1203,6 +1240,50 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(["export-appsurface-docs", "build", "coverage-manifest-gate"],
             deploy["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Equal("${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}", deploy["if"].AsScalar());
+    }
+
+    /// <summary>
+    /// The pnpm and Node.js setup steps are repeated across the repository's ordinary workflows. Pins the pnpm version to
+    /// <c>Web/package.json</c>'s <c>packageManager</c> and every Node.js major to one value, so a toolchain bump that misses
+    /// a copy fails here instead of running that workflow's web build on a different toolchain. The evidence-profile
+    /// study workflows take their versions as inputs on purpose and are excluded.
+    /// </summary>
+    [Fact]
+    public void WorkflowWebToolchainPinsMatchThePackageManagerDeclaration()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        using var package = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(repository, "Web", "package.json")));
+        var packageManager = package.RootElement.GetProperty("packageManager").GetString()!;
+        Assert.StartsWith("pnpm@", packageManager, StringComparison.Ordinal);
+        var pnpmVersion = packageManager["pnpm@".Length..];
+        var pnpmPins = new List<string>();
+        var nodePins = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml")
+            .Where(file => !Path.GetFileName(file).StartsWith("evidence-profile-study", StringComparison.Ordinal)))
+        {
+            var workflow = LoadWorkflow(repository, Path.GetFileName(file));
+            foreach (var (_, job) in workflow["jobs"].AsMapping().Children)
+            {
+                if (!job.AsMapping().Children.TryGetValue(new YamlScalarNode("steps"), out var steps)) continue;
+                foreach (var step in steps.AsSequence().Select(node => node.AsMapping())
+                    .Where(step => step.Children.ContainsKey(new YamlScalarNode("uses"))))
+                {
+                    var uses = step["uses"];
+                    var with = step.Children.TryGetValue(new YamlScalarNode("with"), out var inputs) ? inputs.AsMapping() : new YamlMappingNode();
+                    var name = step.Children.TryGetValue(new YamlScalarNode("name"), out var named) ? named.AsScalar() : uses.AsScalar();
+                    var location = $"{Path.GetFileName(file)} step '{name}'";
+                    if (uses.AsScalar().StartsWith("pnpm/action-setup@", StringComparison.Ordinal))
+                        pnpmPins.Add(location + " pnpm " + with["version"].AsScalar());
+                    else if (uses.AsScalar().StartsWith("actions/setup-node@", StringComparison.Ordinal))
+                        nodePins.Add(location + " node " + with["node-version"].AsScalar());
+                }
+            }
+        }
+
+        Assert.NotEmpty(pnpmPins);
+        Assert.All(pnpmPins, pin => Assert.EndsWith(" pnpm " + pnpmVersion, pin, StringComparison.Ordinal));
+        Assert.NotEmpty(nodePins);
+        Assert.Single(nodePins.Select(pin => pin[(pin.LastIndexOf(" node ", StringComparison.Ordinal) + 6)..]).Distinct(StringComparer.Ordinal));
     }
 
     [Fact]

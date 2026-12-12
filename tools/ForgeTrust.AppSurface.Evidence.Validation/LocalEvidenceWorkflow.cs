@@ -37,7 +37,7 @@ internal sealed class LocalEvidenceWorkflow
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
     internal async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
     {
-        string[] allowed = ["--operation", "--repository", "--base", "--policy", "--output", "--dotnet", "--scope"];
+        string[] allowed = ["--operation", "--repository", "--base", "--policy", "--output", "--dotnet", "--scope", "--full-coverage"];
         if (options.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new ArgumentException("Unsupported local evidence option.");
         var operation = options.GetValueOrDefault("--operation");
         if (operation is not ("local" or "local-plan")) throw new ArgumentException("Expected local or local-plan.");
@@ -102,6 +102,8 @@ internal sealed class LocalEvidenceWorkflow
             ["--output"] = planDirectory,
             ["--scope"] = options.GetValueOrDefault("--scope", "all"),
         };
+        // Reproduces the main-branch gate locally; the repository workflow validates the value and scope.
+        if (options.TryGetValue("--full-coverage", out var fullCoverage)) common["--full-coverage"] = fullCoverage;
         await RepositoryEvidenceWorkflow.RunAsync(common, cancellationToken);
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(planPath, cancellationToken));
@@ -123,7 +125,8 @@ internal sealed class LocalEvidenceWorkflow
             common["--dotnet"] = dotnet;
             common["--repository"] = repository;
             common["--diff-base"] = changes.BaseCommit;
-            if (plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"))
+            // Both the repository-wide gate and scoped routes score the same pinned local patch.
+            if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
             {
                 var patch = PathUtils.PathUnder(output, "changed.patch");
                 await git.WriteLocalPatchAsync(repository, changes.BaseCommit, changes.Paths, patch, cancellationToken);

@@ -272,6 +272,8 @@ public sealed class LocalEvidenceOutputTests : IDisposable
             "proof/coverage/coverage-gate.md",
             "proof/coverage/coverage-patch-targets.json",
             "proof/coverage/coverage-patch-targets.md",
+            "proof/coverage-scoped/scoped-web-push/evidence-run.log",
+            "proof/coverage-scoped/scoped-web-push/evidence-verify.log",
         };
         var omitted = new[]
         {
@@ -281,6 +283,8 @@ public sealed class LocalEvidenceOutputTests : IDisposable
             "proof/package-checks/artifacts/report.txt",
             "proof/other-producer/output.log",
             "proof/coverage/nested/unlisted.bin",
+            "proof/coverage-scoped/scoped-web-push/changed.patch",
+            "proof/coverage-scoped/scoped-web-push/run/nested.log",
         };
 
         await LocalEvidenceOutput.RunAsync(_repository, "local", GitDirectory, async (scratch, _) =>
@@ -310,6 +314,9 @@ public sealed class LocalEvidenceOutputTests : IDisposable
     [InlineData("proof/package-checks/artifacts", true)]
     [InlineData("feed", false)]
     [InlineData("proof/coverage-staging", false)]
+    [InlineData("proof/coverage-scoped", true)]
+    [InlineData("proof/coverage-scoped/scoped-web-push", true)]
+    [InlineData("proof/coverage-scoped/scoped-web-push/run", false)]
     [InlineData("proof/other-producer", false)]
     [InlineData("proof/package-checks/nuget-packages", false)]
     [InlineData("proof/package-checks/artifacts/nested", false)]

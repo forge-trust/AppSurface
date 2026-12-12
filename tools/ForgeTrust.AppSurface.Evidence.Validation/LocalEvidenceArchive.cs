@@ -24,10 +24,13 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
 
     private static readonly ArchiveDirectory[] ArchiveDirectories =
     [
-        new(RepositoryEvidenceOutputLayout.PlanDirectoryName, recursive: true),
-        new(ProofPrefix + RepositoryEvidenceOutputLayout.ArtifactsDirectoryName, recursive: true),
-        new(ProofPrefix + "coverage", recursive: true, ShouldRetainCoverageFile),
-        new(PackageChecksDirectory + "/artifacts", recursive: false,
+        new(RepositoryEvidenceOutputLayout.PlanDirectoryName, int.MaxValue),
+        new(ProofPrefix + RepositoryEvidenceOutputLayout.ArtifactsDirectoryName, int.MaxValue),
+        new(ProofPrefix + "coverage", int.MaxValue, ShouldRetainCoverageFile),
+        // Each scoped producer directory holds its command logs directly; its nested run/ tree is never entered.
+        new(ProofPrefix + ScopedCoverageProducer.OutputDirectoryName, maximumDepth: 1,
+            static path => path.EndsWith(".log", StringComparison.Ordinal)),
+        new(PackageChecksDirectory + "/artifacts", maximumDepth: 0,
             static path => path.EndsWith(".md", StringComparison.Ordinal)),
     ];
 
@@ -249,17 +252,21 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
                 or "coverage-patch-targets.json" or "coverage-patch-targets.md";
     }
 
-    private sealed class ArchiveDirectory(string path, bool recursive, Func<string, bool>? retainFile = null)
+    /// <param name="path">Directory relative to the run.</param>
+    /// <param name="maximumDepth">How many levels of child directories to enter; zero keeps only direct files.</param>
+    /// <param name="retainFile">Optional filter over the run-relative file path.</param>
+    private sealed class ArchiveDirectory(string path, int maximumDepth, Func<string, bool>? retainFile = null)
     {
         private readonly string _prefix = path + "/";
 
         public bool CanTraverse(string directoryPrefix) =>
             _prefix.StartsWith(directoryPrefix, StringComparison.Ordinal)
-            || (recursive && directoryPrefix.StartsWith(_prefix, StringComparison.Ordinal));
+            || IsWithinDepth(directoryPrefix);
 
         public bool ShouldRetain(string file) =>
-            file.StartsWith(_prefix, StringComparison.Ordinal)
-            && (recursive || !file.AsSpan(_prefix.Length).Contains('/'))
-            && (retainFile?.Invoke(file) ?? true);
+            IsWithinDepth(file) && (retainFile?.Invoke(file) ?? true);
+
+        private bool IsWithinDepth(string path) =>
+            path.StartsWith(_prefix, StringComparison.Ordinal) && path.AsSpan(_prefix.Length).Count('/') <= maximumDepth;
     }
 }
