@@ -30,6 +30,8 @@ The [ordered project inventory](https://github.com/forge-trust/AppSurface/blob/m
 
 The native selection includes Memo and Docs lifecycle tests. The raw reports retain compiler-generated
 async branch points for these paths, so the native tests exercise them before coverage is composed.
+The [coverage-run log replay](../../Cli/ForgeTrust.AppSurface.Cli/README.md#project-log-replay) tests are selected for
+the same reason: raw reports list its async and nested reader classes separately from the merged primary classes.
 
 When a change adds a test class for code in an assembly that the native captures instrument, add the class to
 the selector inventory in the same change. The Windows and macOS captures run only the listed classes; the
