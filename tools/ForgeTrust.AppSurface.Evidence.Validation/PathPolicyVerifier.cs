@@ -9,6 +9,15 @@ using Microsoft.CodeAnalysis.Text;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Typed inputs for a path-policy comparison.</summary>
+/// <param name="Repository">Checkout containing both commits.</param>
+/// <param name="Base">Target ref for a local comparison; exclusive with the event inputs.</param>
+/// <param name="EventFile">Pull request event JSON; requires <paramref name="EventName"/>.</param>
+/// <param name="EventName">Event name; only <c>pull_request</c> is supported.</param>
+/// <param name="Dotnet">Absolute SDK host; null enables environment discovery.</param>
+internal sealed record PathPolicyRequest(string Repository, string? Base = null, string? EventFile = null,
+    string? EventName = null, string? Dotnet = null);
+
 /// <summary>Compares filesystem construction occurrences in two pinned repository snapshots.</summary>
 internal static partial class PathPolicyVerifier
 {
@@ -16,22 +25,18 @@ internal static partial class PathPolicyVerifier
     private static readonly string[] Configurations = [ReleaseConfiguration, "Debug"];
 
     /// <summary>Runs the same committed comparison for an event or a local target ref.</summary>
-    internal static async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
+    /// <param name="request">Checkout and exactly one comparison source.</param>
+    /// <param name="cancellationToken">Cancels Git, restore and analysis work.</param>
+    /// <returns>0 when the policy passes or 1 when a violation is reported.</returns>
+    internal static async Task<int> RunAsync(PathPolicyRequest request, CancellationToken cancellationToken)
     {
-        string[] allowed = ["--operation", "--repository", "--base", "--event-file", "--event-name", "--dotnet"];
-        if (options.Keys.Except(allowed, StringComparer.Ordinal).Any())
-            throw new ArgumentException("Unsupported path-policy option. Run the validator with --help.");
-        if (!options.TryGetValue("--repository", out var repositoryOption) || string.IsNullOrWhiteSpace(repositoryOption))
-            throw new ArgumentException("Path policy requires --repository <checkout>.");
-        var repository = Path.GetFullPath(repositoryOption);
-        var target = options.GetValueOrDefault("--base");
-        var eventFile = options.GetValueOrDefault("--event-file");
-        var eventName = options.GetValueOrDefault("--event-name");
+        var repository = Path.GetFullPath(ValidationInputs.Required(request.Repository, "--repository"));
+        var (_, target, eventFile, eventName, _) = request;
         if ((target is null && (eventFile is null || eventName != "pull_request")) ||
             (target is not null && (eventFile is not null || eventName is not null)))
-            throw new ArgumentException("Choose --base <target-ref> or --event-file <event.json> --event-name pull_request.");
+            throw new ValidationUsageException("Choose --base <target-ref> or --event-file <event.json> --event-name pull_request.");
 
-        var dotnet = DotnetHost.Resolve(options.GetValueOrDefault("--dotnet"));
+        var dotnet = DotnetHost.Resolve(request.Dotnet);
         var git = new RepositoryGitChanges();
         RepositoryChangeSet range;
         try
@@ -45,7 +50,7 @@ internal static partial class PathPolicyVerifier
             throw new InvalidOperationException("Could not verify the PR merge base and head. Fetch the target ref and required Git history. " + exception.Message, exception);
         }
 
-        Console.WriteLine($"C# path policy: {range.BaseCommit}..{range.HeadCommit}");
+        System.Console.WriteLine($"C# path policy: {range.BaseCommit}..{range.HeadCommit}");
         var headTree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
@@ -74,7 +79,7 @@ internal static partial class PathPolicyVerifier
         if (pathsToCompare.Count == 0 && requiredPaths.Count == 0 && headOwners.Count == 0 && partialTypes.Count == 0)
         {
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
-            Console.WriteLine("C# path policy passed with no affected source or exception entries.");
+            System.Console.WriteLine("C# path policy passed with no affected source or exception entries.");
             return 0;
         }
 
@@ -130,7 +135,7 @@ internal static partial class PathPolicyVerifier
             WriteViolations(violations);
 
             if (violations.Count > 0) return 1;
-            Console.WriteLine("C# path policy passed.");
+            System.Console.WriteLine("C# path policy passed.");
             return 0;
         }
         finally
@@ -154,15 +159,15 @@ internal static partial class PathPolicyVerifier
             if (guidance.Length == 1)
             {
                 var advice = guidance[0];
-                Console.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
+                System.Console.Error.WriteLine($"{header} {SafeText(advice.Key)}{related} Owner: {OwnerLabels(advice)}.");
             }
             else
             {
-                Console.Error.WriteLine(header + related);
+                System.Console.Error.WriteLine(header + related);
                 foreach (var advice in guidance)
-                    Console.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
+                    System.Console.Error.WriteLine($"  {SafeText(advice.Key)} Owner: {OwnerLabels(advice)}.");
             }
-            Console.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
+            System.Console.Error.WriteLine($"  For an intentional platform exception, use key {SafeText(finding.ExceptionKey)} " +
                 $"and category {SafeText(finding.Rule)} in {PathPolicyExceptions.RepositoryPath}.");
         }
     }

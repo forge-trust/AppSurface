@@ -1,15 +1,46 @@
 # Repository EvidenceHost acceptance and package validation
 
-AppSurface repository validation has two distinct evidence workflows. `--operation local` and `local-plan` default to the checked-in repository policy; explicit `plan`, `run`, and `verify` use the policy and changed-path, plan, or manifest inputs supplied by the caller. When selected producers execute, `local` and `run` use EvidenceHost and write a manifest; `plan` resolves the policy without execution, and `verify` checks the supplied manifest. CI's separate `--operation collect` snapshots event changes for that policy workflow. The ordinary direct package recipe below runs fixed package journeys outside EvidenceHost and writes `native-validation-receipt.json`; that receipt has no EvidenceHost claim, eligibility, or authority. Use policy-backed operations for changed-path CI evidence, and the direct recipe when validating a supplied package. Both can help when changing [coverage storage](../../guides/coverage-storage.md), package installation, or native Evidence facilities.
+AppSurface repository validation has two distinct evidence workflows. `local` and `local-plan` default to the checked-in repository policy; explicit `plan`, `run`, and `verify` use the policy and changed-path, plan, or manifest inputs supplied by the caller. When selected producers execute, `local` and `run` use EvidenceHost and write a manifest; `plan` resolves the policy without execution, and `verify` checks the supplied manifest. CI's separate `collect` snapshots event changes for that policy workflow. The ordinary direct package recipe below runs fixed package journeys outside EvidenceHost and writes `native-validation-receipt.json`; that receipt has no EvidenceHost claim, eligibility, or authority. Use policy-backed operations for changed-path CI evidence, and the direct recipe when validating a supplied package. Both can help when changing [coverage storage](../../guides/coverage-storage.md), package installation, or native Evidence facilities.
 
 An empty local inventory or the direct package receipt is not a policy-backed empty-profile result. Policy-selected execution can produce the manifest and claim consumed by the repository evidence gate; `verify` checks that manifest.
+
+## Commands and exit codes
+
+The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeTrust.AppSurface.Console/README.md). Each task is a command with its own typed options; run `COMMAND --help` for that command's required options and defaults.
+
+| Command | Use it to |
+| --- | --- |
+| [`local-plan`, `local`](#local-development) | Plan or run the evidence selected for working-tree changes. |
+| [`path-policy`](#repository-filesystem-path-policy) | Check filesystem paths in committed C# changes. |
+| `collect` | Snapshot a GitHub event's changed paths for `plan`. |
+| [`plan`, `run`, `verify`](#policy-backed-evidencehost-manifests-and-claims) | Resolve policy, execute its producers, and check the retained manifest in separate CI jobs. |
+| `collect-coverage`, `capture-native` | Produce coverage inputs for a later `run`. Neither closes an obligation. |
+| `pack-candidate-feed` | Pack a source-bound candidate feed. |
+| [`package-recipe`](#run-the-direct-package-journeys) | Run the fixed package journeys without EvidenceHost. |
+| [`reuse-package-proof`](#packed-producer-reuse-package-proof) | Prove packed CLI and prepared-host reuse. |
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The command succeeded, or help was requested. |
+| `1` | Validation failed. For `path-policy`, a violation was found. |
+| `2` | Usage error: no command, an unknown command or option, or a missing or invalid value. For `path-policy`, any check error. |
+| `130` | The run was cancelled. |
+
+Pitfalls:
+
+- The former `--operation NAME` syntax is rejected with exit code `2`. Put the command name first, as in `local-plan --base origin/main`. The former default mode, selected by `--package` alone, is now `package-recipe --package PATH`.
+- `--version` after a command is the candidate package version. Without a command it prints the validator version.
+- Unexpected failures print only the exception type, because messages can contain child-process output. Use the retained receipt, manifest or journey artifacts for detail. Usage errors print the option at fault.
+- Workflows that check out an older commit must use the syntax of that commit's validator.
+
+Commands bind options and delegate to a workflow type. Add new options to the command and its typed request together, and keep planning or execution logic out of the command. `EvidenceValidationCliApp` owns the exit contract: commands return an outcome and do not throw CliFx exceptions, so a parser failure can't be mistaken for a validation failure.
 
 ## Repository filesystem path policy
 
 Use the same [path policy](../../CONTRIBUTING.md#git-aware-pull-request-check) locally and in PR CI.
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation path-policy --repository . --base origin/main
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- path-policy --repository . --base origin/main
 ```
 
 The `path-policy` operation compares committed `HEAD` with the unique merge base of the selected `--base` ref and `HEAD`. It does not include staged, unstaged, or untracked changes. Fetch the base ref when local history is incomplete. PR CI checks out the immutable event head with full history and passes `--event-file` and `--event-name pull_request` instead of `--base`. The job invokes the same built validator DLL after a locked restore and Release build.
@@ -39,8 +70,8 @@ Exit code `0` means the policy passes. Exit code `1` means a path-policy violati
 Run the same checked-in [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) locally before a push:
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local-plan
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local-plan
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local
 ```
 
 `local-plan` explains the selected profile, producers and obligations without packing or running tests.
@@ -248,7 +279,7 @@ Git base for native fan-in; a local patch override cannot be combined with nativ
 local runs use their source digest and captured patch, with the local workflow checking that digest
 around execution instead of requiring a clean checkout. The local workflow supplies that digest check
 to each coverage checkpoint through an in-process callback. Direct `run --diff-file` calls fail closed;
-use `--operation local` to collect and verify a dirty working tree.
+use `local` to collect and verify a dirty working tree.
 
 ### CI collection overlap and scheduling
 
@@ -262,7 +293,7 @@ that coverage gate. Existing job IDs and required check names remain available. 
 summary and Codecov JUnit upload, so failed tests still publish diagnostics when final acceptance is skipped.
 The full report remains in `coverage-collection-diagnostics`; coverage-report upload stays behind final acceptance.
 
-The internal `--operation collect-coverage --repository <checkout> --dotnet <absolute-host>
+The internal `collect-coverage --repository <checkout> --dotnet <absolute-host>
 --output <fresh-directory>` command runs the same Release collector, complete solution inventory,
 parallelism `2`, explicit exclusive list and automatic exclusivity rules as normal producer execution.
 Supply `--coverage-cli <absolute-installed-appsurface>` to collect through the verified installed CLI;
@@ -286,7 +317,7 @@ from its current run only. Rerun the whole workflow when evidence must be regene
 caches and timing history cannot serve as coverage proof. This receipt checks consistency between trusted
 workflow jobs; it does not authenticate arbitrary artifact producers.
 
-The internal `Program.RunAsync` collection callback is a test seam for option dispatch only; production
+The internal `CoverageCollector` delegate accepted by `Program.RunAsync` is a test seam for option binding only; production
 entrypoints always use `SolutionCoverageProducer.CollectAsync`. Replacing that callback in tests does
 not produce a collection receipt or acceptance evidence.
 
@@ -448,17 +479,17 @@ The internal `RepositoryEvidenceWorkflow` adapter exposes three operations throu
 
 ```bash
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \
-  --operation plan --policy .github/evidence.policy.json \
+  plan --policy .github/evidence.policy.json \
   --changed-paths /absolute/changed-paths.json --output /absolute/fresh-plan
 
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \
-  --operation run --policy .github/evidence.policy.json \
+  run --policy .github/evidence.policy.json \
   --changed-paths /absolute/changed-paths.json --plan /absolute/fresh-plan/evidence-plan.json \
   --output /absolute/fresh-proof --package /absolute/feed/ForgeTrust.AppSurface.Cli.VERSION.nupkg \
   --version VERSION --source-commit COMMIT --dotnet /absolute/dotnet
 
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \
-  --operation verify --policy .github/evidence.policy.json \
+  verify --policy .github/evidence.policy.json \
   --changed-paths /absolute/changed-paths.json --plan /absolute/fresh-plan/evidence-plan.json \
   --manifest /absolute/fresh-proof/evidence-manifest.json --artifact-root /absolute/fresh-proof/artifacts
 ```
@@ -502,7 +533,7 @@ inventory. Missing history and unrepresentable paths fail planning. CI invokes t
 
 ```bash
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \
-  --operation collect --repository /absolute/checkout --event-file /absolute/event.json \
+  collect --repository /absolute/checkout --event-file /absolute/event.json \
   --event-name pull_request --workflow-sha WORKFLOW_SHA --output /absolute/fresh-changes
 ```
 
@@ -531,12 +562,12 @@ Build a candidate CLI package with its real source commit in NuGet repository me
 
 ```bash
 dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- \
-  --package /absolute/feed/ForgeTrust.AppSurface.Cli.VERSION.nupkg \
+  package-recipe --package /absolute/feed/ForgeTrust.AppSurface.Cli.VERSION.nupkg \
   --version VERSION --source-commit COMMIT \
   --dotnet /absolute/dotnet --output /absolute/fresh-evidence
 ```
 
-This direct mode is selected when no `--operation` or repository policy/plan/manifest input options (`--policy`, `--changed-paths`, `--plan`, `--manifest`, or `--artifact-root`) are supplied. On Windows, supply absolute Windows paths to the same options. The tool passes arguments directly to processes and does not interpolate a shell command. `--help` lists all options. `--mode storage` selects the packed storage journey, `--mode consumer` selects the installed consumer, and the default `all` requires both to pass. `--repository` defaults to the current checkout; `--scratch-parent` defaults to the platform temporary directory; `--maximum-scratch-bytes` defaults to 2 GiB per producer and `--minimum-free-bytes` to 1 GiB. `--consumer-profile` and `--fan-in-request` add the explicitly supplied consumer or native fan-in input described below.
+`package-recipe` does not accept repository policy, plan or manifest inputs. On Windows, supply absolute Windows paths to the same options. The tool passes arguments directly to processes and does not interpolate a shell command. `package-recipe --help` lists all options. `--mode storage` selects the packed storage journey, `--mode consumer` selects the installed consumer, and the default `all` requires both to pass. `--repository` defaults to the current checkout; `--scratch-parent` defaults to the platform temporary directory; `--maximum-scratch-bytes` defaults to 2 GiB per producer and `--minimum-free-bytes` to 1 GiB. `--consumer-profile` and `--fan-in-request` add the explicitly supplied consumer or native fan-in input described below.
 
 The storage producer has a 600-second declared deadline. It extracts the package into an owned workspace and verifies its package ID, exact version and source metadata. It then runs read-only status, first and repeated merge, invalid input, maintenance preview, pin, restore, overwrite refusal, unpin, and explicit expiry. Hashes of the published original-file inventory must match restored bytes; current and restored outputs must survive maintenance. Regenerated metadata is checked under its documented contract rather than treated as an original archived file.
 
@@ -553,7 +584,7 @@ Build the validator from the repository root. To build an eight-package candidat
 ```bash
 dotnet build tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \
-  --operation pack-candidate-feed --mode reuse --repository . \
+  pack-candidate-feed --mode reuse --repository . \
   --output /absolute/fresh-feed --version EXACT_VERSION --source-commit FULL_SOURCE_COMMIT --dotnet /absolute/dotnet
 ```
 
@@ -567,7 +598,7 @@ Pass the candidate feed to the proof with all five required values:
 
 ```bash
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \
-  --operation reuse-package-proof \
+  reuse-package-proof \
   --feed /absolute/candidate-feed \
   --version EXACT_VERSION \
   --source-commit FULL_SOURCE_COMMIT \
@@ -575,7 +606,7 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
   --output /absolute/fresh-proof
 ```
 
-This operation accepts only `--operation`, `--feed`, `--version`, `--source-commit`, `--dotnet`, and `--output`. All are required and there are no option defaults. The feed must contain same-version packages for `ForgeTrust.AppSurface.Cli`, `ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`, `ForgeTrust.AppSurface.Evidence.Readiness`, `ForgeTrust.AppSurface.Evidence.Coverage`, `ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. `ForgeTrust.AppSurface.Evidence.Cli` is checked as well when it is separately packed into the feed. The candidate version and private dependency edges must match exactly, and every package's repository commit metadata must match the supplied 40- or 64-character source commit. The selected .NET host must resolve the exact SDK pinned by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json) when the validator was built. The validator copies its embedded configuration into scratch and records the verified SDK version in `proof.json`.
+This command accepts only `--feed`, `--version`, `--source-commit`, `--dotnet`, and `--output`. All are required and there are no option defaults. The feed must contain same-version packages for `ForgeTrust.AppSurface.Cli`, `ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`, `ForgeTrust.AppSurface.Evidence.Readiness`, `ForgeTrust.AppSurface.Evidence.Coverage`, `ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. `ForgeTrust.AppSurface.Evidence.Cli` is checked as well when it is separately packed into the feed. The candidate version and private dependency edges must match exactly, and every package's repository commit metadata must match the supplied 40- or 64-character source commit. The selected .NET host must resolve the exact SDK pinned by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json) when the validator was built. The validator copies its embedded configuration into scratch and records the verified SDK version in `proof.json`.
 
 The output path must be fresh and outside both the checkout and candidate feed. Feed admission happens before output creation. A successful proof requires `proof.json`. For a caught failure after admission, the command prints the original diagnostic and attempts to write `proof.json`. If that write fails, it prints a second diagnostic and still exits with failure. Caller cancellation or external termination can leave only the stage logs. Each `<stage>.log` is first written immediately before process launch as JSON containing `stage`, `state: "starting"`, and `startedAtUtc`. If `Process.Start` fails, that marker is removed. For a launched stage, the marker remains during execution and is replaced with captured, redacted output only after the child exits and its output streams are collected. A starting marker is diagnostic only. It does not prove process settlement or acceptance by a gate. The operation returns zero only after all recorded assertions pass. Its audit journey requires `VerifiedReceiptCompared=true` in the CLI summary: a fresh run without a verified candidate cannot satisfy that assertion, even when its coverage gate passes.
 
@@ -666,7 +697,7 @@ The internal `NativeValidationReceiptCodec` seals and verifies this format again
 | `EvidenceHostClaim`, `EvidenceHostEligibility`, `EvidenceHostProofProduced` | Always `none`, `none`, and `false`. Verification rejects authority-bearing values. |
 | `ReceiptDigest` | SHA-256 of canonical receipt JSON with this field empty. Verification also checks the original plan and declaration identities. |
 
-The exit code follows the finalized receipt: `passed` returns 0, `failed` returns 1, and `cancelled` returns 130. Exit zero requires every selected journey, declared assertion, required artifact, and cleanup to pass. Cancellation during a running recipe records a cancelled receipt after joined work and cleanup when possible; an interrupt after receipt finalization does not change that recorded outcome or its exit code. Cancellation during preflight can return 130 before receipt publication. Work that does not join is a failure: it returns 1 and prevents receipt publication, including when caller cancellation initiated the stop. This receipt is not accepted by `appsurface evidence verify` or the repository manifest gate; use the policy-backed `--operation` workflow for those claims.
+The exit code follows the finalized receipt: `passed` returns 0, `failed` returns 1, and `cancelled` returns 130. Exit zero requires every selected journey, declared assertion, required artifact, and cleanup to pass. Cancellation during a running recipe records a cancelled receipt after joined work and cleanup when possible; an interrupt after receipt finalization does not change that recorded outcome or its exit code. Cancellation during preflight can return 130 before receipt publication. Work that does not join is a failure: it returns 1 and prevents receipt publication, including when caller cancellation initiated the stop. This receipt is not accepted by `appsurface evidence verify` or the repository manifest gate; use the [policy-backed commands](#policy-backed-evidencehost-manifests-and-claims) for those claims.
 
 ## Policy-backed EvidenceHost manifests and claims
 

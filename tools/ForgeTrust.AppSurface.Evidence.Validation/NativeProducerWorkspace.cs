@@ -36,7 +36,7 @@ internal sealed class NativeProducerWorkspace : IAsyncDisposable
         if (exception.CleanupUnconfirmed && Interlocked.Exchange(ref _cleanupUnconfirmed, 1) == 0)
         {
             _workspace.ReleaseOwnership();
-            Console.Error.WriteLine("Native producer scratch retained for inspection: " + RootPath);
+            System.Console.Error.WriteLine("Native producer scratch retained for inspection: " + RootPath);
         }
     }
 

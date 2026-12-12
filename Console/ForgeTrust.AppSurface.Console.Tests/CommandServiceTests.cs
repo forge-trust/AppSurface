@@ -302,6 +302,34 @@ public partial class CommandServiceTests
         }
     }
 
+    [Theory]
+    [InlineData("test-cmd", 0)]
+    [InlineData("test-cmd --unknownFlag123", 1)]
+    public async Task ExecuteCommandAsync_ReturnsTheCliResultWithoutChangingTheProcessExitCode(string commandLine, int expected)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IConsole>(new FakeInMemoryConsole());
+        services.AddTransient<TestCommand>();
+        await using var provider = services.BuildServiceProvider();
+        var service = new CommandService([new TestCommand()], new StartupContext(commandLine.Split(' '), new TestModule()),
+            new LevenshteinOptionSuggester());
+        var previousExitCode = Environment.ExitCode;
+        var previousProvider = CommandService.PrimaryServiceProvider;
+        try
+        {
+            CommandService.PrimaryServiceProvider = provider;
+            Environment.ExitCode = 42;
+
+            Assert.Equal(expected, await service.ExecuteCommandAsync());
+            Assert.Equal(42, Environment.ExitCode);
+        }
+        finally
+        {
+            Environment.ExitCode = previousExitCode;
+            CommandService.PrimaryServiceProvider = previousProvider;
+        }
+    }
+
     [Fact]
     public async Task RunAsync_UnrecognizedCommand_FailsAndChecksUnknownOptions()
     {

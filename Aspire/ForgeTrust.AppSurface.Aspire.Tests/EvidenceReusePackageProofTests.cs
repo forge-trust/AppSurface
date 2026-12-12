@@ -649,11 +649,11 @@ public sealed class EvidenceReusePackageProofTests
         using var scratch = new ProofScratch();
         var output = TestPathUtils.PathUnder(scratch.Root, "output");
         var result = await ForgeTrust.AppSurface.Evidence.Validation.Program.RunAsync(
-            ["--operation", "reuse-package-proof", "--feed", fixture.Root, "--version", Version,
+            ["reuse-package-proof", "--feed", fixture.Root, "--version", Version,
                 "--source-commit", Commit, "--dotnet", typeof(EvidenceReusePackageProofTests).Assembly.Location,
                 "--output", output, unrelatedOption, "caller-owned" ]);
 
-        Assert.Equal(1, result);
+        Assert.Equal(2, result);
         Assert.False(Directory.Exists(output));
     }
 

@@ -1,0 +1,66 @@
+using CliFx.Binding;
+using CliFx.Infrastructure;
+
+namespace ForgeTrust.AppSurface.Evidence.Validation.Commands;
+
+/// <summary>Binds the options shared by local planning and execution.</summary>
+/// <param name="invocation">Current invocation state.</param>
+internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
+{
+    /// <summary>Gets or sets the Git worktree root.</summary>
+    [CommandOption("repository", Description = "Git worktree root. Defaults to the current directory.")]
+    public string? Repository { get; set; }
+
+    /// <summary>Gets or sets the revision whose merge base bounds the inventory.</summary>
+    [CommandOption("base", Description = "Revision to compare with, through its merge base.")]
+    public string Base { get; set; } = "origin/main";
+
+    /// <summary>Gets or sets the evidence policy path.</summary>
+    [CommandOption("policy", Description = "Evidence policy. Defaults to .github/evidence.policy.json in the repository.")]
+    public string? Policy { get; set; }
+
+    /// <summary>Gets or sets an explicit fresh output directory.</summary>
+    [CommandOption("output", Description = "Fresh directory for complete unpacked results. Defaults to a compact archive under TestResults/repository-evidence/local.")]
+    public string? Output { get; set; }
+
+    /// <summary>Gets or sets an explicit SDK host.</summary>
+    [CommandOption("dotnet", Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
+    public string? Dotnet { get; set; }
+
+    /// <summary>Gets or sets the execution lane.</summary>
+    [CommandOption("scope", Description = "Producers to select: all, native, coverage or packages.")]
+    public string Scope { get; set; } = "all";
+
+    /// <summary>Gets whether to stop after resolving the plan.</summary>
+    protected abstract bool PlanOnly { get; }
+
+    /// <inheritdoc />
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
+        new LocalEvidenceWorkflow().RunAsync(new LocalEvidenceRequest(PlanOnly)
+        {
+            Repository = Repository,
+            Base = Base,
+            Policy = Policy,
+            Output = Output,
+            Dotnet = Dotnet,
+            Scope = Scope,
+        }, cancellationToken);
+}
+
+/// <summary>Runs the producers selected for local changes.</summary>
+/// <param name="invocation">Current invocation state.</param>
+[Command("local", Description = "Run the evidence selected for committed, staged, unstaged and untracked changes.")]
+internal sealed partial class LocalCommand(EvidenceValidationInvocation invocation) : LocalCommandBase(invocation)
+{
+    /// <inheritdoc />
+    protected override bool PlanOnly => false;
+}
+
+/// <summary>Resolves local changes without executing a producer.</summary>
+/// <param name="invocation">Current invocation state.</param>
+[Command("local-plan", Description = "Show the evidence selected for local changes without running it.")]
+internal sealed partial class LocalPlanCommand(EvidenceValidationInvocation invocation) : LocalCommandBase(invocation)
+{
+    /// <inheritdoc />
+    protected override bool PlanOnly => true;
+}

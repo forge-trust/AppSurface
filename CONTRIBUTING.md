@@ -95,7 +95,7 @@ The hand-built string rule permits strings used only as URLs, display text, or f
 Run this committed-head comparison from the repository root before opening a pull request.
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation path-policy --repository . --base origin/main
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- path-policy --repository . --base origin/main
 ```
 
 This command compares committed `HEAD` with the unique merge base of `origin/main` and `HEAD`. Staged, unstaged, and untracked edits do not enter the comparison. Commit the intended changes first, and fetch `origin/main` if its history is missing.
@@ -103,6 +103,17 @@ This command compares committed `HEAD` with the unique merge base of `origin/mai
 Exit code `0` means the policy passes. Exit code `1` reports a path-policy violation. Exit code `2` means the check could not establish a trustworthy comparison or source context, or an exception is invalid, stale, expired, or ambiguous. Exit code `130` means the run was cancelled. For a violation, use the reported helper guidance and rerun the command. For a check error, follow the diagnostic to restore required Git history or source context, resolve an ambiguous edit, or update/remove the exact exception through review. Do not add an exception to hide a missing comparison or analysis input. Rerun after cancellation.
 
 For full fixture paths, use `TestPathUtils.PathUnder`. Use `TestPathUtils.RelativePath` for a validated relative fixture string. In production, use `PathUtils.PathUnder`. Preserve the root and every child segment, including array entries and named arguments. When a suggestion cannot safely unpack spans, side effects, or a complex expression, rewrite the expression into explicit segments before constructing the path. See the [test path helper guidance](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#policy-failures) and the [validator reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#repository-filesystem-path-policy).
+
+## Command-line tools
+
+Build first-party command-line tools, including executables under `tools/`, on [`ForgeTrust.AppSurface.Console`](./Console/ForgeTrust.AppSurface.Console/README.md). Do not parse `args` by hand. The shared runtime supplies command help, required-option and type checks, and typo suggestions, so each tool does not need its own version of them.
+
+- Give each task a named command with typed options. Do not select behavior with an `--operation` option or infer it from which options are present.
+- Keep commands thin. Bind options, pass a typed request to a workflow type, and test that type directly.
+- Document exit codes in the tool README. CliFx returns `1` for usage errors; when callers need to tell those apart from a domain failure, map them at the runner as the [validation tool](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#commands-and-exit-codes) does.
+- When renaming commands, update workflows, scripts and docs in the same change. Leave callers that check out a pinned older commit on that commit's syntax.
+
+This rule covers executables that a person or workflow runs. MSBuild tasks, file-based example programs and test fixtures may use what fits. Put the reason for any other exception in the tool README. Existing tools that still need migration: [PackageIndex](https://github.com/forge-trust/AppSurface/issues/977), [Coverage.Dogfood](https://github.com/forge-trust/AppSurface/issues/978), [MarkdownSnippets](https://github.com/forge-trust/AppSurface/issues/979), [Durable.AdoptionMetrics](https://github.com/forge-trust/AppSurface/issues/980).
 
 ## Testing child processes
 
@@ -150,8 +161,8 @@ For routine edit and review cycles, run the build and focused tests for the affe
 Before pushing substantive changes, run the repository-selected final evidence after the last relevant edit. Run a separate full-solution build or test pass when needed to cover an obligation outside that selection.
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local-plan
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local-plan
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local
 ```
 
 The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. Give `--output` a fresh path when you need all raw outputs from a particular run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.

@@ -47,7 +47,7 @@ public sealed class NativeEvidenceValidationTests
             var hostPath = await runner.RunAsync(new EvidenceCommandRequest(dotnet, ["--list-sdks"], repository, TimeSpan.FromSeconds(30)));
             Assert.Equal(0, hostPath.ExitCode);
             var resolvedHost = Path.IsPathFullyQualified(dotnet) ? dotnet : TestDotnetHost.Resolve();
-            var arguments = new List<string> { "--package", Path.Join(feed, "ForgeTrust.AppSurface.Cli.0.0.0-native-evidence-tests.nupkg"),
+            var arguments = new List<string> { "package-recipe", "--package", TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli.0.0.0-native-evidence-tests.nupkg"),
                 "--version", "0.0.0-native-evidence-tests", "--source-commit", identity.StandardOutput.Trim(), "--dotnet", resolvedHost,
                 "--repository", repository, "--scratch-parent", parent, "--output", output };
             if (external)

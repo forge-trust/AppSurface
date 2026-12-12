@@ -8042,8 +8042,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.DoesNotMatch(disabledRuntimeResolutionSetting, codeQualityWorkflow);
         Assert.Contains("ForgeTrust.AppSurface.Web.Tailwind.Runtime.linux-x64.csproj", vcsIgnoreParityWorkflow, StringComparison.Ordinal);
         Assert.Contains("Run and verify scoped package evidence", packageGateWorkflow, StringComparison.Ordinal);
-        Assert.Contains("--operation run --scope packages", packageGateWorkflow, StringComparison.Ordinal);
-        Assert.Contains("--operation verify --scope packages", packageGateWorkflow, StringComparison.Ordinal);
+        Assert.Contains("run --scope packages", packageGateWorkflow, StringComparison.Ordinal);
+        Assert.Contains("verify --scope packages", packageGateWorkflow, StringComparison.Ordinal);
         Assert.Contains("--policy .github/evidence.policy.json", packageGateWorkflow, StringComparison.Ordinal);
         Assert.Contains("--manifest \"$proof/evidence-manifest.json\" --artifact-root \"$proof/artifacts\"", packageGateWorkflow, StringComparison.Ordinal);
         Assert.Contains("package-evidence-*/package-checks/artifacts/durable-template-consumer-proof.json", packageGateWorkflow, StringComparison.Ordinal);

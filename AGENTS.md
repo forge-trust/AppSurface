@@ -20,6 +20,10 @@ These guidelines apply to all changes made in this repository.
 - Use the shared path utility whenever it provides the operation. For every new or changed path built beneath a known root, use `PathUtils.PathUnder` in framework code and `TestPathUtils.PathUnder` in test fixtures and assertions. This includes literal children, generated filenames, and expected paths.
 - Review direct `Path.Combine`, `Path.Join`, two-argument `Path.GetFullPath`, and hand-built path strings against that rule. Use `System.IO.Path` directly for operations the utilities do not cover, such as extracting a filename. See the [filesystem path policy](./CONTRIBUTING.md#filesystem-paths).
 
+### Command-line tools
+
+- Build first-party CLIs, including executables under `tools/`, on `ForgeTrust.AppSurface.Console` with named commands and typed options. Do not parse `args` by hand. See the [command-line tool policy](./CONTRIBUTING.md#command-line-tools).
+
 ### Tests
 
 - Aim for nearly 100% branch verification coverage, especially in changed code and critical execution paths.

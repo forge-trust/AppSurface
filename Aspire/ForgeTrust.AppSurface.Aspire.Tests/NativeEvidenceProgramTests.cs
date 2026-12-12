@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -30,7 +31,7 @@ public sealed class NativeEvidenceProgramTests
             await File.WriteAllTextAsync(requestPath, JsonSerializer.Serialize(request, Program.JsonOptions));
             var output = Path.Join(root, "evidence");
 
-            var result = await InvokeAsync(["--package", package, "--version", "1.0.0", "--source-commit", "source",
+            var result = await InvokeAsync(["package-recipe", "--package", package, "--version", "1.0.0", "--source-commit", "source",
                 "--dotnet", TestDotnetHost.Resolve(), "--output", output, "--mode", "storage", "--scratch-parent", root,
                 "--fan-in-request", requestPath]);
 
@@ -62,19 +63,97 @@ public sealed class NativeEvidenceProgramTests
         var result = await InvokeAsync([]);
 
         Assert.Equal(2, result.ExitCode);
-        Assert.Contains("--package <candidate.nupkg>", result.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("--output <fresh-evidence-directory>", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("COMMANDS", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("package-recipe", result.StandardOutput, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task Help_ReturnsZeroAndPrintsUsage()
+    public async Task Help_ReturnsZeroAndListsEveryCommand()
     {
         var result = await InvokeAsync(["--help"]);
 
         Assert.Equal(0, result.ExitCode);
-        Assert.Contains("AppSurface package recipes and repository EvidenceHost operations", result.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("--scope all|native|coverage|packages", result.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("--native-coverage-contract-version 2|3 (default 2)", result.StandardOutput, StringComparison.Ordinal);
+        foreach (var command in new[] { "local", "local-plan", "path-policy", "collect", "plan", "run", "verify",
+            "collect-coverage", "capture-native", "package-recipe", "pack-candidate-feed", "reuse-package-proof" })
+            Assert.Matches($@"(?m)^\s+{command}\s{{2,}}\S", result.StandardOutput);
+    }
+
+    [Fact]
+    public async Task CommandHelp_ReturnsZeroAndDocumentsRequiredOptionsDefaultsAndChoices()
+    {
+        var result = await InvokeAsync(["run", "--help"]);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("run --plan <value>", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("all, native, coverage or packages. Default: <all>.", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("Native capture contract, 2 or 3. Defaults to 2", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("--operation local", "--operation")]
+    [InlineData("--package candidate.nupkg", "--package")]
+    [InlineData("colect", "colect")]
+    [InlineData("local-plan --bsae main", "--bsae")]
+    [InlineData("run --policy a --changed-paths b --plan c --output d --native-coverage-contract-version 4", "--native-coverage-contract-version")]
+    [InlineData("package-recipe --package a --version 1 --source-commit b --dotnet c --output d --maximum-scratch-bytes many", "--maximum-scratch-bytes")]
+    public async Task UsageErrors_ReturnTwoAndNameTheRejectedInput(string commandLine, string rejected)
+    {
+        var result = await InvokeAsync(commandLine.Split(' '));
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(rejected, result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain(" at ", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EntryPoint_ReturnsOutcomesWithoutSettingTheProcessExitCode()
+    {
+        var previousExitCode = Environment.ExitCode;
+
+        Assert.Equal(0, await Program.Main(["--help"]));
+        Assert.Equal(2, await Program.Main(["collect"]));
+
+        Assert.Equal(previousExitCode, Environment.ExitCode);
+    }
+
+    [Fact]
+    public async Task UnexpectedFailure_ReportsOnlyTheExceptionType()
+    {
+        using var fixture = new NativeCaptureFixture();
+
+        var result = await InvokeAsync(["collect-coverage", "--repository", fixture.Repository, "--dotnet", TestDotnetHost.Resolve(),
+            "--output", TestPathUtils.PathUnder(fixture.Root, "collection")],
+            collectCoverage: (_, _) => throw new InvalidDataException("secret child output"));
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("Validation failed: InvalidDataException.", result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FatalFailure_IsNotReportedAsAUsageError()
+    {
+        using var fixture = new NativeCaptureFixture();
+
+        var result = await InvokeAsync(["collect-coverage", "--repository", fixture.Repository, "--dotnet", TestDotnetHost.Resolve(),
+            "--output", TestPathUtils.PathUnder(fixture.Root, "collection")],
+            collectCoverage: (_, _) => throw new OutOfMemoryException());
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.DoesNotContain("Validation failed", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("collect --repository . --event-file event.json --event-name push --output", "--output")]
+    [InlineData("reuse-package-proof --version 1 --source-commit a --dotnet dotnet --output out --feed", "--feed")]
+    [InlineData("plan --changed-paths paths.json --output out --policy", "--policy")]
+    [InlineData("path-policy --base main --repository", "--repository")]
+    public async Task BlankRequiredValues_AreUsageErrors(string commandLine, string option)
+    {
+        var result = await InvokeAsync([.. commandLine.Split(' '), " "]);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(option, result.StandardError, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -86,7 +165,7 @@ public sealed class NativeEvidenceProgramTests
         try
         {
             var feed = TestPathUtils.PathUnder(root, "candidate-feed");
-            var result = await InvokeAsync(["--operation", "pack-candidate-feed", "--mode", "reuse",
+            var result = await InvokeAsync(["pack-candidate-feed", "--mode", "reuse",
                 "--repository", root, "--output", feed, "--version", invalidVersion ? "bad/version" : "1.0.0",
                 "--source-commit", invalidVersion ? new string('a', 40) : new string('z', 40),
                 "--dotnet", TestDotnetHost.Resolve()]);
@@ -105,12 +184,12 @@ public sealed class NativeEvidenceProgramTests
         try
         {
             var feed = TestPathUtils.PathUnder(root, "candidate-feed");
-            var result = await InvokeAsync(["--operation", "pack-candidate-feed", "--mode", "reuse",
+            var result = await InvokeAsync(["pack-candidate-feed", "--mode", "reuse",
                 "--repository", root, "--output", feed, "--version", "1.0.0", "--source-commit", new string('a', 40),
                 "--dotnet", TestDotnetHost.Resolve(), "--no-restore", "invalid"]);
 
-            Assert.Equal(1, result.ExitCode);
-            Assert.Contains("Validation failed: ArgumentException.", result.StandardError, StringComparison.Ordinal);
+            Assert.Equal(2, result.ExitCode);
+            Assert.Contains("--no-restore", result.StandardError, StringComparison.Ordinal);
             Assert.False(Directory.Exists(feed));
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -123,12 +202,12 @@ public sealed class NativeEvidenceProgramTests
         try
         {
             var output = TestPathUtils.PathUnder(root, "recipe-output");
-            var result = await InvokeAsync(["--package", TestPathUtils.PathUnder(root, "candidate.nupkg"),
+            var result = await InvokeAsync(["package-recipe", "--package", TestPathUtils.PathUnder(root, "candidate.nupkg"),
                 "--repository", root, "--output", output, "--version", "1.0.0", "--source-commit", new string('a', 40),
                 "--dotnet", TestDotnetHost.Resolve(), "--mode", "storage", "--no-restore", "true"]);
 
-            Assert.Equal(1, result.ExitCode);
-            Assert.Contains("Validation failed: ArgumentException.", result.StandardError, StringComparison.Ordinal);
+            Assert.Equal(2, result.ExitCode);
+            Assert.Contains("--no-restore", result.StandardError, StringComparison.Ordinal);
             Assert.False(Directory.Exists(output));
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -143,7 +222,7 @@ public sealed class NativeEvidenceProgramTests
             var feed = TestPathUtils.PathUnder(root, "candidate-feed");
             Directory.CreateDirectory(feed);
 
-            var result = await InvokeAsync(["--operation", "pack-candidate-feed", "--mode", "extend-neutral",
+            var result = await InvokeAsync(["pack-candidate-feed", "--mode", "extend-neutral",
                 "--repository", root, "--output", feed, "--version", "1.0.0", "--source-commit", new string('a', 40),
                 "--dotnet", TestDotnetHost.Resolve()]);
 
@@ -175,7 +254,7 @@ public sealed class NativeEvidenceProgramTests
             foreach (var (archiveName, contents) in sentinelFiles)
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(feed, archiveName), contents);
 
-            var result = await InvokeAsync(["--operation", "pack-candidate-feed", "--mode", "extend-neutral",
+            var result = await InvokeAsync(["pack-candidate-feed", "--mode", "extend-neutral",
                 "--repository", root, "--output", feed, "--version", "1.0.0", "--source-commit", new string('a', 40),
                 "--dotnet", TestDotnetHost.Resolve()]);
 
@@ -371,8 +450,8 @@ public sealed class NativeEvidenceProgramTests
 
             var result = await InvokeAsync(args.ToArray());
 
-            Assert.Equal(1, result.ExitCode);
-            Assert.Contains("Validation failed: ArgumentException.", result.StandardError, StringComparison.Ordinal);
+            Assert.Equal(2, result.ExitCode);
+            Assert.Contains(failure switch { "invalid-mode" => "--mode", "missing-host" => "dotnet", _ => "--report" }, result.StandardError, StringComparison.Ordinal);
             Assert.False(Directory.Exists(feed));
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -383,10 +462,10 @@ public sealed class NativeEvidenceProgramTests
     {
         using var fixture = new NativeCaptureFixture();
         var output = TestPathUtils.PathUnder(fixture.Root, "evidence");
-        var result = await InvokeAsync(["--operation", "local-plan", "--output", output, "--feed", fixture.Root]);
+        var result = await InvokeAsync(["local-plan", "--output", output, "--feed", fixture.Root]);
 
-        Assert.Equal(1, result.ExitCode);
-        Assert.Contains("ArgumentException", result.StandardError, StringComparison.Ordinal);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("--feed", result.StandardError, StringComparison.Ordinal);
         Assert.False(Directory.Exists(output));
     }
 
@@ -397,12 +476,12 @@ public sealed class NativeEvidenceProgramTests
         var package = Path.Join(fixture.Root, "candidate.nupkg");
         await File.WriteAllBytesAsync(package, []);
         var output = Path.Join(fixture.Root, "evidence");
-        var result = await InvokeAsync(["--package", package, "--version", "1.0.0", "--source-commit", "source",
+        var result = await InvokeAsync(["package-recipe", "--package", package, "--version", "1.0.0", "--source-commit", "source",
             "--dotnet", TestDotnetHost.Resolve(), "--output", output, "--mode", "storage", "--scratch-parent", fixture.Root,
             "--native-coverage-contract-version", "3"]);
 
-        Assert.Equal(1, result.ExitCode);
-        Assert.Contains("Validation failed: ArgumentException.", result.StandardError, StringComparison.Ordinal);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("--native-coverage-contract-version", result.StandardError, StringComparison.Ordinal);
         Assert.False(Directory.Exists(output));
     }
 
@@ -415,7 +494,7 @@ public sealed class NativeEvidenceProgramTests
         using var fixture = new NativeCaptureFixture();
         var output = Path.Join(fixture.Root, "collection");
         var timings = Path.Join(fixture.Root, "prior-timings.json");
-        var args = new List<string> { "--operation", "collect-coverage", "--repository", fixture.Repository,
+        var args = new List<string> { "collect-coverage", "--repository", fixture.Repository,
             "--dotnet", TestDotnetHost.Resolve(), "--output", output };
         if (history) args.AddRange(["--coverage-schedule-timings", relativeHistory ? Path.GetRelativePath(Directory.GetCurrentDirectory(), timings) : timings]);
         RepositoryCheckSettings? observed = null;
@@ -424,7 +503,8 @@ public sealed class NativeEvidenceProgramTests
         var result = await Program.RunAsync(args.ToArray(), cancellation.Token, (settings, token) =>
         {
             observed = settings;
-            Assert.Equal(cancellation.Token, token);
+            cancellation.Cancel();
+            Assert.True(token.IsCancellationRequested);
             return Task.CompletedTask;
         });
 
@@ -447,7 +527,7 @@ public sealed class NativeEvidenceProgramTests
         var host = TestDotnetHost.Resolve();
         RepositoryCheckSettings? observed = null;
 
-        var result = await Program.RunAsync(["--operation", "collect-coverage", "--repository", fixture.Repository,
+        var result = await Program.RunAsync(["collect-coverage", "--repository", fixture.Repository,
             "--dotnet", host, "--coverage-cli", host, "--output", output], collectCoverage: (settings, _) =>
         {
             observed = settings;
@@ -469,7 +549,7 @@ public sealed class NativeEvidenceProgramTests
     {
         using var fixture = new NativeCaptureFixture();
         var output = Path.Join(fixture.Root, "collection");
-        var args = new List<string> { "--operation", "collect-coverage" };
+        var args = new List<string> { "collect-coverage" };
         if (failure != "missing-repository") args.AddRange(["--repository", fixture.Repository]);
         if (failure != "missing-host") args.AddRange(["--dotnet", TestDotnetHost.Resolve()]);
         if (failure != "missing-output") args.AddRange(["--output", output]);
@@ -478,7 +558,7 @@ public sealed class NativeEvidenceProgramTests
         var result = await Program.RunAsync(args.ToArray(), collectCoverage: (_, _) =>
             throw new Xunit.Sdk.XunitException("Invalid input must not start collection."));
 
-        Assert.Equal(1, result);
+        Assert.Equal(2, result);
         Assert.False(Directory.Exists(output));
     }
 
@@ -492,13 +572,14 @@ public sealed class NativeEvidenceProgramTests
         var output = Path.Join(fixture.Root, "collection");
         if (failure == "directory") Directory.CreateDirectory(output);
         if (failure == "file") await File.WriteAllTextAsync(output, "caller-owned");
-        var args = new List<string> { "--operation", "collect", "--output", output };
+        var args = new List<string> { "collect", "--repository", fixture.Repository, "--event-file", "event.json",
+            "--event-name", "push", "--output", output };
         if (failure == "unsupported-option") args.AddRange(["--scope", "coverage"]);
 
         var result = await InvokeAsync(args.ToArray());
 
-        Assert.Equal(1, result.ExitCode);
-        Assert.Contains("ArgumentException", result.StandardError, StringComparison.Ordinal);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(failure == "unsupported-option" ? "--scope" : "--output", result.StandardError, StringComparison.Ordinal);
         if (failure == "file") Assert.Equal("caller-owned", await File.ReadAllTextAsync(output));
         if (failure == "directory") Assert.Empty(Directory.EnumerateFileSystemEntries(output));
         if (failure == "unsupported-option") Assert.False(Directory.Exists(output));
@@ -514,7 +595,7 @@ public sealed class NativeEvidenceProgramTests
         var policy = Path.Join(fixture.Root, "policy.json");
         File.Copy(Path.Join(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "evidence.policy.json"), policy);
 
-        var result = await InvokeAsync(["--operation", operation, "--repository", fixture.Repository,
+        var result = await InvokeAsync([operation, "--repository", fixture.Repository,
             "--base", fixture.Commit, "--policy", policy, "--output", output]);
 
         Assert.Equal(0, result.ExitCode);
@@ -539,7 +620,7 @@ public sealed class NativeEvidenceProgramTests
         try
         {
             foreach (var (key, value) in runValues) Environment.SetEnvironmentVariable(key, value);
-            var result = await InvokeAsync(["--operation", "capture-native", "--repository", fixture.Repository,
+            var result = await InvokeAsync(["capture-native", "--repository", fixture.Repository,
                 "--report", fixture.Report, "--raw-report", fixture.RawReport, "--output", fixture.Output,
                 "--dotnet", TestDotnetHost.Resolve()]);
 
@@ -580,7 +661,7 @@ public sealed class NativeEvidenceProgramTests
             ["GITHUB_RUN_ATTEMPT"] = "2",
         };
         var previous = runValues.ToDictionary(pair => pair.Key, pair => Environment.GetEnvironmentVariable(pair.Key));
-        var args = new List<string> { "--operation", "capture-native", "--repository", fixture.Repository,
+        var args = new List<string> { "capture-native", "--repository", fixture.Repository,
             "--report", fixture.Report, "--raw-report", fixture.RawReport, "--output", fixture.Output,
             "--dotnet", failure == "missing-host" ? Path.Join(fixture.Root, "missing-dotnet") : TestDotnetHost.Resolve() };
         if (failure == "dirty") await File.WriteAllTextAsync(Path.Join(fixture.Repository, "dirty.txt"), "dirty");
@@ -597,13 +678,13 @@ public sealed class NativeEvidenceProgramTests
         {
             var result = await InvokeAsync(args.ToArray());
 
-            Assert.Equal(1, result.ExitCode);
-            Assert.Contains("Validation failed", result.StandardError, StringComparison.Ordinal);
+            Assert.Equal(failure == "unsupported-option" ? 2 : 1, result.ExitCode);
             Assert.Contains(failure switch
             {
                 "dirty" => "InvalidOperationException",
                 "missing-host" => "EvidenceCommandException",
-                "unsupported-option" or "missing-project-inventory" => "ArgumentException",
+                "unsupported-option" => "--scope",
+                "missing-project-inventory" => "ArgumentException",
                 _ => throw new ArgumentOutOfRangeException(nameof(failure)),
             }, result.StandardError, StringComparison.Ordinal);
             Assert.False(Directory.Exists(fixture.Output));
@@ -615,35 +696,34 @@ public sealed class NativeEvidenceProgramTests
     }
 
     [Theory]
-    [InlineData("unknown", "--unknown value")]
-    [InlineData("missing", "--package candidate.nupkg")]
-    [InlineData("duplicate", "--package first.nupkg --package second.nupkg")]
-    [InlineData("odd", "--package")]
-    public async Task InvalidArguments_ReturnOneAndLeaveFilesystemUntouched(string _, string commandLine)
+    [InlineData("package-recipe --unknown value", "--unknown")]
+    [InlineData("package-recipe --package candidate.nupkg", "--output")]
+    [InlineData("package-recipe --package first.nupkg --package second.nupkg", "multiple")]
+    [InlineData("package-recipe --package", "--package")]
+    public async Task InvalidRecipeArguments_ReturnTwoWithADiagnostic(string commandLine, string diagnostic)
     {
-        var result = await InvokeAsync(commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        var result = await InvokeAsync(commandLine.Split(' '));
 
-        Assert.Equal(1, result.ExitCode);
-        Assert.Contains("Validation failed", result.StandardError, StringComparison.Ordinal);
-        Assert.Contains("ArgumentException", result.StandardError, StringComparison.Ordinal);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(diagnostic, result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task ExistingOutput_ReturnsOneAndPreservesCallerFiles()
+    public async Task ExistingOutput_ReturnsTwoAndPreservesCallerFiles()
     {
         var root = Directory.CreateTempSubdirectory("appsurface-native-program-output-").FullName;
         try
         {
-            var output = Path.Join(root, "evidence");
+            var output = TestPathUtils.PathUnder(root, "evidence");
             Directory.CreateDirectory(output);
-            var sentinel = Path.Join(output, "caller-owned.txt");
+            var sentinel = TestPathUtils.PathUnder(output, "caller-owned.txt");
             await File.WriteAllTextAsync(sentinel, "preserve me");
 
-            var result = await InvokeAsync(["--package", Path.Join(root, "candidate.nupkg"), "--version", "1.0.0",
+            var result = await InvokeAsync(["package-recipe", "--package", TestPathUtils.PathUnder(root, "candidate.nupkg"), "--version", "1.0.0",
                 "--source-commit", "source", "--dotnet", TestDotnetHost.Resolve(), "--output", output]);
 
-            Assert.Equal(1, result.ExitCode);
-            Assert.Contains("ArgumentException", result.StandardError, StringComparison.Ordinal);
+            Assert.Equal(2, result.ExitCode);
+            Assert.Contains("--output", result.StandardError, StringComparison.Ordinal);
             Assert.Equal("preserve me", await File.ReadAllTextAsync(sentinel));
             Assert.DoesNotContain("evidence-plan.json", Directory.EnumerateFiles(output).Select(Path.GetFileName));
         }
@@ -661,7 +741,7 @@ public sealed class NativeEvidenceProgramTests
             using var cancellation = new CancellationTokenSource();
             cancellation.Cancel();
 
-            var result = await InvokeAsync(["--package", Path.Join(root, "candidate.nupkg"), "--version", "1.0.0",
+            var result = await InvokeAsync(["package-recipe", "--package", TestPathUtils.PathUnder(root, "candidate.nupkg"), "--version", "1.0.0",
                 "--source-commit", "source", "--dotnet", TestDotnetHost.Resolve(), "--output", output], cancellation.Token);
 
             Assert.True(result.ExitCode == 130, result.StandardError);
@@ -682,7 +762,7 @@ public sealed class NativeEvidenceProgramTests
             var package = Path.Join(root, "candidate.nupkg");
             await File.WriteAllBytesAsync(package, []);
             var output = Path.Join(root, "evidence");
-            var result = await InvokeAsync(["--package", package, "--version", "1.0.0", "--source-commit", "source",
+            var result = await InvokeAsync(["package-recipe", "--package", package, "--version", "1.0.0", "--source-commit", "source",
                 "--dotnet", TestDotnetHost.Resolve(), "--output", output, "--mode", mode, "--scratch-parent", root,
                 "--maximum-scratch-bytes", "1048576", "--minimum-free-bytes", "0"]);
 
@@ -723,7 +803,7 @@ public sealed class NativeEvidenceProgramTests
             await File.WriteAllTextAsync(request, JsonSerializer.Serialize(fixture.Request, Program.JsonOptions));
             var output = Path.Join(root, "evidence");
 
-            var result = await InvokeAsync(["--package", package, "--version", "1.0.0", "--source-commit", "source",
+            var result = await InvokeAsync(["package-recipe", "--package", package, "--version", "1.0.0", "--source-commit", "source",
                 "--dotnet", TestDotnetHost.Resolve(), "--output", output, "--mode", "storage", "--scratch-parent", root,
                 "--fan-in-request", request]);
 
@@ -755,7 +835,7 @@ public sealed class NativeEvidenceProgramTests
         try
         {
             var output = Path.Join(root, "evidence");
-            var args = new List<string> { "--package", Path.Join(root, "candidate.nupkg"), "--version", "1.0.0", "--source-commit", "source",
+            var args = new List<string> { "package-recipe", "--package", TestPathUtils.PathUnder(root, "candidate.nupkg"), "--version", "1.0.0", "--source-commit", "source",
                 "--dotnet", TestDotnetHost.Resolve(), "--output", output };
             if (option is "--consumer-profile" or "--fan-in-request")
             {
@@ -769,8 +849,8 @@ public sealed class NativeEvidenceProgramTests
 
             var result = await InvokeAsync(args.ToArray());
 
-            Assert.Equal(1, result.ExitCode);
-            Assert.Contains("ArgumentException", result.StandardError, StringComparison.Ordinal);
+            Assert.Equal(2, result.ExitCode);
+            Assert.Contains(option == "--dotnet" ? "dotnet" : option, result.StandardError, StringComparison.Ordinal);
             Assert.False(Directory.Exists(output));
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -781,7 +861,7 @@ public sealed class NativeEvidenceProgramTests
     {
         var arguments = new List<string>
         {
-            "--operation", "pack-candidate-feed", "--mode", mode, "--repository", repository,
+            "pack-candidate-feed", "--mode", mode, "--repository", repository,
             "--output", feed, "--version", "1.0.0", "--source-commit", new string('a', 40),
             "--dotnet", TestDotnetHost.Resolve(),
         };
@@ -821,8 +901,11 @@ public sealed class NativeEvidenceProgramTests
 
     private static async Task<InvocationResult> InvokeAsync(
         string[] args,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        CoverageCollector? collectCoverage = null)
     {
+        // Commands write to CliFx's console; producers still write progress to the process console.
+        using var console = new FakeInMemoryConsole();
         var output = new StringWriter();
         var error = new StringWriter();
         var originalOutput = global::System.Console.Out;
@@ -831,10 +914,8 @@ public sealed class NativeEvidenceProgramTests
         {
             global::System.Console.SetOut(output);
             global::System.Console.SetError(error);
-            var exitCode = args.SequenceEqual(new[] { "--help" })
-                ? await Program.Main(args)
-                : await Program.RunAsync(args, cancellationToken);
-            return new InvocationResult(exitCode, output.ToString(), error.ToString());
+            var exitCode = await Program.RunAsync(args, cancellationToken, collectCoverage, console);
+            return new InvocationResult(exitCode, console.ReadOutputString() + output, console.ReadErrorString() + error);
         }
         finally
         {

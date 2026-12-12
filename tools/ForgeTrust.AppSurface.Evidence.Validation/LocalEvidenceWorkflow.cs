@@ -5,6 +5,29 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Typed inputs for one local evidence invocation.</summary>
+/// <param name="PlanOnly">Stops after writing the resolved plan when true.</param>
+internal sealed record LocalEvidenceRequest(bool PlanOnly)
+{
+    /// <summary>Gets the Git worktree root; null selects the current directory.</summary>
+    internal string? Repository { get; init; }
+
+    /// <summary>Gets the comparison revision, resolved through its merge base.</summary>
+    internal string Base { get; init; } = "origin/main";
+
+    /// <summary>Gets the policy path; null selects the checked-in repository policy.</summary>
+    internal string? Policy { get; init; }
+
+    /// <summary>Gets a fresh directory for unpacked results; null selects compact managed output.</summary>
+    internal string? Output { get; init; }
+
+    /// <summary>Gets an absolute SDK host; null enables environment discovery.</summary>
+    internal string? Dotnet { get; init; }
+
+    /// <summary>Gets the execution lane: all, native, coverage or packages.</summary>
+    internal string Scope { get; init; } = "all";
+}
+
 /// <summary>
 /// Runs the repository policy against a local branch and working tree, packing a candidate only after
 /// planning selects native producers. Uses the same host and manifest verifier as CI on the current OS.
@@ -17,7 +40,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed class LocalEvidenceWorkflow
 {
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
-    private readonly Func<IReadOnlyDictionary<string, string>, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> _workflow;
+    private readonly Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> _workflow;
 
     /// <summary>
     /// Creates local orchestration. Tests may replace the package command or the execution operation while planning
@@ -27,7 +50,7 @@ internal sealed class LocalEvidenceWorkflow
     /// <param name="workflow">Optional replacement for repository execution. It receives the same local services as the default executor.</param>
     internal LocalEvidenceWorkflow(
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? command = null,
-        Func<IReadOnlyDictionary<string, string>, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>>? workflow = null)
+        Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>>? workflow = null)
     {
         var runner = new EvidenceCommandRunner();
         _command = command ?? runner.RunAsync;
@@ -35,38 +58,34 @@ internal sealed class LocalEvidenceWorkflow
     }
 
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
-    internal async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
+    internal async Task<int> RunAsync(LocalEvidenceRequest request, CancellationToken cancellationToken)
     {
-        string[] allowed = ["--operation", "--repository", "--base", "--policy", "--output", "--dotnet", "--scope"];
-        if (options.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new ArgumentException("Unsupported local evidence option.");
-        var operation = options.GetValueOrDefault("--operation");
-        if (operation is not ("local" or "local-plan")) throw new ArgumentException("Expected local or local-plan.");
-        var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
+        var operation = request.PlanOnly ? "local-plan" : "local";
+        var repository = Path.GetFullPath(request.Repository ?? Directory.GetCurrentDirectory());
         cancellationToken.ThrowIfCancellationRequested();
-        var explicitOutput = options.TryGetValue("--output", out var output) ? Path.GetFullPath(output) : null;
+        var explicitOutput = request.Output is { } output ? Path.GetFullPath(output) : null;
         if (!Path.Exists(PathUtils.PathUnder(repository, ".git")))
-            throw new ArgumentException("Local evidence requires a Git worktree root.");
+            throw new ValidationUsageException("--repository must be a Git worktree root.");
         var gitDirectory = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken, "rev-parse", "--absolute-git-dir");
         if (!Path.IsPathFullyQualified(gitDirectory))
             throw new ArgumentException("Local evidence requires an absolute worktree Git directory.");
         return await LocalEvidenceOutput.RunAsync(repository, operation, gitDirectory,
-            (scratch, managedRun) => RunFreshAsync(options, repository, operation, scratch, managedRun, cancellationToken),
+            (scratch, managedRun) => RunFreshAsync(request, repository, scratch, managedRun, cancellationToken),
             explicitOutput, cancellationToken);
     }
 
-    private async Task<LocalEvidenceOutput.RunOutcome> RunFreshAsync(IReadOnlyDictionary<string, string> options, string repository, string operation,
+    private async Task<LocalEvidenceOutput.RunOutcome> RunFreshAsync(LocalEvidenceRequest request, string repository,
         string output, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
     {
-        var policy = Path.GetFullPath(options.GetValueOrDefault("--policy", PathUtils.PathUnder(repository, ".github", "evidence.policy.json")));
-        var baseRevision = options.GetValueOrDefault("--base", "origin/main");
-        if (Path.Exists(output)) throw new ArgumentException("Evidence output must be fresh.");
+        var policy = Path.GetFullPath(request.Policy ?? PathUtils.PathUnder(repository, ".github", "evidence.policy.json"));
+        if (Path.Exists(output)) throw new ValidationUsageException("--output must be fresh; the path already exists.");
         var git = new RepositoryGitChanges();
-        var changes = await git.CollectLocalAsync(repository, baseRevision, cancellationToken);
+        var changes = await git.CollectLocalAsync(repository, request.Base, cancellationToken);
         var policySnapshot = ValidationProof.ReadBoundedFile(policy, EvidenceCanonicalJson.MaximumInputBytes, cancellationToken);
         var policyDigest = EvidenceDigest.Sha256(policySnapshot.Span);
         Directory.CreateDirectory(output);
-        if (options.ContainsKey("--output"))
-            Console.WriteLine("Local evidence output: " + output);
+        if (request.Output is not null)
+            System.Console.WriteLine("Local evidence output: " + output);
         var paths = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ChangedPathsFileName);
         var pathsBytes = EvidenceCanonicalJson.Serialize(changes.Paths);
         await File.WriteAllBytesAsync(paths, pathsBytes, cancellationToken);
@@ -75,7 +94,7 @@ internal sealed class LocalEvidenceWorkflow
             sourceStateBytes, cancellationToken);
         if (changes.Paths.Count == 0)
         {
-            Console.WriteLine("No local changes relative to the selected base; no evidence collected.");
+            System.Console.WriteLine("No local changes relative to the selected base; no evidence collected.");
             await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName),
                 "No changed paths. No evidence claim was produced.\n", cancellationToken);
             return LocalEvidenceOutput.RunOutcome.NoChanges;
@@ -94,18 +113,14 @@ internal sealed class LocalEvidenceWorkflow
             LocalEvidenceArchive.ArchiveEntry.Snapshot(policyBytes));
 
         var planDirectory = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanDirectoryName);
-        var common = new Dictionary<string, string>(StringComparer.Ordinal)
+        await RepositoryEvidenceWorkflow.RunAsync(new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Plan, resolvedPolicy, paths)
         {
-            ["--policy"] = resolvedPolicy,
-            ["--changed-paths"] = paths,
-            ["--operation"] = "plan",
-            ["--output"] = planDirectory,
-            ["--scope"] = options.GetValueOrDefault("--scope", "all"),
-        };
-        await RepositoryEvidenceWorkflow.RunAsync(common, cancellationToken);
+            Output = planDirectory,
+            Scope = request.Scope,
+        }, cancellationToken);
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(planPath, cancellationToken));
-        if (operation == "local-plan")
+        if (request.PlanOnly)
             return LocalEvidenceOutput.RunOutcome.Planned(plan, replayInputs);
 
         // Pin the resolved base, not a moving branch name, when checking for edits during collection.
@@ -114,27 +129,28 @@ internal sealed class LocalEvidenceWorkflow
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(verifySource, managedRun);
         await execution.VerifySourceAsync(cancellationToken);
         var proof = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName);
-        common["--operation"] = "run";
-        common["--output"] = proof;
-        common["--plan"] = planPath;
+        var run = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, resolvedPolicy, paths)
+        {
+            Output = proof,
+            Plan = planPath,
+            Scope = request.Scope,
+        };
         if (plan.Profile.Producers.Count > 0)
         {
-            var dotnet = DotnetHost.Resolve(options.GetValueOrDefault("--dotnet"));
-            common["--dotnet"] = dotnet;
-            common["--repository"] = repository;
-            common["--diff-base"] = changes.BaseCommit;
+            var dotnet = DotnetHost.Resolve(request.Dotnet);
+            run = run with { Dotnet = dotnet, Repository = repository, DiffBase = changes.BaseCommit };
             if (plan.Profile.Producers.Any(producer => producer.Id == "solution-coverage"))
             {
                 var patch = PathUtils.PathUnder(output, "changed.patch");
                 await git.WriteLocalPatchAsync(repository, changes.BaseCommit, changes.Paths, patch, cancellationToken);
-                common["--diff-file"] = patch;
+                run = run with { DiffFile = patch };
             }
             if (RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile))
             {
                 var version = "0.0.0-local." + Guid.NewGuid().ToString("N");
                 var feed = PathUtils.PathUnder(output, "feed");
                 var package = PathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli." + version + ".nupkg");
-                var request = new EvidenceCommandRequest(dotnet,
+                var pack = new EvidenceCommandRequest(dotnet,
                     ["pack", PathUtils.PathUnder(repository, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
                     "--configuration", "Release", "--output", feed, "/p:RestoreLockedMode=true", "/p:PackageVersion=" + version,
                     "/p:RepositoryCommit=" + changes.HeadCommit, "/p:SourceRevisionId=" + changes.HeadCommit],
@@ -143,19 +159,20 @@ internal sealed class LocalEvidenceWorkflow
                     MaximumOutputBytes = 4 * 1024 * 1024,
                     Environment = new RepositoryCheckSettings(repository, dotnet, output).CommandEnvironment,
                 };
-                var result = await managedRun.Settlement.Track(_command)(request, cancellationToken);
+                var result = await managedRun.Settlement.Track(_command)(pack, cancellationToken);
                 await File.WriteAllTextAsync(PathUtils.PathUnder(output, "package-build.log"), result.StandardOutput + "\n" + result.StandardError, cancellationToken);
                 ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
                 await execution.VerifySourceAsync(cancellationToken);
-                common["--package"] = package;
-                common["--version"] = version;
-                common["--source-commit"] = changes.HeadCommit;
-                common["--dotnet"] = dotnet;
-                common["--repository"] = repository;
-                common["--scratch-parent"] = Path.GetTempPath();
+                run = run with
+                {
+                    Package = package,
+                    PackageVersion = version,
+                    SourceCommit = changes.HeadCommit,
+                    ScratchParent = Path.GetTempPath(),
+                };
             }
         }
-        var manifest = await _workflow(common, cancellationToken, execution);
+        var manifest = await _workflow(run, cancellationToken, execution);
         await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution, cancellationToken);
         return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest);
     }
