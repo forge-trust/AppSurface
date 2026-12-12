@@ -21,7 +21,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
     private readonly string _repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
     private readonly string _root = Directory.CreateTempSubdirectory("scoped-routes-").FullName;
 
-    public void Dispose() => Directory.Delete(_root, recursive: true);
+    public void Dispose() => NativeEvidenceTestDirectory.Delete(_root);
 
     [Fact]
     public async Task CheckedInPolicy_IsExactlyTheGeneratedRoutes()
