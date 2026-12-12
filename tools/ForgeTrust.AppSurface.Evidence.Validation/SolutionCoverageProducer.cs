@@ -26,7 +26,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// Limit for the CI collection command. It must stay below the <c>coverage-collection</c> job limit in
     /// <c>build.yml</c>, so an overrun fails here and the job can still upload diagnostics before it is cancelled.
     /// </summary>
-    internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(80);
+    internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(75);
 
     /// <summary>Limit for other coverage commands, including collection inside a producer run, which policy also bounds.</summary>
     internal static TimeSpan ProducerCommandTimeout { get; } = TimeSpan.FromMinutes(90);

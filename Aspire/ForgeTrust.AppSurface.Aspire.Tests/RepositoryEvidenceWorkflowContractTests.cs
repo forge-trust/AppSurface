@@ -735,7 +735,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
 
         var coverageSecurity = jobs["coverage-security-platform"].AsMapping();
         Assert.Equal("Coverage security contracts (${{ matrix.os }})", coverageSecurity["name"].AsScalar());
-        AssertRunnerTimeouts(coverageSecurity, ("ubuntu-latest", "35"), ("windows-latest", "60"), ("macos-latest", "60"));
+        AssertRunnerTimeouts(coverageSecurity, ("ubuntu-latest", "85"), ("windows-latest", "85"), ("macos-latest", "85"));
         Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate"], coverageSecurity["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageSecurity["if"].AsScalar());
         var securitySteps = coverageSecurity["steps"].AsSequence();
@@ -1178,7 +1178,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
         var jobLimit = TimeSpan.FromMinutes(int.Parse(collection["timeout-minutes"].AsScalar(), CultureInfo.InvariantCulture));
 
-        Assert.Equal(TimeSpan.FromMinutes(90), jobLimit);
+        Assert.Equal(TimeSpan.FromMinutes(85), jobLimit);
         Assert.True(jobLimit - SolutionCoverageProducer.CollectionCommandTimeout >= TimeSpan.FromMinutes(10));
         Assert.True(SolutionCoverageProducer.CollectionCommandTimeout > TimeSpan.FromMinutes(60));
     }

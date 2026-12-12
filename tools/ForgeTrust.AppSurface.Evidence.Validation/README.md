@@ -156,8 +156,8 @@ verification in all three lanes. Configure that check as required in repository 
 adopting this workflow; a workflow file cannot configure branch protection itself.
 
 Native EvidenceHost acceptance has 25 minutes on Ubuntu and 45 minutes on macOS and Windows for
-package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 35 minutes
-on Ubuntu and 60 minutes on macOS and Windows, with a separate two-minute test hang detector.
+package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 85 minutes
+on every platform, with a separate two-minute test hang detector.
 
 The native acceptance and [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path) jobs
 select a fresh run-owned scratch root before building or testing. On Windows, they use the runner's
@@ -274,7 +274,7 @@ acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `G
 `GITHUB_RUN_ATTEMPT`; local patches continue through the normal local workflow.
 `--evidence-attempt <n>` selects the [attempt recorded in the receipt](#rerunning-failed-coverage-jobs).
 
-The collection command stops after 80 minutes. The `coverage-collection` job allows 90, because full
+The collection command stops after 75 minutes. The `coverage-collection` job allows 85, because full
 collection already takes 53 to 60 minutes and a 60-minute limit cancelled healthy runs. The 10-minute
 difference covers setup and lets a timed-out collection fail normally and upload its diagnostics. GitHub
 gives a job cancelled at its own limit no such chance. When changing either number, keep the job limit at

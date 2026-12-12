@@ -16,13 +16,14 @@ AppSurface currently runs these workflows for ordinary pull requests to `main`:
 
 GitHub returned `Branch not protected` for `main` on 2026-06-02, so there is no GitHub-enforced required-check set at this snapshot. The trusted PR decision path is therefore the practical all-green convention across the workflows above, not a branch-protection rule.
 
-### Collection time limit and failed-job reruns
+### Coverage time limits and failed-job reruns
 
-The `coverage-collection` job has a 90-minute limit and its coverage command stops after 80 minutes. On
+The `coverage-collection` job has an 85-minute limit and its coverage command stops after 75 minutes. On
 2026-12-09 and 2026-12-11, successful collection jobs took 59m40s and 53m25s, and others were cancelled at the
 previous 60-minute limit. See [collection limits](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
 before changing either value. The limit is headroom, not a target: collection is
-one of the longest jobs in this workflow.
+one of the longest jobs in this workflow. The three native coverage lanes also allow 85 minutes; the Windows
+lane took 54 minutes on 2026-12-11.
 
 If one coverage job fails for an unrelated reason, **Re-run failed jobs** reuses the jobs that passed. See
 [rerunning failed coverage jobs](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#rerunning-failed-coverage-jobs)

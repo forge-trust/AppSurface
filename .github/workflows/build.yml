@@ -255,14 +255,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The native test projects run serially, then attest and upload. Windows has taken 54 minutes, so a
+          # 60-minute limit left little room. Every lane uses the same limit as coverage-collection.
           - os: ubuntu-latest
-            # Include time for attestation and upload after the native suites finish.
-            timeout: 35
+            timeout: 85
           - os: windows-latest
-            timeout: 60
+            timeout: 85
           - os: macos-latest
-            # The native test projects run serially. Leave time for coverage attestation after collection.
-            timeout: 60
+            timeout: 85
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release
@@ -845,9 +845,9 @@ jobs:
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
     # Full collection takes 53 to 60 minutes, and 60-minute limits cancelled healthy runs. The validator stops
-    # the coverage command after 80 minutes, which leaves 10 for setup and for uploading failure diagnostics.
+    # the coverage command after 75 minutes, which leaves 10 for setup and for uploading failure diagnostics.
     # Keep this limit above SolutionCoverageProducer.CollectionCommandTimeout.
-    timeout-minutes: 90
+    timeout-minutes: 85
     permissions:
       contents: read
       actions: read
