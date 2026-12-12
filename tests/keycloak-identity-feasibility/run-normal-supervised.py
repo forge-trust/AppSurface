@@ -448,23 +448,60 @@ def main():
         except ValueError:
             checks.append({'name': assertion, 'passed': False})
             raise
-    def observe(host_run, deadline):
-        case = host_run.case
-        inputs = host_run.inputs
+    def verify_acceptance_preclean_container(resource, inspected, *, run_directory, theme_directory, owner_fence_established):
+        """Check the mounts and role-specific profile of one stopped acceptance container."""
+        role = resource['Role']
+        mounts = inspected.get('Mounts')
+        if not isinstance(mounts, list) or any(
+                not isinstance(mount, dict)
+                or not all(isinstance(mount.get(field), str) for field in ('Type', 'Source', 'Destination'))
+                for mount in mounts):
+            raise ValueError('container inspect has an invalid mount inventory')
 
+        def allowed_mount(mount):
+            if mount['Type'] == 'volume':
+                return mount.get('Name') == volume
+            if mount['Type'] != 'bind':
+                return False
+            if role == 'keycloak' and theme_directory and mount['Destination'] == '/opt/keycloak/themes/acceptance':
+                return theme_mount_matches(mount, theme_directory)
+            return (Path(mount['Source']).is_relative_to(run_directory)
+                    or mount['Source'] == '/var/lib/docker/volumes/' + volume + '/_data')
+
+        check('preclean-no-checkout-mounts', all(allowed_mount(mount) for mount in mounts))
+        if role == 'keycloak':
+            check('pinned-keycloak-image', inspected['Config'].get('Image') in (KEYCLOAK_IMAGE, KEYCLOAK_IMAGE_TAGGED))
+            if historical_uid and bootstrap:
+                server_mount, = [mount for mount in mounts if mount['Destination'] == '/proof/server']
+                check('recorded-historical-server-user-and-private-mount',
+                      resource.get('HistoricalServerUser') and inspected['Config'].get('User') == '1000:0'
+                      and server_mount.get('RW') is False
+                      and Path(server_mount['Source']) == run_directory / 'private-server')
+        elif historical_uid:
+            check('server-inputs-not-mounted-in-other-workloads', all(
+                not mount['Source'].endswith('/private-server') for mount in mounts))
+        if role == 'anchor':
+            check('owner-fence-established', owner_fence_established is True)
+            check('anchor-private-mount-only-for-confidential',
+                  any(mount['Destination'] == '/proof/private' for mount in mounts) != neutral)
+
+    def observe_stopped_owner(host_run, deadline):
+        """Return the stopped owner inventory after all preclean checks succeed."""
         def stopped_command(*args, allowed=(0,)):
             return command(docker + list(args), timeout=min(8, stop_time_remaining(deadline)), allowed=allowed)
 
-        record=json.loads((case/'registration.json').read_text())
+        registration = json.loads((host_run.case / 'registration.json').read_text())
+        run_directory = Path(registration['RunDirectory'])
         directory = lease_directory
-        check('private-inputs-present-before-clean',any(Path(record['RunDirectory']).glob('private-*/*')))
+        check('private-inputs-present-before-clean', any(run_directory.glob('private-*/*')))
         with (directory/'owner.lock').open('r+b') as contender:
             try:fcntl.flock(contender,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:pass
             else:raise AssertionError('lease released before preclean')
+        owner_id = registration['OwnerId']
         try:
             marker = read_active_marker_for_owner(
-                directory / 'active.json', owner_id=record['OwnerId'], daemon_id=daemon, volume_name=volume,
+                directory / 'active.json', owner_id=owner_id, daemon_id=daemon, volume_name=volume,
             )
         except ValueError as error:
             checks.append({'name': 'preclean-exact-owner', 'passed': False})
@@ -502,7 +539,7 @@ def main():
                   and (recorded_id is None or recorded_id == observed_id))
             try:
                 item = parse_owned_container_inspect(
-                    stopped_command('inspect', observed_id).stdout, container_id=observed_id, owner_id=record['OwnerId'],
+                    stopped_command('inspect', observed_id).stdout, container_id=observed_id, owner_id=owner_id,
                 )
             except ValueError:
                 checks.append({'name': 'preclean-stopped-owned', 'passed': False})
@@ -511,52 +548,21 @@ def main():
             top = stopped_command('top', observed_id, allowed=(0, 1))
             check('preclean-stopped-census', is_stopped_process_census(top))
             if a.acceptance:
-                mounts = item.get('Mounts')
-                if not isinstance(mounts, list) or any(
-                        not isinstance(mount, dict)
-                        or not all(isinstance(mount.get(field), str) for field in ('Type', 'Source', 'Destination'))
-                        for mount in mounts):
-                    raise ValueError('container inspect has an invalid mount inventory')
-
-                def allowed_mount(mount):
-                    if mount['Type'] == 'volume':
-                        return mount.get('Name') == volume
-                    if mount['Type'] != 'bind':
-                        return False
-                    if role == 'keycloak' and inputs.get('ThemeDirectory'):
-                        if mount['Destination'] == '/opt/keycloak/themes/acceptance':
-                            return theme_mount_matches(mount, inputs['ThemeDirectory'])
-                    return (Path(mount['Source']).is_relative_to(Path(record['RunDirectory']))
-                            or mount['Source'] == '/var/lib/docker/volumes/'+volume+'/_data')
-
-                check('preclean-no-checkout-mounts', all(allowed_mount(mount) for mount in mounts))
-                if role == 'keycloak':
-                    check('pinned-keycloak-image', item['Config'].get('Image') in (KEYCLOAK_IMAGE, KEYCLOAK_IMAGE_TAGGED))
-                    if historical_uid and bootstrap:
-                        server_mount, = [m for m in mounts if m['Destination'] == '/proof/server']
-                        check('recorded-historical-server-user-and-private-mount',
-                              resource.get('HistoricalServerUser') and item['Config'].get('User') == '1000:0'
-                              and server_mount.get('RW') is False
-                              and Path(server_mount['Source']) == Path(record['RunDirectory'])/'private-server')
-                elif historical_uid:
-                    check('server-inputs-not-mounted-in-other-workloads', all(
-                        not m['Source'].endswith('/private-server') for m in mounts))
-                if role == 'anchor':
-                    check('owner-fence-established', marker.get('OwnerFenceEstablished') is True)
-                    check('anchor-private-mount-only-for-confidential',
-                          any(m['Destination'] == '/proof/private' for m in mounts) != neutral)
+                verify_acceptance_preclean_container(
+                    resource, item, run_directory=run_directory, theme_directory=host_run.inputs.get('ThemeDirectory'),
+                    owner_fence_established=marker.get('OwnerFenceEstablished'),
+                )
             stopped.append({'role': role, 'id': observed_id, 'pid': 0})
         owner_census = stopped_command(
-            'ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.run=' + record['OwnerId'],
+            'ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.run=' + owner_id,
         ).stdout.split()
         stopped_ids = {item['id'] for item in stopped}
         check('preclean-exact-owner-census', len(owner_census) == len(stopped_ids) == len(stopped)
               and set(owner_census) == stopped_ids)
-        observation = {
+        return {
             'leaseHeld': True, 'activeHeld': True, 'stopped': stopped, 'volumeIdentity': volume_identity,
         }
-        release(case / 'preclean.release', 'independently-observed-stopped', deadline=deadline)
-        host_run.stopped_observation = observation
+
     def wait_for_host(host_run):
         host_run.stop_stage = 'wait-for-host'
         case = host_run.case
@@ -572,7 +578,9 @@ def main():
                 host_run.start_stop(now)
                 limit = min(limit, host_run.stop_deadline)
                 host_run.stop_stage = 'observe-stopped'
-                observe(host_run, limit)
+                observation = observe_stopped_owner(host_run, limit)
+                release(case / 'preclean.release', 'independently-observed-stopped', deadline=limit)
+                host_run.stopped_observation = observation
                 host_run.stop_stage = 'wait-for-host'
             delay = min(.05, limit - time.monotonic())
             if delay > 0:
