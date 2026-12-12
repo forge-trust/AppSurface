@@ -382,7 +382,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
                 await RunGitAsync(root, "config", "user.email", "fingerprint-test@example.invalid");
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, "baseline.txt"), "baseline\n");
                 await RunGitAsync(root, "add", "--all");
-                await RunGitAsync(root, "commit", "--quiet", "-m", "baseline");
+                await RunGitAsync(root, "commit", "--quiet", "--no-gpg-sign", "-m", "baseline");
                 var baseCommit = await RunGitAsync(root, "rev-parse", "HEAD");
                 return new RepositoryFixture(parent, root, baseCommit);
             }
