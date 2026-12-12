@@ -363,6 +363,8 @@ public sealed class AppSurfaceKeycloakSupervisedRun
 
     private sealed record RunFailure(string Code, FailurePhase Phase);
 
+    private sealed record OwnerFenceLaunch(OwnedContainer Anchor, string AnchorId);
+
     private enum FailurePhase
     {
         AppHost,
@@ -585,131 +587,199 @@ public sealed class AppSurfaceKeycloakSupervisedRun
 
     private async Task WorkflowAsync()
     {
-        var phase = FailurePhase.OwnerFence;
+        var ct = _work.Token;
+        if (_ownership is not { } ownership)
+        {
+            _failure.TrySetResult(new(ReconciliationFailed, FailurePhase.OwnerFence));
+            return;
+        }
+
+        var fence = await RunPhaseAsync(FailurePhase.OwnerFence,
+            () => StartOwnerFenceAsync(ownership, ct));
+        if (fence is null) return;
+
+        var server = await RunPhaseAsync(FailurePhase.TransportReadiness,
+            () => StartServerAndWaitForTransportAsync(ownership, fence.AnchorId, ct));
+        if (server is null) return;
+
+        if (!await RunPhaseAsync(FailurePhase.RealmReconciliation,
+            () => CompleteRealmWorkerAsync(ownership, fence.AnchorId, ct))) return;
+
+        var runningContainers = new List<OwnedContainer> { fence.Anchor, server };
+        foreach (var workload in _workloads)
+        {
+            var phase = workload.Layout.IsWeb ? FailurePhase.WebStartup : FailurePhase.RequiredSeed;
+            if (!await RunPhaseAsync(phase, () => StartWorkloadAsync(ownership, fence.AnchorId, workload, runningContainers, ct)))
+                return;
+        }
+
+        await RunPhaseAsync(FailurePhase.Monitoring, () => MonitorWorkloadsAsync(runningContainers, ct));
+    }
+
+    /// <summary>Runs one lifecycle phase and records failures against its fixed phase identity.</summary>
+    /// <remarks>Caller cancellation remains a normal workflow stop; the failure source preserves the first latched failure.</remarks>
+    private async Task<T?> RunPhaseAsync<T>(FailurePhase phase, Func<Task<T>> operation)
+    {
         try
         {
-            var ct = _work.Token;
-            int ownerPort;
-            using (var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
-            {
-                do
-                {
-                    listener.Start();
-                    ownerPort = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-                    listener.Stop();
-                }
-                while (ownerPort == _options.KeycloakPort || ownerPort == _options.WebProofPort);
-            }
+            return await operation();
+        }
+        catch (OperationCanceledException) when (_work.IsCancellationRequested)
+        {
+            return default;
+        }
+        catch
+        {
+            _failure.TrySetResult(new(ReconciliationFailed, phase));
+            return default;
+        }
+    }
 
-            var confidential = _options.ClientMode == KeycloakClientMode.Confidential;
-            var fence = confidential ? ClientReference : OwnerFence;
-            var anchorCommand = new KeycloakOwnerFenceCommand(fence.ContainerPath, ownerPort, OwnerId,
-                confidential ? AnchorInput.ContainerPath : null);
-            var anchorMounts = new List<OwnedMount>
-                { Mount(Worker), Mount(State, writable: true), Mount(EmptyNuGet) };
-            if (confidential) anchorMounts.Add(Mount(AnchorPrivate));
-            var ownership = _ownership!;
-            var anchor = await ownership.StartAnchorAsync(anchorMounts,
-                [_options.KeycloakPort, _options.WebProofPort, ownerPort],
-                [WorkerAssembly.ContainerPath, .. anchorCommand.ToArguments()], _privateValues, ct);
-            var anchorId = anchor.Id ?? throw ForSupervisedExecution(ReconciliationFailed);
-            var listeningFile = PathUtils.PathUnder(RunDirectory, fence.Mount.HostDirectory, KeycloakWorkerProtocol.ListeningMarkerPath(fence.Name));
-            using (var listening = CancellationTokenSource.CreateLinkedTokenSource(ct))
+    private Task<bool> RunPhaseAsync(FailurePhase phase, Func<Task> operation) =>
+        RunPhaseAsync<bool>(phase, async () =>
+        {
+            await operation();
+            return true;
+        });
+
+    private async Task<OwnerFenceLaunch> StartOwnerFenceAsync(
+        SupervisedKeycloakOwnership ownership, CancellationToken ct)
+    {
+        int ownerPort;
+        using (var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            do
             {
-                listening.CancelAfter(TimeSpan.FromSeconds(8));
-                while (!File.Exists(listeningFile)) await Task.Delay(20, listening.Token);
+                listener.Start();
+                ownerPort = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+                listener.Stop();
             }
-            _ownerConnection = await AppSurfaceKeycloakOwnerConnection.ConnectAsync(ownerPort, OwnerId,
-                () => _failure.TrySetResult(new(OwnedShutdownUnverified, FailurePhase.OwnerFence)), ct);
-            ownership.MarkOwnerFenceEstablished();
-            await ObserveLifecycleAsync("fence-ready", ct);
-            if (confidential && !File.Exists(ClientReference.HostPath(RunDirectory)))
-                throw ForSupervisedExecution(ReconciliationFailed);
-            phase = FailurePhase.TransportReadiness;
-            var serverMounts = new List<OwnedMount> { Mount(ServerPrivate), Mount(Public) };
-            if (ownership.Active.VolumeName is { } volume) serverMounts.Add(new(volume, ServerDataDirectory, true, true));
-            var transport = _transportOrigin;
-            var frontend = _options.Authority?.GetLeftPart(UriPartial.Authority) ?? transport;
-            var serverCertificate = _useHistoricalServerUser ? HistoricalCertificate : PublicCertificate;
-            var serverArgs = new List<string>
+            while (ownerPort == _options.KeycloakPort || ownerPort == _options.WebProofPort);
+        }
+
+        var confidential = _options.ClientMode == KeycloakClientMode.Confidential;
+        var fence = confidential ? ClientReference : OwnerFence;
+        var anchorCommand = new KeycloakOwnerFenceCommand(fence.ContainerPath, ownerPort, OwnerId,
+            confidential ? AnchorInput.ContainerPath : null);
+        var anchorMounts = new List<OwnedMount>
+            { Mount(Worker), Mount(State, writable: true), Mount(EmptyNuGet) };
+        if (confidential) anchorMounts.Add(Mount(AnchorPrivate));
+        var anchor = await ownership.StartAnchorAsync(anchorMounts,
+            [_options.KeycloakPort, _options.WebProofPort, ownerPort],
+            [WorkerAssembly.ContainerPath, .. anchorCommand.ToArguments()], _privateValues, ct);
+        var anchorId = anchor.Id ?? throw ForSupervisedExecution(ReconciliationFailed);
+        var listeningFile = PathUtils.PathUnder(RunDirectory, fence.Mount.HostDirectory, KeycloakWorkerProtocol.ListeningMarkerPath(fence.Name));
+        using (var listening = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            listening.CancelAfter(TimeSpan.FromSeconds(8));
+            while (!File.Exists(listeningFile)) await Task.Delay(20, listening.Token);
+        }
+        _ownerConnection = await AppSurfaceKeycloakOwnerConnection.ConnectAsync(ownerPort, OwnerId,
+            () => _failure.TrySetResult(new(OwnedShutdownUnverified, FailurePhase.OwnerFence)), ct);
+        ownership.MarkOwnerFenceEstablished();
+        await ObserveLifecycleAsync("fence-ready", ct);
+        if (confidential && !File.Exists(ClientReference.HostPath(RunDirectory)))
+            throw ForSupervisedExecution(ReconciliationFailed);
+
+        return new(anchor, anchorId);
+    }
+
+    private async Task<OwnedContainer> StartServerAndWaitForTransportAsync(
+        SupervisedKeycloakOwnership ownership, string anchorId, CancellationToken ct)
+    {
+        var serverMounts = new List<OwnedMount> { Mount(ServerPrivate), Mount(Public) };
+        if (ownership.Active.VolumeName is { } volume) serverMounts.Add(new(volume, ServerDataDirectory, true, true));
+        var transport = _transportOrigin;
+        var frontend = _options.Authority?.GetLeftPart(UriPartial.Authority) ?? transport;
+        var serverCertificate = _useHistoricalServerUser ? HistoricalCertificate : PublicCertificate;
+        var serverArgs = new List<string>
+        {
+            "--config-file=" + Bootstrap.ContainerPath, "start-dev", "--http-enabled=false",
+            "--https-port="+_options.KeycloakPort, "--hostname="+frontend, "--hostname-strict=true",
+            "--https-certificate-file=" + serverCertificate.ContainerPath,
+            "--https-certificate-key-file=" + ServerKey.ContainerPath
+        };
+        if (frontend != transport) serverArgs.Add("--hostname-admin=" + transport);
+        if (_theme is not null)
+        {
+            serverMounts.Add(new(_theme.SourceDirectory, _theme.ContainerDirectory, false, false));
+            serverArgs.AddRange(["--spi-theme--static-max-age=-1", "--spi-theme--cache-themes=false", "--spi-theme--cache-templates=false"]);
+        }
+        var server = await ownership.StartServerAsync(anchorId, _keycloakImage, serverMounts, serverArgs,
+            _useHistoricalServerUser, _privateValues, ct);
+        using (var ready = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            ready.CancelAfter(_execution.TransportReadyTimeout);
+            using var http = Http();
+            while (true)
             {
-                "--config-file=" + Bootstrap.ContainerPath, "start-dev", "--http-enabled=false",
-                "--https-port="+_options.KeycloakPort, "--hostname="+frontend, "--hostname-strict=true",
-                "--https-certificate-file=" + serverCertificate.ContainerPath,
-                "--https-certificate-key-file=" + ServerKey.ContainerPath
-            };
-            if (frontend != transport) serverArgs.Add("--hostname-admin=" + transport);
-            if (_theme is not null)
-            {
-                serverMounts.Add(new(_theme.SourceDirectory, _theme.ContainerDirectory, false, false));
-                serverArgs.AddRange(["--spi-theme--static-max-age=-1", "--spi-theme--cache-themes=false", "--spi-theme--cache-templates=false"]);
-            }
-            var server = await ownership.StartServerAsync(anchorId, _keycloakImage, serverMounts, serverArgs,
-                _useHistoricalServerUser, _privateValues, ct);
-            using (var ready = CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                ready.CancelAfter(_execution.TransportReadyTimeout);
-                using var http = Http();
-                while (true)
+                try
                 {
-                    try
-                    {
-                        using var reply = await http.GetAsync(
-                            transport + "/realms/master/.well-known/openid-configuration", ready.Token);
-                        if (reply.IsSuccessStatusCode) break;
-                    }
-                    catch (HttpRequestException) { }
-                    catch (OperationCanceledException) when (!ready.IsCancellationRequested && !ct.IsCancellationRequested) { }
-                    await Task.Delay(200, ready.Token);
+                    using var reply = await http.GetAsync(
+                        transport + "/realms/master/.well-known/openid-configuration", ready.Token);
+                    if (reply.IsSuccessStatusCode) break;
                 }
-            }
-            await Publish(_keycloak.Resource, true, null);
-            phase = FailurePhase.RealmReconciliation;
-            var reconcileCommand = new KeycloakReconcileCommand(
-                DesiredPath: Desired.ContainerPath,
-                BindingsPath: WorkerBindings.ContainerPath,
-                ResultPath: WorkerReceipt.ContainerPath);
-            var worker = await ownership.StartMemberAsync(anchorId, WorkerRole,
-                [Mount(Worker), Mount(Public), Mount(WorkerPrivate), Mount(State, writable: true), Mount(EmptyNuGet)],
-                [WorkerAssembly.ContainerPath, .. reconcileCommand.ToArguments()], _privateValues, ct);
-            await CompleteAsync(worker, RealmReady.Resource.Resource,
-                KeycloakWorkerProtocol.ReconciliationTimeout + KeycloakWorkerProtocol.ReconciliationReceiptAllowance, ct);
-            await ObserveLifecycleAsync("worker-completed", ct);
-            var runningContainers = new List<OwnedContainer> { anchor, server };
-            foreach (var item in _workloads)
-            {
-                var layout = item.Layout;
-                phase = layout.IsWeb ? FailurePhase.WebStartup : FailurePhase.RequiredSeed;
-                if (layout.IsWeb) await ObserveLifecycleAsync("seeds-completed", ct);
-                var mounts = new List<OwnedMount>
-                    { Mount(layout.Payload), Mount(Public), Mount(State, writable: layout.StateWritable), Mount(EmptyNuGet) };
-                if (layout.PrivateInput is { } privateInput) mounts.Add(Mount(privateInput.Mount));
-                var container = await ownership.StartMemberAsync(anchorId, item.Workload.Name, mounts,
-                    [layout.Payload.ContainerFile(item.Workload.AssemblyName), .. item.Workload.Arguments],
-                    _privateValues, ct, item.Workload.Environment);
-                if (layout.IsWeb)
-                {
-                    runningContainers.Add(container);
-                    await Publish(item.Handle.Resource, true, null);
-                }
-                else await CompleteAsync(container, item.Handle.Resource, _execution.LocalSeedTimeout, ct);
-            }
-            phase = FailurePhase.Monitoring;
-            _ready = true;
-            await ObserveLifecycleAsync("ready", ct);
-            // Unexpected exit of any long-lived container latches a host failure.
-            while (!ct.IsCancellationRequested)
-            {
-                foreach (var container in runningContainers)
-                {
-                    var observed = await _docker.ContainerStateAsync(container.Name, container.Id, OwnerId, ct);
-                    if (observed is null || !observed.Running) throw new IOException();
-                }
-                await Task.Delay(200, ct);
+                catch (HttpRequestException) { }
+                catch (OperationCanceledException) when (!ready.IsCancellationRequested && !ct.IsCancellationRequested) { }
+                await Task.Delay(200, ready.Token);
             }
         }
-        catch (OperationCanceledException) when (_work.IsCancellationRequested) { }
-        catch { _failure.TrySetResult(new(ReconciliationFailed, phase)); }
+        await Publish(_keycloak.Resource, true, null);
+        return server;
+    }
+
+    private async Task CompleteRealmWorkerAsync(
+        SupervisedKeycloakOwnership ownership, string anchorId, CancellationToken ct)
+    {
+        var reconcileCommand = new KeycloakReconcileCommand(
+            DesiredPath: Desired.ContainerPath,
+            BindingsPath: WorkerBindings.ContainerPath,
+            ResultPath: WorkerReceipt.ContainerPath);
+        var worker = await ownership.StartMemberAsync(anchorId, WorkerRole,
+            [Mount(Worker), Mount(Public), Mount(WorkerPrivate), Mount(State, writable: true), Mount(EmptyNuGet)],
+            [WorkerAssembly.ContainerPath, .. reconcileCommand.ToArguments()], _privateValues, ct);
+        await CompleteAsync(worker, RealmReady.Resource.Resource,
+            KeycloakWorkerProtocol.ReconciliationTimeout + KeycloakWorkerProtocol.ReconciliationReceiptAllowance, ct);
+        await ObserveLifecycleAsync("worker-completed", ct);
+    }
+
+    private async Task StartWorkloadAsync(
+        SupervisedKeycloakOwnership ownership,
+        string anchorId,
+        (AppSurfaceKeycloakSupervisedWorkload Workload, WorkloadLayout Layout, IResourceBuilder<ExecutableResource> Handle) item,
+        List<OwnedContainer> runningContainers,
+        CancellationToken ct)
+    {
+        var layout = item.Layout;
+        if (layout.IsWeb) await ObserveLifecycleAsync("seeds-completed", ct);
+        var mounts = new List<OwnedMount>
+            { Mount(layout.Payload), Mount(Public), Mount(State, writable: layout.StateWritable), Mount(EmptyNuGet) };
+        if (layout.PrivateInput is { } privateInput) mounts.Add(Mount(privateInput.Mount));
+        var container = await ownership.StartMemberAsync(anchorId, item.Workload.Name, mounts,
+            [layout.Payload.ContainerFile(item.Workload.AssemblyName), .. item.Workload.Arguments],
+            _privateValues, ct, item.Workload.Environment);
+        if (layout.IsWeb)
+        {
+            runningContainers.Add(container);
+            await Publish(item.Handle.Resource, true, null);
+        }
+        else await CompleteAsync(container, item.Handle.Resource, _execution.LocalSeedTimeout, ct);
+    }
+
+    private async Task MonitorWorkloadsAsync(IReadOnlyList<OwnedContainer> runningContainers, CancellationToken ct)
+    {
+        _ready = true;
+        await ObserveLifecycleAsync("ready", ct);
+        // Unexpected exit of any long-lived container latches a host failure.
+        while (!ct.IsCancellationRequested)
+        {
+            foreach (var container in runningContainers)
+            {
+                var observed = await _docker.ContainerStateAsync(container.Name, container.Id, OwnerId, ct);
+                if (observed is null || !observed.Running) throw new IOException();
+            }
+            await Task.Delay(200, ct);
+        }
     }
 
     private async Task CompleteAsync(OwnedContainer container, IResource handle, TimeSpan timeout, CancellationToken ct)

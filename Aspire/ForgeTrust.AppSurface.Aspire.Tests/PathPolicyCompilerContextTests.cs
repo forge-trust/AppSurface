@@ -1010,7 +1010,7 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_CompilesStagedKeycloakSourcesIndependentlyWithSharedSeedReceipt()
+    public async Task LoadAsync_CompilesDeclaredStagedSourcesIndependentlyWithSharedSeedReceipt()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
@@ -1019,7 +1019,7 @@ public sealed class PathPolicyCompilerContextTests
         const string project = replay + "/PathPolicyReplayFixtures.csproj";
         const string seedReceipt = replay + "/SeedReceipt.cs";
         const string lifecycleSource = replay + "/lifecycle-probe/Program.cs";
-        const string memoryLibrarySource = replay + "/memory-library-probe/Program.cs";
+        const string renamedProbeSource = replay + "/renamed-probe/Program.cs";
 
         WriteFile(snapshot, project, """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -1030,7 +1030,11 @@ public sealed class PathPolicyCompilerContextTests
                 <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
                 <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
               </PropertyGroup>
-              <ItemGroup><Compile Include="SeedReceipt.cs" /></ItemGroup>
+              <ItemGroup>
+                <Compile Include="SeedReceipt.cs" />
+                <PathPolicyStagedSource Include="lifecycle-probe/Program.cs" />
+                <PathPolicyStagedSource Include="renamed-probe/Program.cs" AssemblyName="NonFriendProbe" />
+              </ItemGroup>
             </Project>
             """);
         WriteFile(snapshot, seedReceipt, """
@@ -1047,39 +1051,39 @@ public sealed class PathPolicyCompilerContextTests
 
             Console.WriteLine(Path.Combine(SeedReceipt.Root, "lifecycle"));
             """);
-        WriteFile(snapshot, memoryLibrarySource, """
+        WriteFile(snapshot, renamedProbeSource, """
             using System;
             using System.IO;
             using PathPolicyReplay;
 
-            Console.WriteLine(Path.Combine(SeedReceipt.Root, "memory-library"));
+            Console.WriteLine(Path.Combine(SeedReceipt.Root, "renamed"));
             """);
 
-        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [lifecycleSource, memoryLibrarySource],
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [lifecycleSource, renamedProbeSource],
             TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
 
-        Assert.Equal([lifecycleSource, memoryLibrarySource], contexts.Select(context => context.Path));
+        Assert.Equal([lifecycleSource, renamedProbeSource], contexts.Select(context => context.Path));
         var lifecycleContext = Assert.Single(contexts, context => context.Path == lifecycleSource);
-        var memoryLibraryContext = Assert.Single(contexts, context => context.Path == memoryLibrarySource);
+        var renamedProbeContext = Assert.Single(contexts, context => context.Path == renamedProbeSource);
         var lifecycleDirectory = replay + "/lifecycle-probe";
-        var memoryLibraryDirectory = replay + "/memory-library-probe";
+        var renamedProbeDirectory = replay + "/renamed-probe";
         Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", lifecycleDirectory), lifecycleContext.Owner);
-        Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", memoryLibraryDirectory), memoryLibraryContext.Owner);
-        Assert.Equal($"{project}|net10.0|Release|fixture:{lifecycleDirectory}", lifecycleContext.Owner.ToString());
-        Assert.Equal($"{project}|net10.0|Release|fixture:{memoryLibraryDirectory}", memoryLibraryContext.Owner.ToString());
+        Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", renamedProbeDirectory), renamedProbeContext.Owner);
+        Assert.Equal("PathPolicyReplayFixtures", lifecycleContext.Model.Compilation.AssemblyName);
+        Assert.Equal("NonFriendProbe", renamedProbeContext.Model.Compilation.AssemblyName);
 
         var seedReceiptFullPath = TestPathUtils.PathUnder(snapshot, replay.Split('/').Append("SeedReceipt.cs").ToArray());
         var lifecycleSourceFullPath = TestPathUtils.PathUnder(snapshot, lifecycleSource.Split('/'));
-        var memoryLibrarySourceFullPath = TestPathUtils.PathUnder(snapshot, memoryLibrarySource.Split('/'));
+        var renamedProbeFullPath = TestPathUtils.PathUnder(snapshot, renamedProbeSource.Split('/'));
         string[] AuthoredFixtureInputs(PathPolicySourceContext context) => context.Model.Compilation.SyntaxTrees
             .Select(tree => tree.FilePath)
-            .Where(path => path == seedReceiptFullPath || path == lifecycleSourceFullPath || path == memoryLibrarySourceFullPath)
+            .Where(path => path == seedReceiptFullPath || path == lifecycleSourceFullPath || path == renamedProbeFullPath)
             .Select(path => Path.GetRelativePath(snapshot, path).Replace(Path.DirectorySeparatorChar, '/'))
             .Order(StringComparer.Ordinal)
             .ToArray();
 
         Assert.Equal(new[] { seedReceipt, lifecycleSource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(lifecycleContext));
-        Assert.Equal(new[] { seedReceipt, memoryLibrarySource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(memoryLibraryContext));
+        Assert.Equal(new[] { seedReceipt, renamedProbeSource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(renamedProbeContext));
 
         foreach (var context in contexts)
         {
@@ -1087,6 +1091,12 @@ public sealed class PathPolicyCompilerContextTests
             Assert.Equal("Path.Combine", finding.Rule);
             Assert.Contains("System.IO.Path.Combine", finding.Binding, StringComparison.Ordinal);
         }
+
+        var expanded = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
+            compilerScratch, CancellationToken.None, expandOwners: [project]);
+        Assert.Equal(new[] { seedReceipt, lifecycleSource, renamedProbeSource }.Order(StringComparer.Ordinal),
+            expanded.Select(context => context.Path));
+        Assert.All(expanded, context => Assert.True(context.ExpandedOwner));
     }
 
     [Fact]

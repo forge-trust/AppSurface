@@ -16,6 +16,7 @@ internal static class PathPolicyCompilation
     private const string DefaultConfiguration = "Release";
     private const string EvaluationProperties =
         "-getProperty:TargetFramework,TargetFrameworks,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot";
+    private const string StagedSourceItem = "PathPolicyStagedSource";
     private const int MaximumEvaluationConcurrency = 4;
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromMinutes(5);
@@ -126,7 +127,7 @@ internal static class PathPolicyCompilation
             AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
-        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, scratch,
+        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, expandedProjectPaths, scratch,
             GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
         await AddNearestProjectFallbackContextsAsync(snapshotRoot, lateSources, inventories,
             GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
@@ -232,12 +233,12 @@ internal static class PathPolicyCompilation
             {
                 var inner = await RunEvaluationAsync(workspace, projectPath, framework, cancellationToken)
                     .ConfigureAwait(false);
-                contexts.Add(new(framework, inner.CompilePaths, inner.ProjectReferences));
+                contexts.Add(new(framework, inner.CompilePaths, inner.ProjectReferences, inner.StagedSources));
             }
         }
         else if (initial.TargetFramework.Length > 0)
         {
-            contexts.Add(new(initial.TargetFramework, initial.CompilePaths, initial.ProjectReferences));
+            contexts.Add(new(initial.TargetFramework, initial.CompilePaths, initial.ProjectReferences, initial.StagedSources));
         }
 
         return new(projectPath, contexts);
@@ -251,7 +252,7 @@ internal static class PathPolicyCompilation
         var arguments = new List<string>
         {
             "msbuild", projectPath, "-nologo", "-p:Configuration=" + workspace.Configuration,
-            "-getItem:Compile,ProjectReference", EvaluationProperties,
+            "-getItem:Compile,ProjectReference," + StagedSourceItem, EvaluationProperties,
         };
         if (targetFramework is not null)
             arguments.Add("-p:TargetFramework=" + targetFramework);
@@ -585,7 +586,7 @@ internal static class PathPolicyCompilation
 
     private static async Task AddExplicitFixtureContextsAsync(string snapshotRoot,
         IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlyDictionary<string, ProjectInventory> inventories,
-        string scratch, Func<string, string, Task<LoadedProjectContext>> getProjectContextAsync,
+        IReadOnlySet<string> expandedProjects, string scratch, Func<string, string, Task<LoadedProjectContext>> getProjectContextAsync,
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, CancellationToken cancellationToken)
     {
         var validationProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation",
@@ -596,9 +597,6 @@ internal static class PathPolicyCompilation
             "ForgeTrust.AppSurface.Docs.Tests.csproj");
         var razorIntegrationProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests",
             "ForgeTrust.RazorWire.IntegrationTests.csproj");
-        var keycloakReplay = PathUtils.PathUnder(snapshotRoot, "tests", "keycloak-identity-feasibility");
-        var keycloakReplayProject = PathUtils.PathUnder(keycloakReplay, "PathPolicyReplayFixtures.csproj");
-
         var fixtureMappings = new Dictionary<string, string>(PathComparer)
         {
             [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-host", "Program.cs")]
@@ -613,13 +611,6 @@ internal static class PathPolicyCompilation
                 = razorIntegrationProject,
             [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests", "TestData", "Issue164CSharpApi", "ChildFixtures.cs")]
                 = razorIntegrationProject,
-            [PathUtils.PathUnder(keycloakReplay, "lifecycle-probe", "Program.cs")] = keycloakReplayProject,
-            [PathUtils.PathUnder(keycloakReplay, "memory-library-probe", "Program.cs")] = keycloakReplayProject,
-            [PathUtils.PathUnder(keycloakReplay, "normal-supervised-apphost", "Program.cs")] = keycloakReplayProject,
-            [PathUtils.PathUnder(keycloakReplay, "packed-worker-single-file", "Program.cs")] = keycloakReplayProject,
-            [PathUtils.PathUnder(keycloakReplay, "public-capture", "PublicCaptureProbe.cs")] = keycloakReplayProject,
-            [PathUtils.PathUnder(keycloakReplay, "supervised-seed", "Program.cs")] = keycloakReplayProject,
-            [PathUtils.PathUnder(keycloakReplay, "supervised-web", "Program.cs")] = keycloakReplayProject,
         };
 
         // A fixture directory is one staged compilation. Different programs that share project references
@@ -630,10 +621,11 @@ internal static class PathPolicyCompilation
                      .ThenBy(group => group.Key.Directory, PathComparer))
         {
             var fixtures = fixtureGroup
-                .Where(item => File.Exists(item.Key))
-                .OrderBy(item => item.Key, PathComparer)
+                .Select(item => item.Key)
+                .Where(File.Exists)
+                .OrderBy(path => path, PathComparer)
                 .ToArray();
-            if (!fixtures.Any(item => requestedByFullPath.ContainsKey(item.Key)))
+            if (!fixtures.Any(requestedByFullPath.ContainsKey))
                 continue;
 
             var project = fixtureGroup.Key.Project;
@@ -641,30 +633,64 @@ internal static class PathPolicyCompilation
                 throw new InvalidOperationException(
                     $"Path policy could not find the compiler project for explicit fixtures: '{RelativePath(snapshotRoot, project)}'.");
             foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
-            {
-                var loaded = await getProjectContextAsync(project, context.TargetFramework).ConfigureAwait(false);
-                var fixturePaths = fixtures.Select(item => item.Key).ToArray();
-                var compilePaths = fixturePaths.Where(loaded.SyntaxTrees.ContainsKey).ToArray();
-                if (compilePaths.Length > 0)
-                    throw new InvalidOperationException($"Explicit compiler fixtures unexpectedly became normal Compile items in '{loaded.Owner}': "
-                        + string.Join(", ", compilePaths.Select(path => RelativePath(snapshotRoot, path))));
+                await AddFixtureGroupAsync(project, context.TargetFramework, fixtureGroup.Key.Directory, fixtures,
+                    assemblyName: null, expanded: false).ConfigureAwait(false);
+        }
 
-                var fixtureTrees = await ParseSyntaxTreesAsync(snapshotRoot, scratch, string.Empty, fixturePaths,
-                    loaded.Arguments, cancellationToken).ConfigureAwait(false);
-                var fixtureCompilation = loaded.Compilation.AddSyntaxTrees(fixtureTrees);
-                if (fixtureTrees.Any(tree => tree.GetRoot(cancellationToken).ChildNodes().OfType<GlobalStatementSyntax>().Any()))
-                    fixtureCompilation = fixtureCompilation.WithOptions(fixtureCompilation.Options.WithOutputKind(OutputKind.ConsoleApplication));
-                var fixtureDirectory = RelativePath(snapshotRoot, fixtureGroup.Key.Directory);
-                if (PathComparer.Equals(project, keycloakReplayProject) && Path.GetFileName(fixtureGroup.Key.Directory) == "public-capture")
-                    fixtureCompilation = fixtureCompilation.WithAssemblyName("Issue888.PublicCaptureConsumer");
-                var fixtureOwner = loaded.Owner with { FixtureDirectory = fixtureDirectory };
-                foreach (var (fixturePath, fixtureTree) in fixturePaths.Zip(fixtureTrees))
+        foreach (var inventory in inventories.Values.OrderBy(item => item.ProjectPath, PathComparer))
+        {
+            var expanded = expandedProjects.Contains(inventory.ProjectPath);
+            foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
+            {
+                foreach (var source in context.StagedSources)
                 {
-                    if (!requestedByFullPath.TryGetValue(fixturePath, out var relativePath))
-                        continue;
-                    result[(relativePath, fixtureOwner)] = new(relativePath, fixtureOwner, loaded.IsTest,
-                        fixtureCompilation.GetSemanticModel(fixtureTree));
+                    if (!IsContainedBy(snapshotRoot, source.Path) || !File.Exists(source.Path)
+                        || !source.Path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException($"'{RelativePath(snapshotRoot, inventory.ProjectPath)}' declares a staged source that is not a C# file in the snapshot.");
                 }
+
+                foreach (var group in context.StagedSources.GroupBy(source => Path.GetDirectoryName(source.Path)!, PathComparer)
+                             .OrderBy(group => group.Key, PathComparer))
+                {
+                    var fixturePaths = group.Select(source => source.Path).OrderBy(path => path, PathComparer).ToArray();
+                    if (!expanded && !fixturePaths.Any(requestedByFullPath.ContainsKey))
+                        continue;
+                    var assemblyNames = group.Select(source => source.AssemblyName).Distinct(StringComparer.Ordinal).ToArray();
+                    if (assemblyNames.Length != 1 || fixturePaths.Distinct(PathComparer).Count() != fixturePaths.Length)
+                        throw new InvalidOperationException($"Staged fixtures in '{RelativePath(snapshotRoot, group.Key)}' require one assembly name and distinct source paths.");
+                    await AddFixtureGroupAsync(inventory.ProjectPath, context.TargetFramework, group.Key, fixturePaths,
+                        assemblyNames[0], expanded).ConfigureAwait(false);
+                }
+            }
+        }
+
+        async Task AddFixtureGroupAsync(string project, string framework, string directory, string[] fixturePaths,
+            string? assemblyName, bool expanded)
+        {
+            var loaded = await getProjectContextAsync(project, framework).ConfigureAwait(false);
+            var compilePaths = fixturePaths.Where(loaded.SyntaxTrees.ContainsKey).ToArray();
+            if (compilePaths.Length > 0)
+                throw new InvalidOperationException($"Explicit compiler fixtures unexpectedly became normal Compile items in '{loaded.Owner}': "
+                    + string.Join(", ", compilePaths.Select(path => RelativePath(snapshotRoot, path))));
+
+            var fixtureTrees = await ParseSyntaxTreesAsync(snapshotRoot, scratch, string.Empty, fixturePaths,
+                loaded.Arguments, cancellationToken).ConfigureAwait(false);
+            var fixtureCompilation = loaded.Compilation.AddSyntaxTrees(fixtureTrees);
+            if (fixtureTrees.Any(tree => tree.GetRoot(cancellationToken).ChildNodes().OfType<GlobalStatementSyntax>().Any()))
+                fixtureCompilation = fixtureCompilation.WithOptions(fixtureCompilation.Options.WithOutputKind(OutputKind.ConsoleApplication));
+            if (assemblyName is not null)
+                fixtureCompilation = fixtureCompilation.WithAssemblyName(assemblyName);
+            var fixtureOwner = loaded.Owner with { FixtureDirectory = RelativePath(snapshotRoot, directory) };
+            foreach (var (fixturePath, fixtureTree) in fixturePaths.Zip(fixtureTrees))
+            {
+                if (!requestedByFullPath.TryGetValue(fixturePath, out var relativePath))
+                {
+                    if (!expanded) continue;
+                    relativePath = RelativePath(snapshotRoot, fixturePath);
+                }
+                if (!result.TryAdd((relativePath, fixtureOwner), new(relativePath, fixtureOwner, loaded.IsTest,
+                        fixtureCompilation.GetSemanticModel(fixtureTree), expanded)))
+                    throw new InvalidOperationException($"Multiple fixture contexts from '{fixtureOwner}' claim '{relativePath}'.");
             }
         }
     }
@@ -783,7 +809,12 @@ internal static class PathPolicyCompilation
         var compilerArguments = ReadItemIdentities(items, "CscCommandLineArgs");
         var generatedFilesPath = ReadProperty(properties, "CompilerGeneratedFilesOutputPath");
         var nugetPackageRoot = ReadProperty(properties, "NuGetPackageRoot");
-        return new(targetFramework, targetFrameworks, isTest, compilePaths, projectReferences,
+        var stagedSources = items.TryGetProperty(StagedSourceItem, out var sources)
+            ? sources.EnumerateArray().Select(item => new StagedFixtureSource(
+                Path.GetFullPath(item.GetProperty("FullPath").GetString()!),
+                item.TryGetProperty("AssemblyName", out var name) ? name.GetString() : null)).ToArray()
+            : [];
+        return new(targetFramework, targetFrameworks, isTest, compilePaths, projectReferences, stagedSources,
             compilerArguments, generatedFilesPath, nugetPackageRoot);
     }
 
@@ -897,12 +928,14 @@ internal static class PathPolicyCompilation
     }
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);
+    private sealed record StagedFixtureSource(string Path, string? AssemblyName);
     private sealed record ProjectEvaluationContext(string TargetFramework, IReadOnlyList<string> CompilePaths,
-        IReadOnlyList<string> ProjectReferences);
+        IReadOnlyList<string> ProjectReferences, IReadOnlyList<StagedFixtureSource> StagedSources);
     private sealed record ProjectInventory(string ProjectPath, IReadOnlyList<ProjectEvaluationContext> Contexts);
     private sealed record ProjectSelection(string ProjectPath, string TargetFramework, PathPolicyOwner Owner, bool IsExpanded);
     private sealed record EvaluationOutput(string TargetFramework, IReadOnlyList<string> TargetFrameworks, bool IsTest,
-        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> ProjectReferences, IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
+        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> ProjectReferences, IReadOnlyList<StagedFixtureSource> StagedSources,
+        IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
         string NuGetPackageRoot);
     private sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
         CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
