@@ -24,6 +24,8 @@ The verifier materializes a separate copy of each committed tree for Debug and R
 
 The Linux, macOS, and Windows coverage jobs run the validator's focused path-policy tests as part of the native coverage selection. Their branch measurements contribute to the existing aggregate coverage evidence. The dedicated path-policy job checks the PR independently.
 
+Progress lines in stdout show elapsed time and identify the active phase. Head and base scans identify their build configuration and report project and file-based evaluation, fixture feed builds, compiler-context capture and retries, and semantic scanning. If a run times out, use the last progress line to identify which phase was active. The diagnostics and exit code still determine the result.
+
 When a [Config compatibility fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/README.md) needs a compiler context, path policy builds the four matching packages into a run-owned feed. The candidate fixture uses the tree and configuration being analyzed. The previous consumer and provider plugin use the pinned historical commit and the fixture's build overlay. Each family has a private package cache, and fixture locks are generated beside the private feed. An unavailable historical commit or failed package build fails the check. The hosted path-policy job fetches the pinned commit explicitly. For a local checkout that lacks the baseline, fetch the exact commit from the [Config baseline file](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/baseline-commit.txt) before running the check. The scanner compiles the fixtures for analysis, while the [compatibility verifier](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-config-compatibility.sh) owns their runtime proof.
 
 The [packed Docs concept consumer](https://github.com/forge-trust/AppSurface/blob/main/tests/fixtures/docs-concept-consumer/README.md) and the [native-package consumers](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/docs-native-evidence.yml) use the Docs package and its first-party dependencies built from the compiler snapshot. The direct and transitive consumers share that private feed for the configuration being analyzed. The RazorWire compiler package uses the snapshot’s committed browser assets without running the pack-time freshness check. The [RazorWire runtime contract](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/runtime-contract-pipeline.md#pack-guard) governs verification for regular packages.
@@ -296,8 +298,9 @@ source tree, and Qualification classes must resolve to the existing worker-execu
 must have positive source-line hits, and the Qualification hit must include the authenticated worker execution
 state machine.
 
-The ordinary collector first validates every test project in the current solution inventory against the
-successful timings and canonical raw report paths. Only then does it copy those raw project shards plus the
+The collector verifies that the solution test-project inventory stays stable during collection. It validates
+every project against one timings snapshot and resolves the canonical raw report paths from those same entries.
+Only then does it copy those raw project shards plus the
 single measured N01–N03 Observation report into a fresh temporary source tree and merges that set through the
 [installed coverage CLI](../../guides/coverage-fan-in.md#installed-commands-and-request-schema). The
 already-aggregated ReportGenerator report is never an input. Before promotion, the validator checks the

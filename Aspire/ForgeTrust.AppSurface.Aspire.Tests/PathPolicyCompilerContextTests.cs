@@ -81,9 +81,12 @@ public sealed class PathPolicyCompilerContextTests
         var source = fixture + "Fixture.cs";
         WriteFile(snapshot, source, "public sealed class Fixture { public SnapshotConfig Value { get; } = new(); }");
 
+        var progress = new List<string>();
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None, reportProgress: progress.Add));
 
+        Assert.Equal(["building the ConfigCandidate fixture feed", "built the ConfigCandidate fixture feed"],
+            progress.Where(message => message.EndsWith(" fixture feed", StringComparison.Ordinal)));
         Assert.Equal(fixture + "CandidateBootstrap.csproj", context.Owner.EntryPath);
         var config = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
             context.Model.Compilation.GetTypeByMetadataName("SnapshotConfig"));
@@ -619,13 +622,15 @@ public sealed class PathPolicyCompilerContextTests
 
         var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
         Directory.Delete(logs, recursive: true);
+        var progress = new List<string>();
         var warmedContexts = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
-            compilerScratch, CancellationToken.None, expandOwners: expandedOwners);
+            compilerScratch, CancellationToken.None, expandOwners: expandedOwners, reportProgress: progress.Add);
 
         Assert.Equal(contexts.Select(context => (context.Path, context.Owner)),
             warmedContexts.Select(context => (context.Path, context.Owner)));
         Assert.True(File.Exists(TestPathUtils.PathUnder(snapshot, "Consumer", "packages.lock.json")));
         Assert.NotEmpty(Directory.EnumerateFiles(logs, "*-capture.log"));
+        Assert.Contains("retrying compiler capture with incremental outputs disabled", progress);
     }
 
     [Fact]

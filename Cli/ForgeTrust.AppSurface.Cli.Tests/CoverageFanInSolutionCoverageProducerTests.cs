@@ -15,6 +15,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageFanInSolutionCoverageProducerTests
 {
     private const string NativeV3DiffBase = "0123456789abcdef0123456789abcdef01234567";
+    private static readonly string OverlongProjectSlug = new('a', 129);
 
     [Fact]
     public async Task ProduceAsync_RejectsInvalidProducerContextBeforeRunningCommands()
@@ -326,118 +327,158 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         });
     }
 
+    [Fact]
+    public async Task CollectAsync_RequiresAnInstalledCliForObservationCoverage()
+    {
+        var error = await CollectRejectedObservationAsync(useInstalledCli: false);
+
+        Assert.Contains("requires the installed candidate CLI", error.Message, StringComparison.Ordinal);
+    }
+
+    public static TheoryData<string?, string> NonCanonicalProjectReports => new()
+    {
+        { null, "projects/beta/coverage.cobertura.xml" },
+        { "beta suite", "projects/beta suite/coverage.cobertura.xml" },
+        { "", "projects//coverage.cobertura.xml" },
+        { ".", "projects/./coverage.cobertura.xml" },
+        { "..", "projects/../coverage.cobertura.xml" },
+        { OverlongProjectSlug, $"projects/{OverlongProjectSlug}/coverage.cobertura.xml" },
+        { "alpha", "projects/alpha/coverage.cobertura.xml" },
+        { "beta", "projects/beta/other.xml" },
+    };
+
     [Theory]
-    [InlineData("source CLI", "requires the installed candidate CLI")]
-    [InlineData("no slug", "noncanonical project coverage path")]
-    [InlineData("invalid slug", "noncanonical project coverage path")]
-    [InlineData("empty slug", "noncanonical project coverage path")]
-    [InlineData("dot slug", "noncanonical project coverage path")]
-    [InlineData("parent slug", "noncanonical project coverage path")]
-    [InlineData("overlong slug", "noncanonical project coverage path")]
-    [InlineData("duplicate slug", "noncanonical project coverage path")]
-    [InlineData("different report", "noncanonical project coverage path")]
-    [InlineData("report is a directory", "missing its canonical raw coverage report")]
-    [InlineData("empty report", "missing its canonical raw coverage report")]
-    [InlineData("empty observation inventory", "exactly the None selector directory")]
-    [InlineData("previous observation attempt", "exactly the None selector directory")]
-    public Task CollectAsync_RequiresCanonicalShardsAndObservationInventory(string defect, string diagnostic)
-        => AssertCanonicalShardCollectionRejectedAsync(defect, diagnostic);
+    [MemberData(nameof(NonCanonicalProjectReports))]
+    public async Task CollectAsync_RejectsNonCanonicalRawReportTimings(string? slug, string coverageFile)
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: async coverage =>
+        {
+            var timings = TestPathUtils.PathUnder(coverage, "timings.json");
+            var inventory = JsonNode.Parse(await File.ReadAllTextAsync(timings))!.AsObject();
+            var secondProject = inventory["projects"]!.AsArray()[1]!.AsObject();
+            secondProject["slug"] = slug;
+            secondProject["coverageFile"] = coverageFile;
+            await File.WriteAllTextAsync(timings, inventory.ToJsonString());
+        });
+
+        Assert.Contains("noncanonical project coverage path", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsDirectoryInPlaceOfCanonicalRawReport()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: coverage =>
+        {
+            var report = ProjectReportPath(coverage, "beta");
+            File.Delete(report);
+            Directory.CreateDirectory(report);
+            return Task.CompletedTask;
+        });
+
+        Assert.Contains("missing its canonical raw coverage report", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsEmptyCanonicalRawReport()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: coverage =>
+            File.WriteAllTextAsync(ProjectReportPath(coverage, "beta"), ""));
+
+        Assert.Contains("missing its canonical raw coverage report", error.Message, StringComparison.Ordinal);
+    }
 
     [CoverageUnixFact]
-    public Task CollectAsync_RejectsLinkedCanonicalRawReport()
-        => AssertCanonicalShardCollectionRejectedAsync("linked report", "Coverage timing reports cannot be linked or reparse points.");
+    public async Task CollectAsync_RejectsLinkedCanonicalRawReport()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: async coverage =>
+        {
+            var target = TestPathUtils.PathUnder(Path.GetDirectoryName(coverage)!, "external-coverage.cobertura.xml");
+            await File.WriteAllTextAsync(target, "<coverage />");
+            var report = ProjectReportPath(coverage, "beta");
+            File.Delete(report);
+            File.CreateSymbolicLink(report, target);
+        });
 
-    private static async Task AssertCanonicalShardCollectionRejectedAsync(string defect, string diagnostic)
+        Assert.Equal("Coverage timing reports cannot be linked or reparse points.", error.Message);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsEmptyObservationInventory()
+    {
+        var error = await CollectRejectedObservationAsync();
+
+        Assert.Contains("exactly the None selector directory", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsObservationFromTheSelectedEarlierCollectionAttempt()
+    {
+        var error = await CollectRejectedObservationAsync(currentAttempt: "2", evidenceAttempt: 1,
+            arrangeObservationInputs: directory =>
+                Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "observation-coverage-None-123-1")));
+
+        Assert.Contains("exactly the None selector directory", error.Message, StringComparison.Ordinal);
+    }
+
+    private static async Task<InvalidDataException> CollectRejectedObservationAsync(
+        Func<string, Task>? changeCoverage = null, Action<string>? arrangeObservationInputs = null,
+        bool useInstalledCli = true, string currentAttempt = "1", int? evidenceAttempt = null)
     {
         using var fixture = new Fixture();
-        var previousObservationAttempt = defect == "previous observation attempt";
-        await WithWorkflowAsync(async () =>
+        var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+        var coverage = TestPathUtils.PathUnder(collection, "coverage");
+        var observationInputs = TestPathUtils.PathUnder(fixture.Root, "observation-inputs");
+        Directory.CreateDirectory(observationInputs);
+        arrangeObservationInputs?.Invoke(observationInputs);
+        var candidate = TestPathUtils.PathUnder(fixture.Root, "appsurface");
+        await File.WriteAllTextAsync(candidate, "installed candidate placeholder");
+        var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
         {
-            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
-            var coverage = TestPathUtils.PathUnder(collection, "coverage");
-            var timings = TestPathUtils.PathUnder(coverage, "timings.json");
-            var candidate = TestPathUtils.PathUnder(fixture.Root, "appsurface");
-            var observationInputs = TestPathUtils.PathUnder(fixture.Root, "observation-inputs");
-            Directory.CreateDirectory(observationInputs);
-            if (previousObservationAttempt)
-                Directory.CreateDirectory(TestPathUtils.PathUnder(observationInputs, "observation-coverage-None-123-1"));
-            await File.WriteAllTextAsync(candidate, "installed candidate placeholder");
-            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
-            {
-                CoverageCliPath = defect == "source CLI" ? null : candidate,
-                ObservationCoverageDirectory = observationInputs,
-                EvidenceAttempt = previousObservationAttempt ? 1 : null,
-            };
-            fixture.SdkResponses.Enqueue(ObservationCoverageSupplement.RequiredSdk);
-            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
-            {
-                Assert.Contains("--solution", request.Arguments);
-                await fixture.CompleteCommandAsync(request);
+            CoverageCliPath = useInstalledCli ? candidate : null,
+            ObservationCoverageDirectory = observationInputs,
+            EvidenceAttempt = evidenceAttempt,
+        };
+        fixture.SdkResponses.Enqueue(ObservationCoverageSupplement.RequiredSdk);
+        var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+        {
+            Assert.Contains("--solution", request.Arguments);
+            await fixture.CompleteCommandAsync(request);
+            await WriteCanonicalProjectReportsAsync(coverage);
+            if (changeCoverage is not null)
+                await changeCoverage(coverage);
+            return Success();
+        });
 
-                var inventory = JsonNode.Parse(await File.ReadAllTextAsync(timings))!.AsObject();
-                var projects = inventory["projects"]!.AsArray();
-                for (var index = 0; index < projects.Count; index++)
-                {
-                    var canonicalSlug = index == 0 ? "alpha" : "beta";
-                    var project = projects[index]!.AsObject();
-                    project["slug"] = canonicalSlug;
-                    project["coverageFile"] = $"projects/{canonicalSlug}/coverage.cobertura.xml";
-                    var shardDirectory = TestPathUtils.PathUnder(coverage, "projects", canonicalSlug);
-                    Directory.CreateDirectory(shardDirectory);
-                    var shard = TestPathUtils.PathUnder(shardDirectory, "coverage.cobertura.xml");
-                    if (index == 1 && defect == "report is a directory")
-                        Directory.CreateDirectory(shard);
-                    else
-                        await File.WriteAllTextAsync(shard, index == 1 && defect == "empty report" ? "" : "<coverage />");
-                }
-                if (defect == "linked report")
-                {
-                    var target = TestPathUtils.PathUnder(fixture.Root, "external-coverage.cobertura.xml");
-                    await File.WriteAllTextAsync(target, "<coverage />");
-                    var betaReport = TestPathUtils.PathUnder(coverage, "projects", "beta", "coverage.cobertura.xml");
-                    File.Delete(betaReport);
-                    File.CreateSymbolicLink(betaReport, target);
-                }
-                var secondProject = projects[1]!.AsObject();
-                switch (defect)
-                {
-                    case "no slug": secondProject["slug"] = null; break;
-                    case "invalid slug":
-                    case "empty slug":
-                    case "dot slug":
-                    case "parent slug":
-                    case "overlong slug":
-                        var slug = defect switch
-                        {
-                            "invalid slug" => "beta suite",
-                            "empty slug" => "",
-                            "dot slug" => ".",
-                            "parent slug" => "..",
-                            _ => new string('a', 129),
-                        };
-                        secondProject["slug"] = slug;
-                        secondProject["coverageFile"] = $"projects/{slug}/coverage.cobertura.xml";
-                        break;
-                    case "duplicate slug":
-                        secondProject["slug"] = "alpha";
-                        secondProject["coverageFile"] = projects[0]!["coverageFile"]!.GetValue<string>();
-                        break;
-                    case "different report": secondProject["coverageFile"] = "projects/beta/other.xml"; break;
-                }
-                await File.WriteAllTextAsync(timings, inventory.ToJsonString());
-                return Success();
-            });
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            WithWorkflowAsync(() => collector.CollectAsync(CancellationToken.None), fixture.Root, currentAttempt));
 
-            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
-
-            if (defect == "linked report")
-                Assert.Equal(diagnostic, error.Message);
-            else
-                Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
-            Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
-            Assert.Empty(fixture.Writer.WrittenArtifacts);
-        }, fixture.Root, currentAttempt: previousObservationAttempt ? "2" : "1");
+        Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
+        Assert.Empty(fixture.Writer.WrittenArtifacts);
+        return error;
     }
+
+    private static async Task WriteCanonicalProjectReportsAsync(string coverage)
+    {
+        var timings = TestPathUtils.PathUnder(coverage, "timings.json");
+        var inventory = JsonNode.Parse(await File.ReadAllTextAsync(timings))!.AsObject();
+        var projects = inventory["projects"]!.AsArray();
+        string[] slugs = ["alpha", "beta"];
+        Assert.Equal(slugs.Length, projects.Count);
+        for (var index = 0; index < slugs.Length; index++)
+        {
+            var slug = slugs[index];
+            var project = projects[index]!.AsObject();
+            project["slug"] = slug;
+            project["coverageFile"] = $"projects/{slug}/coverage.cobertura.xml";
+            var report = ProjectReportPath(coverage, slug);
+            Directory.CreateDirectory(Path.GetDirectoryName(report)!);
+            await File.WriteAllTextAsync(report, "<coverage />");
+        }
+        await File.WriteAllTextAsync(timings, inventory.ToJsonString());
+    }
+
+    private static string ProjectReportPath(string coverage, string slug)
+        => TestPathUtils.PathUnder(coverage, "projects", slug, "coverage.cobertura.xml");
 
     private static async Task WithWorkflowAsync(Func<Task> action, string? observationWorkspace = null, string currentAttempt = "1")
     {

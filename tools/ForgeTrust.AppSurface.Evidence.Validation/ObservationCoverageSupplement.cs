@@ -13,7 +13,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal static class ObservationCoverageSupplement
 {
     internal const string RequiredSdk = "10.0.402";
-    internal const string ReportFileName = "coverage.cobertura.xml";
+    internal const string ReportFileName = CoverageProjectShard.ReportFileName;
     internal const string ReceiptFileName = "receipt.json";
     internal const string ResultFileName = "result.json";
     private const int MaximumReceiptBytes = 4096;
@@ -24,6 +24,7 @@ internal static class ObservationCoverageSupplement
     private const string WorkerContractsNamespace = "ForgeTrust.AppSurface.Evidence.Contracts";
     private const string QualificationModule = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
     private const string BaselineSelector = "None";
+    private const string ComposedTemporaryFileName = "coverage-composed.tmp";
     private const string QualificationSourceFile = "EvidenceObservationWorkerExecution.cs";
     private const string QualificationExecutionClass = QualificationModule + ".EvidenceObservationWorkerExecution";
     private const string QualificationAuthenticatedStateMachinePrefix = QualificationExecutionClass + "/<RunAuthenticatedAsync>d__";
@@ -38,29 +39,40 @@ internal static class ObservationCoverageSupplement
     ["case", "passed", "skipped", "procedure_sha256", "evidence_sha256"];
     private static readonly string[] RunKeys = ["GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"];
 
+    /// <summary>The GitHub Actions context of the current attempt that produced the Observation replay.</summary>
+    /// <param name="CurrentRun">The current repository, run ID, and attempt from the runner environment.</param>
+    /// <param name="Workspace">The checkout path advertised by the current runner.</param>
+    /// <param name="RunnerOs">The operating system advertised by the current runner.</param>
+    /// <param name="GitHubActions">The runner's GitHub Actions marker.</param>
+    internal sealed record ReplayContext(IReadOnlyDictionary<string, string?> CurrentRun, string? Workspace,
+        string? RunnerOs, string? GitHubActions);
+
     /// <summary>
     /// Validates the closed receipt and report, retains the original inputs, merges the collector's canonical raw
     /// project shards with the supplement through the installed candidate CLI, and promotes only a non-regressing
     /// report to the collection's canonical path.
     /// </summary>
     /// <remarks>
+    /// The replay context identifies the current attempt even when the collection uses an earlier evidence attempt.
     /// The merge callback receives the validated candidate CLI path and its arguments.
     /// A rejected composition retains a single bounded diagnostic in the coverage directory.
     /// </remarks>
     internal static async Task ComposeAsync(string inputDirectory, string repositoryRoot, string coverageDirectory,
         IReadOnlyList<string> canonicalCoverageReports,
-        SolutionCoverageIdentity identity, IReadOnlyDictionary<string, string?> run, string? githubWorkspace,
-        string? runnerOs, string? githubActions, string coverageCliPath,
+        SolutionCoverageIdentity identity, ReplayContext replayContext, string coverageCliPath,
         Func<string, IReadOnlyList<string>, CancellationToken, Task> merge, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(replayContext);
+        var run = replayContext.CurrentRun;
         ArgumentNullException.ThrowIfNull(run);
         ArgumentNullException.ThrowIfNull(merge);
         identity.Validate();
         if (identity.Sdk != RequiredSdk)
             throw new InvalidDataException("Observation coverage requires the pinned 10.0.402 SDK.");
-        if (runnerOs != "Linux" || githubActions != "true")
+        if (replayContext.RunnerOs != "Linux" || replayContext.GitHubActions != "true")
             throw new InvalidDataException("Observation coverage intake requires a GitHub Linux workflow runner.");
+        var githubWorkspace = replayContext.Workspace;
         if (!Path.IsPathFullyQualified(repositoryRoot) || githubWorkspace is null
             || !Path.IsPathFullyQualified(githubWorkspace)
             || !Path.IsPathFullyQualified(inputDirectory) || !Path.IsPathFullyQualified(coverageDirectory)
@@ -87,7 +99,7 @@ internal static class ObservationCoverageSupplement
         if (!Directory.Exists(coverage)) throw new InvalidDataException("Solution coverage output directory is missing.");
         var originalReport = PathUtils.PathUnder(coverage, "coverage-original.cobertura.xml");
         var retainedSupplement = PathUtils.PathUnder(coverage, "observation-coverage-supplement");
-        var composedTemporary = PathUtils.PathUnder(coverage, "coverage-composed.tmp");
+        var composedTemporary = PathUtils.PathUnder(coverage, ComposedTemporaryFileName);
         if (File.Exists(originalReport) || Directory.Exists(originalReport)
             || File.Exists(retainedSupplement) || Directory.Exists(retainedSupplement)
             || File.Exists(composedTemporary) || Directory.Exists(composedTemporary))
@@ -111,7 +123,7 @@ internal static class ObservationCoverageSupplement
             await VerifyBoundedHashAsync(retained, cancellationToken).ConfigureAwait(false);
         }
 
-        var projectsRoot = PathUtils.PathUnder(coverage, "projects");
+        var projectsRoot = PathUtils.PathUnder(coverage, CoverageProjectShard.DirectoryName);
         RejectLinkChain(projectsRoot);
         if (!Directory.Exists(projectsRoot)) throw new InvalidDataException("Canonical solution coverage project shards are missing.");
         var rawReports = ValidateCanonicalProjectReports(canonicalCoverageReports, projectsRoot);
@@ -139,38 +151,8 @@ internal static class ObservationCoverageSupplement
             scratchCreated = true;
             if (File.GetAttributes(scratchRoot).HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidDataException("Observation merge scratch cannot be a symbolic link or reparse point.");
-            Directory.CreateDirectory(mergeSource);
-            var stagedReports = new List<ValidatedFile>(rawReports.Count + 1);
-            for (var index = 0; index < rawReports.Count; index++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var shardDirectory = PathUtils.PathUnder(mergeSource, "project-" + index.ToString("D3", CultureInfo.InvariantCulture));
-                Directory.CreateDirectory(shardDirectory);
-                var rawReport = rawReportFiles[index];
-                var stagedReport = rawReport with { Path = PathUtils.PathUnder(shardDirectory, rawReport.Name) };
-                File.Copy(rawReport.Path, stagedReport.Path, overwrite: false);
-                await VerifyBoundedHashAsync(stagedReport, cancellationToken).ConfigureAwait(false);
-                stagedReports.Add(stagedReport);
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            var observationDirectory = PathUtils.PathUnder(mergeSource, "observation-" + BaselineSelector);
-            Directory.CreateDirectory(observationDirectory);
-            var stagedSupplementReport = observationInput.Report with
-            {
-                Path = PathUtils.PathUnder(observationDirectory, observationInput.Report.Name),
-            };
-            File.Copy(observationInput.Report.Path, stagedSupplementReport.Path, overwrite: false);
-            await VerifyBoundedHashAsync(observationInput.Report, cancellationToken).ConfigureAwait(false);
-            await VerifyBoundedHashAsync(stagedSupplementReport, cancellationToken).ConfigureAwait(false);
-            stagedReports.Add(stagedSupplementReport);
-
-            var selectedBeforeMerge = Directory.EnumerateFiles(mergeSource, ReportFileName, SearchOption.AllDirectories)
-                .Select(Path.GetFullPath).Order(StringComparer.Ordinal).ToArray();
-            var expectedBeforeMerge = stagedReports.Select(report => Path.GetFullPath(report.Path)).Order(StringComparer.Ordinal).ToArray();
-            if (selectedBeforeMerge.Length != stagedReports.Count
-                || !selectedBeforeMerge.SequenceEqual(expectedBeforeMerge, StringComparer.Ordinal))
-                throw new InvalidDataException("Raw-shard merge source contains an unexpected or missing Cobertura report.");
-            foreach (var selected in selectedBeforeMerge) RejectRegularFile(selected);
+            var stagedReports = await StageMergeInputsAsync(mergeSource, rawReportFiles, observationInput.Report,
+                cancellationToken).ConfigureAwait(false);
 
             var arguments = new[]
             {
@@ -193,36 +175,8 @@ internal static class ObservationCoverageSupplement
             foreach (var stagedReport in stagedReports)
                 await VerifyBoundedHashAsync(stagedReport, cancellationToken).ConfigureAwait(false);
 
-            var mergedReport = PathUtils.PathUnder(mergeOutput, ReportFileName);
-            var mergedBytes = await ReadBoundedRegularFileAsync(mergedReport, MaximumReportBytes, cancellationToken).ConfigureAwait(false);
-            var composed = ValidateReport(mergedBytes, root, ReportOrigin.ReportGenerator);
-            if (FindCompositionRejection(baseline, expectedPoints, composed) is { } rejection)
-            {
-                var message = $"Observation coverage composition rejected ({rejection.Check}).";
-                try
-                {
-                    var diagnosticPath = PathUtils.PathUnder(coverage, "observation-composition-diagnostic.json");
-                    await using var diagnostic = new FileStream(diagnosticPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                    await JsonSerializer.SerializeAsync(diagnostic, new
-                    {
-                        check = rejection.Check,
-                        expected = rejection.Expected,
-                        actual = rejection.Actual,
-                        line = rejection.Line,
-                        maximum = rejection.Maximum,
-                    }, cancellationToken: CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                {
-                    throw new InvalidDataException(message, error);
-                }
-                throw new InvalidDataException(message);
-            }
-
-            await File.WriteAllBytesAsync(composedTemporary, composed.Bytes, cancellationToken).ConfigureAwait(false);
-            File.Move(composedTemporary, primaryReport, overwrite: true);
-            var promotedReport = new ValidatedFile(ReportFileName, primaryReport, Hash(composed.Bytes), MaximumReportBytes);
-            await VerifyBoundedHashAsync(promotedReport, cancellationToken).ConfigureAwait(false);
+            await ValidateAndPromoteReportAsync(mergeOutput, root, coverage, baseline, expectedPoints,
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -233,6 +187,84 @@ internal static class ObservationCoverageSupplement
                 Directory.Delete(scratchRoot, recursive: true);
             }
         }
+    }
+
+    /// <summary>Stages the exact report inventory and verifies the copies before invoking the candidate CLI.</summary>
+    private static async Task<IReadOnlyList<ValidatedFile>> StageMergeInputsAsync(string mergeSource,
+        IReadOnlyList<ValidatedFile> rawReportFiles, ValidatedFile supplement, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(mergeSource);
+        var stagedReports = new List<ValidatedFile>(rawReportFiles.Count + 1);
+        for (var index = 0; index < rawReportFiles.Count; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var shardDirectory = PathUtils.PathUnder(mergeSource, "project-" + index.ToString("D3", CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(shardDirectory);
+            var rawReport = rawReportFiles[index];
+            var stagedReport = rawReport with { Path = PathUtils.PathUnder(shardDirectory, rawReport.Name) };
+            File.Copy(rawReport.Path, stagedReport.Path, overwrite: false);
+            await VerifyBoundedHashAsync(stagedReport, cancellationToken).ConfigureAwait(false);
+            stagedReports.Add(stagedReport);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var observationDirectory = PathUtils.PathUnder(mergeSource, "observation-" + BaselineSelector);
+        Directory.CreateDirectory(observationDirectory);
+        var stagedSupplementReport = supplement with
+        {
+            Path = PathUtils.PathUnder(observationDirectory, supplement.Name),
+        };
+        File.Copy(supplement.Path, stagedSupplementReport.Path, overwrite: false);
+        await VerifyBoundedHashAsync(supplement, cancellationToken).ConfigureAwait(false);
+        await VerifyBoundedHashAsync(stagedSupplementReport, cancellationToken).ConfigureAwait(false);
+        stagedReports.Add(stagedSupplementReport);
+
+        var selectedBeforeMerge = Directory.EnumerateFiles(mergeSource, ReportFileName, SearchOption.AllDirectories)
+            .Select(Path.GetFullPath).Order(StringComparer.Ordinal).ToArray();
+        var expectedBeforeMerge = stagedReports.Select(report => Path.GetFullPath(report.Path)).Order(StringComparer.Ordinal).ToArray();
+        if (selectedBeforeMerge.Length != stagedReports.Count
+            || !selectedBeforeMerge.SequenceEqual(expectedBeforeMerge, StringComparer.Ordinal))
+            throw new InvalidDataException("Raw-shard merge source contains an unexpected or missing Cobertura report.");
+        foreach (var selected in selectedBeforeMerge) RejectRegularFile(selected);
+        return stagedReports;
+    }
+
+    /// <summary>Checks the merged points and summary before replacing the collection's primary report.</summary>
+    private static async Task ValidateAndPromoteReportAsync(string mergeOutput, string repositoryRoot, string coverage,
+        ValidatedCoverage baseline, IReadOnlyDictionary<SourceLine, ExpectedLineCoverage> expectedPoints,
+        CancellationToken cancellationToken)
+    {
+        var mergedReport = PathUtils.PathUnder(mergeOutput, ReportFileName);
+        var mergedBytes = await ReadBoundedRegularFileAsync(mergedReport, MaximumReportBytes, cancellationToken).ConfigureAwait(false);
+        var composed = ValidateReport(mergedBytes, repositoryRoot, ReportOrigin.ReportGenerator);
+        if (FindCompositionRejection(baseline, expectedPoints, composed) is { } rejection)
+        {
+            var message = $"Observation coverage composition rejected ({rejection.Check}).";
+            try
+            {
+                var diagnosticPath = PathUtils.PathUnder(coverage, "observation-composition-diagnostic.json");
+                await using var diagnostic = new FileStream(diagnosticPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await JsonSerializer.SerializeAsync(diagnostic, new
+                {
+                    check = rejection.Check,
+                    expected = rejection.Expected,
+                    actual = rejection.Actual,
+                    line = rejection.Line,
+                    maximum = rejection.Maximum,
+                }, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidDataException(message, error);
+            }
+            throw new InvalidDataException(message);
+        }
+
+        var composedTemporary = PathUtils.PathUnder(coverage, ComposedTemporaryFileName);
+        var primaryReport = PathUtils.PathUnder(coverage, ReportFileName);
+        await File.WriteAllBytesAsync(composedTemporary, composed.Bytes, cancellationToken).ConfigureAwait(false);
+        File.Move(composedTemporary, primaryReport, overwrite: true);
+        var promotedReport = new ValidatedFile(ReportFileName, primaryReport, Hash(composed.Bytes), MaximumReportBytes);
+        await VerifyBoundedHashAsync(promotedReport, cancellationToken).ConfigureAwait(false);
     }
 
     private static void ValidateRun(IReadOnlyDictionary<string, string?> run)
@@ -354,8 +386,8 @@ internal static class ObservationCoverageSupplement
             var fullPath = Path.GetFullPath(requested);
             var relative = Path.GetRelativePath(projectsRoot, fullPath);
             var parts = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
-            if (Path.IsPathRooted(relative) || parts.Length != 2 || parts[0] is "." or ".."
-                || parts[1] != ReportFileName || !IsSafeProjectSlug(parts[0])
+            if (Path.IsPathRooted(relative) || parts.Length != 2
+                || parts[1] != ReportFileName || !CoverageProjectShard.IsSafeSlug(parts[0])
                 || !IsWithin(projectsRoot, fullPath) || !selected.Add(fullPath))
                 throw new InvalidDataException("Timings-attested raw coverage paths must be unique canonical project shards under coverage/projects.");
             RejectRegularFile(fullPath);
@@ -368,10 +400,6 @@ internal static class ObservationCoverageSupplement
             throw new InvalidDataException("Coverage project tree does not contain exactly the timings-attested raw reports.");
         return expected;
     }
-
-    private static bool IsSafeProjectSlug(string value) => value.Length is > 0 and <= 128
-        && value is not "." and not ".."
-        && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-');
 
     private static CoberturaSummary ReadSummary(XElement root)
     {

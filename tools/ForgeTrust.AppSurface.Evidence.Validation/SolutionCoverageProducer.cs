@@ -15,6 +15,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     private const string ProducerId = "solution-coverage";
     private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
+    private const int MaxTimingsJson = 16 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];
     private readonly RepositoryCheckSettings _settings;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
@@ -90,11 +91,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(_settings.EvidenceAttempt), cancellationToken).ConfigureAwait(false);
             }
             else
-                await CollectCoverageAsync(root, coverage, proof, ProducerCommandTimeout, cancellationToken).ConfigureAwait(false);
-            var report = Path.Join(coverage, "coverage.cobertura.xml");
-            var timings = Path.Join(coverage, "timings.json");
-            ValidateTimings(timings, expected, cancellationToken);
-            if (!File.Exists(report) || new FileInfo(report).Length == 0) throw new InvalidDataException("The merged solution coverage report is missing.");
+                await RunCoverageCollectorAsync(root, coverage, proof, expected, ProducerCommandTimeout, cancellationToken).ConfigureAwait(false);
+            var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
+            var timings = PathUtils.PathUnder(coverage, "timings.json");
+            using (var timingsDocument = ReadJson(timings, MaxTimingsJson, cancellationToken))
+                ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
 
             await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
 
@@ -223,30 +224,35 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
-        var run = WorkflowRun(_settings.EvidenceAttempt);
-        SolutionCoverageHandoff.RequireRun(run);
+        var collectionRun = WorkflowRun(_settings.EvidenceAttempt);
+        SolutionCoverageHandoff.RequireRun(collectionRun);
         var proof = new List<CommandProof>();
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
-        await CollectCoverageAsync(root, coverage, proof, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
+        await RunCoverageCollectorAsync(root, coverage, proof, expected, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
+        var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
+        var timings = PathUtils.PathUnder(coverage, "timings.json");
+        using var timingsDocument = ReadJson(timings, MaxTimingsJson, cancellationToken);
+        var projects = ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
         if (_settings.ObservationCoverageDirectory is { } observationCoverageDirectory)
         {
             if (_settings.CoverageCliPath is null)
                 throw new InvalidDataException("Observation coverage intake requires the installed candidate CLI.");
-            var canonicalCoverageReports = ValidateTimings(PathUtils.PathUnder(coverage, "timings.json"), expected,
-                cancellationToken, requireCanonicalCoverageReports: true);
+            var canonicalCoverageReports = ResolveCanonicalReports(coverage, projects);
+            var replayContext = new ObservationCoverageSupplement.ReplayContext(
+                CurrentRun: WorkflowRun(evidenceAttempt: null),
+                Workspace: Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
+                RunnerOs: Environment.GetEnvironmentVariable("RUNNER_OS"),
+                GitHubActions: Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
             await ObservationCoverageSupplement.ComposeAsync(observationCoverageDirectory, root, coverage,
-                canonicalCoverageReports, identity,
-                WorkflowRun(evidenceAttempt: null), Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
-                Environment.GetEnvironmentVariable("RUNNER_OS"), Environment.GetEnvironmentVariable("GITHUB_ACTIONS"),
-                _settings.CoverageCliPath,
+                canonicalCoverageReports, identity, replayContext, _settings.CoverageCliPath,
                 (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof, token, executable, ProducerCommandTimeout),
                 cancellationToken).ConfigureAwait(false);
         }
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
-        await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken).ConfigureAwait(false);
+        await SolutionCoverageHandoff.WriteAsync(coverage, identity, collectionRun, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<SolutionCoverageIdentity> ReadIdentityAsync(string root, List<CommandProof> proof, CancellationToken cancellationToken)
@@ -257,8 +263,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         return new SolutionCoverageIdentity(commit, tree, sdk);
     }
 
-    private async Task CollectCoverageAsync(string root, string coverage, List<CommandProof> proof,
-        TimeSpan commandTimeout, CancellationToken cancellationToken)
+    private async Task RunCoverageCollectorAsync(string root, string coverage, List<CommandProof> proof,
+        IReadOnlyList<string> expectedProjects, TimeSpan commandTimeout, CancellationToken cancellationToken)
     {
         var installedCli = _settings.CoverageCliPath;
         List<string> runArgs = installedCli is null
@@ -277,10 +283,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath, commandTimeout).ConfigureAwait(false);
-        ValidateTimings(PathUtils.PathUnder(coverage, "timings.json"), ReadInventory(PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx")), cancellationToken);
-        var report = PathUtils.PathUnder(coverage, "coverage.cobertura.xml");
-        if (!File.Exists(report) || new FileInfo(report).Length == 0)
-            throw new InvalidDataException("The merged solution coverage report is missing.");
+        var currentProjects = ReadInventory(PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"));
+        if (!currentProjects.SequenceEqual(expectedProjects, StringComparer.Ordinal))
+            throw new InvalidDataException("The solution test-project inventory changed during coverage collection.");
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,
@@ -320,11 +325,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
         .Select(x => x!.Replace('\\', '/')).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
 
-    private static IReadOnlyList<string> ValidateTimings(string path, IReadOnlyList<string> expected,
-        CancellationToken cancellationToken, bool requireCanonicalCoverageReports = false)
+    /// <summary>Returns project entries from the validated timings snapshot, owned by the caller's JSON document.</summary>
+    private static JsonElement[] ValidateCollectedCoverage(JsonElement root, IReadOnlyList<string> expected, string report)
     {
-        using var document = ReadJson(path, 16 * 1024 * 1024, cancellationToken);
-        var root = document.RootElement;
         if (root.GetProperty("configuration").GetString() != "Release"
             || root.GetProperty("coverageDriver").GetString() != "collector"
             || root.GetProperty("merge").GetProperty("exitCode").GetInt32() != 0
@@ -334,37 +337,38 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var observed = projects.Select(x => x.GetProperty("project").GetString()?.Replace('\\', '/') ?? "").ToArray();
         if (observed.Length != expected.Count || !observed.Order(StringComparer.Ordinal).SequenceEqual(expected, StringComparer.Ordinal))
             throw new InvalidDataException("Coverage timings do not contain the exact full solution test-project inventory.");
-        var coverageDirectory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        var reportPaths = new List<string>(projects.Length);
-        var slugs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var project in projects)
-        {
             if (project.GetProperty("executionStatus").GetString() != "completed" || project.GetProperty("exitCode").GetInt32() != 0
                 || project.GetProperty("coverageArtifactStatus").GetString() != "produced")
                 throw new InvalidDataException("A solution test project did not complete with coverage artifacts.");
+        if (!File.Exists(report) || new FileInfo(report).Length == 0)
+            throw new InvalidDataException("The merged solution coverage report is missing.");
+        return projects;
+    }
 
-            if (!requireCanonicalCoverageReports) continue;
-
+    /// <summary>Resolves one unlinked, nonempty canonical raw report per attested project.</summary>
+    private static IReadOnlyList<string> ResolveCanonicalReports(string coverageDirectory, IReadOnlyList<JsonElement> projects)
+    {
+        var reportPaths = new List<string>(projects.Count);
+        var slugs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var project in projects)
+        {
             var slug = project.GetProperty("slug").GetString();
             var coverageFile = project.GetProperty("coverageFile").GetString();
-            if (slug is null || !IsSafeCoverageProjectSlug(slug) || !slugs.Add(slug)
-                || coverageFile != $"projects/{slug}/coverage.cobertura.xml")
+            if (slug is null || !CoverageProjectShard.IsSafeSlug(slug) || !slugs.Add(slug)
+                || coverageFile != $"{CoverageProjectShard.DirectoryName}/{slug}/{CoverageProjectShard.ReportFileName}")
                 throw new InvalidDataException("Coverage timings contain a missing, duplicate or noncanonical project coverage path.");
-            var report = PathUtils.PathUnder(coverageDirectory, "projects", slug, "coverage.cobertura.xml");
+            var report = PathUtils.PathUnder(coverageDirectory, CoverageProjectShard.DirectoryName, slug,
+                CoverageProjectShard.ReportFileName);
             RejectCoverageTimingLinks(report, coverageDirectory);
             if (!File.Exists(report) || Directory.Exists(report) || new FileInfo(report).Length <= 0)
                 throw new InvalidDataException("A successful solution test project is missing its canonical raw coverage report.");
             reportPaths.Add(Path.GetFullPath(report));
         }
-        if (requireCanonicalCoverageReports && (reportPaths.Count != expected.Count
-            || reportPaths.Distinct(StringComparer.Ordinal).Count() != expected.Count))
+        if (reportPaths.Count != projects.Count || reportPaths.Distinct(StringComparer.Ordinal).Count() != projects.Count)
             throw new InvalidDataException("Coverage timings do not prove one unique canonical raw report per solution test project.");
         return reportPaths.Order(StringComparer.Ordinal).ToArray();
     }
-
-    private static bool IsSafeCoverageProjectSlug(string slug) => slug.Length is > 0 and <= 128
-        && slug is not "." and not ".."
-        && slug.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-');
 
     private static void RejectCoverageTimingLinks(string path, string coverageDirectory)
     {

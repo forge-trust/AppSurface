@@ -32,12 +32,14 @@ internal static class PathPolicyCompilation
     /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
     /// <param name="configuration">Build configuration used for evaluation and compiler capture.</param>
     /// <param name="configBaseline">Pinned Git tree providing historical Config fixture packages, when needed.</param>
+    /// <param name="reportProgress">Optional synchronous observer for stage and completed-context counts.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
         IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null,
-        string configuration = DefaultConfiguration, PathPolicyConfigFixtureBaseline? configBaseline = null)
+        string configuration = DefaultConfiguration, PathPolicyConfigFixtureBaseline? configBaseline = null,
+        Action<string>? reportProgress = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -50,7 +52,7 @@ internal static class PathPolicyCompilation
         if (!Directory.Exists(snapshotRoot))
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
-        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, configBaseline);
+        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, configBaseline, reportProgress);
         Directory.CreateDirectory(workspace.LogDirectory);
 
         var requested = NormalizePaths(snapshotRoot, sourcePaths, "source");
@@ -70,6 +72,7 @@ internal static class PathPolicyCompilation
         var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
             ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
             : [];
+        reportProgress?.Invoke($"evaluating {projectPaths.Length} projects");
         var inventories = await EvaluateProjectsAsync(workspace, projectPaths, cancellationToken)
             .ConfigureAwait(false);
 
@@ -92,6 +95,7 @@ internal static class PathPolicyCompilation
             ? EnumerateCSharpSources(snapshotRoot).ToHashSet(PathComparer)
             : new HashSet<string>(PathComparer);
         var scriptSelections = new List<string>();
+        reportProgress?.Invoke($"evaluating {scriptCandidates.Length} file-based entries");
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -106,6 +110,7 @@ internal static class PathPolicyCompilation
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
         var loadedProjects = new Dictionary<(string Project, string Framework), LoadedProjectContext>();
 
+        reportProgress?.Invoke($"capturing {projectSelections.Count} selected project contexts and {scriptSelections.Count} file-based entries");
         foreach (var selection in projectSelections.OrderBy(item => item.Owner.ToString(), StringComparer.Ordinal))
         {
             var loaded = await GetProjectContextAsync(selection.ProjectPath, selection.TargetFramework).ConfigureAwait(false);
@@ -123,6 +128,7 @@ internal static class PathPolicyCompilation
             AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
+        reportProgress?.Invoke("checking fixture and fallback source ownership");
         await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, scratch,
             GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
         await AddNearestProjectFallbackContextsAsync(snapshotRoot, lateSources, inventories,
@@ -143,6 +149,7 @@ internal static class PathPolicyCompilation
             loaded = await LoadProjectContextAsync(workspace, projectPath, targetFramework, cancellationToken)
                 .ConfigureAwait(false);
             loadedProjects.Add(key, loaded);
+            reportProgress?.Invoke($"captured project context {loadedProjects.Count}");
             return loaded;
         }
     }
@@ -329,6 +336,7 @@ internal static class PathPolicyCompilation
 
         // A prior build can let CoreCompile run incrementally without returning any arguments.
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
+        workspace.ReportProgress?.Invoke("retrying compiler capture with incremental outputs disabled");
         var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".missing");
         arguments.Add("-p:NonExistentFile=" + forceOutput);
         return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
@@ -836,7 +844,7 @@ internal static class PathPolicyCompilation
 
     /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
     private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration,
-        PathPolicyConfigFixtureBaseline? configBaseline)
+        PathPolicyConfigFixtureBaseline? configBaseline, Action<string>? reportProgress)
     {
         private readonly Dictionary<PathPolicyFixturePackages, PathPolicyFixtureFeed> _fixtureFeeds = [];
         internal string SnapshotRoot { get; } = snapshotRoot;
@@ -844,6 +852,7 @@ internal static class PathPolicyCompilation
         internal string ScratchRoot { get; } = scratchRoot;
         internal string Configuration { get; } = configuration;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
+        internal Action<string>? ReportProgress { get; } = reportProgress;
 
         /// <summary>Prepares one feed per family for the sequential compiler captures in this workspace.</summary>
         /// <param name="family">The package family required by the selected fixture entry.</param>
@@ -853,9 +862,11 @@ internal static class PathPolicyCompilation
         {
             if (!_fixtureFeeds.TryGetValue(family, out var feed))
             {
+                ReportProgress?.Invoke($"building the {family} fixture feed");
                 feed = await PathPolicyFixtureFeed.PrepareAsync(SnapshotRoot, ScratchRoot, Dotnet, Configuration,
                     family, configBaseline, cancellationToken).ConfigureAwait(false);
                 _fixtureFeeds.Add(family, feed);
+                ReportProgress?.Invoke($"built the {family} fixture feed");
             }
             return feed;
         }

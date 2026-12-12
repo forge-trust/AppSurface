@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -46,6 +47,11 @@ internal static partial class PathPolicyVerifier
         }
 
         Console.WriteLine($"C# path policy: {range.BaseCommit}..{range.HeadCommit}");
+        var scanClock = Stopwatch.StartNew();
+        void ReportProgress(string message) => Console.WriteLine(
+            FormattableString.Invariant($"C# path policy progress (+{scanClock.Elapsed.TotalSeconds:F1}s): {message}"));
+
+        ReportProgress("reading source trees and expanding affected paths");
         var headTree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
@@ -86,12 +92,14 @@ internal static partial class PathPolicyVerifier
             var scratch = PhysicalDirectory(temporary);
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
+            ReportProgress("materializing head snapshots");
             await MaterializeSnapshotsAsync(repository, headTree, headRoot, scratch, cancellationToken);
             if (partialTypes.Count > 0)
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
-            var (head, expandedHeadPaths) = await ScanAsync(repository, headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
+            var (head, expandedHeadPaths) = await ScanAsync(repository, headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts,
+                "head", ReportProgress, cancellationToken,
                 lateSourceCandidates: requiredPaths);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
@@ -107,10 +115,13 @@ internal static partial class PathPolicyVerifier
             {
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
+                ReportProgress($"materializing base snapshots for {beforePaths.Length} paths");
                 await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
-                (before, _) = await ScanAsync(repository, baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
+                (before, _) = await ScanAsync(repository, baseRoot, beforePaths, [], [], dotnet, baseArtifacts,
+                    "base", ReportProgress, cancellationToken);
             }
 
+            ReportProgress("verifying head, exceptions and occurrence matching");
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
 
             var approved = ValidateExceptions(exceptions, head);
@@ -128,6 +139,7 @@ internal static partial class PathPolicyVerifier
             }
 
             WriteViolations(violations);
+            ReportProgress($"comparison completed with {violations.Count} violations");
 
             if (violations.Count > 0) return 1;
             Console.WriteLine("C# path policy passed.");
@@ -389,7 +401,8 @@ internal static partial class PathPolicyVerifier
 
     private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string repository, string root, IReadOnlyCollection<string> paths,
         IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
-        CancellationToken cancellationToken, IReadOnlyCollection<string>? lateSourceCandidates = null)
+        string snapshot, Action<string> reportProgress, CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? lateSourceCandidates = null)
     {
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
@@ -397,9 +410,13 @@ internal static partial class PathPolicyVerifier
         var configBaseline = new PathPolicyConfigFixtureBaseline(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
         foreach (var configuration in Configurations)
         {
+            void ReportConfiguration(string message) => reportProgress($"{snapshot} {configuration}: {message}");
+
+            ReportConfiguration($"loading compiler inputs for {paths.Count} paths");
             var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
                 PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration,
-                configBaseline);
+                configBaseline, ReportConfiguration);
+            ReportConfiguration($"scanning {contexts.Count} compiler contexts");
             coveredPaths.UnionWith(contexts.Select(context => context.Path));
             foreach (var context in contexts)
             {
@@ -416,6 +433,7 @@ internal static partial class PathPolicyVerifier
                     result.Add(Occurrence.Create(context, finding, helper, cancellationToken));
                 }
             }
+            ReportConfiguration("scan complete");
         }
 
         // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
