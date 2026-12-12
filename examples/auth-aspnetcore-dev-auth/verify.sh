@@ -181,7 +181,23 @@ cleanup_child() {
   return 0
 }
 
+wait_for_readiness_delay() {
+  # Bash traps can see this local while the function is active. Save the prior job
+  # before launch so cleanup can identify the delay even before wait begins.
+  local readiness_job_before_delay="$!"
+  sleep 1 &
+  wait "$!"
+}
+
+reap_readiness_delay() {
+  if [[ ${readiness_job_before_delay+x} && "$!" != "$readiness_job_before_delay" ]]; then
+    wait "$!" 2>/dev/null || :
+  fi
+}
+
 cleanup_child_with_retry() {
+  reap_readiness_delay
+
   if cleanup_child; then
     return 0
   fi
@@ -221,43 +237,26 @@ on_exit() {
   exit "$status"
 }
 
-on_int() {
+on_signal() {
   trap '' INT TERM
   trap - EXIT
-  echo "[stage=CLEANUP] Received INT; stopping the direct child." >&2
-  if ! cleanup_child_with_retry; then
-    current_stage="CLEANUP"
-    failure_reason="REAP_FAILED"
-    echo "[stage=CLEANUP reason=REAP_FAILED] Both cleanup attempts failed; the recorded child PID may still be alive." >&2
-    preserve_failure_evidence
-    exit 6
-  fi
-  current_stage="CLEANUP"
-  failure_reason="INTERRUPTED_INT"
-  preserve_failure_evidence
-  exit 130
-}
+  local signal="$1" reason="$2" status="$3"
 
-on_term() {
-  trap '' INT TERM
-  trap - EXIT
-  echo "[stage=CLEANUP] Received TERM; stopping the direct child." >&2
+  echo "[stage=CLEANUP] Received $signal; stopping the direct child." >&2
   if ! cleanup_child_with_retry; then
-    current_stage="CLEANUP"
-    failure_reason="REAP_FAILED"
+    reason="REAP_FAILED"
+    status=6
     echo "[stage=CLEANUP reason=REAP_FAILED] Both cleanup attempts failed; the recorded child PID may still be alive." >&2
-    preserve_failure_evidence
-    exit 6
   fi
   current_stage="CLEANUP"
-  failure_reason="INTERRUPTED_TERM"
+  failure_reason="$reason"
   preserve_failure_evidence
-  exit 143
+  exit "$status"
 }
 
 trap on_exit EXIT
-trap on_int INT
-trap on_term TERM
+trap 'on_signal INT INTERRUPTED_INT 130' INT
+trap 'on_signal TERM INTERRUPTED_TERM 143' TERM
 
 fail() {
   local stage="$1"
@@ -451,7 +450,7 @@ while true; do
     echo "[stage=READINESS] Still waiting elapsed=${ready_elapsed}s timeout=${ready_timeout}s pid=$app_pid"
     last_progress="$ready_elapsed"
   fi
-  sleep 1
+  wait_for_readiness_delay
 done
 
 current_stage="HTTP_PROOF"

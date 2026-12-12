@@ -544,7 +544,23 @@ public sealed class EvidencePlannerTests
         Assert.NotEqual(first.PlanDigest, second.PlanDigest);
         Assert.True(EvidenceManifestBuilder.Verify(first, EvidenceManifestBuilder.Build(first, [])));
         Assert.False(EvidenceManifestBuilder.Verify(first with { PatchSha256 = second.PatchSha256 }, EvidenceManifestBuilder.Build(first, [])));
-        Assert.Throws<EvidencePlanningException>(() => planner.ResolvePatch(policy, ReadOnlyMemory<byte>.Empty));
+        AssertPlanningCode(() => planner.ResolvePatch(policy, ReadOnlyMemory<byte>.Empty), "ASEVD101");
+        AssertPlanningCode(() => planner.ResolvePatch(policy, " \t\n"u8.ToArray(), paths), "ASEVD101");
+
+        var paddedPatch = "|# patch metadata\n|"u8.ToArray();
+        var metadata = paddedPatch.AsMemory(1, paddedPatch.Length - 2);
+        var explicitPaths = planner.ResolvePatch(policy, metadata, paths);
+        Assert.Equal(pathOnly.DiffDigest, explicitPaths.DiffDigest);
+        Assert.Equal(EvidenceDigest.Sha256("# patch metadata\n"u8), explicitPaths.PatchSha256);
+    }
+
+    [Fact]
+    public void ResolvePatchRejectsOversizedInputBeforeDecoding()
+    {
+        var patch = new byte[EvidencePlan.MaximumCapturedPatchBytes + 1];
+        patch[0] = 0xFF;
+
+        AssertPlanningCode(() => new EvidencePlanner().ResolvePatch(CreatePolicy(), patch), "ASEVD101");
     }
 
     [Theory]
@@ -631,15 +647,15 @@ public sealed class EvidencePlannerTests
     }
 
     [Fact]
-    public void EvidenceDiffSnapshot_ShouldDefensivelyCopyBytesAndRejectInvalidDigests()
+    public void EvidenceDiffSnapshot_ShouldHashTheDefensiveCopyOfItsBytes()
     {
         var bytes = new byte[] { 1, 2, 3 };
-        var snapshot = new EvidenceDiffSnapshot(bytes, "change.diff", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)));
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        var snapshot = new EvidenceDiffSnapshot(bytes, "change.diff");
         bytes[0] = 99;
 
-        Assert.Equal((byte)1, snapshot.Bytes.Span[0]);
-        Assert.Throws<ArgumentException>(() => new EvidenceDiffSnapshot([1], "change.diff", "digest"));
-        Assert.Throws<ArgumentException>(() => new EvidenceDiffSnapshot([1], "change.diff", new string('g', 64)));
+        Assert.Equal(new byte[] { 1, 2, 3 }, snapshot.Bytes.ToArray());
+        Assert.Equal(digest, snapshot.Sha256);
     }
 
     [Fact]
@@ -744,6 +760,78 @@ public sealed class EvidencePlannerTests
 
         Assert.Equal("ASEVD127", exception.Code);
         Assert.Contains("patchLineMode", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NamedPlanning_ShouldRequireCoverageGateOrScopeInEveryProfile(bool missingRequirementIsSelected)
+    {
+        var validProfile = CreateCoverageProfile(EvidenceProfileScope.Targeted) with
+        {
+            Id = "valid",
+            Producers =
+            [
+                CreateCoverageProfile(EvidenceProfileScope.Targeted).Producers[0] with
+                {
+                    CoverageGate = new EvidenceCoverageGateRequirements(80, 70),
+                },
+            ],
+        };
+        var missingRequirementProfile = CreateCoverageProfile(EvidenceProfileScope.Targeted) with { Id = "missing-requirement" };
+        var policy = new EvidencePolicy("policy", "1", validProfile.Id,
+            missingRequirementIsSelected
+                ? [missingRequirementProfile, validProfile]
+                : [validProfile, missingRequirementProfile],
+            []);
+        var selectedProfileId = missingRequirementIsSelected ? missingRequirementProfile.Id : validProfile.Id;
+
+        var legacyPlan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("src/Feature.cs")]);
+
+        Assert.Equal(validProfile.Id, legacyPlan.Profile.Id);
+        AssertPlanningCode(() => new EvidencePlanner().ResolveProfile(policy, selectedProfileId), "ASEVD164");
+    }
+
+    [Fact]
+    public void Planner_ShouldRejectUndefinedProfileScopeInChangedPathAndNamedValidation()
+    {
+        var profile = CreateCoverageProfile((EvidenceProfileScope)99) with
+        {
+            Producers =
+            [
+                CreateCoverageProfile(EvidenceProfileScope.Targeted).Producers[0] with
+                {
+                    CoverageGate = new EvidenceCoverageGateRequirements(80, 70),
+                },
+            ],
+        };
+        var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
+
+        AssertPlanningCode(() => EvidencePlanner.ValidatePolicy(policy), "ASEVD165");
+        AssertPlanningCode(() => new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("src/Feature.cs")]), "ASEVD165");
+        AssertPlanningCode(() => new EvidencePlanner().ResolveProfile(policy, profile.Id), "ASEVD165");
+    }
+
+    [Theory]
+    [InlineData(EvidenceProfileScope.Targeted)]
+    [InlineData(EvidenceProfileScope.Release)]
+    public void Planner_ShouldAcceptDefinedProfileScopes(EvidenceProfileScope scope)
+    {
+        var profile = CreateCoverageProfile(scope) with
+        {
+            Producers =
+            [
+                CreateCoverageProfile(scope).Producers[0] with
+                {
+                    CoverageGate = new EvidenceCoverageGateRequirements(80, 70),
+                },
+            ],
+        };
+        var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
+
+        EvidencePlanner.ValidatePolicy(policy);
+        Assert.Equal(scope, new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("src/Feature.cs")]).Profile.Scope);
+        Assert.Equal(scope, new EvidencePlanner().ResolveProfile(policy, profile.Id).Profile.Scope);
     }
 
     [Theory]
@@ -1061,7 +1149,7 @@ public sealed class EvidencePlannerTests
         [
             (targeted, EvidenceClaimKind.TargetedComplete, "Targeted evidence is complete.", gateReady),
             (release, EvidenceClaimKind.ReleaseComplete, "Release evidence is complete.", gateReady),
-            (noEvidence, EvidenceClaimKind.NoEvidenceRequired, "No evidence is required by the matched policy rule.", gateReady),
+            (noEvidence, EvidenceClaimKind.NoEvidenceRequired, "No evidence is required by the selected profile.", gateReady),
             (incomplete, EvidenceClaimKind.None, "Evidence is incomplete. Review unmediated obligations and producer diagnostics.",
                 "Resolve the listed producer or obligation failure before gating."),
         ];

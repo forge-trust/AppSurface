@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Runtime.ExceptionServices;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -9,15 +10,21 @@ namespace ForgeTrust.AppSurface.Evidence.Aspire;
 public sealed partial class EvidenceHostBootstrap
 {
     /// <summary>Prepares local receipt decisions before the consumer composes or starts any required resources.</summary>
-    /// <param name="plan">Digest-bound immutable selected plan.</param>
+    /// <param name="plan">Digest-bound plan selected by changed paths or exact policy profile ID.</param>
     /// <param name="configure">Side-effect-free producer, resource identity and envelope registrations.</param>
     /// <param name="options">Optional reuse, output and cleanup constraints.</param>
     /// <param name="timeProvider">Clock for callback deadlines and current invocation measurements.</param>
     /// <param name="cancellationToken">Preparation cancellation; actual owned work remains retained until settlement.</param>
     /// <returns>An owned single-use prepared run exposing the exact fresh resource closure.</returns>
+    /// <exception cref="EvidenceHostException">
+    /// The plan combines a legacy contract version with a named selector (<c>reuse.plan_invalid</c>), or the
+    /// named plan is supplied with captured patch bytes (<c>reuse.patch_named_profile</c>).
+    /// </exception>
     /// <remarks>
     /// Register immutable execution and fixture identities without building an Aspire application. Compose only the
     /// identifiers passed to the RunAsync factory. Dispose the prepared run even when execution is not requested.
+    /// Preparation replays the selection from the plan's policy snapshot. A named plan requires
+    /// <see cref="EvidenceHostOptions.CapturedPatch"/> to be absent, and its producers receive no patch digest.
     /// Integrated local reuse is informational and cannot provide a protected CI or release claim.
     /// </remarks>
     public static Task<EvidencePreparedRun> PrepareAsync(EvidencePlan plan,
@@ -67,12 +74,13 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
     /// <summary>Gets the immutable sorted resource IDs that this prepared run must start.</summary>
     /// <remarks>
     /// Contract 1.0 includes every declared profile resource, including unused resources, to preserve legacy resource
-    /// reporting. Contract 1.1 includes the transitive closure required by fresh producers; verified restored
+    /// reporting. Contracts 1.1 and 1.2 include the transitive closure required by fresh producers; verified restored
     /// producers contribute no startup requirement. The factory is not invoked when the resulting list is empty.
     /// </remarks>
     public IReadOnlyList<string> RequiredResourceIds { get; }
 
     /// <summary>Gets the frozen original plan used for current obligations and digest binding.</summary>
+    /// <remarks>The selected profile and policy snapshot expose read-only declaration collections, including nested test and coverage lists.</remarks>
     public EvidencePlan Plan => _plan;
 
     /// <summary>Gets the resolved current invocation output root.</summary>
@@ -101,6 +109,9 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (options.VerifyReuse && !options.Reuse)
             throw new EvidenceHostException("reuse.verify_requires_reuse", "A reuse audit requires opt-in reuse.", "Enable Reuse or remove VerifyReuse.");
+        if (plan.ContractVersion == EvidenceContractVersions.V12
+            && plan.RequestedProfileId is not null && options.CapturedPatch is not null)
+            throw new EvidenceHostException("reuse.patch_named_profile", "A named profile cannot consume captured patch bytes.", "Remove CapturedPatch or prepare a path-based plan with its matching patch.");
         EvidenceProducerReuseOptions.ValidateCapturedPatch(options.CapturedPatch, nameof(options));
         if (!EvidenceExecutionTimeouts.IsValidProducerCleanup(options.ProducerCleanupTimeout)
             || !EvidenceExecutionTimeouts.IsValidReceiptWait(options.ReceiptWaitTimeout))
@@ -395,32 +406,21 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
 
     private static EvidencePlan FreezePlan(EvidencePlan plan)
     {
-        var frozen = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
+        EvidencePlan frozen;
+        try
+        {
+            frozen = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
+        }
+        catch (JsonException) when (plan.ContractVersion == EvidenceContractVersions.V12 || plan.RequestedProfileId is not null)
+        {
+            throw new EvidenceHostException("reuse.plan_invalid", "The supplied named plan or recorded selection is invalid.",
+                "Resolve the named profile from a complete policy before preparation.");
+        }
+
         if (!EvidenceManifestBuilder.VerifyPlanIntegrity(frozen))
             throw new EvidenceHostException("reuse.plan_invalid", "The supplied plan or policy digest is invalid.", "Resolve a current policy into a digest-bound plan before preparation.");
-        var resolved = new EvidencePlanner().ResolveRecordedPlan(frozen.PolicySnapshot!, frozen.ChangedPaths, frozen.PatchSha256);
-        if (!string.Equals(resolved.PlanDigest, frozen.PlanDigest, StringComparison.Ordinal))
+        if (!new EvidencePlanner().MatchesRecordedSelection(frozen))
             throw new EvidenceHostException("reuse.plan_invalid", "The plan is inconsistent with its current policy resolution.", "Resolve the complete policy before preparation; do not manufacture selected profile or claim fields.");
-        static IReadOnlyList<T> Copy<T>(IEnumerable<T> values) => new ReadOnlyCollection<T>(values.ToArray());
-        static EvidenceProducerDeclaration Producer(EvidenceProducerDeclaration producer) => producer with
-        {
-            RequiredResources = Copy(producer.RequiredResources),
-            AssertionIds = Copy(producer.AssertionIds),
-            ArtifactSlots = Copy(producer.ArtifactSlots),
-            Inputs = producer.Inputs is { } inputs ? new(Copy(inputs.Include), Copy(inputs.Exclude)) : null,
-        };
-        static EvidenceProfile Profile(EvidenceProfile profile) => profile with
-        {
-            Producers = Copy(profile.Producers.Select(Producer)),
-            Resources = Copy(profile.Resources.Select(resource => resource with { Requires = Copy(resource.Requires) })),
-            Obligations = Copy(profile.Obligations.Select(obligation => obligation with { RequiredProducerIds = Copy(obligation.RequiredProducerIds) })),
-        };
-        return frozen with
-        {
-            Profile = Profile(frozen.Profile),
-            ChangedPaths = Copy(frozen.ChangedPaths),
-            MatchedRuleIds = Copy(frozen.MatchedRuleIds),
-            PolicySnapshot = frozen.PolicySnapshot! with { Profiles = Copy(frozen.PolicySnapshot!.Profiles.Select(Profile)), Rules = Copy(frozen.PolicySnapshot.Rules) },
-        };
+        return frozen.SnapshotCollections();
     }
 }

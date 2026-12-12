@@ -815,29 +815,8 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         // Fragment focus can settle after navigation completes; require the same exact target.
         try
         {
-            var timeout = TimeSpan.FromSeconds(5);
-            var started = Stopwatch.GetTimestamp();
-            while (true)
-            {
-                var remaining = timeout - Stopwatch.GetElapsedTime(started);
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new TimeoutException("Timeout 5000ms exceeded while waiting for native focus.");
-                }
-
-                if (await page.EvaluateAsync<bool>(
-                    "selector => document.activeElement === document.querySelector(selector)",
-                    expectedHeadingSelector).WaitAsync(remaining))
-                {
-                    break;
-                }
-
-                remaining = timeout - Stopwatch.GetElapsedTime(started);
-                if (remaining > TimeSpan.Zero)
-                {
-                    await Task.Delay(remaining < TimeSpan.FromMilliseconds(50) ? remaining : TimeSpan.FromMilliseconds(50));
-                }
-            }
+            await WaitForBrowserConditionAsync(page,
+                "selector => document.activeElement === document.querySelector(selector)", expectedHeadingSelector);
         }
         catch (TimeoutException exception)
         {
@@ -884,9 +863,35 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         // must still identify the heading, and the next native Tab must reach recovery.
         Assert.True(await page.Locator("main.docs-version-choice h1#docs-switch-choices[tabindex='-1']:target")
             .IsVisibleAsync());
+        // Chromium can apply fragment focus during rendering, after the load event.
+        await WaitForBrowserConditionAsync(page,
+            "() => performance.getEntriesByName('first-contentful-paint', 'paint').length > 0");
         await page.Keyboard.PressAsync("Tab");
-        Assert.True(await page.EvaluateAsync<bool>(
-            "() => document.activeElement === document.querySelector('main.docs-version-choice a')"));
+        await Assertions.Expect(page.Locator("main.docs-version-choice a").First).ToBeFocusedAsync();
+    }
+
+    private static async Task WaitForBrowserConditionAsync(IPage page, string predicate, string? argument = null)
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var pollInterval = TimeSpan.FromMilliseconds(50);
+        var started = Stopwatch.GetTimestamp();
+        var remaining = timeout;
+        while (remaining > TimeSpan.Zero)
+        {
+            if (await page.EvaluateAsync<bool>(predicate, argument).WaitAsync(remaining))
+            {
+                return;
+            }
+
+            remaining = timeout - Stopwatch.GetElapsedTime(started);
+            if (remaining > TimeSpan.Zero)
+            {
+                await Task.Delay(remaining < pollInterval ? remaining : pollInterval);
+            }
+            remaining = timeout - Stopwatch.GetElapsedTime(started);
+        }
+
+        throw new TimeoutException($"Timed out waiting for browser condition: {predicate}");
     }
 
     private static async Task AssertChoicePageTargetsAsync(IPage page)

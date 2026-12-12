@@ -377,6 +377,7 @@ internal static class EvidenceReusePackageProof
             && data.GetProperty("secondFactoryCount").GetInt32() == 0 && data.GetProperty("firstProducerRuns").GetInt32() == 1
             && data.GetProperty("secondProducerRuns").GetInt32() == 0 && data.GetProperty("cleanedApplications").GetInt32() == 1,
             "prepared-real-http-and-selective-startup");
+        await VerifyNamedHostRunAsync(data, proofRoot, token).ConfigureAwait(false);
         var assemblies = data.GetProperty("assemblies").EnumerateArray().ToArray();
         var assemblyIds = assemblies.Select(assembly => assembly.GetProperty("name").GetString()!).ToArray();
         Require(assemblies.Length == PreparedHostPackageIds.Count
@@ -394,6 +395,24 @@ internal static class EvidenceReusePackageProof
         _ = VerifyPackageClosure(deps.RootElement.GetProperty("libraries"), packages,
             "published-host-exact-package-closure", "published-host-package-only-deps");
         return data.Clone();
+    }
+
+    /// <summary>Checks the packed host's named claim, its retained artifact, and reuse in the path-selected run.</summary>
+    /// <param name="data">The bounded host proof document.</param>
+    /// <param name="proofRoot">The separately owned directory containing the host run outputs.</param>
+    /// <param name="token">Cancellation token for the retained artifact check.</param>
+    internal static async Task VerifyNamedHostRunAsync(JsonElement data, string proofRoot, CancellationToken token)
+    {
+        var named = EvidenceCanonicalJson.Deserialize<EvidencePlan>(Encoding.UTF8.GetBytes(data.GetProperty("firstPlan").GetRawText()));
+        var fresh = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(Encoding.UTF8.GetBytes(data.GetProperty("firstManifest").GetRawText()));
+        Require(named.ContractVersion == EvidenceContractVersions.V12 && named.RequestedProfileId == "local"
+            && EvidenceManifestBuilder.VerifyForGate(named, fresh), "prepared-named-plan-gate");
+        Require(data.GetProperty("secondVersion").GetString() == EvidenceContractVersions.V11
+            && data.GetProperty("secondOriginManifestDigest").GetString() == fresh.ManifestDigest, "prepared-cross-selection-reuse");
+        var producer = fresh.ProducerResults.Single();
+        var custodyPath = (data.GetProperty("firstArtifactDirectory").GetString() ?? string.Empty).Split('/');
+        Require(await EvidenceArtifactFileValidation.CheckUnderRootAsync(PathUtils.PathUnder(proofRoot, "first"), custodyPath,
+            producer.Artifacts!.Single(), token).ConfigureAwait(false) == EvidenceArtifactFileStatus.Valid, "prepared-named-retained-artifact");
     }
 
     private static IReadOnlyList<PackageProof> VerifyPackageClosure(JsonElement libraries,

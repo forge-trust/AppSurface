@@ -2903,7 +2903,7 @@ public sealed class CoverageRunTests
         using var repo = TempDirectory.Create("appsurface-coverage-run-");
         var project = repo.WriteFile("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
         using var current = PushCurrentDirectory(repo.Path);
-        var timeProvider = new ManualTimeProvider();
+        var timeProvider = new ManualTimestampProvider();
         var reportGenerator = new RecordingReportGenerator
         {
             BeforeCompletion = () => timeProvider.Advance(TimeSpan.FromSeconds(7)),
@@ -6264,18 +6264,6 @@ public sealed class CoverageRunTests
 
             return new CoverageRunMergeResult(ExitCode, cobertura, summary);
         }
-    }
-
-    private sealed class ManualTimeProvider : TimeProvider
-    {
-        private long _timestamp;
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
-
-        public void Advance(TimeSpan elapsed)
-            => Interlocked.Add(ref _timestamp, elapsed.Ticks);
     }
 
     private sealed class FreezableTimeProvider : TimeProvider

@@ -20,9 +20,15 @@ internal static class Program
         finally { Console.CancelKeyPress -= cancel; }
     }
 
-    /// <summary>Dispatches validated operations; tests may replace only the collection command boundary.</summary>
+    /// <summary>Dispatches validated operations with optional output writers for focused command tests.</summary>
+    /// <param name="args">Command-line arguments.</param>
+    /// <param name="cancellationToken">Cancellation for asynchronous operations.</param>
+    /// <param name="collectCoverage">Optional replacement for the collection command boundary in tests.</param>
+    /// <param name="standardOutput">Optional output writer used by schema commands.</param>
+    /// <param name="standardError">Optional error writer used by schema commands.</param>
     internal static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken = default,
-        Func<RepositoryCheckSettings, CancellationToken, Task>? collectCoverage = null)
+        Func<RepositoryCheckSettings, CancellationToken, Task>? collectCoverage = null,
+        TextWriter? standardOutput = null, TextWriter? standardError = null)
     {
         if (args.Length == 0 || args.Contains("--help", StringComparer.Ordinal))
         {
@@ -41,6 +47,8 @@ internal static class Program
                 Local includes committed, staged, unstaged and untracked changes; only selected producers run.
                 Default local results are compact archives under TestResults/repository-evidence/local in the worktree.
                 Use --output with a fresh directory for complete unpacked results.
+
+                Evidence schema maintenance: --operation schema-generate|schema-verify [--repository <checkout>]
 
                 CI diff: --operation collect --repository <checkout> --event-file <event.json>
                 --event-name pull_request|push|workflow_dispatch --workflow-sha <sha> --output <fresh-directory>
@@ -95,6 +103,9 @@ internal static class Program
         {
             var options = Parse(args);
             var operation = options.GetValueOrDefault("--operation");
+            if (operation is "schema-generate" or "schema-verify")
+                return RunEvidenceContractSchemaOperation(operation, options,
+                    standardOutput ?? Console.Out, standardError ?? Console.Error);
             if (options.ContainsKey("--feed") && operation != "reuse-package-proof")
                 throw new ArgumentException("--feed requires --operation reuse-package-proof.");
             if (options.ContainsKey("--no-restore") && operation != "pack-candidate-feed")
@@ -172,7 +183,7 @@ internal static class Program
             var policy = new EvidencePolicy("appsurface-native-validation-" + inputDigest, "1.0.0", selected.Id, [selected], []);
             var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("tools/ForgeTrust.AppSurface.Evidence.Validation/Program.cs")]);
             Directory.CreateDirectory(output);
-            await File.WriteAllBytesAsync(Path.Join(output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(plan), cancellationToken);
+            await File.WriteAllBytesAsync(PathUtils.PathUnder(output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(plan), cancellationToken);
             Console.WriteLine("Native package journeys selected: " + string.Join(", ", declarations.Select(d => d.Id)));
             var receipt = await NativeValidationExecution.ExecuteAsync(
                 plan, producers, PathUtils.PathUnder(output, "artifacts"), inputDigest, cancellationToken);
@@ -217,6 +228,53 @@ internal static class Program
         for (var i = 0; i < args.Length; i += 2)
             if (!allowed.Contains(args[i], StringComparer.Ordinal) || !result.TryAdd(args[i], args[i + 1])) throw new ArgumentException("Unknown or duplicate validation option.");
         return result;
+    }
+
+    private static int RunEvidenceContractSchemaOperation(string operation, IReadOnlyDictionary<string, string> options,
+        TextWriter standardOutput, TextWriter standardError)
+    {
+        var failure = $"Evidence Contracts {operation} failed.";
+        string[] allowed = ["--operation", "--repository"];
+        if (options.Keys.Except(allowed, StringComparer.Ordinal).Any())
+        {
+            standardError.WriteLine($"{failure} Use only --operation and --repository for schema maintenance.");
+            return 1;
+        }
+
+        string repository;
+        try
+        {
+            repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            standardError.WriteLine($"{failure} Supply a valid --repository path.");
+            return 1;
+        }
+
+        try
+        {
+            if (operation == "schema-generate")
+            {
+                EvidenceContractSchemaGenerator.Generate(repository);
+                standardOutput.WriteLine("Generated the Evidence Contracts 1.2 schema.");
+                return 0;
+            }
+
+            if (EvidenceContractSchemaGenerator.IsCurrent(repository))
+            {
+                standardOutput.WriteLine("The Evidence Contracts 1.2 schema matches its source and overlay.");
+                return 0;
+            }
+
+            standardError.WriteLine("The Evidence Contracts 1.2 schema has drifted. Run schema-generate to update it.");
+            return 1;
+        }
+        catch (EvidenceContractSchemaException exception)
+        {
+            standardError.WriteLine($"{failure} {exception.Message}");
+            return 1;
+        }
     }
 
     private static string Required(IReadOnlyDictionary<string, string> options, string key) =>

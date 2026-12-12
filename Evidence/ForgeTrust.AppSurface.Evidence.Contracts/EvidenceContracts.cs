@@ -14,8 +14,14 @@ internal static class EvidenceContractVersions
     /// <summary>The contract that introduced producer reuse.</summary>
     internal const string V11 = "1.1";
 
+    /// <summary>The contract for plans selected by exact policy profile ID.</summary>
+    internal const string V12 = "1.2";
+
     /// <summary>Checks whether a wire version is recognized. Missing versions are unsupported.</summary>
-    internal static bool IsSupported(string? version) => version is V10 or V11;
+    internal static bool IsSupported(string? version) => version is V10 or V11 or V12;
+
+    /// <summary>Checks whether a recognized version uses the result, artifact, and reuse rules introduced in 1.1.</summary>
+    internal static bool SupportsExtendedResults(string? version) => version is V11 or V12;
 
     /// <summary>Checks the policy snapshot and resolved profile for declarations that require version 1.1.</summary>
     /// <param name="policy">The policy snapshot, including unselected profiles, when present.</param>
@@ -295,8 +301,8 @@ public sealed record EvidenceProducerDeclaration(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public EvidenceTestDeclaration? Test { get; init; }
 
-    /// <summary>Gets whether runtime dispatch treats this declaration as the built-in coverage producer.</summary>
-    /// <remarks>Preserves the original kind for serialization. Planner validation uses its own exact kind comparison.</remarks>
+    /// <summary>Gets whether named-profile admission and runtime dispatch treat this declaration as the built-in coverage producer.</summary>
+    /// <remarks>The case-insensitive comparison preserves the original kind for serialization.</remarks>
     internal bool IsCoverageProducer() => string.Equals(Kind, "coverage", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -323,6 +329,31 @@ public sealed record EvidenceProducerDeclaration(
     internal bool RequiresContractVersion11() =>
         Inputs is not null || CoverageExecution is { CooperativeChildLifetime: true }
         || ArtifactSlots.Any(static slot => slot.MaximumFiles is not null);
+
+    /// <summary>Creates a read-only copy of this declaration's collections, including nested producer inputs.</summary>
+    internal EvidenceProducerDeclaration SnapshotCollections() => this with
+    {
+        RequiredResources = Array.AsReadOnly(RequiredResources.ToArray()),
+        AssertionIds = Array.AsReadOnly(AssertionIds.ToArray()),
+        ArtifactSlots = Array.AsReadOnly(ArtifactSlots.ToArray()),
+        Inputs = Inputs is { } inputs
+            ? inputs with
+            {
+                Include = Array.AsReadOnly(inputs.Include.ToArray()),
+                Exclude = Array.AsReadOnly(inputs.Exclude.ToArray()),
+            }
+            : null,
+        Test = Test is { } test
+            ? test with { Projects = Array.AsReadOnly(test.Projects.ToArray()) }
+            : null,
+        CoverageScope = CoverageScope is { } scope
+            ? scope with
+            {
+                Projects = Array.AsReadOnly(scope.Projects.ToArray()),
+                Sources = Array.AsReadOnly(scope.Sources.ToArray()),
+            }
+            : null,
+    };
 }
 
 /// <summary>
@@ -608,7 +639,27 @@ public sealed record EvidenceProfile(
     EvidenceProfileScope Scope,
     IReadOnlyList<EvidenceResourceDeclaration> Resources,
     IReadOnlyList<EvidenceProducerDeclaration> Producers,
-    IReadOnlyList<EvidenceObligation> Obligations);
+    IReadOnlyList<EvidenceObligation> Obligations)
+{
+    /// <summary>Checks whether a profile's resource, producer, and obligation declarations are all empty.</summary>
+    /// <returns><see langword="true"/> when all three declaration collections are empty.</returns>
+    /// <remarks>Use this shape check when interpreting a profile as no evidence. Execution and gate eligibility are checked separately.</remarks>
+    internal bool IsEmpty() => Resources.Count == 0 && Producers.Count == 0 && Obligations.Count == 0;
+
+    /// <summary>Creates a read-only copy of this profile's declarations and their nested collections.</summary>
+    internal EvidenceProfile SnapshotCollections() => this with
+    {
+        Producers = Array.AsReadOnly(Producers.Select(static producer => producer.SnapshotCollections()).ToArray()),
+        Resources = Array.AsReadOnly(Resources.Select(static resource => resource with
+        {
+            Requires = Array.AsReadOnly(resource.Requires.ToArray()),
+        }).ToArray()),
+        Obligations = Array.AsReadOnly(Obligations.Select(static obligation => obligation with
+        {
+            RequiredProducerIds = Array.AsReadOnly(obligation.RequiredProducerIds.ToArray()),
+        }).ToArray()),
+    };
+}
 
 /// <summary>
 /// Defines the shared v1 limits for one EvidenceHost profile declaration.
@@ -661,6 +712,17 @@ public sealed record EvidencePolicy(
     /// <remarks>Defaults to <see langword="false"/>, preserving the conservative fallback for multi-profile selections and omitting the property from canonical JSON.</remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool CombineProfiles { get; init; }
+
+    /// <summary>Checks the shared length and whitespace constraints for policy identifiers.</summary>
+    internal static bool IsValidIdentifier(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= 128;
+
+    /// <summary>Creates a read-only copy of the policy's profile and rule collections.</summary>
+    internal EvidencePolicy SnapshotCollections() => this with
+    {
+        Profiles = Array.AsReadOnly(Profiles.Select(static profile => profile.SnapshotCollections()).ToArray()),
+        Rules = Array.AsReadOnly(Rules.ToArray()),
+    };
 }
 
 /// <summary>
@@ -686,8 +748,17 @@ public sealed record EvidencePlan(
     string PlanDigest,
     EvidencePolicy? PolicySnapshot = null)
 {
-    /// <summary>Gets the baseline version for plans and manifests that do not use version 1.1 features.</summary>
+    /// <summary>Gets the baseline version for changed-path plans without newer contract features.</summary>
     public static string CurrentContractVersion => EvidenceContractVersions.V10;
+
+    /// <summary>Creates a read-only snapshot of the plan and, when present, its policy snapshot.</summary>
+    internal EvidencePlan SnapshotCollections() => this with
+    {
+        Profile = Profile.SnapshotCollections(),
+        ChangedPaths = Array.AsReadOnly(ChangedPaths.ToArray()),
+        MatchedRuleIds = Array.AsReadOnly(MatchedRuleIds.ToArray()),
+        PolicySnapshot = PolicySnapshot?.SnapshotCollections(),
+    };
 
     /// <summary>Maximum size of a captured patch shared by planning, coverage, and receipt preparation.</summary>
     internal const int MaximumCapturedPatchBytes = 20 * 1024 * 1024;
@@ -696,6 +767,58 @@ public sealed record EvidencePlan(
     /// <remarks><see cref="DiffDigest"/> still identifies the normalized path list; a path-only plan cannot bind patch acceptance.</remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PatchSha256 { get; init; }
+
+    /// <summary>Exact, case-sensitive policy profile ID requested by the caller for a version 1.2 plan.</summary>
+    /// <remarks>
+    /// Changed-path plans omit this member. Named plans contain no changed paths, matched rules, or patch digest.
+    /// The manifest binds the request through the plan digest.
+    /// </remarks>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RequestedProfileId { get; init; }
+
+    /// <summary>Checks version-specific selection metadata independently of binding and replay.</summary>
+    internal bool HasSupportedSelection() => ContractVersion switch
+    {
+        EvidenceContractVersions.V10 or EvidenceContractVersions.V11 => RequestedProfileId is null,
+        EvidenceContractVersions.V12 => HasNamedSelection(),
+        _ => false,
+    };
+
+    private bool HasNamedSelection()
+    {
+        if (!EvidencePolicy.IsValidIdentifier(RequestedProfileId)
+            || !string.Equals(RequestedProfileId, Profile.Id, StringComparison.Ordinal)
+            || PolicySnapshot is not { } policy
+            || !string.Equals(PolicyId, policy.Id, StringComparison.Ordinal)
+            || ChangedPaths.Count != 0
+            || MatchedRuleIds.Count != 0
+            || PatchSha256 is not null
+            || !string.Equals(DiffDigest, EmptyChangedPathsDigest, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        EvidenceProfile? declared = null;
+        foreach (var profile in policy.Profiles)
+        {
+            if (!string.Equals(RequestedProfileId, profile.Id, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (declared is not null)
+            {
+                return false;
+            }
+
+            declared = profile;
+        }
+
+        return declared is not null && (ReferenceEquals(Profile, declared)
+            || EvidenceCanonicalJson.Serialize(Profile).AsSpan().SequenceEqual(EvidenceCanonicalJson.Serialize(declared)));
+    }
+
+    private static readonly string EmptyChangedPathsDigest = EvidenceDigest.CanonicalSha256(Array.Empty<NormalizedDiffPath>());
 }
 
 /// <summary>
@@ -1382,7 +1505,7 @@ public static class EvidenceArtifactValidation
     /// <summary>Validates all supplied artifacts and optionally requires every required slot to be filled.</summary>
     /// <param name="producer">Producer declaration that owns the slots.</param>
     /// <param name="artifacts">Producer-returned artifact metadata.</param>
-    /// <param name="requireAllRequiredSlots">Use <see langword="false"/> for incomplete 1.1 results that may omit required artifacts.</param>
+    /// <param name="requireAllRequiredSlots">Use <see langword="false"/> for incomplete 1.1 and 1.2 results that may omit required artifacts.</param>
     /// <returns><see langword="true"/> when all supplied artifacts and the requested slot completeness are valid.</returns>
     internal static bool AreValid(
         EvidenceProducerDeclaration producer,
@@ -1630,7 +1753,8 @@ public static class EvidenceManifestBuilder
             .GroupBy(static resource => resource.Id, StringComparer.Ordinal)
             .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.Ordinal);
         var declarationsRequireV11 = EvidenceContractVersions.RequiresVersion11(plan.PolicySnapshot, plan.Profile);
-        var invalid = !EvidenceContractVersions.IsSupported(plan.ContractVersion)
+        var supportsExtendedResults = EvidenceContractVersions.SupportsExtendedResults(plan.ContractVersion);
+        var invalid = !plan.HasSupportedSelection()
             || !Enum.IsDefined(plan.Profile.Scope)
             || !Enum.IsDefined(envelopeStatus)
             || duplicateDeclarations
@@ -1638,11 +1762,10 @@ public static class EvidenceManifestBuilder
             || duplicateResourceResults
             || plan.Profile.Resources.Count != declaredResources.Count
             || producerResults.Any(static result => !Enum.IsDefined(result.Outcome))
-            || plan.ContractVersion == EvidenceContractVersions.V11 && producerResults.Any(static result => result.Outcome == EvidenceProducerOutcome.Invalid)
+            || supportsExtendedResults && producerResults.Any(static result => result.Outcome == EvidenceProducerOutcome.Invalid)
             || resourceResults.Any(static result => !Enum.IsDefined(result.Outcome))
             || metrics.PreparationMilliseconds < 0 || metrics.ReceiptWaitMilliseconds < 0 || metrics.ArtifactRestoreMilliseconds < 0
-            || plan.ContractVersion != EvidenceContractVersions.V11 && UsesVersion11ResultData(producerResults, resourceResults, metrics)
-            || declarationsRequireV11 && plan.ContractVersion != EvidenceContractVersions.V11
+            || !supportsExtendedResults && (declarationsRequireV11 || UsesVersion11ResultData(producerResults, resourceResults, metrics))
             || results.Keys.Any(id => !producerDeclarations.ContainsKey(id))
             || resources.Keys.Any(id => !declaredResources.ContainsKey(id))
             || results.Any(pair => !producerDeclarations.TryGetValue(pair.Key, out var declaration)
@@ -1653,7 +1776,7 @@ public static class EvidenceManifestBuilder
                 || !EvidenceArtifactValidation.AreValid(
                     declaration,
                     pair.Value.Artifacts,
-                    requireAllRequiredSlots: plan.ContractVersion != EvidenceContractVersions.V11
+                    requireAllRequiredSlots: !supportsExtendedResults
                         || pair.Value.Outcome is EvidenceProducerOutcome.Passed or EvidenceProducerOutcome.Reused));
         var closed = new List<string>();
         var unmediated = new List<string>();
@@ -1678,7 +1801,7 @@ public static class EvidenceManifestBuilder
             && (result.Outcome == EvidenceResourceOutcome.Ready
                 || result.Outcome == EvidenceResourceOutcome.NotRequiredForExecution && !requiredByFresh.Contains(resource.Id)));
         var hasReusedResult = producerResults.Any(static result => result.Outcome == EvidenceProducerOutcome.Reused);
-        var noEvidence = plan.Profile.Resources.Count == 0 && plan.Profile.Producers.Count == 0 && plan.Profile.Obligations.Count == 0;
+        var noEvidence = plan.Profile.IsEmpty();
         var releaseEnvelopeAccepted = plan.Profile.Scope != EvidenceProfileScope.Release
             || envelopeStatus == EvidenceEnvelopeStatus.ValidatedNotAttested;
         var verdict = invalid
@@ -1720,7 +1843,7 @@ public static class EvidenceManifestBuilder
             ClosedObligationIds: closed.OrderBy(static id => id, StringComparer.Ordinal).ToArray(),
             UnmediatedObligationIds: unmediated.OrderBy(static id => id, StringComparer.Ordinal).ToArray(),
             ProducerResults: producerResults.OrderBy(static result => result.ProducerId, StringComparer.Ordinal)
-                .Select(result => plan.ContractVersion == EvidenceContractVersions.V11 && result.Artifacts is not null
+                .Select(result => supportsExtendedResults && result.Artifacts is not null
                     ? result with
                     {
                         Artifacts = result.Artifacts.OrderBy(static artifact => artifact.LogicalName, StringComparer.Ordinal)
@@ -1733,7 +1856,7 @@ public static class EvidenceManifestBuilder
         return draft with { ManifestDigest = EvidenceDigest.CanonicalSha256(draft) };
     }
 
-    /// <summary>Verifies a plan's supported contract version, policy snapshot, and canonical digests.</summary>
+    /// <summary>Verifies a plan's version-specific selection shape, policy snapshot, and canonical digests.</summary>
     /// <param name="plan">The resolved plan to verify, with its policy snapshot and any recorded patch digest.</param>
     /// <returns>Whether the plan is internally consistent and its optional patch digest is canonical.</returns>
     /// <remarks>Callers that admit execution must separately resolve the recorded policy and check the selected plan.</remarks>
@@ -1741,7 +1864,7 @@ public static class EvidenceManifestBuilder
     {
         ArgumentNullException.ThrowIfNull(plan);
 
-        if (!EvidenceContractVersions.IsSupported(plan.ContractVersion)
+        if (!plan.HasSupportedSelection()
             || plan.ContractVersion == EvidenceContractVersions.V10
                 && EvidenceContractVersions.RequiresVersion11(plan.PolicySnapshot, plan.Profile)
             || plan.PolicySnapshot is null
