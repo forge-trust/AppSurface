@@ -152,7 +152,7 @@ public sealed class ObservationCoverageSupplementTests
                 foreach (var filename in root.Elements("packages").Elements("package")
                     .Elements("classes").Elements("class").Select(coverageClass => coverageClass.Attribute("filename")!))
                 {
-                    filename.Value = Path.GetFullPath(filename.Value, fixture.RepositoryRoot);
+                    filename.Value = TestPathUtils.PathUnder(fixture.RepositoryRoot, filename.Value);
                 }
                 break;
             case "relative source root":

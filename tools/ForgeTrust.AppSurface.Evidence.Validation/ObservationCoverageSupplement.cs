@@ -125,7 +125,7 @@ internal static class ObservationCoverageSupplement
         if (OperatingSystem.IsMacOS() && (temporaryRoot.StartsWith("/var/", StringComparison.Ordinal)
                 || temporaryRoot.StartsWith("/tmp/", StringComparison.Ordinal)))
             temporaryRoot = "/private" + temporaryRoot;
-        var scratchRoot = Path.GetFullPath(Path.Combine(temporaryRoot, "appsurface-observation-merge-" + Guid.NewGuid().ToString("N")));
+        var scratchRoot = PathUtils.PathUnder(temporaryRoot, "appsurface-observation-merge-" + Guid.NewGuid().ToString("N"));
         var mergeSource = PathUtils.PathUnder(scratchRoot, "input");
         var mergeOutput = PathUtils.PathUnder(scratchRoot, "output");
         EnsureDisjoint(coverage, scratchRoot);

@@ -184,7 +184,7 @@ public sealed class LinuxOwnedUnixEndPointTests
     {
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         var directory = FreshDirectory();
-        var path = Path.Combine(directory, "control.sock");
+        var path = TestPathUtils.PathUnder(directory, "control.sock");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
@@ -243,7 +243,7 @@ public sealed class LinuxOwnedUnixEndPointTests
     public void ExistingSocketCollisionDoesNotDeleteTheFirstOwnedName()
     {
         var directory = FreshDirectory();
-        var path = Path.Combine(directory, "control.sock");
+        var path = TestPathUtils.PathUnder(directory, "control.sock");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         using var first = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         using var second = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
@@ -269,7 +269,7 @@ public sealed class LinuxOwnedUnixEndPointTests
     public void DisposeDoesNotDeleteARegularSentinelReplacingTheOwnedSocketName()
     {
         var directory = FreshDirectory();
-        var path = Path.Combine(directory, "control.sock");
+        var path = TestPathUtils.PathUnder(directory, "control.sock");
         byte[] sentinel = [7, 11, 13, 17];
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
@@ -298,7 +298,7 @@ public sealed class LinuxOwnedUnixEndPointTests
     private static string FreshDirectory()
     {
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-        var path = "/tmp/asuds-" + Guid.NewGuid().ToString("N");
+        var path = TestPathUtils.PathUnder("/tmp", "asuds-" + Guid.NewGuid().ToString("N"));
         if (Directory.Exists(path) || File.Exists(path)) throw new IOException("Fresh test directory unavailable.");
         Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         return path;

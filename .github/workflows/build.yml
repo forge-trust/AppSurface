@@ -27,7 +27,9 @@ jobs:
     name: Pull request filesystem path policy
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Repository-wide compiler input changes require both configurations and can
+    # exhaust 20 minutes before the validator reaches the base comparison.
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
