@@ -591,6 +591,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             {
                 CoverageCollection = NewPath("unused-collection"),
                 CoverageScheduleTimings = NewPath("unused-timings.json"),
+                EvidenceAttempt = 1,
             };
         }
         Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(runOptions, CancellationToken.None));

@@ -26,6 +26,15 @@ internal sealed class NativeContractVersionConverter : ScalarInputConverter<int?
     };
 }
 
+/// <summary>Converts a positive workflow attempt number.</summary>
+internal sealed class EvidenceAttemptConverter : ScalarInputConverter<int?>
+{
+    /// <inheritdoc />
+    public override int? Convert(string? rawValue) =>
+        int.TryParse(rawValue, NumberStyles.None, CultureInfo.InvariantCulture, out var attempt) && attempt > 0 ? attempt
+            : throw new CommandException("--evidence-attempt must be a positive workflow attempt number.");
+}
+
 /// <summary>Converts a restore switch; a bare switch means true.</summary>
 internal sealed class NoRestoreConverter : ScalarInputConverter<bool>
 {

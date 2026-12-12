@@ -51,6 +51,7 @@ public sealed class EvidenceValidationCommandTests : IDisposable
             NativeCoverageDirectory = "native",
             NativeCoverageContractVersion = 3,
             CoverageCollection = "collection",
+            EvidenceAttempt = 2,
             CoverageScheduleTimings = "timings",
         };
 
@@ -71,6 +72,7 @@ public sealed class EvidenceValidationCommandTests : IDisposable
             NativeCoverageDirectory = "native",
             NativeCoverageContractVersion = 3,
             CoverageCollection = "collection",
+            EvidenceAttempt = 2,
             CoverageScheduleTimings = "timings",
         }, command.CreateRequest());
     }
@@ -83,6 +85,9 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         Assert.Equal(2, new NativeContractVersionConverter().Convert("2"));
         Assert.Equal(3, new NativeContractVersionConverter().Convert("3"));
         Assert.Throws<CommandException>(() => new NativeContractVersionConverter().Convert("03"));
+        Assert.Equal(2, new EvidenceAttemptConverter().Convert("2"));
+        Assert.Throws<CommandException>(() => new EvidenceAttemptConverter().Convert("0"));
+        Assert.Throws<CommandException>(() => new EvidenceAttemptConverter().Convert("+1"));
         Assert.True(new NoRestoreConverter().Convert(null));
         Assert.True(new NoRestoreConverter().Convert("true"));
         Assert.False(new NoRestoreConverter().Convert("false"));

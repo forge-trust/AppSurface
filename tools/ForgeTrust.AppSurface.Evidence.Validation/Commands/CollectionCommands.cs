@@ -73,6 +73,10 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     [CommandOption("coverage-cli", Description = "Absolute installed appsurface executable. Defaults to the source CLI.")]
     public string? CoverageCli { get; set; }
 
+    /// <summary>Gets or sets the workflow attempt that planned this evidence.</summary>
+    [CommandOption("evidence-attempt", Converter = typeof(EvidenceAttemptConverter), Description = "Workflow attempt that planned this evidence. Defaults to GITHUB_RUN_ATTEMPT; use the same value for collect-coverage and run.")]
+    public int? EvidenceAttempt { get; set; }
+
     /// <summary>Gets or sets prior scheduling timings.</summary>
     [CommandOption("coverage-schedule-timings", Description = "Prior timings used only to order coverage projects.")]
     public string? CoverageScheduleTimings { get; set; }
@@ -84,6 +88,7 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
             ValidationInputs.Required(Dotnet, "--dotnet"), Path.GetFullPath(ValidationInputs.Required(Output, "--output")))
         {
             CoverageCliPath = ValidationInputs.InstalledCoverageCli(CoverageCli),
+            EvidenceAttempt = EvidenceAttempt,
             CoverageScheduleTimingsPath = CoverageScheduleTimings is { } timings ? Path.GetFullPath(timings) : null,
         };
         await collector(settings, cancellationToken);

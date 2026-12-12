@@ -55,19 +55,19 @@ public sealed class CoverageSolutionScriptTests
             .OfType<YamlMappingNode>();
         var upload = Assert.Single(candidateSteps, step => step.Children.TryGetValue("uses", out var action)
             && action.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal));
-        Assert.Equal("coverage-cli-candidate-${{ github.run_attempt }}", ((YamlMappingNode)upload["with"])["name"].ToString());
+        Assert.Equal("coverage-cli-candidate-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", ((YamlMappingNode)upload["with"])["name"].ToString());
         foreach (var name in new[] { "build", "coverage-security-platform", "coverage-collection" })
         {
             var steps = ((YamlSequenceNode)((YamlMappingNode)jobs[name])["steps"]).OfType<YamlMappingNode>();
             var download = Assert.Single(steps, step => step.Children.TryGetValue("with", out var inputs)
                 && inputs is YamlMappingNode values && values.Children.TryGetValue("name", out var artifact)
                 && artifact.ToString().StartsWith("coverage-cli-candidate", StringComparison.Ordinal));
-            Assert.Equal("coverage-cli-candidate-${{ github.run_attempt }}", ((YamlMappingNode)download["with"])["name"].ToString());
+            Assert.Equal("coverage-cli-candidate-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", ((YamlMappingNode)download["with"])["name"].ToString());
         }
         Assert.Contains("Candidate CLI package source, SDK, or pinned version does not match this lane.", workflow, StringComparison.Ordinal);
         Assert.Contains("COVERAGE_RUN_SCOPE: ${{ github.repository }}", workflow, StringComparison.Ordinal);
         Assert.Contains("COVERAGE_RUN_ID: ${{ github.run_id }}", workflow, StringComparison.Ordinal);
-        Assert.Contains("COVERAGE_RUN_ATTEMPT: ${{ github.run_attempt }}", workflow, StringComparison.Ordinal);
+        Assert.Contains("COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", workflow, StringComparison.Ordinal);
         Assert.Contains("COVERAGE_DOGFOOD_OUTPUT", workflow, StringComparison.Ordinal);
         Assert.Contains("/composed/coverage.cobertura.xml", workflow, StringComparison.Ordinal);
         Assert.Contains("steps.solution-coverage.outcome == 'success'", workflow, StringComparison.Ordinal);

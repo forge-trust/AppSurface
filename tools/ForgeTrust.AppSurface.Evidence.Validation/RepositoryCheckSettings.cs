@@ -20,6 +20,12 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
     /// <summary>Optional same-run CI collection to verify and gate instead of collecting again. Never used for local patches.</summary>
     internal string? CoverageCollectionDirectory { get; init; }
 
+    /// <summary>
+    /// Optional workflow attempt that planned this coverage evidence, at most the current <c>GITHUB_RUN_ATTEMPT</c>.
+    /// A failed-jobs rerun keeps it, so evidence from jobs that were not rerun still matches. Null uses the current attempt.
+    /// </summary>
+    internal int? EvidenceAttempt { get; init; }
+
     /// <summary>Optional prior timings used only to order non-exclusive projects in the longest-first schedule.</summary>
     internal string? CoverageScheduleTimingsPath { get; init; }
 

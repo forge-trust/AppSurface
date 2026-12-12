@@ -82,6 +82,9 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
     /// <summary>Gets a same-run coverage collection to verify instead of collecting again.</summary>
     internal string? CoverageCollection { get; init; }
 
+    /// <summary>Gets the workflow attempt that planned this evidence; null selects the current attempt.</summary>
+    internal int? EvidenceAttempt { get; init; }
+
     /// <summary>Gets prior timings used only to order coverage projects.</summary>
     internal string? CoverageScheduleTimings { get; init; }
 }
@@ -203,6 +206,7 @@ internal static class RepositoryEvidenceWorkflow
                 VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
                 PackageRestoreCache = managedRun?.PackageRestoreCache,
                 CoverageCollectionDirectory = request.CoverageCollection,
+                EvidenceAttempt = request.EvidenceAttempt,
                 CoverageScheduleTimingsPath = request.CoverageScheduleTimings is { } timings ? Path.GetFullPath(timings) : null,
             };
         }

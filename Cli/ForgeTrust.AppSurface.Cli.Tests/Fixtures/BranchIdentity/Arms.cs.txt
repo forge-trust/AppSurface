@@ -1,0 +1,14 @@
+namespace Fixture;
+
+public static class Arms
+{
+    public static int Pick(bool flag) => flag ? 1 : 2;
+
+    public static int Both(bool first, bool second) => (first ? 1 : 2) + (second ? 10 : 20);
+
+    public static async Task<int> PickAsync(bool flag)
+    {
+        await Task.Yield();
+        return flag ? 1 : 2;
+    }
+}

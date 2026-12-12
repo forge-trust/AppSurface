@@ -103,6 +103,10 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
     [CommandOption("coverage-collection", Description = "Coverage collection from the same workflow run.")]
     public string? CoverageCollection { get; set; }
 
+    /// <summary>Gets or sets the workflow attempt that planned this evidence.</summary>
+    [CommandOption("evidence-attempt", Converter = typeof(EvidenceAttemptConverter), Description = "Workflow attempt that planned this evidence. Defaults to GITHUB_RUN_ATTEMPT; use the same value for collect-coverage and run.")]
+    public int? EvidenceAttempt { get; set; }
+
     /// <summary>Gets or sets prior scheduling timings.</summary>
     [CommandOption("coverage-schedule-timings", Description = "Prior timings used only to order coverage projects.")]
     public string? CoverageScheduleTimings { get; set; }
@@ -126,6 +130,7 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
             NativeCoverageDirectory = NativeCoverageDirectory,
             NativeCoverageContractVersion = NativeCoverageContractVersion,
             CoverageCollection = CoverageCollection,
+            EvidenceAttempt = EvidenceAttempt,
             CoverageScheduleTimings = CoverageScheduleTimings,
         };
 }

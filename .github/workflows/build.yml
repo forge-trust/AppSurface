@@ -5,7 +5,6 @@ permissions:
 
 env:
   COVERAGE_SDK_VERSION: 10.0.402
-  COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ github.run_attempt }}
   COVERAGE_SOURCE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
 on:
@@ -108,6 +107,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
+      # The attempt that ran this planning job. "Re-run failed jobs" keeps this output, so producers and
+      # consumers still agree on artifact names, the candidate version and receipts. Use it, not
+      # github.run_attempt, for anything another coverage job reads. A full rerun plans again and starts over.
+      evidence_attempt: ${{ github.run_attempt }}
       requires_coverage: ${{ steps.plan.outputs.requires_coverage }}
       requires_native_coverage: ${{ steps.plan.outputs.requires_native_coverage }}
       diff_base: ${{ steps.plan.outputs.diff_base }}
@@ -181,6 +184,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
+      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
     steps:
@@ -232,10 +236,12 @@ jobs:
       - name: Upload same-run candidate CLI package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: coverage-cli-candidate-${{ github.run_attempt }}
+          name: coverage-cli-candidate-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/coverage-candidate-feed
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          # A later failed-jobs rerun needs this package for as long as the evidence collected with it.
+          retention-days: 7
 
   coverage-security-platform:
     name: Coverage security contracts (${{ matrix.os }})
@@ -249,14 +255,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The native test projects run serially, then attest and upload. Windows has taken 54 minutes, so a
+          # 60-minute limit left little room. Every lane uses the same limit as coverage-collection.
           - os: ubuntu-latest
-            # Include time for attestation and upload after the native suites finish.
-            timeout: 35
+            timeout: 85
           - os: windows-latest
-            timeout: 60
+            timeout: 85
           - os: macos-latest
-            # The native test projects run serially. Leave time for coverage attestation after collection.
-            timeout: 60
+            timeout: 85
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       BUILD_CONFIGURATION: Release
@@ -264,7 +270,8 @@ jobs:
       COVERAGE_V3_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.v3_diff_base }}
       COVERAGE_RUN_SCOPE: ${{ github.repository }}
       COVERAGE_RUN_ID: ${{ github.run_id }}
-      COVERAGE_RUN_ATTEMPT: ${{ github.run_attempt }}
+      COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
 
     steps:
       - name: Preserve committed bytes on Windows
@@ -339,7 +346,7 @@ jobs:
       - name: Download same-source CLI candidate package
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: coverage-cli-candidate-${{ github.run_attempt }}
+          name: coverage-cli-candidate-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/coverage-candidate-feed
 
       - name: Verify and install candidate CLI
@@ -476,8 +483,9 @@ jobs:
       - name: Upload attested native coverage
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: coverage-native-${{ matrix.os }}-${{ github.run_attempt }}
+          name: coverage-native-${{ matrix.os }}-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ steps.capture-native-coverage.outputs.capture-path }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -500,6 +508,7 @@ jobs:
           path: |
             ${{ steps.native-coverage-paths.outputs.collection-root }}
             ${{ steps.native-coverage-paths.outputs.reuse-feed }}/pack-logs/pack-*.log
+          overwrite: true
           if-no-files-found: warn
           retention-days: 7
 
@@ -835,13 +844,18 @@ jobs:
     if: ${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' && ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) }}
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Full collection takes 53 to 60 minutes, and 60-minute limits cancelled healthy runs. The validator stops
+    # the coverage command after 75 minutes, which leaves 10 for setup and for uploading failure diagnostics.
+    # Keep this limit above SolutionCoverageProducer.CollectionCommandTimeout.
+    timeout-minutes: 85
     permissions:
       contents: read
       actions: read
     env:
       CODECOV_TOKEN_PRESENT: ${{ secrets.CODECOV_TOKEN != '' }}
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+      COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
 
     steps:
       - name: Checkout code
@@ -892,7 +906,7 @@ jobs:
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: coverage-cli-candidate-${{ github.run_attempt }}
+          name: coverage-cli-candidate-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/coverage-candidate-feed
 
       - name: Verify and install candidate CLI
@@ -1003,7 +1017,7 @@ jobs:
         run: |
           set -euo pipefail
           validation="$VALIDATOR_DLL"
-          args=(collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection")
+          args=(collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/solution-coverage-collection" --evidence-attempt "$COVERAGE_RUN_ATTEMPT")
           if [[ -f "$RUNNER_TEMP/coverage-schedule/timings.json" ]]; then
             args+=(--coverage-schedule-timings "$RUNNER_TEMP/coverage-schedule/timings.json")
             echo "Collecting coverage with restored scheduling timings."
@@ -1016,8 +1030,9 @@ jobs:
         if: ${{ success() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: solution-coverage-collection-${{ github.run_attempt }}
+          name: solution-coverage-collection-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/solution-coverage-collection
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -1027,6 +1042,7 @@ jobs:
         with:
           name: coverage-schedule-timings
           path: ${{ runner.temp }}/solution-coverage-collection/coverage/timings.json
+          overwrite: true
           if-no-files-found: error
           retention-days: 14
 
@@ -1036,6 +1052,7 @@ jobs:
         with:
           name: docs-outline-layout-evidence
           path: ${{ runner.temp }}/docs-outline-layout-evidence
+          overwrite: true
           if-no-files-found: warn
 
       - name: Upload test-result diagnostics
@@ -1045,6 +1062,7 @@ jobs:
           name: coverage-collection-diagnostics
           path: |
             ${{ runner.temp }}/solution-coverage-collection/**
+          overwrite: true
           if-no-files-found: warn
           retention-days: 14
 
@@ -1089,6 +1107,8 @@ jobs:
     env:
       CODECOV_TOKEN_PRESENT: ${{ secrets.CODECOV_TOKEN != '' }}
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+      COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
       COVERAGE_V3_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.v3_diff_base }}
 
     steps:
@@ -1143,14 +1163,14 @@ jobs:
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: solution-coverage-collection-${{ github.run_attempt }}
+          name: solution-coverage-collection-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/solution-coverage-collection
 
       - name: Download same-source CLI candidate package
         if: ${{ needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: coverage-cli-candidate-${{ github.run_attempt }}
+          name: coverage-cli-candidate-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/coverage-candidate-feed
 
       - name: Verify and install candidate CLI
@@ -1201,7 +1221,7 @@ jobs:
         if: ${{ needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' && github.event_name == 'pull_request' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: coverage-native-*-${{ github.run_attempt }}
+          pattern: coverage-native-*-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
           path: ${{ runner.temp }}/coverage-native-inputs
 
       - name: Build validation tool
@@ -1230,7 +1250,7 @@ jobs:
             args+=(--native-coverage-directory "$RUNNER_TEMP/coverage-native-inputs" --native-coverage-contract-version 3)
           fi
           if [[ -n "$patch_base" && "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--diff-base "$patch_base"); fi
-          if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-collection "$RUNNER_TEMP/solution-coverage-collection"); fi
+          if [[ "$(jq -r '.requiresCoverage' "$plan/selection.json")" == "true" ]]; then args+=(--coverage-collection "$RUNNER_TEMP/solution-coverage-collection" --evidence-attempt "$COVERAGE_RUN_ATTEMPT"); fi
           dotnet "$validation" "${args[@]}"
           dotnet "$validation" verify --scope coverage --policy .github/evidence.policy.json --changed-paths "$changes/changed-paths.json" --plan "$plan/evidence-plan.json" --manifest "$evidence_root/evidence-manifest.json" --artifact-root "$evidence_root/artifacts"
 
@@ -1254,7 +1274,7 @@ jobs:
               --arg base "$COVERAGE_V3_DIFF_BASE" \
               --arg scope "$GITHUB_REPOSITORY" \
               --arg run_id "$GITHUB_RUN_ID" \
-              --arg attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg attempt "$COVERAGE_RUN_ATTEMPT" \
               --arg source "$COVERAGE_SOURCE_COMMIT" \
               --arg producer "$producer" \
               '.schemaVersion == 3 and .producerId == $producer
@@ -1273,7 +1293,7 @@ jobs:
               --arg base "$COVERAGE_V3_DIFF_BASE" \
               --arg scope "$GITHUB_REPOSITORY" \
               --arg run_id "$GITHUB_RUN_ID" \
-              --arg attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg attempt "$COVERAGE_RUN_ATTEMPT" \
               --arg source "$COVERAGE_SOURCE_COMMIT" \
               --arg tree "$tree" \
               --arg operation "$operation" \
@@ -1328,6 +1348,7 @@ jobs:
           name: test-result-diagnostics
           path: |
             TestResults/coverage-evidence/**
+          overwrite: true
           if-no-files-found: warn
           retention-days: 14
 
@@ -1365,6 +1386,7 @@ jobs:
             TestResults/coverage-evidence/coverage/aggregate-gate/**
             TestResults/coverage-evidence/coverage/patch-gate/**
             TestResults/coverage-evidence/coverage-fanin/**
+          overwrite: true
           if-no-files-found: warn
 
       - name: Upload unselected coverage manifest
@@ -1377,6 +1399,7 @@ jobs:
             TestResults/coverage-evidence/selection.json
             TestResults/coverage-evidence/evidence-manifest.json
             TestResults/coverage-evidence/evidence-summary.md
+          overwrite: true
           if-no-files-found: warn
 
       - name: Upload coverage reports to Codecov
