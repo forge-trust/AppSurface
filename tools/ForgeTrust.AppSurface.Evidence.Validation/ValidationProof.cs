@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -12,7 +13,10 @@ internal static class ValidationProof
     internal const string ContractFailurePrefix = "Native validation contract failed: ";
 
     /// <summary>Rejects a failed contract without copying untrusted output into a diagnostic.</summary>
-    internal static void Require(bool condition, string contract)
+    /// <param name="condition">The contract check. It is true after a normal return, so null checks inside it carry over to the caller.</param>
+    /// <param name="contract">The failure label appended to <see cref="ContractFailurePrefix"/>.</param>
+    /// <exception cref="InvalidOperationException"><paramref name="condition"/> is false.</exception>
+    internal static void Require([DoesNotReturnIf(false)] bool condition, string contract)
     {
         if (!condition) throw new InvalidOperationException(ContractFailurePrefix + contract);
     }
