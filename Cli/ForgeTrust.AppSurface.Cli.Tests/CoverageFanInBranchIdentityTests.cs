@@ -103,11 +103,13 @@ public sealed class CoverageFanInBranchIdentityTests
         Assert.Contains(
             ReportGeneratorPackageLocator.Version,
             locator.ResolveReportGeneratorDll().Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var runner = new CliWrapCoverageRunProcessRunner();
+        var runner = new RecordingProcessRunner(new CliWrapCoverageRunProcessRunner());
         var result = await new CoverageRunReportGenerator(runner, locator)
             .MergeAsync(inputs, output, CancellationToken.None);
 
-        Assert.Equal(0, result.ExitCode);
+        Assert.True(
+            result.ExitCode == 0,
+            $"ReportGenerator exited with {result.ExitCode}.\nstdout:\n{runner.Result?.StandardOutput}\nstderr:\n{runner.Result?.StandardError}");
         return ReadMerged(result.CoberturaPath);
     }
 
@@ -159,4 +161,14 @@ public sealed class CoverageFanInBranchIdentityTests
             "Cli", "ForgeTrust.AppSurface.Cli.Tests", "Fixtures", "BranchIdentity");
 
     private sealed record MergedCoverage(IReadOnlyDictionary<int, string> BranchCounts, string[] ClassNames);
+
+    /// <summary>Keeps the process result, which the merge result drops, so a failed merge can report its output.</summary>
+    private sealed class RecordingProcessRunner(ICoverageRunProcessRunner inner) : ICoverageRunProcessRunner
+    {
+        public CoverageRunProcessResult? Result { get; private set; }
+
+        public async Task<CoverageRunProcessResult> RunAsync(
+            CoverageRunProcessRequest request, CancellationToken cancellationToken)
+            => Result = await inner.RunAsync(request, cancellationToken);
+    }
 }
