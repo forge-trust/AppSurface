@@ -71,6 +71,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PackageChecksProducerTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeProducerCleanupTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.ObservationCoverageSupplementTests",
     ];
 
     private static readonly string[] ExpectedDocsAndCachingSelectors =
@@ -1076,7 +1077,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     {
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var collection = jobs["coverage-collection"].AsMapping();
-        Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate"], collection["needs"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal(["coverage-evidence-plan", "coverage-cli-candidate", "observation-worker-qualification"], collection["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", collection["if"].AsScalar());
         Assert.Contains("needs.coverage-cli-candidate.result == 'success'", collection["if"].AsScalar());
         var steps = collection["steps"].AsSequence();
@@ -1123,10 +1124,55 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
+    public void ObservationCoverageUsesTheCurrentBuildAttemptBeforeCollectionIsSealed()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var qualification = LoadWorkflow(repository, "issue779-checkpoint1-worker.yml");
+        Assert.Contains(new YamlScalarNode("workflow_call"), qualification["on"].AsMapping().Children.Keys);
+        var workerJob = qualification["jobs"].AsMapping()["worker-selector"].AsMapping();
+        Assert.Equal("None", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
+        Assert.DoesNotContain(new YamlScalarNode("strategy"), workerJob.Children.Keys);
+        var workers = workerJob["steps"].AsSequence();
+        var original = FindStep(workers, "Execute the fixed genuine Linux procedure with its original clocks");
+        var pristine = FindStep(workers, "Retain current selector receipts and private diagnostics");
+        var replay = FindStep(workers, "Measure supervisor and worker coverage in separate native replays");
+        var upload = FindStep(workers, "Preserve same-attempt Observation native coverage");
+        var checkout = workers[0].AsMapping();
+        Assert.StartsWith("actions/checkout@", checkout["uses"].AsScalar(), StringComparison.Ordinal);
+        Assert.Equal("false", checkout["with"].AsMapping()["persist-credentials"].AsScalar());
+        Assert.True(IndexOf(workers, checkout) < IndexOf(workers, original));
+        Assert.True(IndexOf(workers, original) < IndexOf(workers, pristine));
+        Assert.True(IndexOf(workers, pristine) < IndexOf(workers, replay));
+        Assert.True(IndexOf(workers, replay) < IndexOf(workers, upload));
+        Assert.Contains("sudo --non-interactive /usr/bin/env -i", original["run"].AsScalar());
+        Assert.Contains("observation-coverage.py capture", replay["run"].AsScalar());
+        Assert.Contains("success()", upload["if"].AsScalar());
+
+        var jobs = _buildWorkflow["jobs"].AsMapping();
+        var caller = jobs["observation-worker-qualification"].AsMapping();
+        Assert.Equal("./.github/workflows/issue779-checkpoint1-worker.yml", caller["uses"].AsScalar());
+        Assert.DoesNotContain(new YamlScalarNode("with"), caller.Children.Keys);
+        var collection = jobs["coverage-collection"].AsMapping();
+        Assert.Contains("needs.observation-worker-qualification.result == 'success'", collection["if"].AsScalar());
+        var steps = collection["steps"].AsSequence();
+        var download = FindStep(steps, "Download same-attempt Observation native coverage");
+        var collect = FindStep(steps, "Collect solution coverage");
+        Assert.True(IndexOf(steps, download) < IndexOf(steps, collect));
+        var transport = download["with"].AsMapping();
+        var artifact = upload["with"].AsMapping()["name"].AsScalar();
+        Assert.Equal("observation-coverage-None-${{ github.run_id }}-${{ github.run_attempt }}", artifact);
+        Assert.Equal(artifact, transport["name"].AsScalar());
+        Assert.Equal("${{ runner.temp }}/observation-coverage/" + artifact, transport["path"].AsScalar());
+        Assert.DoesNotContain(new YamlScalarNode("merge-multiple"), transport.Children.Keys);
+        Assert.DoesNotContain(new YamlScalarNode("run-id"), transport.Children.Keys);
+        Assert.Contains("--observation-coverage-directory \"$RUNNER_TEMP/observation-coverage\"", collect["run"].AsScalar());
+    }
+
+    [Fact]
     public void CoverageJobsShareThePlanningAttemptSoFailedJobsCanBeRerun()
     {
         // "Re-run failed jobs" advances github.run_attempt but keeps successful jobs and their outputs. Every identity
-        // that crosses a coverage job boundary must therefore come from the planning job.
+        // for the shared coverage lanes comes from the planning job. Observation replay uses the actual attempt.
         const string planned = "${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}";
         Assert.DoesNotContain(new YamlScalarNode("COVERAGE_CLI_CANDIDATE_VERSION"), _buildWorkflow["env"].AsMapping().Children.Keys);
         var jobs = _buildWorkflow["jobs"].AsMapping();
@@ -1146,6 +1192,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
                 var action = step["uses"].AsScalar();
                 if (action.StartsWith("actions/download-artifact@", StringComparison.Ordinal))
                 {
+                    if (name == "coverage-collection" && step["name"].AsScalar() == "Download same-attempt Observation native coverage")
+                        continue; // The Observation workflow contract above checks this exact download.
+
                     var inputs = step["with"].AsMapping();
                     var selector = inputs.Children.TryGetValue("name", out var exact) ? exact : inputs["pattern"];
                     Assert.EndsWith("-" + planned, selector.AsScalar(), StringComparison.Ordinal);
@@ -1276,7 +1325,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     private YamlMappingNode NativeJob => _workflow["jobs"].AsMapping()["native-evidence"].AsMapping();
 
     private static YamlMappingNode FindStep(YamlSequenceNode steps, string name) =>
-        steps.Select(step => step.AsMapping()).Single(step => step["name"].AsScalar() == name);
+        steps.Select(step => step.AsMapping()).Single(step =>
+            step.Children.TryGetValue(new YamlScalarNode("name"), out var stepName) && stepName.AsScalar() == name);
 
     private static int IndexOf(YamlSequenceNode steps, YamlMappingNode target) =>
         steps.Children.ToList().FindIndex(step => ReferenceEquals(step, target));

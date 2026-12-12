@@ -1,0 +1,23 @@
+# Recheck the complete reviewed Python/ELF closure after the root C# process
+# has exited. The audit bytes and cached declarations remain bound to the
+# original source-pinned audit; no new deadline or allowance is created.
+negative_python_trust_recheck() {
+ diagnostic_stage=python-trust
+ local current_stdlib stdlib_after module parser i
+ pin_file "$os_audit" "$os_audit_sha256" 1048576
+ ordinary_os_batch_full_pass final
+ pin_file "$os_audit" "$os_audit_sha256" 1048576
+ bounded jq -e '
+  . as $audit |
+  any($audit.files[];.path=="/usr/bin/python3.12") and any($audit.elf[];.path=="/usr/bin/python3.12") and
+  all($audit.elf[]; . as $elf | any($audit.files[];.path==$elf.path and .sha256==$elf.sha256) and
+    all($elf.resolved[]; . as $dep | any($audit.files[];.path==$dep.path and .sha256==$dep.sha256)) and
+    ($elf.interpreter==null or any($audit.files[];.path==$elf.interpreter)))
+ ' "$os_audit" >/dev/null || fail negative-python-closure-membership
+ for alternate_python_path in /usr/lib/python312.zip /usr/bin/pyvenv.cfg /usr/pyvenv.cfg; do
+  [[ ! -e $alternate_python_path && ! -L $alternate_python_path ]] || fail negative-python-alternate-prefix
+ done
+ current_stdlib=$(negative_stdlib_inventory)
+ negative_stdlib_exact "$stdlib_expected" "$current_stdlib" || fail negative-stdlib-membership-after-csharp
+ stdlib_after=$(negative_stdlib_inventory)
+ negative_stdlib_exact "$current_stdlib" "$stdlib_after" || fail negative-stdlib-membership-after

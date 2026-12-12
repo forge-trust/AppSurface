@@ -195,20 +195,39 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
+        var timeProvider = new ManualTimeProvider();
+        using var incidentPublished = new SemaphoreSlim(0);
+        var timeout = TimeSpan.FromMilliseconds(50);
         await using var supervisor = new CoverageRunWatchdogSupervisor(
             CoverageRunWatchdogMode.Warn,
             TimeSpan.Zero,
-            TimeSpan.FromMilliseconds(50),
+            timeout,
             CoverageTextWriters.Create(console.Output, console.Error),
-            TimeProvider.System,
+            timeProvider,
             CancellationToken.None);
+        supervisor.ArtifactPublished = _ => incidentPublished.Release();
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Rearmed.Tests/Rearmed.Tests.csproj");
         var artifact = Path.Join(output.Path, "coverage-watchdog.json");
 
-        await WaitForIncidentOrdinalAsync(artifact, 1);
+        timeProvider.Advance(timeout);
+        Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(5)));
+        using (var firstIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact)))
+        {
+            Assert.Equal(1, firstIncident.RootElement.GetProperty("incidentOrdinal").GetInt32());
+            Assert.Equal("warning", firstIncident.RootElement.GetProperty("outcome").GetString());
+        }
+
+        await WaitForErrorOccurrencesAsync(console, "Coverage watchdog warning", 1);
         operation.ObserveBytes(1);
-        await WaitForIncidentOrdinalAsync(artifact, 2);
+        timeProvider.Advance(timeout);
+        Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(10)));
+        await WaitForErrorOccurrencesAsync(console, "Coverage watchdog warning", 2);
+
+        using var secondIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
+        Assert.Equal(2, secondIncident.RootElement.GetProperty("incidentOrdinal").GetInt32());
+        Assert.Equal("warning", secondIncident.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(2, CountOccurrences(console.ReadErrorString(), "Coverage watchdog warning"));
 
         Assert.False(supervisor.CancellationToken.IsCancellationRequested);
     }
@@ -1397,6 +1416,21 @@ public sealed class CoverageRunWatchdogTests
             => TimeProvider.System.CreateTimer(callback, state, dueTime, period);
 
         public void Release() => Volatile.Write(ref _released, 1);
+    }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private long _timestamp;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => TimeProvider.System.CreateTimer(callback, state, dueTime, period);
+
+        public void Advance(TimeSpan elapsed)
+            => Interlocked.Add(ref _timestamp, elapsed.Ticks);
     }
 
     private sealed class BlockingWriteStream : Stream

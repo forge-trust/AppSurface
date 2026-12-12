@@ -14,8 +14,11 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Coverage" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Cli" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Planner" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Supervision" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Observation.Qualification" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Validation" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli.Tests" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Supervision.Tests" />
     <None Update="README.md" Pack="true" PackagePath="" />
     <None Include="schemas/*.json" Pack="true" PackagePath="schemas/%(Filename)%(Extension)" />
   </ItemGroup>

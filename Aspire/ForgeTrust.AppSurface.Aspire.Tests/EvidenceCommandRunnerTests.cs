@@ -639,7 +639,8 @@ public sealed class EvidenceCommandRunnerTests
             : string.Empty;
         return CreateShellRequest(
             "pidfile=$EVIDENCE_CHILD_PID_PATH; sleep 30 & child=$!; printf '%s' \"$child\" > \"$pidfile.pending\"; " + unixGate + "mv \"$pidfile.pending\" \"$pidfile\"; wait \"$child\"",
-            "$ErrorActionPreference = 'Stop'; $child = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -NoNewWindow -PassThru; [IO.File]::WriteAllText($env:EVIDENCE_CHILD_PID_PATH + '.pending', [string]$child.Id); " + windowsGate + "[IO.File]::Move($env:EVIDENCE_CHILD_PID_PATH + '.pending', $env:EVIDENCE_CHILD_PID_PATH); $child.WaitForExit()") with
+            // The native loopback command outlives the runner timeout without loading a second PowerShell host.
+            "$ErrorActionPreference = 'Stop'; $child = Start-Process ping.exe -ArgumentList '-n','31','127.0.0.1' -NoNewWindow -PassThru; [IO.File]::WriteAllText($env:EVIDENCE_CHILD_PID_PATH + '.pending', [string]$child.Id); " + windowsGate + "[IO.File]::Move($env:EVIDENCE_CHILD_PID_PATH + '.pending', $env:EVIDENCE_CHILD_PID_PATH); $child.WaitForExit()") with
         {
             Timeout = OperatingSystem.IsWindows() ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(2),
             Environment = new Dictionary<string, string> { ["EVIDENCE_CHILD_PID_PATH"] = pidPath },

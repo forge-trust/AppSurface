@@ -282,6 +282,40 @@ least 10 minutes above `SolutionCoverageProducer.CollectionCommandTimeout`; a wo
 this. Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
 producer deadline in the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
 
+The CI collector can also accept `--observation-coverage-directory <absolute-directory>`. This option is
+limited to `collect-coverage` and requires `--coverage-cli` so the already installed same-source candidate
+CLI performs the merge. This baseline input contains exactly one unlinked
+`observation-coverage-None-{runId}-{runAttempt}` directory. Its unlinked `receipt.json`, `result.json`, and
+`coverage.cobertura.xml` bind one completed N01–N03 replay. The closed schema-v2 receipt binds the selector,
+commit, tree, SDK, repository, run, attempt, source capture hash, completed result hash, and Cobertura report
+hash. The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
+`10.0.402`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
+The bounded XML reader rejects DTDs, processing instructions, external references, source paths outside the
+checkout, and any module other than the exact Supervision and Qualification modules. Supervision classes must resolve under the Supervision
+source tree, and Qualification classes must resolve to the existing worker-execution source file. Each module
+must have positive source-line hits, and the Qualification hit must include the authenticated worker execution
+state machine.
+
+The ordinary collector first validates every test project in the current solution inventory against the
+successful timings and canonical raw report paths. Only then does it copy those raw project shards plus the
+single measured N01–N03 Observation report into a fresh temporary source tree and merges that set through the
+[installed coverage CLI](../../guides/coverage-fan-in.md#installed-commands-and-request-schema). The
+already-aggregated ReportGenerator report is never an input. Before promotion, the validator checks the
+union of the original and replay source lines, including zero-hit lines. The branch denominator at each
+source line must match the largest count reported by one input. Report totals may grow by those verified
+line and branch points, and baseline covered counts must be preserved. The composed covered branch count
+at each line is bounded by the hits reported by the inputs. The original aggregate remains
+at `coverage/coverage-original.cobertura.xml`, and the retained N01–N03 result, report and receipt remain under
+`coverage/observation-coverage-supplement/None/`. A source point or summary mismatch leaves the original report
+in place. The `coverage-collection-diagnostics` artifact includes
+`coverage/observation-composition-diagnostic.json` with the first failed check, expected and actual counts,
+and, where applicable, the source line number and the upper bound on branch hits. For a branch hit range,
+`expected` is the lower bound. Temporary merge staging is removed when the merge finishes or fails.
+The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
+gates consume the same primary report. The unchanged timings file remains intact, and the ordinary
+collection receipt is written afterward with the composed report hash. This intake adds observations only
+to the existing full-solution collection and does not independently close a coverage obligation.
+
 `run --scope coverage --coverage-collection <downloaded-directory>` imports that collection into fresh
 producer output. The schema-v1 receipt binds source commit/tree, SDK, Release configuration, repository,
 run and evidence attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
@@ -344,8 +378,9 @@ Keep these limits in mind:
 - A rerun job replaces its own earlier artifacts, including diagnostics. Download diagnostics you need before
   rerunning. Failed native captures and packed reuse diagnostics keep the real attempt number in their names,
   so they are not replaced.
-- In a new coverage job, use `evidence_attempt` for anything another job reads. Use `github.run_attempt` only
-  for output that no other job consumes.
+- Use `evidence_attempt` for shared coverage artifacts. The protected Observation supplement requires a replay
+  from the current attempt. If collection needs a retry and the worker job already passed, use **Re-run all jobs**
+  so the worker produces a new same-attempt supplement.
 
 This does not apply to release publication. The [release artifact transport](../../docs/tailwind-artifact-provenance.md#artifact-attempt-mismatch)
 deliberately rejects receipts from an earlier attempt and requires a full rerun.

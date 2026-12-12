@@ -130,7 +130,11 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             {
                 fixture.Dispose();
                 child?.Dispose();
-                if (settled) repository.Dispose();
+                if (settled)
+                {
+                    CoverageLeaseProbeStager.DeleteAfterExit(fixture.ExecutablePath);
+                    repository.Dispose();
+                }
             }
         }
     }
@@ -400,7 +404,11 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
                 fixture.Dispose();
                 query?.Dispose();
                 // A failed actual join retains the private fixture for the independently bounded probe.
-                if (settled) repository.Dispose();
+                if (settled)
+                {
+                    CoverageLeaseProbeStager.DeleteAfterExit(fixture.ExecutablePath);
+                    repository.Dispose();
+                }
             }
         }
     }
