@@ -373,6 +373,39 @@ public sealed class CoverageFanInNativeCollectionTests
             ["projects"] = projects
         }.ToJsonString());
 
+    [Fact]
+    public async Task SolutionCollectionSuppliesASelectedCaptureThroughIndependentVerification()
+    {
+        using var fixture = await Fixture.Create();
+        var policy = fixture.Policy with
+        {
+            Supplements = [fixture.Policy.Supplements[0] with
+            { Filter = NativeCoverageCaptureInputs.UnfilteredScope, TestProjects = [Fixture.Projects[1]] }]
+        };
+        // Use the adapter layout: capture/ must not overlap the selected timings directory.
+        var output = TestPathUtils.PathUnder(Path.GetDirectoryName(fixture.Repository)!, "adapter");
+        var native = TestPathUtils.PathUnder(output, "capture");
+        var (inputs, timings) = NativeCoverageCaptureInputs.FromSolutionCollection(Path.GetDirectoryName(fixture.Timings)!,
+            Fixture.Projects, [Fixture.Projects[1]], "Release", checked((int)new CoverageOperationLimits().JsonBytes), output);
+        Directory.CreateDirectory(Path.GetDirectoryName(inputs.TimingsPath)!);
+        await File.WriteAllBytesAsync(inputs.TimingsPath, timings);
+
+        AssertSuccess(await CoverageFanIn.CaptureAsync(new(policy, fixture.Repository, fixture.Primary, "primary",
+            fixture.RawPaths[Fixture.Projects[0]], fixture.Timings)));
+        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.NativeRequest() with
+        { Policy = policy, OutputDirectory = native, TimingsPath = inputs.TimingsPath, RawCoveragePaths = inputs.RawCoveragePaths }));
+        Assert.Equal(File.ReadAllBytes(fixture.RawPaths[Fixture.Projects[1]]),
+            File.ReadAllBytes(TestPathUtils.PathUnder(native, Fixture.Collector(0))));
+        AssertSuccess(await CoverageFanIn.ComposeAsync(fixture.Compose() with
+        { Policy = policy, SupplementaryCaptureDirectories = [native] }));
+        var accepted = await CoverageFanIn.AcceptAsync(fixture.Accept() with
+        { Policy = policy, SupplementaryCaptureDirectories = [native] });
+        AssertSuccess(accepted);
+        Assert.True(accepted.Accepted);
+        AssertSuccess(await CoverageFanIn.VerifyAsync(fixture.Verify() with
+        { Policy = policy, SupplementaryCaptureDirectories = [native] }));
+    }
+
     private static CoverageFanInExpected DiscoveryExpected(int depth = 64, long xmlBytes = 536870912,
         long totalBytes = 4294967296)
     {

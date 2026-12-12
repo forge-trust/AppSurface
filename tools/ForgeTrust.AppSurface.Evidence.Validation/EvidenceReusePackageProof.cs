@@ -716,7 +716,7 @@ internal static class EvidenceReusePackageProof
     private static string FindRepository()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-            if (File.Exists(Path.Join(directory.FullName, "ForgeTrust.AppSurface.slnx"))) return directory.FullName;
+            if (File.Exists(RepositorySolution.PathIn(directory.FullName))) return directory.FullName;
         // A copied validator can still carry the closed fixture. Its current directory is recorded, never referenced by the consumer.
         return Directory.GetCurrentDirectory();
     }

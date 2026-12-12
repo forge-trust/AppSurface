@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Aspire;
@@ -56,12 +55,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var stage = "settings";
         try
         {
-            if (!Directory.Exists(root) || !File.Exists(Path.Join(root, "ForgeTrust.AppSurface.slnx"))
+            if (!Directory.Exists(root) || !File.Exists(RepositorySolution.PathIn(root))
                 || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
                 || !Path.IsPathFullyQualified(output) || !IsContained(output, coverage)
                 || (Directory.Exists(coverage) && Directory.EnumerateFileSystemEntries(coverage).Any()))
                 throw new InvalidOperationException("Invalid or non-fresh solution coverage paths.");
-            var expected = ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx"));
+            var expected = RepositorySolution.ReadTestProjects(root);
             if (expected.Count == 0) throw new InvalidDataException("The solution contains no test projects.");
             var nativeFanIn = !string.IsNullOrWhiteSpace(_settings.NativeCoverageDirectory);
             var nativeContract = _settings.NativeCoverageContractVersion;
@@ -218,8 +217,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var coverage = Path.Join(Path.GetFullPath(_settings.OutputDirectory), "coverage");
-        var solutionPath = PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx");
-        var expected = File.Exists(solutionPath) ? ReadInventory(solutionPath) : [];
+        var solutionPath = RepositorySolution.PathIn(root);
+        var expected = File.Exists(solutionPath) ? RepositorySolution.ReadTestProjects(root) : [];
         if (expected.Count == 0
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
@@ -270,10 +269,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         List<string> runArgs = installedCli is null
             ? [
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--", "coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
+                "--configuration", "Release", "--", "coverage", "run", "--solution", RepositorySolution.PathIn(root),
                 "--output", coverage, "--configuration", "Release", "--parallelism", "2",
             ]
-            : ["coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
+            : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
                 "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
@@ -283,7 +282,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath, commandTimeout).ConfigureAwait(false);
-        var currentProjects = ReadInventory(PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"));
+        var currentProjects = RepositorySolution.ReadTestProjects(root);
         if (!currentProjects.SequenceEqual(expectedProjects, StringComparer.Ordinal))
             throw new InvalidDataException("The solution test-project inventory changed during coverage collection.");
     }
@@ -319,11 +318,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var status = await ExecuteTextAsync("git", ["status", "--porcelain=v1", "--untracked-files=all"], root, proof, ct);
         if (head != commit || status.Length != 0) throw new InvalidDataException("CI coverage requires the unchanged checked-out commit.");
     }
-
-    private static IReadOnlyList<string> ReadInventory(string solution) => XDocument.Load(solution).Descendants("Project")
-        .Select(x => x.Attribute("Path")?.Value).Where(x => !string.IsNullOrWhiteSpace(x)
-            && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-        .Select(x => x!.Replace('\\', '/')).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
 
     /// <summary>Returns project entries from the validated timings snapshot, owned by the caller's JSON document.</summary>
     private static JsonElement[] ValidateCollectedCoverage(JsonElement root, IReadOnlyList<string> expected, string report)

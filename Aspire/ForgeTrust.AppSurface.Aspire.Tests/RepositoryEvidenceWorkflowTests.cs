@@ -204,8 +204,10 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     [Fact]
     public async Task TestOnlyCodeSelectsCoverageAndMixedCoveragePackageUnionIsDeterministic()
     {
-        var test = await PlanAsync(["Aspire/ForgeTrust.AppSurface.Aspire.Tests/ExampleTests.cs"]);
+        var test = await PlanAsync(["tests/Coverage.Tests/ExampleTests.cs"]);
         Assert.Equal(["solution-coverage"], test.Plan.Profile.Producers.Select(producer => producer.Id));
+        var routedTest = await PlanAsync(["Aspire/ForgeTrust.AppSurface.Aspire.Tests/ExampleTests.cs"]);
+        Assert.Equal(["scoped-tests-aspire-tests"], routedTest.Plan.Profile.Producers.Select(producer => producer.Id));
 
         var first = await PlanAsync(["src/new-feature.cs", "docs/guide.md"]);
         var second = await PlanAsync(["docs/guide.md", "src/new-feature.cs"]);
