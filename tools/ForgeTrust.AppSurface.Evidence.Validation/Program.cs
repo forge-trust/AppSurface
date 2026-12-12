@@ -68,10 +68,11 @@ internal static class Program
                 [--native-coverage-directory <same-run-native-captures> [--native-coverage-contract-version 2|3 (default 2)]]
                 Native fan-in requires --coverage-cli; without it, coverage uses the source CLI through --dotnet.
                 [--coverage-collection <same-run-collection>] [--coverage-schedule-timings <prior-timings.json>]
+                [--evidence-attempt <planning-workflow-attempt>]
 
                 CI coverage collection: --operation collect-coverage --repository <checkout>
                 --output <fresh-directory> --dotnet <absolute-host> [--coverage-cli <absolute-installed-appsurface>]
-                [--coverage-schedule-timings <prior-timings.json>]
+                [--coverage-schedule-timings <prior-timings.json>] [--evidence-attempt <planning-workflow-attempt>]
                 Collection alone never closes coverage obligations.
                 verify: --manifest <proof/evidence-manifest.json> --artifact-root <proof/artifacts>
 
@@ -221,7 +222,7 @@ internal static class Program
 
     private static Dictionary<string, string> Parse(string[] args)
     {
-        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--no-restore"];
+        string[] allowed = ["--package", "--feed", "--version", "--source-commit", "--dotnet", "--output", "--repository", "--scratch-parent", "--mode", "--consumer-profile", "--maximum-scratch-bytes", "--minimum-free-bytes", "--fan-in-request", "--operation", "--policy", "--changed-paths", "--plan", "--manifest", "--artifact-root", "--base", "--event-file", "--event-name", "--workflow-sha", "--scope", "--diff-base", "--diff-file", "--native-coverage-directory", "--native-coverage-contract-version", "--coverage-cli", "--report", "--raw-report", "--coverage-collection", "--coverage-schedule-timings", "--evidence-attempt", "--no-restore"];
         if (args.Length % 2 != 0) throw new ArgumentException("Options require values.");
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i += 2)
@@ -322,7 +323,7 @@ internal static class Program
     private static async Task<int> CollectCoverageAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken,
         Func<RepositoryCheckSettings, CancellationToken, Task>? collectCoverage)
     {
-        string[] allowed = ["--operation", "--repository", "--output", "--dotnet", "--coverage-cli", "--coverage-schedule-timings"];
+        string[] allowed = ["--operation", "--repository", "--output", "--dotnet", "--coverage-cli", "--coverage-schedule-timings", "--evidence-attempt"];
         if (options.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new ArgumentException("Unsupported coverage collection option.");
         string? coverageCli = null;
         if (options.TryGetValue("--coverage-cli", out var selectedCoverageCli))
@@ -335,6 +336,7 @@ internal static class Program
             Required(options, "--dotnet"), Path.GetFullPath(Required(options, "--output")))
         {
             CoverageCliPath = coverageCli,
+            EvidenceAttempt = RepositoryCheckSettings.ParseEvidenceAttempt(options),
             CoverageScheduleTimingsPath = options.TryGetValue("--coverage-schedule-timings", out var timings) ? Path.GetFullPath(timings) : null,
         };
         if (collectCoverage is null) await new SolutionCoverageProducer(settings).CollectAsync(cancellationToken);
