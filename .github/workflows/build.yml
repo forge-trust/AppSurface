@@ -27,9 +27,8 @@ jobs:
     name: Pull request filesystem path policy
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    # Runtime grows with the C# sources in scope. About 40 changed files, or a change to a shared input such as
-    # global.json, has reached the former 20-minute limit.
-    timeout-minutes: 30
+    # Large C# comparisons and changes to shared inputs can take over 30 minutes.
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
