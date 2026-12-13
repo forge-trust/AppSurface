@@ -67,6 +67,46 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     }
 
     [Fact]
+    public async Task IsAnonymousEligibleAsync_ShouldFailClosedForMissingRolesUnsupportedRequirementsAndUnavailablePolicyServices()
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+
+        var missingRole = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+            services,
+            "default",
+            [],
+            CancellationToken.None);
+        Assert.False(missingRole.Eligible);
+        Assert.Contains("role 'Index' could not be identified", missingRole.Reason, StringComparison.Ordinal);
+
+        var unsupportedRequirement = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+            services,
+            "default",
+            CreateExportEndpoints("default", allowAnonymous: false, addUnsupportedRequirementOnIndex: true),
+            CancellationToken.None);
+        Assert.False(unsupportedRequirement.Eligible);
+        Assert.Contains("authorization requirements", unsupportedRequirement.Reason, StringComparison.Ordinal);
+
+        var unavailablePolicyServices = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+            services,
+            "default",
+            CreateExportEndpoints("default", allowAnonymous: false),
+            CancellationToken.None);
+        Assert.False(unavailablePolicyServices.Eligible);
+        Assert.Contains("could not be evaluated", unavailablePolicyServices.Reason, StringComparison.Ordinal);
+
+        var openServices = new ServiceCollection();
+        openServices.AddAuthorization();
+        using var openServiceProvider = openServices.BuildServiceProvider();
+        var noHostPolicy = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+            openServiceProvider,
+            "default",
+            CreateExportEndpoints("default", allowAnonymous: false),
+            CancellationToken.None);
+        Assert.True(noHostPolicy.Eligible);
+    }
+
+    [Fact]
     public async Task StartedAsync_WithoutHandoffMode_ShouldLeaveReceiptDestinationUntouched()
     {
         Directory.CreateDirectory(HandoffDirectory);
@@ -145,6 +185,37 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     }
 
     [Fact]
+    public async Task StartedAsync_OversizedReceipt_ShouldFailBeforeCreatingTemporaryFile()
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "oversized-receipt-run");
+        var diagnostic = new AppSurfaceDocsMarkdownFenceDiagnostic(
+            "appsurfacedocs.markdown_fence.handofftest.large_warning",
+            DocHarvestDiagnosticSeverity.Warning,
+            "Large provider warning.",
+            new string('x', AppSurfaceDocsProjectHandoffService.MaxHandoffBytes + 1),
+            "Reduce the fixture payload.");
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            new HandoffTestFenceProvider(
+                ModuleAssetId,
+                Encoding.UTF8.GetBytes(ModuleSource),
+                diagnostics: [diagnostic]),
+            CreateExportEndpoints("default", allowAnonymous: true));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, serviceProvider));
+
+        Assert.Contains("handoff exceeds", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(destination));
+        Assert.Empty(Directory.EnumerateFiles(HandoffDirectory, "handoff-*.tmp"));
+    }
+
+    [Fact]
     public async Task StartedAsync_EligibleExport_ShouldPublishPinnedRouteConceptAndAssetMetadata()
     {
         await WriteMarkdownAsync(
@@ -158,7 +229,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             configuration,
             new HandoffTestFenceProvider(ModuleAssetId, Encoding.UTF8.GetBytes(ModuleSource)),
             [.. CreateExportEndpoints("default", allowAnonymous: true, includeInstanceMetadata: false), .. otherInstanceEndpoints],
-            restrictiveFallback: true);
+            restrictiveFallback: true,
+            registerInHandoffRegistry: false);
 
         await RunAfterApplicationStartedAsync(configuration, serviceProvider);
 
@@ -294,12 +366,21 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                 == "appsurfacedocs.markdown_fence.handofftest.invalid_mount_data");
     }
 
-    [Fact]
-    public async Task StartedAsync_StrictExport_ShouldRejectFailedHarvestHealthWithHardDiagnosticCodes()
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task StartedAsync_StrictExport_ShouldRejectFailedHarvestHealthWithHardDiagnosticCodes(
+        bool strict,
+        bool failOnFailure)
     {
         Directory.CreateDirectory(HandoffDirectory);
         var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "failed-harvest-run", strict: true);
+        var configuration = CreateConfiguration(
+            "export",
+            destination,
+            $"failed-harvest-{strict}-{failOnFailure}",
+            strict,
+            failOnFailure);
         using var serviceProvider = BuildDocsServices(
             configuration,
             endpoints: CreateExportEndpoints("default", allowAnonymous: true),
@@ -363,6 +444,37 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     }
 
     [Fact]
+    public async Task StartedAsync_TooManyReferencedAssets_ShouldFailBeforePublishingReceipt()
+    {
+        var markdown = new StringBuilder("# Large asset inventory\n");
+        for (var index = 0; index <= 4096; index++)
+        {
+            markdown.AppendLine()
+                .Append(":::").Append(ModuleProviderId).Append(" asset-").Append(index).AppendLine()
+                .AppendLine("Caption.")
+                .AppendLine(":::");
+        }
+
+        await WriteMarkdownAsync("Guide.md", markdown.ToString());
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "too-many-assets-run");
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            new HandoffTestFenceProvider(
+                ModuleAssetId,
+                Encoding.UTF8.GetBytes(ModuleSource),
+                assetIdFromArguments: true),
+            CreateExportEndpoints("default", allowAnonymous: true));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, serviceProvider));
+
+        Assert.Contains("more than 4096 module assets", error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(destination));
+    }
+
+    [Fact]
     public void ComputeGenerationId_ShouldBeStableAcrossAssetOrdering()
     {
         var assets = new[]
@@ -421,7 +533,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         string? mode,
         string? destination,
         string? runId = "handoff-run",
-        bool strict = false)
+        bool strict = false,
+        bool failOnFailure = false)
     {
         var values = new Dictionary<string, string?>
         {
@@ -430,7 +543,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             ["AppSurfaceDocs:Routing:DocsRootPath"] = "/manuals/next",
             [AppSurfaceDocsProjectHandoffService.RunIdConfigurationKey] = runId,
             [AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey] = "default",
-            [AppSurfaceDocsProjectHandoffService.StrictConfigurationKey] = strict.ToString()
+            [AppSurfaceDocsProjectHandoffService.StrictConfigurationKey] = strict.ToString(),
+            ["AppSurfaceDocs:Harvest:FailOnFailure"] = failOnFailure.ToString()
         };
         if (mode is not null)
         {
@@ -450,7 +564,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         HandoffTestFenceProvider? fenceProvider = null,
         IReadOnlyList<Endpoint>? endpoints = null,
         bool restrictiveFallback = false,
-        IReadOnlyList<IDocHarvester>? harvesters = null)
+        IReadOnlyList<IDocHarvester>? harvesters = null,
+        bool registerInHandoffRegistry = true)
     {
         Directory.CreateDirectory(SourceRoot);
         var services = new ServiceCollection();
@@ -497,9 +612,13 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         }
 
         services.AddAppSurfaceDocsProjectExportHandoff();
+        if (endpoints is not null && !registerInHandoffRegistry)
+        {
+            services.AddSingleton<EndpointDataSource>(new DefaultEndpointDataSource(endpoints));
+        }
 
         var serviceProvider = services.BuildServiceProvider();
-        if (endpoints is not null)
+        if (endpoints is not null && registerInHandoffRegistry)
         {
             serviceProvider.GetRequiredService<AppSurfaceDocsProjectExportEndpointRegistry>()
                 .Register(CreateEndpointRouteBuilder(endpoints));
@@ -519,7 +638,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     private static IReadOnlyList<Endpoint> CreateExportEndpoints(
         string instanceName,
         bool allowAnonymous,
-        bool includeInstanceMetadata = true)
+        bool includeInstanceMetadata = true,
+        bool addUnsupportedRequirementOnIndex = false)
     {
         return Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>()
             .Select(role =>
@@ -533,6 +653,12 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                 {
                     builder.Metadata.Add(new AppSurfaceDocsEndpointMetadata(instanceName));
                 }
+
+                if (addUnsupportedRequirementOnIndex && role == AppSurfaceDocsProjectExportEndpointRole.Index)
+                {
+                    builder.Metadata.Add(A.Fake<IAuthorizationRequirementData>());
+                }
+
                 if (allowAnonymous)
                 {
                     builder.Metadata.Add(new AllowAnonymousAttribute());
@@ -594,13 +720,13 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         string assetId,
         byte[] assetBytes,
         bool returnAsset = true,
+        bool assetIdFromArguments = false,
         IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic>? diagnostics = null)
         : ForgeTrust.AppSurface.Docs.IAppSurfaceDocsMarkdownFenceProvider
     {
         private readonly bool _returnAsset = returnAsset;
+        private readonly bool _assetIdFromArguments = assetIdFromArguments;
         private readonly IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic> _diagnostics = diagnostics ?? [];
-
-        internal int AssetReadCount { get; private set; }
 
         public string Id => ModuleProviderId;
 
@@ -611,7 +737,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         {
             return new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceRenderResult(
                 "{\"fixture\":true}",
-                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetReference(assetId),
+                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetReference(
+                    _assetIdFromArguments ? context.Arguments : assetId),
                 _diagnostics);
         }
 
@@ -621,12 +748,13 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!_returnAsset || !string.Equals(requestedAssetId, ModuleAssetId, StringComparison.Ordinal))
+            if (!_returnAsset
+                || !_assetIdFromArguments
+                && !string.Equals(requestedAssetId, ModuleAssetId, StringComparison.Ordinal))
             {
                 return ValueTask.FromResult<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?>(null);
             }
 
-            AssetReadCount++;
             Stream stream = new MemoryStream(assetBytes, writable: false);
             return ValueTask.FromResult<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?>(
                 new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript"));

@@ -30,12 +30,14 @@ async function temporaryDirectory(t) {
 
 async function writeLockOwner(lockDirectory, { host = os.hostname(), pid = deadProcessId } = {}) {
   await mkdir(lockDirectory, { recursive: true })
+  const token = `test-${Math.random()}`
   await writeFile(path.join(lockDirectory, 'owner.json'), JSON.stringify({
-    token: `test-${Math.random()}`,
+    token,
     pid,
     host,
     startedUtc: new Date().toISOString(),
   }))
+  return token
 }
 
 async function writeToolchainFixture(directory, toolchainHash) {
@@ -94,14 +96,15 @@ test('rejects a lock owned by a different host instead of waiting on shared cach
 test('reclaims a same-host lock whose heartbeat is stale even when its PID has been reused', async t => {
   const root = await temporaryDirectory(t)
   const lockDirectory = path.join(root, 'build.lock')
-  await writeLockOwner(lockDirectory, { pid: process.pid })
+  const previousToken = await writeLockOwner(lockDirectory, { pid: process.pid })
   const oldTime = new Date(Date.now() - 15 * 60 * 1000)
   await utimes(path.join(lockDirectory, 'owner.json'), oldTime, oldTime)
 
   const release = await acquireDirectoryLock(lockDirectory)
   try {
     const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
-    assert.notEqual(owner.pid, process.pid)
+    assert.equal(owner.pid, process.pid)
+    assert.notEqual(owner.token, previousToken)
   } finally {
     await release()
   }
@@ -131,7 +134,7 @@ test('preserves a matching immutable toolchain generation when validation fails'
 })
 
 test('hashes files reached through symlinked directories and files, including additions and removals', async t => {
-  if (process.platform === 'win32') t.skip('The test runner may not have permission to create Windows symlinks.')
+  if (process.platform === 'win32') return t.skip('The test runner may not have permission to create Windows symlinks.')
 
   const root = await temporaryDirectory(t)
   const workspace = path.join(root, 'model')
@@ -175,7 +178,7 @@ test('hashes files reached through symlinked directories and files, including ad
 })
 
 test('rejects a directory symlink cycle instead of hashing only its link text', async t => {
-  if (process.platform === 'win32') t.skip('The test runner may not have permission to create Windows symlinks.')
+  if (process.platform === 'win32') return t.skip('The test runner may not have permission to create Windows symlinks.')
 
   const root = await temporaryDirectory(t)
   const workspace = path.join(root, 'model')

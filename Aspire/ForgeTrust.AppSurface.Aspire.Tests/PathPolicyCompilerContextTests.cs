@@ -26,6 +26,7 @@ public sealed class PathPolicyCompilerContextTests
     [InlineData("tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj", "DocsCandidate")]
     [InlineData("tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj", "DocsCandidate")]
     [InlineData("tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj", "DocsCandidate")]
+    [InlineData("examples/appsurface-likec4-package-consumer/Consumer.csproj", "DocsLikeC4Candidate")]
     [InlineData("tests/fixtures/docs-native-consumer/Unrelated.csproj", null)]
     public void GetPackageFamily_SelectsTheMatchingFixture(string path, string? family) =>
         Assert.Equal(family, PathPolicyFixtureFeed.GetPackageFamily(path)?.ToString());
@@ -273,6 +274,41 @@ public sealed class PathPolicyCompilerContextTests
         var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
             context.Model.Compilation.GetTypeByMetadataName("CliWrap.Cli"));
         Assert.Equal("CliWrap", api.ContainingAssembly.Name);
+    }
+
+    [Fact]
+    public async Task LoadAsync_BindsTheLikeC4FixtureToTheSourceBuiltPackage()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WritePackageProjects(snapshot, PathPolicyFixturePackages.DocsLikeC4Candidate);
+        WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4FixtureApi.cs",
+            "public sealed class LikeC4FixtureApi { }");
+        WriteFile(snapshot, "Directory.Packages.props",
+            "<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup></Project>");
+        const string fixture = "examples/appsurface-likec4-package-consumer/";
+        WriteFile(snapshot, fixture + "Consumer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="ForgeTrust.AppSurface.Docs.LikeC4" Version="[$(AppSurfacePackageVersion)]" />
+              </ItemGroup>
+              <Target Name="VerifyCompileOnlyCapture" BeforeTargets="CoreCompile">
+                <Error Condition="'$(AppSurfaceDocsLikeC4Enabled)' != 'false'" Text="The C# compiler capture must not generate viewer assets." />
+              </Target>
+            </Project>
+            """);
+        const string consumer = fixture + "Fixture.cs";
+        WriteFile(snapshot, consumer, "public sealed class Consumer { public LikeC4FixtureApi Value { get; } = new(); }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [consumer],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal(fixture + "Consumer.csproj", context.Owner.EntryPath);
+        var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
+            context.Model.Compilation.GetTypeByMetadataName("LikeC4FixtureApi"));
+        Assert.Equal("ForgeTrust.AppSurface.Docs.LikeC4", api.ContainingAssembly.Name);
     }
 
     private static void WritePackageProjects(string root, PathPolicyFixturePackages family)

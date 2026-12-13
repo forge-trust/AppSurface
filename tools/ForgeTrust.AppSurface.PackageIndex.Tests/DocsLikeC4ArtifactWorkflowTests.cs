@@ -197,10 +197,7 @@ public sealed partial class PackageArtifactValidationTests
                         "--results-directory", workflow.ArtifactsOutputPath
                     ],
                     request.Arguments);
-                Assert.Equal(TestPathUtils.PathUnder(Workspace!, "consumer"),
-                    request.Environment!["APPSURFACE_DOCS_LIKEC4_CONSUMER_DIRECTORY"]);
-                Assert.Equal(TestPathUtils.PathUnder(Workspace!, "static-export"),
-                    request.Environment["APPSURFACE_DOCS_LIKEC4_EXPORT_DIRECTORY"]);
+                Assert.Equal(Workspace, request.Environment!["APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY"]);
 
                 if (proofOutcome == "browser-command-failed")
                 {

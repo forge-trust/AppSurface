@@ -108,6 +108,118 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     [Fact]
+    public async Task StartAsync_WithoutHandoffOrStartupTimeout_UsesOnlyTheSelectedEnvironment()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess("http://127.0.0.1:51237");
+        var processFactory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(executor, processFactory);
+
+        var child = await launcher.StartAsync(
+            CreateHostArgs(["--keep", "value"], timeout: null),
+            "Production",
+            CancellationToken.None,
+            skipHttpReadinessProbe: true);
+
+        var processSpec = Assert.IsType<ProcessLaunchSpec>(processFactory.LastSpec);
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
+
+        Assert.Equal("Production", processSpec.EnvironmentOverrides["ASPNETCORE_ENVIRONMENT"]);
+        Assert.Equal("Production", processSpec.EnvironmentOverrides["DOTNET_ENVIRONMENT"]);
+        Assert.DoesNotContain("AppSurfaceDocs__ProjectHandoff__Mode", processSpec.EnvironmentOverrides.Keys);
+        Assert.Contains("Pilot.dll", processSpec.Arguments[0], StringComparison.Ordinal);
+        Assert.Contains("--keep", processSpec.Arguments);
+        Assert.Contains("value", processSpec.Arguments);
+        Assert.Contains("--urls", processSpec.Arguments);
+        Assert.Contains("http://127.0.0.1:0", processSpec.Arguments);
+
+        await child.DisposeAsync();
+
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public async Task WaitForExitAsync_DelegatesToTheOwnedProcessAndReportsItsExitState()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess("http://127.0.0.1:51238");
+        var launcher = CreateLauncher(executor, new CapturingTargetAppProcessFactory(process));
+        var child = await launcher.StartAsync(
+            CreateHostArgs([], TimeSpan.FromSeconds(5)),
+            "Production",
+            CancellationToken.None,
+            skipHttpReadinessProbe: true,
+            handoffMode: "preview");
+
+        var exit = child.WaitForExitAsync(CancellationToken.None);
+
+        Assert.False(child.HasExited);
+        Assert.False(exit.IsCompleted);
+        process.SignalExit();
+        await exit;
+        Assert.True(child.HasExited);
+
+        await child.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_RemovesThePrivateRunEvenWhenTheChildFailsToStop()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess(
+            "http://127.0.0.1:51239",
+            disposeException: new InvalidOperationException("stop failed"));
+        var launcher = CreateLauncher(executor, new CapturingTargetAppProcessFactory(process));
+        var child = await launcher.StartAsync(
+            CreateHostArgs([], TimeSpan.FromSeconds(5)),
+            "Production",
+            CancellationToken.None,
+            skipHttpReadinessProbe: true,
+            handoffMode: "preview");
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => child.DisposeAsync().AsTask());
+
+        Assert.Equal("stop failed", failure.Message);
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public void ProjectHostProcess_RejectsMissingOwnedState()
+    {
+        var runDirectory = TestPathUtils.PathUnder(_root.FullName, "run");
+        var handoffPath = TestPathUtils.PathUnder(runDirectory, "handoff.json");
+        var source = new ResolvedExportSource("http://127.0.0.1:51240", null);
+        var logger = _loggerFactory.CreateLogger<AppSurfaceDocsProjectHostProcess>();
+
+        Assert.Throws<ArgumentNullException>(() => new AppSurfaceDocsProjectHostProcess(
+            null!, runDirectory, handoffPath, "run", logger));
+        Assert.Throws<ArgumentNullException>(() => new AppSurfaceDocsProjectHostProcess(
+            source, null!, handoffPath, "run", logger));
+        Assert.Throws<ArgumentNullException>(() => new AppSurfaceDocsProjectHostProcess(
+            source, runDirectory, null!, "run", logger));
+        Assert.Throws<ArgumentNullException>(() => new AppSurfaceDocsProjectHostProcess(
+            source, runDirectory, handoffPath, null!, logger));
+        Assert.Throws<ArgumentNullException>(() => new AppSurfaceDocsProjectHostProcess(
+            source, runDirectory, handoffPath, "run", null!));
+    }
+
+    [Fact]
+    public void ProjectHostProcessInterface_PreservesDefaultValuesForOlderImplementations()
+    {
+        IAppSurfaceDocsProjectHostProcess process = new LegacyProjectHostProcess();
+
+        Assert.Equal(string.Empty, process.HandoffPath);
+        Assert.Equal(string.Empty, process.RunId);
+        Assert.False(process.HasExited);
+    }
+
+    [Fact]
     public async Task StartAsync_ReportsStartupTimeoutAndRemovesThePrivateRun()
     {
         await WriteProjectAsync();
@@ -286,7 +398,8 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
 
     private sealed class CapturingTargetAppProcess(
         string? listeningAddress = null,
-        Action? onStart = null) : ITargetAppProcess
+        Action? onStart = null,
+        Exception? disposeException = null) : ITargetAppProcess
     {
         public event Action<string>? OutputLineReceived;
         public event Action<string>? ErrorLineReceived
@@ -310,11 +423,21 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
             }
         }
 
+        public void SignalExit()
+        {
+            HasExited = true;
+            Exited?.Invoke();
+        }
+
         public ValueTask DisposeAsync()
         {
             Disposed = true;
-            HasExited = true;
-            Exited?.Invoke();
+            SignalExit();
+            if (disposeException is not null)
+            {
+                throw disposeException;
+            }
+
             return ValueTask.CompletedTask;
         }
     }
@@ -323,5 +446,14 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     {
         public HttpClient CreateClient(string name) =>
             throw new InvalidOperationException("The private handoff launcher must skip the generic HTTP probe.");
+    }
+
+    private sealed class LegacyProjectHostProcess : IAppSurfaceDocsProjectHostProcess
+    {
+        public string BaseUrl => "http://127.0.0.1:51241";
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

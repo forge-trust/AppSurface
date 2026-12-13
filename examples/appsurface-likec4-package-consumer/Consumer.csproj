@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="architecture.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="architecture.md" Condition="Exists('architecture.md')"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

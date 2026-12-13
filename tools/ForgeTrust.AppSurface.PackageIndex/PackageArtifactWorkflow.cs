@@ -1,6 +1,5 @@
 using System.Text;
 using System.Xml.Linq;
-using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.PackageIndex;
 
@@ -537,8 +536,7 @@ internal sealed class PackageArtifactWorkflow
                         new Dictionary<string, string?>
                         {
                             ["CI"] = "true",
-                            ["APPSURFACE_DOCS_LIKEC4_CONSUMER_DIRECTORY"] = PathUtils.PathUnder(workspace, "consumer"),
-                            ["APPSURFACE_DOCS_LIKEC4_EXPORT_DIRECTORY"] = PathUtils.PathUnder(workspace, "static-export")
+                            ["APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY"] = workspace
                         },
                         IncludeStandardOutputOnFailure: true),
                     cancellationToken);
