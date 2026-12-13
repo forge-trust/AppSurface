@@ -25,6 +25,6 @@ views {
 
   deployment view package_deployment {
     title 'Packaged consumer deployment'
-    include package_consumer.**
+    include package_consumer, package_consumer.docs_host
   }
 }

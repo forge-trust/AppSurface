@@ -148,7 +148,20 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
             HasTextString = "ASP.NET Core MVC"
         });
         Assert.Equal(1, await deploymentNode.CountAsync());
-        await deploymentNode.ClickAsync();
+        await deploymentNode.HoverAsync();
+        var navigateToView = deploymentNode.GetByRole(AriaRole.Button, new LocatorGetByRoleOptions
+        {
+            Name = "Navigate to view",
+            Exact = true
+        });
+        await navigateToView.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Visible,
+            Timeout = 10_000
+        });
+        Assert.Equal(1, await navigateToView.CountAsync());
+        Assert.False(await navigateToView.IsDisabledAsync());
+        await navigateToView.ClickAsync();
         await overview.GetByText("Docs host", new LocatorGetByTextOptions
         {
             Exact = true
