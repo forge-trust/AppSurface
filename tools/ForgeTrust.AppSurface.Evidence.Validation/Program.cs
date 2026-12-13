@@ -3,6 +3,7 @@ using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
@@ -332,10 +333,8 @@ internal static class Program
         var dotnet = Required(options, "--dotnet");
         var sdk = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(dotnet, ["--version"], repository, TimeSpan.FromSeconds(30)), cancellationToken);
         ValidationProof.Require(sdk.ExitCode == 0 && !sdk.OutputTruncated, "native capture SDK identity");
-        var expected = System.Xml.Linq.XDocument.Load(Path.Join(repository, "ForgeTrust.AppSurface.slnx"))
-            .Descendants("Project").Select(project => project.Attribute("Path")?.Value)
-            .Where(path => path is not null && (path.EndsWith(".Tests.csproj", StringComparison.Ordinal) || path.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-            .Select(path => path!.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+        var expected = CoverageSolutionTestProjects.Read(PathUtils.PathUnder(repository, "ForgeTrust.AppSurface.slnx"))
+            .ToHashSet(StringComparer.Ordinal);
         var run = new[] { "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT" }
             .ToDictionary(key => key, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
         await EvidenceCoverageFanIn.CaptureAsync(new EvidenceCoverageCaptureRequest(repository,

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Evidence.Aspire;
 
@@ -125,11 +126,7 @@ public static partial class EvidenceCoverageFanIn
         var root = Path.GetFullPath(r.RepositoryRoot);
         var solution = Path.GetFullPath(r.SolutionFile);
         if (!solution.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !File.Exists(solution)) throw new ArgumentException("The explicit solution file must be inside the repository root.");
-        var actualProjects = XDocument.Load(solution).Descendants("Project")
-            .Select(x => x.Attribute("Path")?.Value)
-            .Where(x => !string.IsNullOrWhiteSpace(x) && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-            .Select(x => x!.Replace('\\', '/'))
-            .ToHashSet(StringComparer.Ordinal);
+        var actualProjects = CoverageSolutionTestProjects.Read(solution).ToHashSet(StringComparer.Ordinal);
         if (!actualProjects.SetEquals(r.ExpectedTestProjects)) throw new ArgumentException("The trusted solution test-project inventory differs from the actual .slnx inventory.");
     }
 

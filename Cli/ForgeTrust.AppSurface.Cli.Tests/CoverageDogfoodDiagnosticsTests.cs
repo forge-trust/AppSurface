@@ -72,11 +72,28 @@ public sealed class CoverageDogfoodDiagnosticsTests
     }
 
     [Fact]
-    public void VersionedPolicyWriterRejectsDuplicateProjectEntries()
+    public void VersionedPolicyWriterRejectsDuplicatePathsFromTheSolutionInventory()
     {
+        using var temp = TestDirectory.Create();
+        var solution = TestPathUtils.PathUnder(temp.Path, "Sample.slnx");
+        File.WriteAllText(solution, """
+            <Solution>
+              <Folder Name="/Tests/">
+                <Project Path="tests\Sample.Tests.csproj" />
+                <Project Path="tests/Other.IntegrationTests.csproj" />
+                <Project Path="tests/Sample.Tests.csproj" />
+                <Project Path="tests/Ignored.tests.csproj" />
+              </Folder>
+              <Project Path="src/Library.csproj" />
+              <Project />
+            </Solution>
+            """);
+        var projects = CoverageSolutionTestProjects.Read(solution);
+        Assert.Equal(["tests/Sample.Tests.csproj", "tests/Other.IntegrationTests.csproj", "tests/Sample.Tests.csproj"], projects);
+
         var policy = CoverageFanInPolicyTests.Policy() with
         {
-            TestProjects = ["tests/Example.csproj", "tests/Example.csproj"]
+            TestProjects = projects
         };
 
         var exception = Assert.Throws<InvalidDataException>(() =>

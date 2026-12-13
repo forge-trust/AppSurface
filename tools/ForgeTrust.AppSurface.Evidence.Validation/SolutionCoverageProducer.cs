@@ -1,11 +1,11 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -317,10 +317,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (head != commit || status.Length != 0) throw new InvalidDataException("CI coverage requires the unchanged checked-out commit.");
     }
 
-    private static IReadOnlyList<string> ReadInventory(string solution) => XDocument.Load(solution).Descendants("Project")
-        .Select(x => x.Attribute("Path")?.Value).Where(x => !string.IsNullOrWhiteSpace(x)
-            && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-        .Select(x => x!.Replace('\\', '/')).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+    private static IReadOnlyList<string> ReadInventory(string solution) => CoverageSolutionTestProjects.Read(solution)
+        .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
 
     private static CollectedCoverage ValidateCollectedOutputs(
         string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken)

@@ -6,7 +6,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -71,11 +70,9 @@ internal static class CoverageDogfood
             var operationArguments = ParseOperationArguments(options, includeKeycloak);
             if (configuration is not ("Debug" or "Release") || Directory.Exists(output) || File.Exists(output)) throw new ArgumentException();
             stage = "source-inventory";
-            var solution = XDocument.Load(Path.Join(root, "ForgeTrust.AppSurface.slnx"));
             // Repository-specific inventory is intentionally supplied by this adapter, never inferred by the reusable API.
-            var projects = solution.Descendants("Project").Select(x => x.Attribute("Path")?.Value)
-                .Where(x => x is not null && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-                .Select(x => x!.Replace('\\', '/')).Order(StringComparer.Ordinal).ToArray();
+            var solution = EvidenceArtifactValidation.GetContainedPath(root, "ForgeTrust.AppSurface.slnx");
+            var projects = CoverageSolutionTestProjects.Read(solution).Order(StringComparer.Ordinal).ToArray();
             var producerInventory = NativeCoverageProducerInventory.Create(includeKeycloak);
             var supplements = producerInventory
                 .Select(producer => new CoverageSupplement(producer.Id, producer.NativePlatform, producer.Filter, producer.TestProjects))
