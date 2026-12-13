@@ -634,13 +634,8 @@ internal static class RealmReconciler
                 var patch = CreateManagedPatch(fields, current, "config");
                 var mapperId = current is null ? null : collection.RequireAddress(current);
                 if (mapperId is not null) patch[collection.AddressKey] = mapperId;
-                await WriteAsync(mapperId is null ? HttpMethod.Post : HttpMethod.Put,
-                    mapperId is null ? collection.Path : collection.ItemPath(mapperId), patch,
-                    async () =>
-                    {
-                        var observed = collection.Find((await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray(), mapper.Name);
-                        return ConfirmManagedWrite(observed, fields, collection, expectedAddress: mapperId);
-                    }).ConfigureAwait(false);
+                await WriteManagedItemAsync(collection, mapper.Name, mapperId, patch: patch, fields: fields)
+                    .ConfigureAwait(false);
             }
             await RemoveManagedItemsAsync(nodes, desired.RemoveMappers, collection).ConfigureAwait(false);
         }
@@ -668,16 +663,30 @@ internal static class RealmReconciler
                     patch["config"]![BrokerSecretField] = credentials.BrokerSecrets![broker.Alias];
                 }
                 var expectedAlias = current is null ? null : collection.RequireAddress(current);
-                await WriteAsync(expectedAlias is null ? HttpMethod.Post : HttpMethod.Put,
-                    expectedAlias is null ? collection.Path : collection.ItemPath(expectedAlias),
-                    patch, async () =>
-                    {
-                        var observed = collection.Find((await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray(), broker.Alias);
-                        return ConfirmManagedWrite(observed, fields, collection, expectedAddress: expectedAlias,
-                            confirmCredential: google ? item => GoogleSecretMatches(item, broker) : null);
-                    }).ConfigureAwait(false);
+                await WriteManagedItemAsync(collection, broker.Alias, expectedAlias, patch: patch, fields: fields,
+                    confirmCredential: google ? item => GoogleSecretMatches(item, broker) : null).ConfigureAwait(false);
             }
             await RemoveManagedItemsAsync(nodes, desired.RemoveBrokers, collection).ConfigureAwait(false);
+        }
+
+        /// <summary>Creates or updates a managed item and rereads its collection after an uncertain write.</summary>
+        /// <param name="collection">The collection that supplies lookup and mutation addresses.</param>
+        /// <param name="lookupValue">The declared name or alias used to find the item on readback.</param>
+        /// <param name="expectedAddress">The qualified address of an existing item, or null for a create.</param>
+        /// <param name="patch">The request body, including any per-item write-only fields.</param>
+        /// <param name="fields">The managed fields that must match on readback.</param>
+        /// <param name="confirmCredential">An optional credential check after identity and managed fields match.</param>
+        private Task WriteManagedItemAsync(ManagedCollection collection, string lookupValue, string? expectedAddress,
+            JsonObject patch, JsonObject fields, Func<JsonNode, bool>? confirmCredential = null)
+        {
+            var method = expectedAddress is null ? HttpMethod.Post : HttpMethod.Put;
+            var path = expectedAddress is null ? collection.Path : collection.ItemPath(expectedAddress);
+            return WriteAsync(method, path, patch, async () =>
+            {
+                var refreshed = (await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
+                var observed = collection.Find(refreshed, lookupValue);
+                return ConfirmManagedWrite(observed, fields, collection, expectedAddress, confirmCredential);
+            });
         }
 
         /// <summary>Removes explicitly named, package-owned items from one managed collection.</summary>
