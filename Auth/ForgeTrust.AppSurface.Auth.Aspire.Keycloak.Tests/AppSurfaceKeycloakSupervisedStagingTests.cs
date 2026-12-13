@@ -14,6 +14,35 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 public sealed class AppSurfaceKeycloakSupervisedStagingTests
 {
     [Theory]
+    [InlineData(KeycloakClientMode.Public, null)]
+    [InlineData(KeycloakClientMode.Confidential, "/proof/state/client-reference.json")]
+    public void PublicConfigurationCarriesTheRegisteredWebIdentityAndMode(KeycloakClientMode clientMode, string? referencePath)
+    {
+        using var folder = new TempDirectory();
+        var options = new AppSurfaceKeycloakOptions
+        {
+            Realm = "appsurface-test",
+            Authority = new Uri("https://identity.example.test/realms/appsurface-test"),
+            ClientId = "fixture-web-client",
+            ClientMode = clientMode,
+            CallbackPath = "/auth/signed-in",
+            SignedOutCallbackPath = "/auth/signed-out",
+        };
+        options.ApprovedHttpsOrigins.Add(new Uri("https://identity.example.test"));
+        var registration = options.CreateRegistrationSnapshot();
+        var stager = new SupervisedKeycloakRunStager(folder.Path, Guid.NewGuid().ToString("N"), registration);
+
+        var config = stager.PreflightPublicConfiguration(ImmutableDictionary<string, string>.Empty).ToDocument();
+
+        Assert.Equal(registration.Projection.Authority, config["Authority"]);
+        Assert.Equal(registration.Projection.ClientId, config["ClientId"]);
+        Assert.Equal(registration.Projection.CallbackPath, config["CallbackPath"]);
+        Assert.Equal(registration.Projection.SignedOutCallbackPath, config["SignedOutCallbackPath"]);
+        Assert.Equal(clientMode.ToString(), config["ClientMode"]);
+        Assert.Equal(referencePath, config["ReferencePath"]);
+    }
+
+    [Theory]
     [InlineData("seed-missing", "ASKEYC028", 0, 0)]
     [InlineData("web-missing", "ASKEYC028", 0, 0)]
     [InlineData("foreign-executable", "ASKEYC028", 0, 0)]

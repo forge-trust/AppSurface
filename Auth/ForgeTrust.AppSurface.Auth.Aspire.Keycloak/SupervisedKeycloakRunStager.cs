@@ -193,25 +193,26 @@ internal sealed class SupervisedKeycloakRunStager(
     {
         var options = registration.Options;
         var desired = registration.Desired;
+        var projection = registration.Projection;
         var transport = registration.TransportOrigin;
         var config = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Authority"] = desired.Authority.AbsoluteUri,
+            ["Authority"] = projection.Authority,
             ["AdminAuthority"] = $"{transport.OriginalString}/realms/{desired.Realm}",
-            ["ClientId"] = desired.ClientId,
+            ["ClientId"] = projection.ClientId,
             ["Realm"] = desired.Realm,
             ["ExpectedRunId"] = ownerId,
             ["KeycloakHost"] = transport.Host,
             ["KeycloakPort"] = transport.Port,
             ["CertificatePath"] = PublicCertificate.ContainerPath,
-            ["ClientMode"] = options.ClientMode.ToString(),
+            ["ClientMode"] = desired.ClientMode.ToString(),
             ["ReferencePath"] = desired.ClientMode == KeycloakClientMode.Confidential ? ClientReference.ContainerPath : null,
             ["WebBaseAddress"] = $"http://localhost:{options.WebProofPort}",
             ["ListenUrl"] = $"http://0.0.0.0:{options.WebProofPort}",
             ["SeedReceiptPath"] = SeedReceipt.ContainerPath,
             ["WorkerReceiptPath"] = WorkerReceipt.ContainerPath,
-            ["CallbackPath"] = options.CallbackPath,
-            ["SignedOutCallbackPath"] = options.SignedOutCallbackPath,
+            ["CallbackPath"] = projection.CallbackPath,
+            ["SignedOutCallbackPath"] = projection.SignedOutCallbackPath,
         };
         var names = config.Keys.ToHashSet(config.Comparer);
         if (publicInputs.Keys.Any(name => !names.Add(name))) throw StagingFailure();

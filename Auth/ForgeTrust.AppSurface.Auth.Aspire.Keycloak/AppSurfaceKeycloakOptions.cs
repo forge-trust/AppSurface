@@ -216,14 +216,15 @@ public sealed class AppSurfaceKeycloakOptions
     /// </summary>
     /// <returns>An immutable projection containing only allowlisted OIDC configuration.</returns>
     public AppSurfaceKeycloakConfigurationProjection CreateConfigurationProjection() =>
-        CreateProjection(CreateDesiredConfiguration().Authority.AbsoluteUri);
+        CreateProjection(CreateDesiredConfiguration());
 
-    private AppSurfaceKeycloakConfigurationProjection CreateProjection(string authority) => new(
-            authority,
-            ClientId,
-            CallbackPath,
-            SignedOutCallbackPath,
-            requireClientSecret: ClientMode == KeycloakClientMode.Confidential);
+    /// <summary>Projects the validated identity with the web app's configured callback paths.</summary>
+    private AppSurfaceKeycloakConfigurationProjection CreateProjection(KeycloakDesiredConfiguration desired) => new(
+        desired.Authority.AbsoluteUri,
+        desired.ClientId,
+        CallbackPath,
+        SignedOutCallbackPath,
+        requireClientSecret: desired.ClientMode == KeycloakClientMode.Confidential);
 
     /// <summary>Builds the validated immutable nonsecret declaration used by reconciliation and readiness.</summary>
     /// <returns>The same canonical realm/client/mapper/provider policy represented by these options.</returns>
@@ -246,7 +247,7 @@ public sealed class AppSurfaceKeycloakOptions
     {
         var options = CopyOptions();
         var desired = options.ValidateCore(out var theme, options.SupervisedExecution);
-        return new(options, desired, options.CreateProjection(desired.Authority.AbsoluteUri), theme);
+        return new(options, desired, options.CreateProjection(desired), theme);
     }
 
     private AppSurfaceKeycloakOptions CopyOptions()
