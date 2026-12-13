@@ -924,7 +924,18 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("'--cli', $env:COVERAGE_CLI_PATH", capture);
         Assert.Contains("$contractVersion = switch -CaseSensitive ($env:COVERAGE_USE_V3_FANIN) {\n  'true' { '3' }\n  'false' { '2' }", capture);
         Assert.Contains("'--contract-version', $contractVersion", capture);
-        Assert.Contains("if ($contractVersion -eq '3') { $adapter += @('--diff-policy-id', 'appsurface-visual-baseline-png-v1') }", capture);
+        Assert.Equal("${{ fromJSON(needs.coverage-evidence-plan.outputs.native_coverage_inventory).v3DiffPolicyId }}",
+            captureStep["env"].AsMapping()["COVERAGE_V3_DIFF_POLICY_ID"].AsScalar());
+        Assert.Contains(
+            """
+            if ($contractVersion -eq '3') {
+              if ([string]::IsNullOrWhiteSpace($env:COVERAGE_V3_DIFF_POLICY_ID)) {
+                throw "Coverage planning did not publish a v3 diff policy."
+              }
+              $adapter += @('--diff-policy-id', $env:COVERAGE_V3_DIFF_POLICY_ID)
+            }
+            """.ReplaceLineEndings("\n"), capture.ReplaceLineEndings("\n"));
+        Assert.Equal(1, capture.Split("'--diff-policy-id'", StringSplitOptions.None).Length - 1);
         Assert.Contains("$diffBase = if ($contractVersion -eq '3') { $env:COVERAGE_V3_DIFF_BASE } else { $env:COVERAGE_GATE_DIFF_BASE }", capture);
         Assert.Contains("$diffBase -cnotmatch '^[0-9a-f]{40}$'", capture);
         Assert.Equal(1, capture.Split("$env:COVERAGE_V3_DIFF_BASE", StringSplitOptions.None).Length - 1);

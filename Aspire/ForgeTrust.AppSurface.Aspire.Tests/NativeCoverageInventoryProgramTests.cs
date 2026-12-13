@@ -25,6 +25,7 @@ public sealed class NativeCoverageInventoryProgramTests
         var producers = root.GetProperty("producers").EnumerateArray().ToArray();
         Assert.Equal(expectedCount, root.GetProperty("cardinality").GetInt32());
         Assert.Equal(expectedCount, producers.Length);
+        Assert.Equal("appsurface-visual-baseline-png-v1", root.GetProperty("v3DiffPolicyId").GetString());
         var collector = root.GetProperty("collector");
         Assert.Equal(QualifiedCoverageCollectorPolicy.PackageId, collector.GetProperty("packageId").GetString());
         Assert.Equal(QualifiedCoverageCollectorPolicy.Version, collector.GetProperty("version").GetString());

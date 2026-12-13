@@ -466,6 +466,7 @@ jobs:
         env:
           COVERAGE_NATIVE_COLLECTION_ROOT: ${{ steps.native-coverage-paths.outputs.collection-root }}
           COVERAGE_DOGFOOD_OUTPUT: ${{ steps.native-coverage-paths.outputs.capture-path }}
+          COVERAGE_V3_DIFF_POLICY_ID: ${{ fromJSON(needs.coverage-evidence-plan.outputs.native_coverage_inventory).v3DiffPolicyId }}
         run: |
           if (Test-Path -LiteralPath $env:COVERAGE_DOGFOOD_OUTPUT) { throw "Native coverage output path is not fresh." }
           $resourceLog = "$env:COVERAGE_DOGFOOD_OUTPUT.time.log"
@@ -498,7 +499,12 @@ jobs:
           } else {
             $adapter += @('--collection-root', $env:COVERAGE_NATIVE_COLLECTION_ROOT)
           }
-          if ($contractVersion -eq '3') { $adapter += @('--diff-policy-id', 'appsurface-visual-baseline-png-v1') }
+          if ($contractVersion -eq '3') {
+            if ([string]::IsNullOrWhiteSpace($env:COVERAGE_V3_DIFF_POLICY_ID)) {
+              throw "Coverage planning did not publish a v3 diff policy."
+            }
+            $adapter += @('--diff-policy-id', $env:COVERAGE_V3_DIFF_POLICY_ID)
+          }
           if ($diffBase) { $adapter += @('--diff-base', $diffBase) }
           $command = @('run', '--project', 'tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj',
             '--configuration', 'Release', '--no-restore', '--') + $adapter

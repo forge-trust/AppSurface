@@ -219,7 +219,10 @@ patch gates retain 95/85 and Codecov mode. The [CLI patch gate](../../Cli/ForgeT
 documents that a direct patch metric with no measurable changed lines or branches reports 100%. Local patch snapshots include current tracked and
 untracked content, so uncommitted code participates. Subject to the [tool manifest exception](#tool-manifest-coverage-selection), CI PRs whose root policy
 selects coverage and another producer require native Linux/Windows/macOS supplementation and independent aggregate acceptance.
-Native PR captures and the receiving producer select the [screenshot diff policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates). The producer checks its ID in the verified diff metadata before it closes the coverage obligation.
+The native producer inventory publishes `v3DiffPolicyId` for hosted capture steps. The receiving
+producer uses that same [screenshot diff policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates)
+and checks its ID and the accepted patch hash in the verified diff metadata. Only v3 capture and fan-in
+pass the policy ID to Dogfood.
 The checked-in `build.yml` PR-native path explicitly selects v3 with
 `--native-coverage-contract-version 3`, paired with the full pinned event PR base in AppSurface's 40-digit
 lowercase SHA-1 format and the selected [evidence attempt](#rerunning-failed-coverage-jobs) capture set. One closed shared producer inventory defines the three Linux, Windows and macOS CLI baseline captures plus the two optional Keycloak ARM64 captures. It supplies the workflow matrix and expected IDs/cardinality, as well as Dogfood project/filter policy. The installed CLI must accept the fan-in and

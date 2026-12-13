@@ -17,6 +17,9 @@ internal sealed record NativeCoverageProducer(
 /// <summary>Single source for the baseline three producers and optional two Keycloak ARM64 producers.</summary>
 internal static class NativeCoverageProducerInventory
 {
+    /// <summary>The diff policy selected for hosted v3 native capture and fan-in.</summary>
+    internal const string V3DiffPolicyId = CoverageFanInPolicy.VisualBaselinePngDiffPolicyId;
+
     /// <summary>The collector package qualified for hosted v3 coverage proofs.</summary>
     internal const string V3CollectorPackageId = QualifiedCoverageCollectorPolicy.PackageId;
 
@@ -99,6 +102,7 @@ internal static class NativeCoverageProducerInventory
         {
             cardinality = producers.Count,
             reportProfileId = SelectV3ReportProfile(includeKeycloak),
+            v3DiffPolicyId = V3DiffPolicyId,
             collector = new { packageId = V3CollectorPackageId, version = V3CollectorPackageVersion },
             accountingScopeId = V3AccountingScopeId,
             accountingLimits = new { maximumAdmittedRecords = V3MaximumAdmittedRecords, maximumStagedFiles = V3MaximumStagedFiles },

@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
-using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -133,7 +132,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                     "--run-id", run.RunId, "--attempt", run.EvidenceAttempt,
                 };
                 if (nativeContract == 3)
-                    dogfoodArgs.AddRange(["--diff-policy-id", CoverageFanInPolicy.VisualBaselinePngDiffPolicyId]);
+                    dogfoodArgs.AddRange(["--diff-policy-id", NativeCoverageProducerInventory.V3DiffPolicyId]);
                 if (_settings.IncludeKeycloakNativeCoverage)
                 {
                     dogfoodArgs.AddRange(["--include-keycloak-native", "true", "--primary-compiler-symbols",
@@ -467,7 +466,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             || diff.GetProperty("headCommit").GetString() != commit
             || !IsRepositoryCommit(diff.GetProperty("mergeBaseCommit").GetString()))
             throw new InvalidDataException("Native v3 patch proof is not bound to the requested base and head.");
-        if (diff.GetProperty("diffPolicyId").GetString() != CoverageFanInPolicy.VisualBaselinePngDiffPolicyId
+        if (diff.GetProperty("diffPolicyId").GetString() != NativeCoverageProducerInventory.V3DiffPolicyId
             || diff.GetProperty("diffSha256").GetString() != receipt.GetProperty("diffSha256").GetString())
             throw new InvalidDataException("Native v3 diff metadata does not bind the required diff policy and accepted patch.");
 
