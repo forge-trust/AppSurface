@@ -118,6 +118,9 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Equal("/docs/_fence-assets/testviz/module-v1.js", asset.RoutePath);
         Assert.Equal("Guide.md", provider.LastContext!.SourcePath);
         Assert.Equal(3, provider.LastContext.SourceLine);
+        Assert.Equal("default", provider.LastContext.Instance.Name);
+        Assert.Equal("/docs", provider.LastContext.Instance.DocsRootPath);
+        Assert.Equal("/docs", provider.LastContext.Instance.RouteRootPath);
         Assert.DoesNotContain("import.meta.url", doc.Content, StringComparison.Ordinal);
     }
 
