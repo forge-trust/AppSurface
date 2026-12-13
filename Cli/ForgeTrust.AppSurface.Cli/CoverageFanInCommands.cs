@@ -933,23 +933,11 @@ internal static class CoverageFanInRequestReader
                 RequireProducer(capture.Policy, capture.ProducerId);
                 ValidateCompilerSymbols("capture", capture.Policy, capture.CompilerSymbolAssemblies, capture.ProducerId,
                     importing: capture.ImportDirectory is not null);
-                if (capture.ImportDirectory is not null)
-                {
-                    if (!HasText(capture.OriginalSourceRoot) || capture.CoveragePath is not null
-                        || capture.TimingsPath is not null || capture.RawCoveragePath is not null || capture.RawCoveragePaths is not null)
-                        throw new CoverageFanInCliInputException();
-                }
-                else if (capture.OriginalSourceRoot is not null
-                    || (capture.ProducerId == "primary"
-                        ? !HasText(capture.CoveragePath) || !HasText(capture.TimingsPath)
-                            || capture.RawCoveragePath is not null || capture.RawCoveragePaths is not null
-                        : capture.RawCoveragePaths is not null
-                            ? capture.CoveragePath is not null || !HasText(capture.TimingsPath) || capture.RawCoveragePath is not null
-                            : !HasText(capture.RawCoveragePath) || capture.TimingsPath is not null
-                                || capture.CoveragePath is not null && !HasText(capture.CoveragePath)))
-                {
-                    throw new CoverageFanInCliInputException();
-                }
+                var selectors = new CoverageFanInCaptureSelectors(
+                    CoveragePath: capture.CoveragePath, TimingsPath: capture.TimingsPath, RawCoveragePath: capture.RawCoveragePath,
+                    ImportDirectory: capture.ImportDirectory, OriginalSourceRoot: capture.OriginalSourceRoot,
+                    HasRawCoveragePaths: capture.RawCoveragePaths is not null);
+                if (!selectors.IsValidFor(capture.ProducerId)) throw new CoverageFanInCliInputException();
                 break;
             case CoverageCollectRequest collect:
                 RequireProducer(collect.Policy, collect.ProducerId);

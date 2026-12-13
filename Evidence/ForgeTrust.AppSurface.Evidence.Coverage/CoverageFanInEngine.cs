@@ -197,21 +197,15 @@ internal static partial class CoverageFanInEngine
         CoverageFanInCompilerSymbols.ValidateRequest(operation, r);
         if (operation == "capture")
         {
-            if (r.ImportDirectory is not null)
-            {
-                _ = Producer(r);
-                if (r.CoveragePath is not null || r.TimingsPath is not null || r.RawCoveragePath is not null || r.RawCoveragePaths is not null
-                    || string.IsNullOrWhiteSpace(r.OriginalSourceRoot)) throw new ArgumentException("Import selectors conflict.");
-            }
-            else if (r.OriginalSourceRoot is not null
-                || (r.ProducerId == "primary"
-                    ? string.IsNullOrWhiteSpace(r.CoveragePath) || string.IsNullOrWhiteSpace(r.TimingsPath)
-                        || r.RawCoveragePath is not null || r.RawCoveragePaths is not null
-                    : r.RawCoveragePaths is not null
-                        ? r.CoveragePath is not null || r.RawCoveragePath is not null || string.IsNullOrWhiteSpace(r.TimingsPath)
-                        : string.IsNullOrWhiteSpace(r.RawCoveragePath) || r.TimingsPath is not null
-                            || r.CoveragePath is not null && string.IsNullOrWhiteSpace(r.CoveragePath)))
-                throw new ArgumentException("Producer inputs incomplete.");
+            if (r.ImportDirectory is not null) _ = Producer(r);
+
+            var selectors = new CoverageFanInCaptureSelectors(
+                CoveragePath: r.CoveragePath, TimingsPath: r.TimingsPath, RawCoveragePath: r.RawCoveragePath,
+                ImportDirectory: r.ImportDirectory, OriginalSourceRoot: r.OriginalSourceRoot,
+                HasRawCoveragePaths: r.RawCoveragePaths is not null);
+            if (!selectors.IsValidFor(r.ProducerId))
+                throw new ArgumentException(r.ImportDirectory is not null
+                    ? "Import selectors conflict." : "Producer inputs incomplete.");
         }
         if (operation is "compose" or "accept" or "verify")
         {

@@ -47,6 +47,37 @@ internal sealed record CoverageFanInEngineRequest(CoverageFanInExpected Expected
     /// <summary>Isolated v3 Git substrate. Never retained by a facade or shared between invocations.</summary>
     internal CoverageFanInDiffContext? DiffContext { get; init; }
 }
+/// <summary>Selects the import, primary, indexed native, or single-report native input form.</summary>
+/// <param name="CoveragePath">The normalized report selector.</param>
+/// <param name="TimingsPath">The successful timings selector.</param>
+/// <param name="RawCoveragePath">The single original collector report selector.</param>
+/// <param name="ImportDirectory">The retained capture selector.</param>
+/// <param name="OriginalSourceRoot">The source mapping required for an import.</param>
+/// <param name="HasRawCoveragePaths">Whether the indexed report selector was supplied, including an empty map.</param>
+internal readonly record struct CoverageFanInCaptureSelectors(string? CoveragePath, string? TimingsPath,
+    string? RawCoveragePath, string? ImportDirectory, string? OriginalSourceRoot, bool HasRawCoveragePaths)
+{
+    /// <summary>Checks which selectors may be present together for the given producer.</summary>
+    /// <remarks>Producer identity, report inventory contents, and file custody are checked separately.</remarks>
+    internal bool IsValidFor(string producerId)
+    {
+        if (ImportDirectory is not null)
+            return !string.IsNullOrWhiteSpace(OriginalSourceRoot) && CoveragePath is null && TimingsPath is null
+                && RawCoveragePath is null && !HasRawCoveragePaths;
+
+        if (OriginalSourceRoot is not null) return false;
+        if (producerId == "primary")
+            return !string.IsNullOrWhiteSpace(CoveragePath) && !string.IsNullOrWhiteSpace(TimingsPath)
+                && RawCoveragePath is null && !HasRawCoveragePaths;
+
+        if (HasRawCoveragePaths)
+            return CoveragePath is null && RawCoveragePath is null && !string.IsNullOrWhiteSpace(TimingsPath);
+
+        return !string.IsNullOrWhiteSpace(RawCoveragePath) && TimingsPath is null
+            && (CoveragePath is null || !string.IsNullOrWhiteSpace(CoveragePath));
+    }
+}
+
 /// <summary>Private safe terminal diagnostic, without dependency exception data.</summary>
 internal sealed record CoverageFanInEngineDiagnostic(string Code, string Stage, string Field, string Recovery)
 {
