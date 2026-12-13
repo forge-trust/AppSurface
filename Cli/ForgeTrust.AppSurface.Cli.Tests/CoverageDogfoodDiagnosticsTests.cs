@@ -25,7 +25,8 @@ public sealed class CoverageDogfoodDiagnosticsTests
         var policy = CoverageFanInPolicyTests.Policy() with
         {
             ContractVersion = 3,
-            ReportProfileId = profileId
+            ReportProfileId = profileId,
+            DiffPolicyId = CoverageFanInPolicy.VisualBaselinePngDiffPolicyId
         };
 
         var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 3);
@@ -34,6 +35,8 @@ public sealed class CoverageDogfoodDiagnosticsTests
         var decoded = JsonSerializer.Deserialize<CoverageFanInPolicy>(projection, CoverageDogfoodPolicyWriter.Json);
         Assert.NotNull(decoded);
         Assert.Equal(profileId, decoded.ReportProfileId);
+        Assert.Equal(policy.DiffPolicyId, decoded.DiffPolicyId);
+        Assert.Equal(CoveragePolicyEncoding.Digest(policy), CoveragePolicyEncoding.Digest(decoded));
     }
 
     [Fact]
@@ -52,15 +55,41 @@ public sealed class CoverageDogfoodDiagnosticsTests
     [Fact]
     public void VersionedPolicyWriterKeepsV2ProjectionFreeOfV3ProfileFields()
     {
-        var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(
-            CoverageFanInPolicyTests.Policy(), 2);
+        var policy = CoverageFanInPolicyTests.Policy();
+        var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 2);
 
         Assert.False(projection.TryGetProperty("contractVersion", out _));
         Assert.False(projection.TryGetProperty("reportProfileId", out _));
+        Assert.False(projection.TryGetProperty("diffPolicyId", out _));
         var decoded = JsonSerializer.Deserialize<CoverageFanInPolicy>(projection, CoverageDogfoodPolicyWriter.Json);
         Assert.NotNull(decoded);
         Assert.Equal(2, decoded.ContractVersion);
         Assert.Null(decoded.ReportProfileId);
+        Assert.Equal(["tests/First.csproj", "tests/Second.csproj"], decoded.TestProjects);
+        Assert.Equal(new CoverageInstrumentation(), decoded.Instrumentation);
+        Assert.Equal(new CoverageOperationLimits(), decoded.Limits);
+        Assert.Equal(CoveragePolicyEncoding.Digest(policy), CoveragePolicyEncoding.Digest(decoded));
+    }
+
+    [Fact]
+    public void VersionedPolicyWriterRejectsDuplicateProjectEntries()
+    {
+        var policy = CoverageFanInPolicyTests.Policy() with
+        {
+            TestProjects = ["tests/Example.csproj", "tests/Example.csproj"]
+        };
+
+        var exception = Assert.Throws<InvalidDataException>(() =>
+            CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 2));
+
+        Assert.Equal("testProjects", Assert.IsType<ArgumentException>(exception.InnerException).ParamName);
+    }
+
+    [Fact]
+    public void VersionedPolicyWriterRejectsAnEnvelopeVersionMismatch()
+    {
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(CoverageFanInPolicyTests.Policy(), 3));
     }
 
     [Fact]
