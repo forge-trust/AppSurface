@@ -139,7 +139,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
                     workerReferences = typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray(),
                     pureReferences = typeof(KeycloakSecurity).Assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray()
                 };
-                File.WriteAllText(receiptPath, JsonSerializer.Serialize(envelope));
+                PublishReceipt(receiptPath, JsonSerializer.Serialize(envelope));
                 standardError.WriteLine("AppSurface Keycloak reconciliation: " + result.Code + "/" + result.Stage + ".");
                 return result.Ready ? 0 : 20;
             }
@@ -159,7 +159,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
                     });
                     try
                     {
-                        File.WriteAllText(receiptPath, failureReceipt);
+                        PublishReceipt(receiptPath, failureReceipt);
                     }
                     catch (Exception publicationError) when (publicationError is IOException or UnauthorizedAccessException
                         or ArgumentException or NotSupportedException or System.Security.SecurityException)
@@ -210,11 +210,38 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
                 throw new InvalidDataException();
 
             var directory = Path.GetDirectoryName(path) ?? throw new InvalidDataException();
-            // Probe the receipt parent without adding AppSurface.Core to the standalone worker closure.
-            var probePath = Path.Combine(directory, ".receipt-probe-" + Guid.NewGuid().ToString("N"));
+            var probePath = ReceiptStagingPath(directory);
             using var probe = File.OpenHandle(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.DeleteOnClose);
             return path;
         }
+
+        /// <summary>Publishes complete JSON by replacing the receipt directory entry.</summary>
+        /// <remarks>An existing receipt remains available until replacement. The destination is never opened for writing.</remarks>
+        private static void PublishReceipt(string receiptPath, string json)
+        {
+            var stagingPath = ReceiptStagingPath(Path.GetDirectoryName(receiptPath)!);
+            var file = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (file)
+                using (var writer = new StreamWriter(file))
+                    writer.Write(json);
+                File.Move(stagingPath, receiptPath, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(stagingPath); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // Keep the publication failure if the owned staging file cannot be removed.
+                }
+                throw;
+            }
+        }
+
+        // Only a generated leaf is joined here, without adding AppSurface.Core to the standalone worker closure.
+        private static string ReceiptStagingPath(string directory) =>
+            Path.Combine(directory, ".receipt-" + Guid.NewGuid().ToString("N"));
     }
 
     /// <summary>Reads the legacy nonsecret environment contract before contacting Keycloak.</summary>

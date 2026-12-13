@@ -53,7 +53,12 @@ internal readonly ref struct LinuxArm64Statx
     /// <summary>Checks whether the returned mode identifies a regular file.</summary>
     internal static bool IsRegularFile(ushort mode) => (mode & FileTypeMask) == RegularFileType;
 
-    /// <summary>Reads metadata into a complete native buffer on a platform already qualified by the caller.</summary>
+    /// <summary>Reads the requested metadata for an already opened descriptor into a complete native buffer.</summary>
+    /// <returns>Zero on success, or a failure result with the native error available to the caller.</returns>
+    internal static int ReadNative(int descriptor, uint mask, byte[] buffer)
+        => ReadNative(descriptor, string.Empty, LinuxFileInterop.AtEmptyPath, mask, buffer);
+
+    /// <summary>Reads metadata using the caller-supplied path and flags on a platform already qualified by the caller.</summary>
     /// <returns>Zero on success, or a failure result with the native error available to the caller.</returns>
     [DllImport("libc", SetLastError = true, EntryPoint = "statx")]
     internal static extern int ReadNative(int descriptor, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,

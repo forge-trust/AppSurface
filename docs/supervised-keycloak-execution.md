@@ -133,6 +133,10 @@ input qualification and credential resolution. Each receipt keeps `elapsedSecond
 duration. The acceptance replay applies its 30-second reconciliation limit to `reconciliationSeconds` and reads
 `elapsedSeconds` from older result receipts.
 
+The worker writes each complete receipt to a new file in the receipt directory, then replaces the destination
+entry. An existing receipt remains readable until publication, and a final symlink is replaced without writing
+to its target.
+
 The worker opens protected inputs without following a final symlink. It checks the opened file and reads the
 bounded JSON from that same handle, so replacing a pathname cannot redirect the read after qualification.
 

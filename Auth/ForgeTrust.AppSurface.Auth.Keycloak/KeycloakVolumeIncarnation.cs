@@ -33,7 +33,6 @@ internal sealed record KeycloakVolumeIncarnation(
     internal const string VolumeRoot = "/volume";
     private const int AtFdcwd = -100;
     private const int AtSymlinkNoFollow = 0x100;
-    private const int OpenDirectoryNoFollowCloseOnExec = 0x00004000 | 0x00008000 | 0x00080000;
     private const uint OwnerFields = LinuxArm64Statx.UserIdField | LinuxArm64Statx.GroupIdField;
     private const uint DatabaseOwnershipStatxMask =
         LinuxArm64Statx.TypeField | LinuxArm64Statx.LinkCountField | LinuxArm64Statx.InodeField | OwnerFields;
@@ -228,7 +227,9 @@ internal sealed record KeycloakVolumeIncarnation(
         bool missingIsNull = false)
     {
         var handle = nativeOperations.OpenAt(
-            directoryDescriptor, name, OpenDirectoryNoFollowCloseOnExec, out var error);
+            directoryDescriptor, name,
+            LinuxFileInterop.OpenDirectoryArm | LinuxFileInterop.OpenNoFollowArm | LinuxFileInterop.OpenCloseOnExec,
+            out var error);
         if (handle is not null) return handle;
 
         if (missingIsNull && error == 2) return null;

@@ -1276,9 +1276,43 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.True(reconciled);
         Assert.Equal(70, exitCode);
         Assert.True(Directory.Exists(output));
+        Assert.Equal(new[] { bindings, desired }, Directory.GetFiles(files.Root).Order(StringComparer.Ordinal));
         Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: WorkerBoundaryFailure. Stage: receipt-publication.",
             error.ToString().Trim());
         Assert.DoesNotContain(files.Root, error.ToString());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConfiguredModePublishesReceiptByReplacingOnlyTheDestinationEntry(bool ready)
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        var desired = files.Write("desired.json", DesiredJson);
+        var bindings = files.Write("bindings.json", BindingsJson);
+        File.SetUnixFileMode(bindings, UnixFileMode.UserRead);
+        var original = files.Write("prior-receipt.json", "unchanged prior receipt");
+        var output = files.FilePath("result.json");
+        File.CreateSymbolicLink(output, original);
+
+        var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            [KeycloakWorkerProtocol.Reconcile, desired, bindings, output], _ => null, TextWriter.Null, TextWriter.Null,
+            CancellationToken.None, reconcile: (_, _, _, _) => ready
+                ? Task.FromResult(new RealmReconcileResult(
+                    true, "Ready", "Observed", 0, 0, 0, 1, "digest", "realm-id", "client-id", "NoChange", "None"))
+                : throw new InvalidOperationException());
+
+        Assert.Equal(ready ? 0 : 70, exitCode);
+        Assert.Null(new FileInfo(output).LinkTarget);
+        Assert.Equal("unchanged prior receipt", File.ReadAllText(original));
+        using var envelope = JsonDocument.Parse(File.ReadAllText(output));
+        if (ready)
+            Assert.True(envelope.RootElement.GetProperty("result").GetProperty("Ready").GetBoolean());
+        else
+            Assert.Equal("WorkerBoundaryFailure", envelope.RootElement.GetProperty("code").GetString());
+        Assert.Equal(new[] { bindings, desired, original, output }, Directory.GetFiles(files.Root).Order(StringComparer.Ordinal));
     }
 
     [Fact]

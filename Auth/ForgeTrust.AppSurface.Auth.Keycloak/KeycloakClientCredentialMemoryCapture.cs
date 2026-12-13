@@ -445,9 +445,6 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
     private sealed class LinuxArm64MemoryNative : IMemoryNative
     {
         internal static LinuxArm64MemoryNative Instance { get; } = new();
-        private const int CloseOnExec = 0x80000;
-        private const int NonBlocking = 0x800;
-        private const int AtEmptyPath = 0x1000;
 
         public int LastError => Marshal.GetLastPInvokeError();
         public uint EffectiveUserId => Native.geteuid();
@@ -455,7 +452,8 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         public int Fchmod(int descriptor, uint mode) => Native.fchmod(descriptor, mode);
         public int Fcntl(int descriptor, int command, int argument) => Native.fcntl(descriptor, command, argument);
         public int OpenForRead(int processId, int descriptor) =>
-            Native.open($"/proc/{processId}/fd/{descriptor}", NonBlocking | CloseOnExec);
+            LinuxFileInterop.OpenNative($"/proc/{processId}/fd/{descriptor}",
+                LinuxFileInterop.OpenNonBlocking | LinuxFileInterop.OpenCloseOnExec);
         public void Close(int descriptor) => Native.close(descriptor);
 
         public int Write(int descriptor, byte[] buffer, int offset, int count) => Transfer(Native.write, descriptor, buffer, offset, count);
@@ -464,7 +462,7 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         public MemoryFileStatus GetFileStatus(int descriptor)
         {
             var stat = new byte[LinuxArm64Statx.BufferSize];
-            if (LinuxArm64Statx.ReadNative(descriptor, "", AtEmptyPath, RequiredStatx, stat) != 0)
+            if (LinuxArm64Statx.ReadNative(descriptor, RequiredStatx, stat) != 0)
                 throw new IOException("Sealed credential file metadata could not be read.");
             return ParseStatxMemoryStatus(stat);
         }
@@ -491,8 +489,6 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
             internal static extern int memfd_create([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags);
             [DllImport("libc", SetLastError = true)] internal static extern int fcntl(int descriptor, int command, int argument);
             [DllImport("libc", SetLastError = true)] internal static extern int fchmod(int descriptor, uint mode);
-            [DllImport("libc", SetLastError = true, EntryPoint = "open")]
-            internal static extern int open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
             [DllImport("libc", SetLastError = true)] internal static extern nint write(int descriptor, IntPtr buffer, nuint count);
             [DllImport("libc", SetLastError = true)] internal static extern nint read(int descriptor, IntPtr buffer, nuint count);
             [DllImport("libc", SetLastError = true)] internal static extern int close(int descriptor);

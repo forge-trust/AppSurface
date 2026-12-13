@@ -95,23 +95,21 @@ internal static class AppSurfaceKeycloakWorkerInputs
         if (!OperatingSystem.IsLinux() || !BitConverter.IsLittleEndian)
             throw new PlatformNotSupportedException();
 
-        const int nonBlocking = 1 << 11;
-        const int closeOnExec = 1 << 19;
         var noFollow = RuntimeInformation.ProcessArchitecture switch
         {
-            Architecture.Arm or Architecture.Arm64 => 1 << 15,
-            Architecture.X86 or Architecture.X64 => 1 << 17,
+            Architecture.Arm or Architecture.Arm64 => LinuxFileInterop.OpenNoFollowArm,
+            Architecture.X86 or Architecture.X64 => LinuxFileInterop.OpenNoFollowX86,
             _ => throw new PlatformNotSupportedException()
         };
-        return OpenLinuxNative(path, nonBlocking | closeOnExec | noFollow);
+        return LinuxFileInterop.OpenNative(path,
+            LinuxFileInterop.OpenNonBlocking | LinuxFileInterop.OpenCloseOnExec | noFollow);
     }
 
     private static ushort ReadLinuxMode(int descriptor)
     {
-        const int atEmptyPath = 0x1000;
         const uint required = LinuxArm64Statx.TypeField | LinuxArm64Statx.ModeField;
         var buffer = new byte[LinuxArm64Statx.BufferSize];
-        if (LinuxArm64Statx.ReadNative(descriptor, "", atEmptyPath, required, buffer) != 0)
+        if (LinuxArm64Statx.ReadNative(descriptor, required, buffer) != 0)
             throw new InvalidDataException();
 
         // statx has the same fixed result layout on the Linux architectures qualified above.
@@ -123,9 +121,6 @@ internal static class AppSurfaceKeycloakWorkerInputs
 
     [DllImport("libSystem.B.dylib", EntryPoint = "fstat$INODE64")]
     private static extern int ReadDarwinIntelStat(SafeFileHandle handle, out DarwinArm64FileMetadata metadata);
-
-    [DllImport("libc", EntryPoint = "open")]
-    private static extern int OpenLinuxNative([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
     /// <summary>Decodes one non-null JSON declaration from the bytes admitted by the opened file's length.</summary>
     /// <remarks>Read buffers cover the admitted length and one EOF probe.</remarks>
