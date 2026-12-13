@@ -209,14 +209,23 @@ internal static class EvidenceReusePackageProof
             ?? throw new InvalidOperationException("The validator SDK configuration is missing.");
         using var reader = new StreamReader(resource);
         var configuration = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        var document = JsonNode.Parse(configuration);
-        var sdk = document?["sdk"] ?? throw new InvalidDataException("The validator SDK selection is missing.");
-        var version = sdk["version"]?.GetValue<string>()
-            ?? throw new InvalidDataException("The validator SDK version is missing.");
-        sdk["rollForward"] = "disable";
-        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "global.json"), document.ToJsonString(), cancellationToken)
+        var (version, pinned) = PinSdkVersion(configuration);
+        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "global.json"), pinned, cancellationToken)
             .ConfigureAwait(false);
         return version;
+    }
+
+    /// <summary>Converts a checkout's SDK selection into one that accepts only its stated version.</summary>
+    /// <param name="configuration">Complete <c>global.json</c> content.</param>
+    /// <returns>The stated version and the same configuration with roll-forward disabled.</returns>
+    /// <exception cref="InvalidDataException">The content has no <c>sdk</c> object with a version.</exception>
+    internal static (string Version, string Configuration) PinSdkVersion(string configuration)
+    {
+        if (JsonNode.Parse(configuration) is not JsonObject document || document["sdk"] is not JsonObject sdk
+            || sdk["version"] is not JsonValue version)
+            throw new InvalidDataException("The validator SDK version is missing.");
+        sdk["rollForward"] = "disable";
+        return (version.GetValue<string>(), document.ToJsonString());
     }
 
     private static bool PathEntryExists(string path)

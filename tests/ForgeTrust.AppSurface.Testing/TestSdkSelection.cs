@@ -38,13 +38,22 @@ public static class TestSdkSelection
         var version = configuration.RootElement.GetProperty("sdk").GetProperty("version").GetString();
         var start = new ProcessStartInfo(dotnetHost) { UseShellExecute = false, RedirectStandardOutput = true };
         start.ArgumentList.Add("--list-sdks");
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("The .NET host did not start.");
+        using var process = new Process { StartInfo = start };
+        process.Start();
         var installed = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
-        return process.ExitCode == 0
-            ? ContainsSdk(installed, version!)
-            : throw new InvalidOperationException($"The .NET host could not list its SDKs (exit code {process.ExitCode}).");
+        return ReadSdkList(process.ExitCode, installed, version!);
     }
+
+    /// <summary>Interprets a completed <c>dotnet --list-sdks</c> command.</summary>
+    /// <param name="exitCode">The command's exit code.</param>
+    /// <param name="installedSdks">The command's standard output.</param>
+    /// <param name="version">The complete version to find.</param>
+    /// <returns>Whether the list contains exactly that version.</returns>
+    /// <exception cref="InvalidOperationException">The command failed, so an absent version proves nothing.</exception>
+    internal static bool ReadSdkList(int exitCode, string installedSdks, string version) => exitCode == 0
+        ? ContainsSdk(installedSdks, version)
+        : throw new InvalidOperationException($"The .NET host could not list its SDKs (exit code {exitCode}).");
 
     /// <summary>Finds an exact version in <c>dotnet --list-sdks</c> output.</summary>
     /// <param name="installedSdks">Lines in the form <c>version [directory]</c>.</param>

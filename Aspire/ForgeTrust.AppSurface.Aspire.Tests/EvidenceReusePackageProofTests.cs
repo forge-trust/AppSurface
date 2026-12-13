@@ -22,6 +22,23 @@ public sealed class EvidenceReusePackageProofTests
         """{"passed":true,"tolerancePercent":0,"thresholds":{"line":95,"branch":85},"effectiveThresholds":{"line":95,"branch":85}}""";
 
     [Fact]
+    public void PinSdkVersionDisablesRollForwardAndKeepsTheOtherSettings()
+    {
+        var (version, pinned) = EvidenceReusePackageProof.PinSdkVersion(
+            """{"sdk":{"version":"10.0.402","rollForward":"latestFeature","allowPrerelease":false}}""");
+
+        Assert.Equal("10.0.402", version);
+        Assert.Equal("""{"sdk":{"version":"10.0.402","rollForward":"disable","allowPrerelease":false}}""", pinned);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"sdk":{"rollForward":"latestFeature"}}""")]
+    public void PinSdkVersionRejectsAConfigurationWithoutAVersion(string configuration) =>
+        Assert.Throws<InvalidDataException>(() => EvidenceReusePackageProof.PinSdkVersion(configuration));
+
+    [Fact]
     public async Task CandidateArchiveCaptureKeepsTheValidatedBytesAfterTheSourceChanges()
     {
         using var scratch = new ProofScratch();

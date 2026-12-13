@@ -12,6 +12,16 @@ public sealed class TestSdkSelectionTests
         Assert.Equal(expected, TestSdkSelection.ContainsSdk(installed, "10.0.402"));
 
     [Fact]
+    public void ReadSdkList_DoesNotTreatAFailedCommandAsAMissingVersion()
+    {
+        Assert.True(TestSdkSelection.ReadSdkList(0, "10.0.402 [/sdk]", "10.0.402"));
+
+        var failure = Assert.Throws<InvalidOperationException>(() => TestSdkSelection.ReadSdkList(7, "", "10.0.402"));
+
+        Assert.Contains("exit code 7", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void CopyTo_PreservesTheRepositorySelectionAndRejectsAnExistingFile()
     {
         var directory = Directory.CreateTempSubdirectory("sdk-selection-").FullName;
