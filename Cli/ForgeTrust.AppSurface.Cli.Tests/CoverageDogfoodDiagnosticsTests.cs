@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -29,7 +30,8 @@ public sealed class CoverageDogfoodDiagnosticsTests
             DiffPolicyId = CoverageFanInPolicy.VisualBaselinePngDiffPolicyId
         };
 
-        var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 3);
+        var snapshot = CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(policy, 3);
+        var projection = JsonSerializer.SerializeToElement(snapshot, CoverageDogfoodPolicyWriter.Json);
 
         Assert.Equal(profileId, projection.GetProperty("reportProfileId").GetString());
         var decoded = JsonSerializer.Deserialize<CoverageFanInPolicy>(projection, CoverageDogfoodPolicyWriter.Json);
@@ -49,14 +51,15 @@ public sealed class CoverageDogfoodDiagnosticsTests
         };
 
         Assert.Throws<InvalidDataException>(() =>
-            CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 3));
+            CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(policy, 3));
     }
 
     [Fact]
     public void VersionedPolicyWriterKeepsV2ProjectionFreeOfV3ProfileFields()
     {
         var policy = CoverageFanInPolicyTests.Policy();
-        var projection = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 2);
+        var snapshot = CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(policy, 2);
+        var projection = JsonSerializer.SerializeToElement(snapshot, CoverageDogfoodPolicyWriter.Json);
 
         Assert.False(projection.TryGetProperty("contractVersion", out _));
         Assert.False(projection.TryGetProperty("reportProfileId", out _));
@@ -97,7 +100,7 @@ public sealed class CoverageDogfoodDiagnosticsTests
         };
 
         var exception = Assert.Throws<InvalidDataException>(() =>
-            CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, 2));
+            CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(policy, 2));
 
         Assert.Equal("testProjects", Assert.IsType<ArgumentException>(exception.InnerException).ParamName);
     }
@@ -106,7 +109,68 @@ public sealed class CoverageDogfoodDiagnosticsTests
     public void VersionedPolicyWriterRejectsAnEnvelopeVersionMismatch()
     {
         Assert.Throws<InvalidDataException>(() =>
-            CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(CoverageFanInPolicyTests.Policy(), 3));
+            CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(CoverageFanInPolicyTests.Policy(), 3));
+    }
+
+    [Theory]
+    [InlineData(2, null, false)]
+    [InlineData(3, CoverageFanInReportProfiles.CoverletCobertura, false)]
+    [InlineData(3, CoverageFanInReportProfiles.CoverletCoberturaAsync, true)]
+    public void TypedDogfoodRequestsRoundTripThroughTheStrictCliReader(int contractVersion, string? profile, bool patch)
+    {
+        using var temp = TestDirectory.Create();
+        var root = temp.Path;
+        var primary = TestPathUtils.PathUnder(root, "primary");
+        var composed = TestPathUtils.PathUnder(root, "composed");
+        var accepted = TestPathUtils.PathUnder(root, "accepted");
+        var policy = CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(CoverageFanInPolicyTests.Policy() with
+        {
+            ContractVersion = contractVersion,
+            ReportProfileId = profile,
+            Gate = patch ? new(CoverageGateMode.AggregateAndPatch, DiffBase: new string('c', 40))
+                : new(CoverageGateMode.AggregateOnly)
+        }, contractVersion);
+        var assembly = TestPathUtils.PathUnder(root, "TestAssembly.dll");
+        var symbols = profile == CoverageFanInReportProfiles.CoverletCoberturaAsync ? new[] { assembly } : null;
+        var patchSha256 = patch ? new string('d', 64) : null;
+        (string Operation, object Request)[] requests =
+        [
+            ("capture", new CoverageCaptureRequest(policy, root, primary, "primary",
+                TestPathUtils.PathUnder(root, "coverage.xml"), TestPathUtils.PathUnder(root, "timings.json"))
+                { CompilerSymbolAssemblies = symbols }),
+            ("collect", new CoverageCollectRequest(policy, root, primary,
+                TestPathUtils.PathUnder(root, "collection"), "primary", 30) { CompilerSymbolAssemblies = symbols }),
+            ("compose", new CoverageComposeRequest(policy, root, primary, [], composed)),
+            ("accept", new CoverageAcceptRequest(policy, root, primary, [], composed, accepted)
+                { ExpectedPatchSha256 = patchSha256 }),
+            ("verify", new CoverageVerifyRequest(policy, root, primary, [], composed, accepted))
+        ];
+
+        foreach (var (operation, request) in requests)
+        {
+            var bytes = CoverageDogfood.SerializeRequest(contractVersion, operation, request);
+            var parsed = CoverageFanInRequestReader.Parse(bytes);
+            CoverageFanInRequestReader.ValidateOperationRequest(parsed);
+            CoverageFanInRequestReader.ValidateCanonicalPolicy(parsed);
+            Assert.Equal(contractVersion, parsed.ContractVersion);
+            Assert.Equal(operation, parsed.Operation);
+            Assert.IsType(request.GetType(), parsed.Request);
+
+            using var envelope = JsonDocument.Parse(bytes);
+            var fields = envelope.RootElement.GetProperty("request");
+            var wirePolicy = fields.GetProperty("policy");
+            Assert.Equal(contractVersion == 3, wirePolicy.TryGetProperty("contractVersion", out _));
+            Assert.Equal(contractVersion == 3, wirePolicy.TryGetProperty("reportProfileId", out _));
+            if (symbols is not null && operation is ("capture" or "collect"))
+                Assert.Equal(assembly, Assert.Single(fields.GetProperty("compilerSymbolAssemblies").EnumerateArray()).GetString());
+            else
+                Assert.False(fields.TryGetProperty("compilerSymbolAssemblies", out _));
+
+            if (patch && operation == "accept")
+                Assert.Equal(patchSha256, fields.GetProperty("expectedPatchSha256").GetString());
+            else
+                Assert.False(fields.TryGetProperty("expectedPatchSha256", out _));
+        }
     }
 
     [Fact]

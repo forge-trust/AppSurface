@@ -73,11 +73,12 @@ public sealed record CoverageOperationLimits(long XmlBytes = 536870912, long Jso
     int TotalRecords = 2000000, int OperationSeconds = 300, int IdentitySeconds = 30);
 /// <summary>Complete explicit consumer policy. Operations validate and freeze collections before side effects.</summary>
 /// <remarks>
-/// Contract version 2 is the default and retains the existing positive patch-line behavior. Version 3 requires the
-/// closed <c>coverlet-collector-cobertura-v1</c> report profile. The profile describes admitted report semantics; it
-/// does not claim that the collector reported every executable source point. For a v3 aggregate-and-patch policy,
-/// <see cref="CoverageGatePolicy.DiffBase"/> must be a full lowercase commit ID matching the source repository's
-/// object format. The public positional constructor and its optional defaults are unchanged.
+/// Contract version 2 is the default and retains the existing positive patch-line behavior. Version 3 requires a profile
+/// from <see cref="CoverageFanInReportProfiles"/>. Choose <see cref="CoverageFanInReportProfiles.CoverletCobertura"/>
+/// for the original Coverlet record identities or <see cref="CoverageFanInReportProfiles.CoverletCoberturaAsync"/>
+/// for compiler-qualified async pairing. Profiles describe admitted report semantics and make no source-completeness claim.
+/// For a v3 aggregate-and-patch policy, <see cref="CoverageGatePolicy.DiffBase"/> must be a full lowercase commit ID
+/// matching the source repository's object format.
 /// </remarks>
 [JsonConverter(typeof(CoverageFanInPolicyJsonConverter))]
 public sealed record CoverageFanInPolicy(CoverageSourceIdentity Source, CoverageRunIdentity Run,
@@ -96,7 +97,7 @@ public sealed record CoverageFanInPolicy(CoverageSourceIdentity Source, Coverage
     public int ContractVersion { get; init; } = 2;
 
     /// <summary>Closed report-admission profile required by contract version 3; null for version 2.</summary>
-    /// <remarks>The initial supported value is <c>coverlet-collector-cobertura-v1</c>.</remarks>
+    /// <remarks>See <see cref="CoverageFanInReportProfiles"/> for the supported identifiers.</remarks>
     public string? ReportProfileId { get; init; }
 }
 

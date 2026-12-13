@@ -5,7 +5,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.Json.Serialization;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -137,10 +136,11 @@ internal static class CoverageDogfood
                 await ValidateCollectorVersionsAsync(root, collectorProjects.Distinct(StringComparer.Ordinal)
                     .Order(StringComparer.Ordinal).ToArray(), configuration, measurements);
             }
-            var policyElement = CoverageDogfoodPolicyWriter.ToVersionedPolicyElement(policy, contractVersion);
+            var requestPolicy = CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(policy, contractVersion);
             stage = "pinned-patch";
             var expectedPatchSha256 = contractVersion == 3 && policy.Gate.Mode == CoverageGateMode.AggregateAndPatch
-                ? await DeriveExpectedPatchSha256Async(root, policyElement, policy.Limits!, measurements)
+                ? await DeriveExpectedPatchSha256Async(root, JsonSerializer.SerializeToElement(requestPolicy, Json),
+                    policy.Limits!, measurements)
                 : null;
             stage = "native-inputs";
             var fanIn = operationArguments as FanInArguments;
@@ -154,10 +154,7 @@ internal static class CoverageDogfood
                 stage = "command-" + suffix;
                 var requestFile = Path.Join(output, suffix + "-request.json");
                 var resultFile = Path.Join(output, suffix + "-result.json");
-                var requestProjection = RequestProjection(request, policyElement, contractVersion,
-                    operation == "accept" ? expectedPatchSha256 : null);
-                await File.WriteAllBytesAsync(requestFile,
-                    JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = contractVersion, operation, request = requestProjection }, Json));
+                await File.WriteAllBytesAsync(requestFile, SerializeRequest(contractVersion, operation, request));
                 var cliArgs = new List<string> { "coverage", "fan-in", operation == "collect" ? "capture" : operation,
                     "--request", requestFile, "--result", resultFile, "--json" };
                 if (operation == "collect") cliArgs.Add("--collect");
@@ -171,7 +168,7 @@ internal static class CoverageDogfood
                 var capture = EvidenceArtifactValidation.GetContainedPath(output, "capture");
                 if (native is KeycloakArguments keycloak)
                 {
-                    await Invoke("collect", new CoverageCollectRequest(policy, root, capture,
+                    await Invoke("collect", new CoverageCollectRequest(requestPolicy, root, capture,
                         Path.GetFullPath(keycloak.Collection), selectedProducer!.Id, policy.Limits!.OperationSeconds, NoRestore: true)
                     {
                         CompilerSymbolAssemblies = KeycloakCoverageCompilerInputs.AssemblyPaths(
@@ -183,7 +180,7 @@ internal static class CoverageDogfood
                     var inputs = native is ReplayArguments replay
                         ? NativeCoverageCaptureInputs.FromReplay(replay.RawIndex, replay.Timings)
                         : collectionInputs!;
-                    await Invoke("capture", new CoverageCaptureRequest(policy, root, capture, selectedProducer!.Id,
+                    await Invoke("capture", new CoverageCaptureRequest(requestPolicy, root, capture, selectedProducer!.Id,
                         TimingsPath: inputs.TimingsPath, RawCoveragePaths: inputs.RawCoveragePaths), "native");
                 }
                 stage = "native-proof";
@@ -198,7 +195,7 @@ internal static class CoverageDogfood
             else if (fanIn is not null)
             {
                 var primary = Path.Join(output, "primary");
-                await Invoke("capture", new CoverageCaptureRequest(policy, root, primary, "primary", fanIn.Primary, fanIn.Timings)
+                await Invoke("capture", new CoverageCaptureRequest(requestPolicy, root, primary, "primary", fanIn.Primary, fanIn.Timings)
                 {
                     CompilerSymbolAssemblies = fanIn.SymbolsDirectory is null ? null
                         : KeycloakCoverageCompilerInputs.AssemblyPaths(Path.GetFullPath(fanIn.SymbolsDirectory))
@@ -208,17 +205,20 @@ internal static class CoverageDogfood
                 {
                     var input = nativeInputs![supplement.Id];
                     var destination = Path.Join(output, "native-" + supplement.Id);
-                    await Invoke("capture", new CoverageCaptureRequest(policy, root, destination, supplement.Id,
+                    await Invoke("capture", new CoverageCaptureRequest(requestPolicy, root, destination, supplement.Id,
                         ImportDirectory: input.Directory, OriginalSourceRoot: input.SourceRoot), supplement.Id);
                     imported.Add(destination);
                 }
                 var composed = Path.Join(output, "composed"); var accepted = Path.Join(output, "accepted");
-                await Invoke("compose", new CoverageComposeRequest(policy, root, primary, imported, composed), "compose");
-                await Invoke("accept", new CoverageAcceptRequest(policy, root, primary, imported, composed, accepted), "accept");
+                await Invoke("compose", new CoverageComposeRequest(requestPolicy, root, primary, imported, composed), "compose");
+                await Invoke("accept", new CoverageAcceptRequest(requestPolicy, root, primary, imported, composed, accepted)
+                {
+                    ExpectedPatchSha256 = expectedPatchSha256
+                }, "accept");
                 if (contractVersion == 3)
                     CoverageDogfoodResultValidation.RequireV3AcceptedResult(
                         Path.Join(output, "accept-result.json"), "accept", policy.Gate.Mode);
-                await Invoke("verify", new CoverageVerifyRequest(policy, root, primary, imported, composed, accepted), "verify");
+                await Invoke("verify", new CoverageVerifyRequest(requestPolicy, root, primary, imported, composed, accepted), "verify");
                 if (contractVersion == 3)
                 {
                     CoverageDogfoodResultValidation.RequireV3AcceptedResult(
@@ -388,29 +388,18 @@ internal static class CoverageDogfood
     private static string CurrentPlatform() => OperatingSystem.IsMacOS() ? "Darwin"
         : OperatingSystem.IsLinux() ? "Linux" : OperatingSystem.IsWindows() ? "Windows" : "unsupported";
 
-    private static object RequestProjection(object request, JsonElement policy, int contractVersion,
-        string? expectedPatchSha256)
-        => request switch
-        {
-            CoverageCaptureRequest capture => new CaptureRequestProjection(policy, capture.RepositoryRoot,
-                capture.OutputDirectory, capture.ProducerId, capture.CoveragePath, capture.TimingsPath,
-                capture.RawCoveragePath, capture.ImportDirectory, capture.OriginalSourceRoot, capture.OutputMode,
-                capture.RawCoveragePaths, capture.CompilerSymbolAssemblies),
-            CoverageCollectRequest collect => new CollectRequestProjection(policy, collect.RepositoryRoot,
-                collect.OutputDirectory, collect.CollectionDirectory, collect.ProducerId, collect.DeadlineSeconds,
-                collect.SolutionPath, collect.Parallelism, collect.NoRestore, collect.NoBuild, collect.CompilerSymbolAssemblies),
-            CoverageComposeRequest compose => new ComposeRequestProjection(policy, compose.RepositoryRoot,
-                compose.PrimaryCaptureDirectory, compose.SupplementaryCaptureDirectories, compose.OutputDirectory,
-                compose.OutputMode, compose.EvaluationIntent),
-            CoverageAcceptRequest accept => new AcceptRequestProjection(policy, accept.RepositoryRoot,
-                accept.PrimaryCaptureDirectory, accept.SupplementaryCaptureDirectories, accept.ComposedOutputDirectory,
-                accept.OutputDirectory, accept.OutputMode, accept.EvaluationIntent,
-                contractVersion == 3 ? expectedPatchSha256 : accept.ExpectedPatchSha256),
-            CoverageVerifyRequest verify => new VerifyRequestProjection(policy, verify.RepositoryRoot,
-                verify.PrimaryCaptureDirectory, verify.SupplementaryCaptureDirectories, verify.ComposedOutputDirectory,
-                verify.AcceptedOutputDirectory, verify.EvaluationIntent),
-            _ => throw new InvalidDataException("Unsupported fan-in request projection.")
-        };
+    /// <summary>Serializes the given typed fan-in request with a previously validated policy snapshot.</summary>
+    /// <param name="contractVersion">The CLI request envelope version.</param>
+    /// <param name="operation">The CLI operation selected for the request.</param>
+    /// <param name="request">One of the five public fan-in request types.</param>
+    /// <returns>The UTF-8 JSON CLI request envelope.</returns>
+    internal static byte[] SerializeRequest(int contractVersion, string operation, object request)
+    {
+        if (request is not (CoverageCaptureRequest or CoverageCollectRequest or CoverageComposeRequest
+            or CoverageAcceptRequest or CoverageVerifyRequest))
+            throw new InvalidDataException("Unsupported fan-in request type.");
+        return JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = contractVersion, operation, request }, Json);
+    }
 
     private static OperationAccounting ReadOperationAccounting(string path, string operation, long expectedLimit)
     {
@@ -539,24 +528,6 @@ internal static class CoverageDogfood
         return new(producerId, CoverageFanInIO.HashStream(manifest, maximumBytes, CancellationToken.None));
     }
 
-    private sealed record CaptureRequestProjection(JsonElement Policy, string RepositoryRoot, string OutputDirectory,
-        string ProducerId, string? CoveragePath, string? TimingsPath, string? RawCoveragePath, string? ImportDirectory,
-        string? OriginalSourceRoot, CoverageOutputMode OutputMode, IReadOnlyDictionary<string, string>? RawCoveragePaths,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? CompilerSymbolAssemblies);
-    private sealed record CollectRequestProjection(JsonElement Policy, string RepositoryRoot, string OutputDirectory,
-        string CollectionDirectory, string ProducerId, int DeadlineSeconds, string? SolutionPath, int Parallelism,
-        bool NoRestore, bool NoBuild,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? CompilerSymbolAssemblies);
-    private sealed record ComposeRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
-        IReadOnlyList<string> SupplementaryCaptureDirectories, string OutputDirectory, CoverageOutputMode OutputMode,
-        CoverageEvaluationIntent EvaluationIntent);
-    private sealed record AcceptRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
-        IReadOnlyList<string> SupplementaryCaptureDirectories, string ComposedOutputDirectory, string OutputDirectory,
-        CoverageOutputMode OutputMode, CoverageEvaluationIntent EvaluationIntent,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExpectedPatchSha256);
-    private sealed record VerifyRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
-        IReadOnlyList<string> SupplementaryCaptureDirectories, string ComposedOutputDirectory, string AcceptedOutputDirectory,
-        CoverageEvaluationIntent EvaluationIntent);
     internal sealed record OperationAccounting(string Operation, long UsedBytes, long LimitBytes,
         long XmlBytes, long JsonBytes, long LineRecords, long BranchRecords, long StagedBytes, long StagedFiles);
     internal sealed record CaptureBinding(string ProducerId, string ManifestSha256);
