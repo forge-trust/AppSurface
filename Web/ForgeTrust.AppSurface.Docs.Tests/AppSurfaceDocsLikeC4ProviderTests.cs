@@ -1,0 +1,254 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using ForgeTrust.AppSurface.Docs.LikeC4;
+using ForgeTrust.AppSurface.Docs.Models;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace ForgeTrust.AppSurface.Docs.Tests;
+
+public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
+{
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-likec4-provider-");
+    private static readonly AppSurfaceDocsMarkdownFenceInstanceContext DefaultInstance = new("default", "/docs", "/docs");
+
+    [Fact]
+    public async Task ResolvesTheProjectAndViewAndServesOnlyPublishedViewerBytes()
+    {
+        var path = WriteManifest("public", "public-viewer", "export const source = 'public';");
+        using var services = CreateDefaultServices(path);
+        var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+
+        Assert.Equal("likec4", provider.Id);
+        Assert.Equal(["likec4"], provider.Directives);
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, "public-viewer", CancellationToken.None));
+
+        var result = Render(provider);
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal("public-viewer", result.ModuleAsset?.AssetId);
+        var payload = JsonNode.Parse(Assert.IsType<string>(result.Payload));
+        Assert.Equal("model", payload?["projectName"]?.GetValue<string>());
+        Assert.Equal("walkthrough", payload?["viewId"]?.GetValue<string>());
+        Assert.Equal("dynamic", payload?["viewType"]?.GetValue<string>());
+        Assert.Equal("sequence", payload?["dynamicViewVariant"]?.GetValue<string>());
+        var asset = await provider.GetAssetAsync(DefaultInstance, "public-viewer", CancellationToken.None);
+        Assert.NotNull(asset);
+        Assert.Equal("text/javascript", asset.ContentType);
+        using var reader = new StreamReader(asset.Content);
+        Assert.Equal("export const source = 'public';", await reader.ReadToEndAsync());
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, "unknown", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task NamedRegistrationsUseSeparateManifestsWithoutEnablingDefaultDocs()
+    {
+        var publicManifest = WriteManifest("public", "public-viewer", "export const source = 'public';");
+        var internalManifest = WriteManifest("internal", "internal-viewer", "export const source = 'internal';");
+        var collection = new ServiceCollection();
+        var config = new ConfigurationBuilder().Build();
+        var publicDocs = collection.AddAppSurfaceDocs("public", config.GetSection("PublicDocs"));
+        var internalDocs = collection.AddAppSurfaceDocs("internal", config.GetSection("InternalDocs"));
+        Assert.Same(publicDocs, publicDocs.AddLikeC4(collection, options => options.ManifestPath = publicManifest));
+        internalDocs.AddLikeC4(collection, options => options.ManifestPath = internalManifest);
+        using var services = collection.BuildServiceProvider();
+        var provider = services.GetRequiredService<LikeC4MarkdownFenceProvider>();
+        var publicInstance = new AppSurfaceDocsMarkdownFenceInstanceContext("public", "/guide", "/guide");
+        var internalInstance = new AppSurfaceDocsMarkdownFenceInstanceContext("internal", "/staff", "/staff");
+
+        Assert.Empty(services.GetServices<IAppSurfaceDocsMarkdownFenceProvider>());
+        Assert.Equal("public-viewer", Render(provider, instance: publicInstance).ModuleAsset?.AssetId);
+        Assert.Equal("internal-viewer", Render(provider, instance: internalInstance).ModuleAsset?.AssetId);
+        Assert.Null(await provider.GetAssetAsync(publicInstance, "internal-viewer", CancellationToken.None));
+        Assert.Null(await provider.GetAssetAsync(internalInstance, "public-viewer", CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("", "invalid_reference")]
+    [InlineData("model", "invalid_reference")]
+    [InlineData("model walkthrough extra", "invalid_reference")]
+    [InlineData("elsewhere walkthrough", "unknown_project")]
+    [InlineData("model missing", "unknown_view")]
+    public void ReportsAnInvalidAuthorReference(string arguments, string expectedCode)
+    {
+        var path = WriteManifest("public", "public-viewer", "export {};");
+        using var services = CreateDefaultServices(path);
+        var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+        AssertDiagnostic(Render(provider, arguments), expectedCode);
+    }
+
+    [Theory]
+    [InlineData("missing", "manifest_unavailable")]
+    [InlineData("json", "manifest_unavailable")]
+    [InlineData("oversize", "manifest_unavailable")]
+    [InlineData("schema", "manifest_schema")]
+    [InlineData("version", "package_version")]
+    [InlineData("empty files", "manifest_unavailable")]
+    [InlineData("empty projects", "manifest_unavailable")]
+    [InlineData("null file", "manifest_unavailable")]
+    [InlineData("invalid asset identifier", "manifest_unavailable")]
+    [InlineData("invalid digest", "manifest_unavailable")]
+    [InlineData("empty path", "manifest_unavailable")]
+    [InlineData("path traversal", "manifest_unavailable")]
+    [InlineData("non-script path", "manifest_unavailable")]
+    [InlineData("duplicate file", "manifest_unavailable")]
+    [InlineData("null project", "manifest_unavailable")]
+    [InlineData("unspecified project", "manifest_unavailable")]
+    [InlineData("unspecified asset", "manifest_unavailable")]
+    [InlineData("unknown asset", "manifest_unavailable")]
+    [InlineData("empty views", "manifest_unavailable")]
+    [InlineData("null view", "manifest_unavailable")]
+    [InlineData("unspecified view", "manifest_unavailable")]
+    [InlineData("unspecified view type", "manifest_unavailable")]
+    [InlineData("duplicate view", "manifest_unavailable")]
+    [InlineData("duplicate project", "manifest_unavailable")]
+    [InlineData("missing viewer", "missing_viewer")]
+    public void RejectsAnUnusableManifestOrViewer(string scenario, string expectedCode)
+    {
+        var path = WriteManifest("public", "public-viewer", "export {};");
+        CorruptFixture(path, scenario);
+        using var services = CreateDefaultServices(path);
+        var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+
+        AssertDiagnostic(Render(provider), expectedCode);
+    }
+
+    [Fact]
+    public async Task RetainsIssuedViewerIdentityAcrossManifestChangesAndRejectsChangedBytes()
+    {
+        var path = WriteManifest("public", "old-viewer", "export const source = 'old';");
+        using var services = CreateDefaultServices(path);
+        var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+        Assert.Equal("old-viewer", Render(provider).ModuleAsset?.AssetId);
+
+        WriteManifest("public", "new-viewer", "export const source = 'new';");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+        Assert.Equal("new-viewer", Render(provider).ModuleAsset?.AssetId);
+        var previous = await provider.GetAssetAsync(DefaultInstance, "old-viewer", CancellationToken.None);
+        Assert.NotNull(previous);
+        await previous.Content.DisposeAsync();
+
+        var basePath = Path.GetDirectoryName(path)!;
+        var newPath = TestPathUtils.PathUnder(basePath, "new-viewer.js");
+        await File.WriteAllTextAsync(newPath, "export const different = true;");
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, "new-viewer", CancellationToken.None));
+        File.Delete(newPath);
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, "new-viewer", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider
+            .GetAssetAsync(DefaultInstance, "old-viewer", new CancellationToken(true)).AsTask());
+    }
+
+    private static ServiceProvider CreateDefaultServices(string manifestPath)
+    {
+        var services = new ServiceCollection();
+        services.AddAppSurfaceDocsLikeC4(options => options.ManifestPath = manifestPath);
+        return services.BuildServiceProvider();
+    }
+
+    private string WriteManifest(string directoryName, string assetId, string script)
+    {
+        var directory = TestPathUtils.PathUnder(_root.FullName, directoryName);
+        Directory.CreateDirectory(directory);
+        var content = Encoding.UTF8.GetBytes(script);
+        var manifestPath = TestPathUtils.PathUnder(directory, "manifest.json");
+        File.WriteAllBytes(TestPathUtils.PathUnder(directory, assetId + ".js"), content);
+        var json = new JsonObject
+        {
+            ["schemaVersion"] = 1,
+            ["packageVersion"] = LikeC4MarkdownFenceProvider.PackageVersion,
+            ["generationDirectory"] = "generation",
+            ["files"] = new JsonArray(new JsonObject
+            {
+                ["path"] = assetId + ".js",
+                ["assetId"] = assetId,
+                ["sha256"] = Convert.ToHexStringLower(SHA256.HashData(content))
+            }),
+            ["projects"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "model",
+                ["assetId"] = assetId,
+                ["views"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "walkthrough",
+                    ["type"] = "dynamic",
+                    ["variant"] = "sequence"
+                })
+            })
+        };
+        File.WriteAllText(manifestPath, json.ToJsonString());
+        return manifestPath;
+    }
+
+    private static void CorruptFixture(string manifest, string scenario)
+    {
+        switch (scenario)
+        {
+            case "missing":
+                File.Delete(manifest);
+                return;
+            case "json":
+                File.WriteAllText(manifest, "{");
+                return;
+            case "oversize":
+                File.WriteAllText(manifest, new string(' ', 2_097_153));
+                return;
+            case "missing viewer":
+                File.Delete(TestPathUtils.PathUnder(Path.GetDirectoryName(manifest)!, "public-viewer.js"));
+                return;
+        }
+
+        var document = JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
+        var files = document["files"]!.AsArray();
+        var file = files[0]!;
+        var projects = document["projects"]!.AsArray();
+        var project = projects[0]!;
+        var views = project["views"]!.AsArray();
+        var view = views[0]!;
+        switch (scenario)
+        {
+            case "schema": document["schemaVersion"] = 2; break;
+            case "version": document["packageVersion"] = "100.0.0"; break;
+            case "empty files": files.Clear(); break;
+            case "empty projects": projects.Clear(); break;
+            case "null file": files[0] = null; break;
+            case "invalid asset identifier": file["assetId"] = "../viewer"; break;
+            case "invalid digest": file["sha256"] = new string('x', 64); break;
+            case "empty path": file["path"] = ""; break;
+            case "path traversal": file["path"] = "../viewer.js"; break;
+            case "non-script path": file["path"] = "viewer.css"; break;
+            case "duplicate file": files.Add(file.DeepClone()); break;
+            case "null project": projects[0] = null; break;
+            case "unspecified project": project["name"] = ""; break;
+            case "unspecified asset": project["assetId"] = ""; break;
+            case "unknown asset": project["assetId"] = "different"; break;
+            case "empty views": views.Clear(); break;
+            case "null view": views[0] = null; break;
+            case "unspecified view": view["id"] = ""; break;
+            case "unspecified view type": view["type"] = ""; break;
+            case "duplicate view": views.Add(view.DeepClone()); break;
+            case "duplicate project": projects.Add(project.DeepClone()); break;
+            default: throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+
+        File.WriteAllText(manifest, document.ToJsonString());
+    }
+
+    private static AppSurfaceDocsMarkdownFenceRenderResult Render(
+        IAppSurfaceDocsMarkdownFenceProvider provider,
+        string arguments = "model walkthrough",
+        AppSurfaceDocsMarkdownFenceInstanceContext? instance = null) =>
+        provider.Render(new("likec4", arguments, "Guide.md", 3, instance ?? DefaultInstance));
+
+    private static void AssertDiagnostic(AppSurfaceDocsMarkdownFenceRenderResult result, string code)
+    {
+        Assert.Null(result.ModuleAsset);
+        Assert.Null(result.Payload);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal(code, diagnostic.Code);
+        Assert.Equal(DocHarvestDiagnosticSeverity.Error, diagnostic.Severity);
+        Assert.False(string.IsNullOrWhiteSpace(diagnostic.Fix));
+    }
+
+    public void Dispose() => _root.Delete(recursive: true);
+}

@@ -458,6 +458,9 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
     /// <param name="endpoints">Endpoint route builder used to map the module's routes.</param>
     public void ConfigureEndpoints(StartupContext context, IEndpointRouteBuilder endpoints)
     {
+        endpoints.ServiceProvider
+            .GetService<AppSurfaceDocsProjectExportEndpointRegistry>()
+            ?.Register(endpoints);
         var docsOptions = ResolveOptions(endpoints.ServiceProvider);
         var docsUrlBuilder = endpoints.ServiceProvider.GetService(typeof(DocsUrlBuilder)) as DocsUrlBuilder
                              ?? new DocsUrlBuilder(docsOptions);
@@ -558,6 +561,9 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         var currentSearchQualityPattern = TrimLeadingSlash(docsUrlBuilder.BuildSearchQualityUrl());
         var currentSectionPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(docsUrlBuilder.CurrentDocsRootPath, "sections/{sectionSlug}"));
         var currentMarkdownDownloadPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(docsUrlBuilder.CurrentDocsRootPath, "_markdown/{*path}"));
+        var currentMarkdownFenceAssetPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(
+            docsUrlBuilder.CurrentDocsRootPath,
+            "_fence-assets/{providerId}/{assetId}.js"));
         var currentDetailsPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(docsUrlBuilder.CurrentDocsRootPath, "{*path}"));
 
         if (ShouldMapRootDocsRedirect(context, docsUrlBuilder))
@@ -573,7 +579,8 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             {
                 controller = "Docs",
                 action = "Index"
-            });
+            })
+            .WithMetadata(new AppSurfaceDocsProjectExportEndpoint(AppSurfaceDocsProjectExportEndpointRole.Index));
 
         endpoints.MapControllerRoute(
             name: "appsurfacedocs_search",
@@ -741,7 +748,11 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             {
                 controller = "Docs",
                 action = "Section"
-            });
+            })
+            .WithMetadata(new AppSurfaceDocsProjectExportEndpoint(AppSurfaceDocsProjectExportEndpointRole.Section));
+
+        endpoints.MapGet(currentMarkdownFenceAssetPattern, AppSurfaceDocsMarkdownFenceAssetEndpoint.HandleDefaultAsync)
+            .WithMetadata(new AppSurfaceDocsProjectExportEndpoint(AppSurfaceDocsProjectExportEndpointRole.FenceAsset));
 
         endpoints.MapMethods(
             currentMarkdownDownloadPattern,
@@ -781,7 +792,8 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             {
                 controller = "Docs",
                 action = "Details"
-            });
+            })
+            .WithMetadata(new AppSurfaceDocsProjectExportEndpoint(AppSurfaceDocsProjectExportEndpointRole.Details));
     }
 
     /// <summary>
@@ -802,6 +814,9 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(applyInstanceConventions);
+        endpoints.ServiceProvider
+            .GetService<AppSurfaceDocsProjectExportEndpointRegistry>()
+            ?.Register(endpoints);
 
         var options = runtime.Options;
         var urls = runtime.DocsUrlBuilder;
@@ -871,9 +886,19 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         var searchQuality = TrimLeadingSlash(urls.BuildSearchQualityUrl());
         var section = TrimLeadingSlash(DocsUrlBuilder.JoinPath(urls.CurrentDocsRootPath, "sections/{sectionSlug}"));
         var markdown = TrimLeadingSlash(DocsUrlBuilder.JoinPath(urls.CurrentDocsRootPath, "_markdown/{*path}"));
+        var markdownFenceAsset = TrimLeadingSlash(DocsUrlBuilder.JoinPath(
+            urls.CurrentDocsRootPath,
+            "_fence-assets/{providerId}/{assetId}.js"));
         var details = TrimLeadingSlash(DocsUrlBuilder.JoinPath(urls.CurrentDocsRootPath, "{*path}"));
 
-        MapNamedControllerRoute(endpoints, routeNamePrefix, "index", root, "Index", applyInstanceConventions);
+        MapNamedControllerRoute(
+            endpoints,
+            routeNamePrefix,
+            "index",
+            root,
+            "Index",
+            applyInstanceConventions,
+            AppSurfaceDocsProjectExportEndpointRole.Index);
         MapNamedControllerRoute(endpoints, routeNamePrefix, "search", search, "Search", applyInstanceConventions);
         MapNamedControllerRoute(endpoints, routeNamePrefix, "search_index", searchIndex, "SearchIndex", applyInstanceConventions);
         applyInstanceConventions(endpoints.MapMethods(
@@ -967,7 +992,20 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             MapNamedControllerRoute(endpoints, routeNamePrefix, "search_quality", searchQuality, "SearchQuality", applyInstanceConventions);
         }
 
-        MapNamedControllerRoute(endpoints, routeNamePrefix, "section", section, "Section", applyInstanceConventions);
+        MapNamedControllerRoute(
+            endpoints,
+            routeNamePrefix,
+            "section",
+            section,
+            "Section",
+            applyInstanceConventions,
+            AppSurfaceDocsProjectExportEndpointRole.Section);
+        var markdownFenceAssetEndpoint = endpoints.MapGet(
+            markdownFenceAsset,
+            context => AppSurfaceDocsMarkdownFenceAssetEndpoint.HandleAsync(context, runtime));
+        markdownFenceAssetEndpoint.WithMetadata(
+            new AppSurfaceDocsProjectExportEndpoint(AppSurfaceDocsProjectExportEndpointRole.FenceAsset));
+        applyInstanceConventions(markdownFenceAssetEndpoint);
         var namedMarkdownUnsupportedMethods = endpoints.MapMethods(
             markdown,
             [HttpMethods.Delete, HttpMethods.Connect, HttpMethods.Options, HttpMethods.Patch, HttpMethods.Post, HttpMethods.Put, HttpMethods.Trace],
@@ -989,7 +1027,14 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         {
             AllowAnonymousFallbackBypass(namedMarkdownDownload);
         }
-        MapNamedControllerRoute(endpoints, routeNamePrefix, "doc", details, "Details", applyInstanceConventions);
+        MapNamedControllerRoute(
+            endpoints,
+            routeNamePrefix,
+            "doc",
+            details,
+            "Details",
+            applyInstanceConventions,
+            AppSurfaceDocsProjectExportEndpointRole.Details);
     }
 
     /// <summary>
@@ -1083,12 +1128,18 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         string routeName,
         string pattern,
         string action,
-        Action<IEndpointConventionBuilder> applyInstanceConventions)
+        Action<IEndpointConventionBuilder> applyInstanceConventions,
+        AppSurfaceDocsProjectExportEndpointRole? exportRole = null)
     {
         var endpoint = endpoints.MapControllerRoute(
             name: $"{namePrefix}_{routeName}",
             pattern: pattern,
             defaults: new { controller = "Docs", action });
+        if (exportRole is { } role)
+        {
+            endpoint.WithMetadata(new AppSurfaceDocsProjectExportEndpoint(role));
+        }
+
         applyInstanceConventions(endpoint);
         return endpoint;
     }

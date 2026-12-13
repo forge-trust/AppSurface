@@ -80,30 +80,53 @@
         System.Text.RegularExpressions.RegexOptions.IgnoreCase
         | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
 
+    private static readonly System.Text.RegularExpressions.Regex TrustedFenceModuleScriptRegex = new(
+        """<script type="module" src="(?<href>/[^"]*?/_fence-assets/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.js)" data-appsurfacedocs-fence-provider="[A-Za-z0-9_-]+" data-appsurfacedocs-fence-asset="[A-Za-z0-9_-]+"></script>""",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
+
     private string ResolveGeneratedContentHrefs(string content)
     {
-        if (string.IsNullOrEmpty(content)
-            || !Context.Request.PathBase.HasValue
-            || content.IndexOf("doc-symbol-source-link", StringComparison.Ordinal) < 0
-            || !RootedSymbolSourceLinkRegex.IsMatch(content))
+        if (string.IsNullOrEmpty(content) || !Context.Request.PathBase.HasValue)
         {
             return content;
         }
 
-        return RootedSymbolSourceLinkRegex.Replace(
-            content,
+        var resolvedContent = content;
+        if (content.IndexOf("doc-symbol-source-link", StringComparison.Ordinal) >= 0
+            && RootedSymbolSourceLinkRegex.IsMatch(content))
+        {
+            resolvedContent = RootedSymbolSourceLinkRegex.Replace(
+                resolvedContent,
+                match =>
+                {
+                    var encodedHref = match.Groups["hrefBefore"].Success
+                        ? match.Groups["hrefBefore"].Value
+                        : match.Groups["hrefAfter"].Value;
+                    var href = System.Net.WebUtility.HtmlDecode(encodedHref);
+                    if (href.StartsWith("//", StringComparison.Ordinal))
+                    {
+                        return match.Value;
+                    }
+
+                    var resolvedHref = Url.Content($"~{href}");
+                    return match.Value.Replace(encodedHref, System.Net.WebUtility.HtmlEncode(resolvedHref), StringComparison.Ordinal);
+                });
+        }
+
+        if (resolvedContent.IndexOf("data-appsurfacedocs-fence-provider", StringComparison.Ordinal) < 0
+            || !TrustedFenceModuleScriptRegex.IsMatch(resolvedContent))
+        {
+            return resolvedContent;
+        }
+
+        return TrustedFenceModuleScriptRegex.Replace(
+            resolvedContent,
             match =>
             {
-                var encodedHref = match.Groups["hrefBefore"].Success
-                    ? match.Groups["hrefBefore"].Value
-                    : match.Groups["hrefAfter"].Value;
+                var encodedHref = match.Groups["href"].Value;
                 var href = System.Net.WebUtility.HtmlDecode(encodedHref);
-                if (href.StartsWith("//", StringComparison.Ordinal))
-                {
-                    return match.Value;
-                }
-
-                var resolvedHref = Url.Content($"~{href}");
+                var resolvedHref = Url.PathBaseAware(href);
                 return match.Value.Replace(encodedHref, System.Net.WebUtility.HtmlEncode(resolvedHref), StringComparison.Ordinal);
             });
     }

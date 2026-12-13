@@ -705,6 +705,82 @@ public sealed class AppSurfaceDocsInstancesTests
     }
 
     [Fact]
+    public void NamedInstances_ShouldScopeFenceProvidersAndAuthorizationToTheirRuntime()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Public:Source:RepositoryRoot"] = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-docs-fence-public"),
+                    ["Public:Routing:DocsRootPath"] = "/docs",
+                    ["Private:Source:RepositoryRoot"] = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-docs-fence-private"),
+                    ["Private:Routing:DocsRootPath"] = "/internal/docs"
+                })
+            .Build();
+        var services = new ServiceCollection();
+        var provider = new AppSurfaceDocsTestMarkdownFenceProvider();
+        services.AddSingleton(provider);
+        var publicInstance = services.AddAppSurfaceDocs("Public", configuration.GetSection("Public"));
+        var privateInstance = services.AddAppSurfaceDocs("Private", configuration.GetSection("Private"));
+        privateInstance.AddMarkdownFenceProvider<AppSurfaceDocsTestMarkdownFenceProvider>();
+
+        var declarations = services
+            .Where(descriptor => descriptor.ServiceType == typeof(AppSurfaceDocsInstanceDeclaration))
+            .Select(descriptor => (AppSurfaceDocsInstanceDeclaration)descriptor.ImplementationInstance!)
+            .ToDictionary(declaration => declaration.Name, StringComparer.OrdinalIgnoreCase);
+        var publicDeclaration = declarations["Public"];
+        var privateDeclaration = declarations["Private"];
+        Assert.Empty(publicDeclaration.MarkdownFenceProviderTypes);
+        Assert.Equal(
+            [typeof(AppSurfaceDocsTestMarkdownFenceProvider)],
+            privateDeclaration.MarkdownFenceProviderTypes);
+
+        using var serviceProvider = services.BuildServiceProvider();
+        var publicOptions = configuration.GetSection("Public").Get<AppSurfaceDocsOptions>()!;
+        var privateOptions = configuration.GetSection("Private").Get<AppSurfaceDocsOptions>()!;
+        var publicUrls = new DocsUrlBuilder(publicOptions);
+        var privateUrls = new DocsUrlBuilder(privateOptions);
+        var publicProviders = new AppSurfaceDocsMarkdownFenceProviderSet(
+            publicDeclaration.MarkdownFenceProviderTypes.Select(
+                providerType => (IAppSurfaceDocsMarkdownFenceProvider)serviceProvider.GetRequiredService(providerType)),
+            new AppSurfaceDocsMarkdownFenceInstanceContext(
+                publicInstance.Name,
+                publicUrls.CurrentDocsRootPath,
+                publicUrls.RouteRootPath),
+            publicUrls);
+        var privateProviders = new AppSurfaceDocsMarkdownFenceProviderSet(
+            privateDeclaration.MarkdownFenceProviderTypes.Select(
+                providerType => (IAppSurfaceDocsMarkdownFenceProvider)serviceProvider.GetRequiredService(providerType)),
+            new AppSurfaceDocsMarkdownFenceInstanceContext(
+                privateInstance.Name,
+                privateUrls.CurrentDocsRootPath,
+                privateUrls.RouteRootPath),
+            privateUrls);
+
+        Assert.Empty(publicProviders.ProvidersById);
+        Assert.Same(provider, privateProviders.ProvidersById["testviz"]);
+        Assert.Equal(
+            "/internal/docs/_fence-assets/testviz/module-v1.js",
+            privateUrls.BuildMarkdownFenceAssetUrl("testviz", "module-v1"));
+
+        var endpoints = new TestDocsEndpointRouteBuilder(serviceProvider);
+        publicInstance.MapEndpoints(endpoints);
+        privateInstance.MapEndpoints(endpoints).RequireAuthorization("DocsContributors");
+        var privateEndpointBuilder = new RouteEndpointBuilder(
+            static _ => Task.CompletedTask,
+            RoutePatternFactory.Parse("/internal/docs/_fence-assets/{providerId}/{assetId}.js"),
+            order: 0);
+        foreach (var convention in privateDeclaration.GetConventions())
+        {
+            convention(privateEndpointBuilder);
+        }
+
+        Assert.Contains(
+            privateEndpointBuilder.Metadata.OfType<IAuthorizeData>(),
+            metadata => metadata.Policy == "DocsContributors");
+    }
+
+    [Fact]
     public void NamedInstances_ShouldRejectOverlappingRouteFamilies()
     {
         using var fixture = BuildApp(
@@ -1612,7 +1688,8 @@ public sealed class AppSurfaceDocsInstancesTests
 
         configureServices?.Invoke(builder.Services);
         builder.Services.AddLogging();
-        return new NamedDocsApp(builder.Build(), handles);
+        var app = builder.Build();
+        return new NamedDocsApp(app, handles);
     }
 
     private static IConfiguration BuildConfiguration(params (string Key, string Value)[] values)
@@ -1785,6 +1862,15 @@ public sealed class AppSurfaceDocsInstancesTests
         {
             App.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    private sealed class TestDocsEndpointRouteBuilder(IServiceProvider serviceProvider) : IEndpointRouteBuilder
+    {
+        public IServiceProvider ServiceProvider { get; } = serviceProvider;
+
+        public ICollection<EndpointDataSource> DataSources { get; } = [];
+
+        public IApplicationBuilder CreateApplicationBuilder() => new ApplicationBuilder(ServiceProvider);
     }
 
     private sealed class CountingDisposable(bool throws = false) : IDisposable

@@ -5,6 +5,9 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class DocsExportWorkflowContractTests
 {
+    private const string RepositoryHostProject =
+        "Web/ForgeTrust.AppSurface.Docs.RepositoryHost/ForgeTrust.AppSurface.Docs.RepositoryHost.csproj";
+
     private const string PagesPublishCondition =
         "${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}";
 
@@ -51,6 +54,7 @@ public sealed class DocsExportWorkflowContractTests
         var exportEnv = GetMapping(exportStep, "env");
         Assert.Contains("AppSurfaceDocs__Contributor__DefaultBranch", ScalarKeys(exportEnv));
         Assert.Contains("AppSurfaceDocs__Contributor__SourceRef", ScalarKeys(exportEnv));
+        Assert.Equal("${{ github.workspace }}", GetScalar(exportEnv, "AppSurfaceDocs__Source__RepositoryRoot"));
         Assert.Contains("AppSurfaceDocs__Contributor__SourceUrlTemplate", ScalarKeys(exportEnv));
         Assert.Contains("AppSurfaceDocs__Contributor__SymbolSourceUrlTemplate", ScalarKeys(exportEnv));
         Assert.Contains("AppSurfaceDocs__Contributor__EditUrlTemplate", ScalarKeys(exportEnv));
@@ -73,7 +77,12 @@ public sealed class DocsExportWorkflowContractTests
         Assert.Contains("dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj", exportRun, StringComparison.Ordinal);
         Assert.Contains("--no-build", exportRun, StringComparison.Ordinal);
         Assert.Contains("docs export", exportRun, StringComparison.Ordinal);
-        Assert.Contains("--repo .", exportRun, StringComparison.Ordinal);
+        Assert.Contains(
+            $"--project {RepositoryHostProject}",
+            exportRun,
+            StringComparison.Ordinal);
+        var nodeSetup = FindStep(steps, "Setup Node.js for LikeC4 diagrams");
+        Assert.Equal("24", GetScalar(GetMapping(nodeSetup, "with"), "node-version"));
         Assert.Contains("--mode cdn", exportRun, StringComparison.Ordinal);
         Assert.Contains("--strict", exportRun, StringComparison.Ordinal);
         Assert.Contains("--seeds \"$RUNNER_TEMP/appsurface-docs-seeds.txt\"", exportRun, StringComparison.Ordinal);
@@ -93,6 +102,23 @@ public sealed class DocsExportWorkflowContractTests
 
         var deployJob = GetMapping(jobs, "deploy-appsurface-docs");
         Assert.Equal(PagesPublishCondition, GetScalar(deployJob, "if"));
+    }
+
+    [Fact]
+    public void ReleaseWorkflowUsesTheSameLikeC4HostForTheCurrentAndExactDocsTrees()
+    {
+        var workflow = LoadWorkflow("release-publish.yml");
+        var root = (YamlMappingNode)workflow.Documents[0].RootNode;
+        var job = GetMapping(GetMapping(root, "jobs"), "publish-docs-archive");
+        var steps = GetSequence(job, "steps").Cast<YamlMappingNode>().ToArray();
+
+        var nodeSetup = FindStep(steps, "Setup Node.js for LikeC4 diagrams");
+        var export = FindStep(steps, "Export current docs root and exact docs tree");
+        Assert.Equal("24", GetScalar(GetMapping(nodeSetup, "with"), "node-version"));
+        Assert.True(Array.IndexOf(steps, nodeSetup) < Array.IndexOf(steps, export));
+        Assert.Equal("${{ github.workspace }}", GetScalar(GetMapping(export, "env"), "AppSurfaceDocs__Source__RepositoryRoot"));
+        Assert.Contains($"--project {RepositoryHostProject}", GetScalar(export, "run"), StringComparison.Ordinal);
+        Assert.Contains("--strict", GetScalar(export, "run"), StringComparison.Ordinal);
     }
 
     [Theory]

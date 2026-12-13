@@ -7,6 +7,7 @@ using System.Threading;
 using System.Xml;
 using System.Xml.Linq;
 using CliFx;
+using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.Logging;
 
 namespace ForgeTrust.RazorWire.Cli;
@@ -170,12 +171,27 @@ public sealed class ExportSourceResolver
                 AppReadyTimeout.TotalSeconds);
 
             var baseUrl = await WaitForBoundBaseUrlAsync(boundBaseUrlSource, logs, cancellationToken);
-            await WaitForAppReadyAsync(
-                baseUrl,
-                process,
-                () => Volatile.Read(ref processExited) == 1,
-                logs,
-                cancellationToken);
+            if (request.RequireLoopbackListener && !IsLoopbackListeningBaseUrl(baseUrl))
+            {
+                throw new InvalidOperationException(
+                    $"Target application published non-loopback listening URL '{baseUrl}' for a private project handoff. "
+                    + "Configure the consuming host to bind only to loopback.");
+            }
+
+            if (!request.SkipHttpReadinessProbe)
+            {
+                await WaitForAppReadyAsync(
+                    baseUrl,
+                    process,
+                    () => Volatile.Read(ref processExited) == 1,
+                    logs,
+                    cancellationToken);
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Skipping the generic HTTP readiness probe for the private project handoff workflow.");
+            }
 
             startupStopwatch.Stop();
             _logger.LogInformation(
@@ -213,13 +229,47 @@ public sealed class ExportSourceResolver
         var projectDirectory = Path.GetDirectoryName(projectPath) ?? Directory.GetCurrentDirectory();
         var projectName = Path.GetFileNameWithoutExtension(projectPath);
         var assemblyName = await TryResolveAssemblyNameAsync(projectPath, projectName, request.Framework, cancellationToken);
-        var publishOutputDirectory = Path.Combine(projectDirectory, "bin", ExportPublishFolder);
+        var privateRunDirectory = string.IsNullOrWhiteSpace(request.PrivateRunDirectory)
+            ? null
+            : Path.GetFullPath(request.PrivateRunDirectory);
+        var publishOutputDirectory = privateRunDirectory is null
+            ? PathUtils.PathUnder(projectDirectory, "bin", ExportPublishFolder)
+            : PathUtils.PathUnder(privateRunDirectory, "publish");
 
         if (!request.NoBuild)
         {
-            if (Directory.Exists(publishOutputDirectory))
+            if (privateRunDirectory is null && Directory.Exists(publishOutputDirectory))
             {
                 Directory.Delete(publishOutputDirectory, true);
+            }
+            else if (privateRunDirectory is not null)
+            {
+                Directory.CreateDirectory(privateRunDirectory);
+                var runLockPath = PathUtils.PathUnder(privateRunDirectory, "razorwire-project-publish.lock");
+                try
+                {
+                    await using var runLock = new FileStream(
+                        runLockPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        bufferSize: 1,
+                        useAsync: true);
+                }
+                catch (IOException exception)
+                {
+                    throw new CommandException(
+                        $"The private project run directory is already in use or contains stale publish output: {privateRunDirectory}. "
+                        + "Use a fresh directory for each project launch.",
+                        innerException: exception);
+                }
+
+                if (Directory.Exists(publishOutputDirectory))
+                {
+                    throw new CommandException(
+                        $"The isolated project publish directory already exists: {publishOutputDirectory}. "
+                        + "Use a fresh private run directory for each project launch.");
+                }
             }
 
             Directory.CreateDirectory(publishOutputDirectory);
@@ -239,6 +289,12 @@ public sealed class ExportSourceResolver
                 "-o",
                 publishOutputDirectory
             };
+            if (privateRunDirectory is not null)
+            {
+                publishArgs.Add("--artifacts-path");
+                publishArgs.Add(PathUtils.PathUnder(privateRunDirectory, "artifacts"));
+            }
+
             if (!string.IsNullOrWhiteSpace(request.Framework))
             {
                 publishArgs.Add("-f");
@@ -286,11 +342,20 @@ public sealed class ExportSourceResolver
         dllArgs.AddRange(effectiveAppArgs);
         // Deliberately force production hosting for launched export targets so middleware/static-asset
         // behavior matches deployed runtime semantics. Keep both keys in dllEnvironmentOverrides.
-        var dllEnvironmentOverrides = new Dictionary<string, string>
+        var dllEnvironmentOverrides = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["ASPNETCORE_ENVIRONMENT"] = "Production",
             ["DOTNET_ENVIRONMENT"] = "Production"
         };
+        foreach (var (key, value) in request.EnvironmentOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                throw new ArgumentException("Environment override names cannot be blank.", nameof(request));
+            }
+
+            dllEnvironmentOverrides[key] = value;
+        }
 
         return new ProcessLaunchSpec
         {
@@ -892,6 +957,13 @@ public sealed class ExportSourceResolver
         baseUrl = uri.GetLeftPart(UriPartial.Authority);
 
         return true;
+    }
+
+    internal static bool IsLoopbackListeningBaseUrl(string baseUrl)
+    {
+        return Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+               && (uri.Scheme is "http" or "https")
+               && uri.IsLoopback;
     }
 
     private void CaptureLog(

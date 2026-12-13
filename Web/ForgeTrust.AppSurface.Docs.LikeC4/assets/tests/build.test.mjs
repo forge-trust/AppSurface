@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import {
+  acquireDirectoryLock,
+  computeInputHash,
+  isToolchainReady,
+  listWorkspaceFiles,
+  ownerIsStale,
+  removeIncompleteToolchain,
+} from '../scripts/build.mjs'
+
+const deadProcessId = 2_000_000_000
+const expectedVersions = {
+  '@fontsource-variable/ibm-plex-sans': '5.3.1',
+  esbuild: '0.28.1',
+  likec4: '1.61.1',
+  motion: '14.14.0',
+  react: '19.3.1',
+  'react-dom': '19.3.1',
+}
+
+async function temporaryDirectory(t) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'appsurface-likec4-test-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  return directory
+}
+
+async function writeLockOwner(lockDirectory, { host = os.hostname(), pid = deadProcessId } = {}) {
+  await mkdir(lockDirectory, { recursive: true })
+  await writeFile(path.join(lockDirectory, 'owner.json'), JSON.stringify({
+    token: `test-${Math.random()}`,
+    pid,
+    host,
+    startedUtc: new Date().toISOString(),
+  }))
+}
+
+async function writeToolchainFixture(directory, toolchainHash) {
+  await mkdir(directory, { recursive: true })
+  await writeFile(path.join(directory, '.appsurface-likec4-ready.json'), JSON.stringify({ toolchainHash }))
+  for (const [name, version] of Object.entries(expectedVersions)) {
+    const packageDirectory = path.join(directory, 'node_modules', name)
+    await mkdir(packageDirectory, { recursive: true })
+    await writeFile(path.join(packageDirectory, 'package.json'), JSON.stringify({ version }))
+  }
+  const cliDirectory = path.join(directory, 'node_modules', 'likec4', 'bin')
+  await mkdir(cliDirectory, { recursive: true })
+  await writeFile(path.join(cliDirectory, 'likec4.mjs'), '')
+}
+
+test('reclaims a stale local build lock and allows the next owner to release it', async t => {
+  const root = await temporaryDirectory(t)
+  const lockDirectory = path.join(root, 'build.lock')
+  await writeLockOwner(lockDirectory)
+
+  const release = await acquireDirectoryLock(lockDirectory)
+  try {
+    const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
+    assert.equal(owner.pid, process.pid)
+    assert.equal(await ownerIsStale(lockDirectory), false)
+  } finally {
+    await release()
+  }
+
+  await assert.rejects(readFile(path.join(lockDirectory, 'owner.json'), 'utf8'), { code: 'ENOENT' })
+})
+
+test('reclaims a crashed recovery lock before reclaiming the stale build lock', async t => {
+  const root = await temporaryDirectory(t)
+  const lockDirectory = path.join(root, 'build.lock')
+  await writeLockOwner(lockDirectory)
+  await writeLockOwner(`${lockDirectory}.recovery`)
+
+  const release = await acquireDirectoryLock(lockDirectory)
+  try {
+    const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
+    assert.equal(owner.pid, process.pid)
+  } finally {
+    await release()
+  }
+})
+
+test('rejects a lock owned by a different host instead of waiting on shared cache state', async t => {
+  const root = await temporaryDirectory(t)
+  const lockDirectory = path.join(root, 'build.lock')
+  await writeLockOwner(lockDirectory, { host: `${os.hostname()}-other` })
+
+  await assert.rejects(acquireDirectoryLock(lockDirectory), /must use host-local storage/)
+})
+
+test('reclaims a same-host lock whose heartbeat is stale even when its PID has been reused', async t => {
+  const root = await temporaryDirectory(t)
+  const lockDirectory = path.join(root, 'build.lock')
+  await writeLockOwner(lockDirectory, { pid: process.pid })
+  const oldTime = new Date(Date.now() - 15 * 60 * 1000)
+  await utimes(path.join(lockDirectory, 'owner.json'), oldTime, oldTime)
+
+  const release = await acquireDirectoryLock(lockDirectory)
+  try {
+    const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
+    assert.notEqual(owner.pid, process.pid)
+  } finally {
+    await release()
+  }
+})
+
+test('propagates toolchain readiness I/O errors instead of displacing an active toolchain', async t => {
+  const root = await temporaryDirectory(t)
+  const toolchainHash = 'a'.repeat(64)
+  const toolchainDirectory = path.join(root, 'toolchain')
+  await writeToolchainFixture(toolchainDirectory, toolchainHash)
+  const packageManifest = path.join(toolchainDirectory, 'node_modules', 'esbuild', 'package.json')
+  await rm(packageManifest)
+  await mkdir(packageManifest)
+
+  await assert.rejects(isToolchainReady(toolchainDirectory, toolchainHash), { code: 'EISDIR' })
+})
+
+test('preserves a matching immutable toolchain generation when validation fails', async t => {
+  const root = await temporaryDirectory(t)
+  const toolchainHash = 'b'.repeat(64)
+  const toolchainDirectory = path.join(root, 'toolchain')
+  await mkdir(toolchainDirectory)
+  await writeFile(path.join(toolchainDirectory, '.appsurface-likec4-ready.json'), JSON.stringify({ toolchainHash }))
+
+  await assert.rejects(removeIncompleteToolchain(toolchainDirectory, toolchainHash), /left in place/)
+  assert.equal(await readFile(path.join(toolchainDirectory, '.appsurface-likec4-ready.json'), 'utf8').then(Boolean), true)
+})
+
+test('hashes files reached through symlinked directories and files, including additions and removals', async t => {
+  if (process.platform === 'win32') t.skip('The test runner may not have permission to create Windows symlinks.')
+
+  const root = await temporaryDirectory(t)
+  const workspace = path.join(root, 'model')
+  const linkedDirectory = path.join(root, 'linked-model-parts')
+  await mkdir(workspace)
+  await mkdir(linkedDirectory)
+  const linkedPart = path.join(linkedDirectory, 'part.likec4')
+  const linkedFile = path.join(root, 'shared-view.c4')
+  await writeFile(linkedPart, 'specification { element service }')
+  await writeFile(linkedFile, 'views { view initial { service } }')
+  await symlink(linkedDirectory, path.join(workspace, 'parts'), 'dir')
+  await symlink(linkedFile, path.join(workspace, 'shared-view.c4'), 'file')
+
+  const request = {
+    packageVersion: '1.2.3',
+    configuration: 'Release',
+    targetFramework: 'net10.0',
+    projects: [{ name: 'test-model', path: workspace, project: null }],
+  }
+  const initialFiles = await listWorkspaceFiles(workspace)
+  assert.ok(initialFiles.some(file => file.relativePath === 'parts/part.likec4' && file.type === 'file'))
+  assert.ok(initialFiles.some(file => file.relativePath === 'parts' && file.type === 'directory-symlink'))
+  const initialHash = await computeInputHash(request, 'toolchain-hash')
+
+  await writeFile(linkedPart, 'specification { element service, database }')
+  const changedContentHash = await computeInputHash(request, 'toolchain-hash')
+  assert.notEqual(changedContentHash, initialHash)
+
+  const addedPart = path.join(linkedDirectory, 'added.c4')
+  await writeFile(addedPart, 'views { view added { database } }')
+  const addedFileHash = await computeInputHash(request, 'toolchain-hash')
+  assert.notEqual(addedFileHash, changedContentHash)
+
+  await rm(addedPart)
+  const removedFileHash = await computeInputHash(request, 'toolchain-hash')
+  assert.notEqual(removedFileHash, addedFileHash)
+
+  await writeFile(linkedFile, 'views { view initial { database } }')
+  const changedLinkedFileHash = await computeInputHash(request, 'toolchain-hash')
+  assert.notEqual(changedLinkedFileHash, removedFileHash)
+})
+
+test('rejects a directory symlink cycle instead of hashing only its link text', async t => {
+  if (process.platform === 'win32') t.skip('The test runner may not have permission to create Windows symlinks.')
+
+  const root = await temporaryDirectory(t)
+  const workspace = path.join(root, 'model')
+  await mkdir(workspace)
+  await symlink(workspace, path.join(workspace, 'cycle'), 'dir')
+
+  await assert.rejects(listWorkspaceFiles(workspace), /directory symlink cycle/)
+})

@@ -1,0 +1,255 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Cli.Tests;
+
+public sealed class DocsProjectHandoffReaderTests : IDisposable
+{
+    private static readonly JsonSerializerOptions HandoffJson = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-handoff-reader-test-");
+
+    private string HandoffPath => TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+
+    [Fact]
+    public async Task AcceptsTheConsumingHostsConfiguredPreviewRoot()
+    {
+        await WriteAsync(AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "architecture", "/architecture/guide"));
+
+        var document = await ReadAsync("preview", "Architecture");
+
+        Assert.Equal("/architecture/guide", document.DocsRootPath);
+    }
+
+    [Fact]
+    public async Task AcceptsTheExactExportProjectionAndAssetInventory()
+    {
+        var expected = CreateExport();
+        await WriteAsync(expected);
+
+        var actual = await ReadAsync();
+
+        Assert.Equal(expected.SnapshotId, actual.SnapshotId);
+        Assert.Equal(expected.AssetGenerationId, actual.AssetGenerationId);
+        Assert.Equal(expected.Assets, actual.Assets);
+        Assert.Collection(
+            actual.Routes!,
+            root => Assert.Equal(string.Empty, root.CanonicalRoutePath),
+            guide => Assert.Equal("/docs/guide", guide.CanonicalRoutePath));
+    }
+
+    [Theory]
+    [InlineData("version")]
+    [InlineData("mode")]
+    [InlineData("run")]
+    [InlineData("instance")]
+    [InlineData("absolute root")]
+    [InlineData("dotdot root")]
+    [InlineData("query root")]
+    public async Task RejectsAReceiptFromAnUnrelatedProcessOrRoot(string scenario)
+    {
+        var document = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "default", "/docs");
+        document = scenario switch
+        {
+            "version" => document with { SchemaVersion = 2 },
+            "mode" => document with { Mode = "export" },
+            "run" => document with { RunId = "other-run" },
+            "instance" => document with { InstanceName = "another-instance" },
+            "absolute root" => document with { DocsRootPath = "//example.test/docs" },
+            "dotdot root" => document with { DocsRootPath = "/docs/../other" },
+            "query root" => document with { DocsRootPath = "/docs?preview=1" },
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario))
+        };
+        await WriteAsync(document);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync("preview"));
+
+        Assert.Contains("run identity", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("oversized")]
+    [InlineData("malformed")]
+    public async Task RejectsBrokenHandoffFiles(string scenario)
+    {
+        var body = scenario switch
+        {
+            "empty" => string.Empty,
+            "oversized" => new string(' ', AppSurfaceDocsProjectHandoffService.MaxHandoffBytes + 1),
+            "malformed" => "{",
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario))
+        };
+        await File.WriteAllTextAsync(HandoffPath, body);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+    }
+
+    [Fact]
+    public async Task ReportsTheChildsDenialBeforeRequiringSnapshotFields()
+    {
+        await WriteAsync(AppSurfaceDocsProjectHandoffDocument.CreateExportFailure(
+            "run", "default", "/docs", "/docs", "The consuming host denied anonymous access."));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+
+        Assert.Contains("denied anonymous access", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("missing routes")]
+    [InlineData("missing concepts")]
+    [InlineData("missing diagnostics")]
+    [InlineData("missing assets")]
+    [InlineData("missing route root")]
+    [InlineData("bad rewrite limit")]
+    [InlineData("bad snapshot digest")]
+    [InlineData("bad generation digest")]
+    [InlineData("tampered snapshot digest")]
+    [InlineData("tampered generation digest")]
+    [InlineData("duplicate viewer")]
+    [InlineData("viewer length")]
+    [InlineData("viewer path")]
+    [InlineData("viewer hash")]
+    [InlineData("null route record")]
+    [InlineData("null concept record")]
+    [InlineData("null diagnostic record")]
+    [InlineData("null asset record")]
+    [InlineData("null recovery alias")]
+    [InlineData("null declared alias")]
+    public async Task RejectsIncompleteSnapshotMetadataAndInvalidAssets(string scenario)
+    {
+        var document = CreateExport();
+        var asset = Assert.Single(document.Assets!);
+        document = scenario switch
+        {
+            "missing routes" => document with { Routes = null },
+            "missing concepts" => document with { Concepts = null },
+            "missing diagnostics" => document with { Diagnostics = null },
+            "missing assets" => document with { Assets = null },
+            "missing route root" => document with { RouteRootPath = null },
+            "bad rewrite limit" => document with { MaxRewrittenFileSizeBytes = 0 },
+            "bad snapshot digest" => document with { SnapshotId = "invalid" },
+            "bad generation digest" => document with { AssetGenerationId = "invalid" },
+            "tampered snapshot digest" => document with { SnapshotId = new string('a', 64) },
+            "tampered generation digest" => document with { AssetGenerationId = new string('a', 64) },
+            "duplicate viewer" => document with { Assets = [asset, asset] },
+            "viewer length" => document with { Assets = [asset with { Length = -1 }] },
+            "viewer path" => document with { Assets = [asset with { RoutePath = "//example.test/viewer.js" }] },
+            "viewer hash" => document with { Assets = [asset with { Sha256 = "invalid" }] },
+            "null route record" => document with { Routes = [null!] },
+            "null concept record" => document with { Concepts = [null!] },
+            "null diagnostic record" => document with { Diagnostics = [null!] },
+            "null asset record" => document with { Assets = [null!] },
+            "null recovery alias" => document with
+            {
+                Routes = [document.Routes![0] with { RecoveryAliases = [null!] }]
+            },
+            "null declared alias" => document with
+            {
+                Routes = [document.Routes![0] with { DeclaredAliases = [null!] }]
+            },
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario))
+        };
+        await WriteAsync(document);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+    }
+
+    [Fact]
+    public async Task RejectsAnErrorFromAnEnabledFenceDuringStrictExport()
+    {
+        var diagnostic = new AppSurfaceDocsProjectHandoffDiagnostic(
+            "appsurfacedocs.markdown_fence.likec4.unknown_view",
+            "Error",
+            "MarkdownHarvester",
+            "The view is missing.",
+            "The model lacks that view.",
+            "Correct the view ID.");
+        await WriteAsync(CreateExport([diagnostic]));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync(strict: true));
+
+        Assert.Contains("strict", failure.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task PreservesOrdinaryHarvestWarningsDuringStrictExport()
+    {
+        var diagnostic = new AppSurfaceDocsProjectHandoffDiagnostic(
+            "appsurfacedocs.python.missing_include", "Warning", "PythonDocHarvester",
+            "No Python sources are configured.", "There are no included Python paths.",
+            "Configure Python include globs when publishing that language.");
+        await WriteAsync(CreateExport([diagnostic]));
+
+        var receipt = await ReadAsync(strict: true);
+
+        Assert.Equal(diagnostic, Assert.Single(receipt.Diagnostics!));
+    }
+
+    [Fact]
+    public async Task StopsWhenTheChildExitsWithoutItsReceipt()
+    {
+        var process = new HostProcess(HandoffPath) { HasExited = true };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            AppSurfaceDocsProjectHandoffReader.ReadAsync(process, "export", null, true, null, CancellationToken.None));
+
+        Assert.Contains("exited", failure.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task StopsOnTheProjectDeadlineOrExternalCancellation()
+    {
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            AppSurfaceDocsProjectHandoffReader.ReadAsync(
+                new HostProcess(HandoffPath), "export", null, true, TimeSpan.Zero, CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            AppSurfaceDocsProjectHandoffReader.ReadAsync(
+                new HostProcess(HandoffPath), "export", null, true, null, new CancellationToken(true)));
+    }
+
+    private Task<AppSurfaceDocsProjectHandoffDocument> ReadAsync(string mode = "export", string? instance = null, bool strict = false) =>
+        AppSurfaceDocsProjectHandoffReader.ReadAsync(
+            new HostProcess(HandoffPath), mode, instance, strict, TimeSpan.FromSeconds(10), CancellationToken.None);
+
+    private Task WriteAsync(AppSurfaceDocsProjectHandoffDocument document) =>
+        File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(document, HandoffJson));
+
+    private static AppSurfaceDocsProjectHandoffDocument CreateExport(
+        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic>? diagnostics = null)
+    {
+        AppSurfaceDocsProjectHandoffRoute[] routes =
+        [
+            new("README.md", "", "/docs", [], [], true),
+            new("Guide.md", "/docs/guide", "/docs/guide", [], [], true)
+        ];
+        AppSurfaceDocsProjectHandoffConcept[] concepts = [new("/docs/guide", "en", "guide", "Guide", false, false)];
+        AppSurfaceDocsProjectHandoffAsset[] assets =
+        [
+            new("likec4", "viewer", "/docs/_fence-assets/likec4/viewer.js", 23, new string('e', 64), "text/javascript")
+        ];
+        diagnostics ??= [];
+        var snapshot = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId("/docs", "/docs", routes, concepts, diagnostics, assets);
+        var generation = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets);
+        return AppSurfaceDocsProjectHandoffDocument.CreateExport(
+            "run", "default", "/docs", "/docs", snapshot, generation, true, null, routes, concepts, diagnostics, assets, 4096);
+    }
+
+    private sealed class HostProcess(string handoffPath) : IAppSurfaceDocsProjectHostProcess
+    {
+        public string HandoffPath { get; } = handoffPath;
+        public string RunId => "run";
+        public string BaseUrl => "http://127.0.0.1:5017";
+        public bool HasExited { get; init; }
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    public void Dispose() => _root.Delete(recursive: true);
+}

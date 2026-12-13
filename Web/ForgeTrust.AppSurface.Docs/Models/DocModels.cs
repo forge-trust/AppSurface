@@ -824,6 +824,17 @@ public record DocNode(
     public IReadOnlyList<string>? RichAuthoringTabsTokens { get; init; }
 
     /// <summary>
+    /// Gets the provider module assets emitted by this documentation page's trusted Markdown fence mounts.
+    /// </summary>
+    /// <remarks>
+    /// Each route path ends in <c>.js</c> and is rooted at this Docs instance's live surface. Exporters can inspect these
+    /// references to verify pinned asset inventories and rewrite the script route for archived output.
+    /// </remarks>
+    public IReadOnlyList<AppSurfaceDocsMarkdownFencePageAssetReference>? MarkdownFenceAssets { get; init; }
+
+    internal IReadOnlyList<AppSurfaceDocsMarkdownFenceMount>? MarkdownFenceMounts { get; init; }
+
+    /// <summary>
     /// Gets whether this node has reader-visible content through either the legacy HTML bridge or the internal C# projection.
     /// </summary>
     internal bool HasReaderContent => !string.IsNullOrWhiteSpace(Content)

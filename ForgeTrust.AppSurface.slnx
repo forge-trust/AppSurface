@@ -200,6 +200,7 @@
     <Project Path="Web/ForgeTrust.AppSurface.Docs.ConsumerFixture/ForgeTrust.AppSurface.Docs.ConsumerFixture.csproj" />
     <Project Path="Web/ForgeTrust.AppSurface.Docs.Tests/ForgeTrust.AppSurface.Docs.Tests.csproj" />
     <Project Path="Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj" />
+    <Project Path="Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj" />
     <Project Path="Web/ForgeTrust.AppSurface.Docs.Standalone/ForgeTrust.AppSurface.Docs.Standalone.csproj" />
     <Project Path="Web/ForgeTrust.AppSurface.Web.OpenApi.Tests/ForgeTrust.AppSurface.Web.OpenApi.Tests.csproj" />
     <Project Path="Web/ForgeTrust.AppSurface.Web.OpenApi/ForgeTrust.AppSurface.Web.OpenApi.csproj" />

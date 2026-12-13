@@ -568,7 +568,9 @@ internal static class ReleaseDocsStaticConceptPublication
         var h1 = document.QuerySelector("h1");
         if (h1?.ParentElement is null) throw Invalid("A canonical guide shell has no insertable heading.");
         var release = releases.Single(item => item.Version == sourceIdentity.Version && string.Equals(item.ManifestSha256, sourceIdentity.ReleaseManifestSha256, StringComparison.OrdinalIgnoreCase));
-        RebaseDocument(document, Join(root, "v/" + Uri.EscapeDataString(release.Version)), release.UsesExportRoot);
+        var mount = Join(root, "v/" + Uri.EscapeDataString(release.Version));
+        RebaseDocument(document, mount, release.UsesExportRoot);
+        var viewerScripts = BindFenceModuleIntegrity(document, mount, release.FilePins!);
         var sourceKey = DocConceptIdentityIndex.CreateSourceKey(config.InstanceId, sourceIdentity);
         var choiceLinks = new List<DocConceptChoiceLink>();
         foreach (var target in releases.Where(item => item.IsPublic && item.Version != sourceIdentity.Version))
@@ -609,7 +611,7 @@ internal static class ReleaseDocsStaticConceptPublication
                 && origin.Scheme is "http" or "https") target = origin.GetLeftPart(UriPartial.Authority) + target;
             canonical.SetAttribute("href", target);
         }
-        var policy = StaticPolicy(document);
+        var policy = StaticPolicy(document, viewerScripts);
         var completeAddedBytes = Encoding.UTF8.GetByteCount(policy) + (long)markup.Utf8Bytes;
         if (completeAddedBytes > limit) throw new DocConceptArtifactOverflowException(completeAddedBytes, limit);
         var policyElement = parser.ParseFragment(policy, document.Head).OfType<IElement>().Single();
@@ -671,12 +673,38 @@ internal static class ReleaseDocsStaticConceptPublication
     /// <summary>The build-owned existing theme bootstrap hash; the Docs parity test binds it to the theme package.</summary>
     internal const string ThemeBootstrapHash = "sha256-+j2Lg3GeG7Bz0atNRFfABL82+IWJ7cDIZxWaD7ngdio=";
 
-    private static string StaticPolicy(IDocument? document = null)
+    private static IReadOnlyCollection<string> BindFenceModuleIntegrity(
+        IDocument document,
+        string mount,
+        IReadOnlyDictionary<string, StaticFilePin> filePins)
+    {
+        var viewerScripts = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var script in document.QuerySelectorAll(DocFenceArchiveModule.Selector))
+        {
+            var integrity = DocFenceArchiveModule.GetIntegrity(
+                script.GetAttribute("src"),
+                mount,
+                script.GetAttribute(DocFenceArchiveModule.ProviderAttribute),
+                script.GetAttribute(DocFenceArchiveModule.AssetAttribute),
+                member => filePins.TryGetValue(member, out var pin) ? pin.Sha256 : null);
+            if (integrity is not null)
+            {
+                script.SetAttribute("integrity", integrity);
+                viewerScripts.Add(integrity);
+            }
+        }
+
+        return viewerScripts;
+    }
+
+    private static string StaticPolicy(IDocument? document = null, IReadOnlyCollection<string>? viewerScripts = null)
     {
         var sources = new List<string> { "'" + DocConceptSwitchRuntime.RuntimeCspHashSource + "'" };
         if (document?.QuerySelectorAll("script[data-as-theme-preference-bootstrap]")
                 .Any(script => Hash(script.TextContent) == ThemeBootstrapHash) == true)
             sources.Add("'" + ThemeBootstrapHash + "'");
+        if (viewerScripts is not null)
+            sources.AddRange(viewerScripts.Select(integrity => "'" + integrity + "'"));
         var styles = document is null ? [] : document.QuerySelectorAll("style").Select(style => Hash(style.TextContent))
             .Concat(document.QuerySelectorAll("[style]").Select(element => Hash(element.GetAttribute("style")!)))
             .Distinct(StringComparer.Ordinal).ToArray();

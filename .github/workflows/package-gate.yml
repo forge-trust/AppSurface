@@ -116,6 +116,8 @@ jobs:
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/coverage-cli-consumer-proof/consumer/TestResults/**
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/coverage-cli-consumer-proof/logs/**
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.md
+            ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.likec4.md
+            ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.likec4.browser.trx
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/NuGet.config
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/Docs.ConsumerProof.csproj
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/packages.lock.json

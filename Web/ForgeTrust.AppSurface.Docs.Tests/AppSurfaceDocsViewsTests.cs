@@ -4337,6 +4337,30 @@ public class AppSurfaceDocsViewsTests
     }
 
     [Fact]
+    public async Task DetailsView_ShouldPreservePathBase_ForTrustedFenceModuleScripts()
+    {
+        using var services = CreateServiceProvider(CreateDocs());
+        var doc = new DocNode(
+            "LikeC4 guide",
+            "guides/likec4.md",
+            """
+            <div data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1" data-appsurfacedocs-fence-payload="{}"></div>
+            <script type="module" src="/docs/_fence-assets/testviz/module-v1.js" data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1"></script>
+            """);
+
+        var html = await RenderViewAsync(
+            services,
+            "/Views/Docs/Details.cshtml",
+            CreateDetailsViewModel(doc),
+            configureHttpContext: httpContext => httpContext.Request.PathBase = "/tenant");
+        var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(html);
+
+        var module = document.QuerySelector("script[type='module'][data-appsurfacedocs-fence-provider='testviz']");
+        Assert.NotNull(module);
+        Assert.Equal("/tenant/docs/_fence-assets/testviz/module-v1.js", module!.GetAttribute("src"));
+    }
+
+    [Fact]
     public async Task DetailsView_ShouldLeaveProtocolRelativeSymbolSourceLinksUnchanged_WhenPathBaseExists()
     {
         using var services = CreateServiceProvider(CreateDocs());

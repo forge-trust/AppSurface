@@ -28,6 +28,7 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
     private readonly Func<string, CancellationToken, Task<byte[]>> _readAllBytesAsync;
     private readonly AppSurfaceDocsHarvestPathPolicy _pathPolicy;
     private readonly AppSurfaceDocsOptions _options;
+    private readonly AppSurfaceDocsMarkdownFenceProviderSet? _markdownFenceProviders;
     private IReadOnlyList<DocHarvestDiagnostic> _lastDiagnostics = [];
 
     /// <summary>
@@ -94,6 +95,22 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
             CreateDefaultHighlighter(loggerFactory),
             options,
             pathPolicy)
+    {
+    }
+
+    internal MarkdownHarvester(
+        ILogger<MarkdownHarvester> logger,
+        ILoggerFactory loggerFactory,
+        AppSurfaceDocsOptions options,
+        AppSurfaceDocsHarvestPathPolicy pathPolicy,
+        AppSurfaceDocsMarkdownFenceProviderSet markdownFenceProviders)
+        : this(
+            logger,
+            File.ReadAllTextAsync,
+            CreateDefaultHighlighter(loggerFactory),
+            options,
+            pathPolicy,
+            markdownFenceProviders: markdownFenceProviders)
     {
     }
 
@@ -231,6 +248,7 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
     /// <param name="options">AppSurface Docs options that provide Markdown resource limits.</param>
     /// <param name="pathPolicy">Shared harvest path policy used to decide which Markdown candidates publish.</param>
     /// <param name="readAllBytesAsync">Optional delegate used to read original Markdown bytes when source capture is enabled.</param>
+    /// <param name="markdownFenceProviders">Optional provider set used to render explicitly registered Markdown fence directives.</param>
     /// <remarks>
     /// This overload is the internal test seam for combining custom readers, highlighters, options, and path policy.
     /// Simpler overloads should be preferred when their defaults match the scenario because they keep tests focused on
@@ -242,7 +260,8 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
         IAppSurfaceDocsCodeHighlighter codeHighlighter,
         AppSurfaceDocsOptions options,
         AppSurfaceDocsHarvestPathPolicy pathPolicy,
-        Func<string, CancellationToken, Task<byte[]>>? readAllBytesAsync = null)
+        Func<string, CancellationToken, Task<byte[]>>? readAllBytesAsync = null,
+        AppSurfaceDocsMarkdownFenceProviderSet? markdownFenceProviders = null)
     {
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(readAllTextAsync);
@@ -255,6 +274,7 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
         _readAllBytesAsync = readAllBytesAsync ?? File.ReadAllBytesAsync;
         _pathPolicy = pathPolicy;
         _options = options;
+        _markdownFenceProviders = markdownFenceProviders;
         _pipeline = new MarkdownPipelineBuilder()
             .UseAdvancedExtensions()
             .Use(new AppSurfaceDocsCodeBlockMarkdownExtension(codeHighlighter))
@@ -424,8 +444,14 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
                         title = string.IsNullOrEmpty(parentDir) ? "Home" : Path.GetFileName(parentDir);
                     }
 
+                    var fenceRenderPlan = _markdownFenceProviders?.Render(
+                                              markdownBody,
+                                              relativePath,
+                                              frontMatterResult.MarkdownBodySourceLineOffset)
+                                          ?? AppSurfaceDocsMarkdownFenceRenderPlan.Unchanged(markdownBody);
+                    diagnostics.AddRange(fenceRenderPlan.Diagnostics);
                     var richTabs = AppSurfaceDocsRichAuthoringSyntax.RenderValidTabs(
-                        markdownBody,
+                        fenceRenderPlan.Markdown,
                         relativePath,
                         panelMarkdown => Markdown.ToHtml(
                             Markdown.Parse(
@@ -459,7 +485,8 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
                             Metadata: metadata,
                             Outline: outline)
                         {
-                            RichAuthoringTabsTokens = richTabs.Tokens
+                            RichAuthoringTabsTokens = richTabs.Tokens,
+                            MarkdownFenceMounts = fenceRenderPlan.Mounts
                         });
                     if (progress is not null)
                     {

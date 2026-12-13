@@ -311,6 +311,14 @@ internal sealed class DocsSearchIndexProjectionCache
 /// </remarks>
 internal sealed record MarkdownDownloadSource(byte[] Bytes, string CanonicalPath);
 
+/// <summary>Read-only export projections captured from one pinned Docs snapshot.</summary>
+internal sealed record AppSurfaceDocsPinnedExportSnapshot(
+    string SnapshotId,
+    IReadOnlyList<DocNode> Docs,
+    AppSurfaceDocsRouteManifest RouteManifest,
+    IReadOnlyList<AppSurfaceDocsConceptExportPage> ConceptPages,
+    DocHarvestHealthSnapshot Health);
+
 /// <summary>
 /// Service responsible for aggregating documentation from multiple harvesters and caching the results.
 /// </summary>
@@ -347,6 +355,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly Guid _cacheScope = Guid.NewGuid();
     private readonly object _markdownDownloadSourcesGate = new();
+    private CachedDocsSnapshot? _projectExportSnapshot;
     private long _cacheGeneration;
     private long _nextSnapshotSequence;
     private long _lastPublishedSnapshotSequence;
@@ -1058,6 +1067,45 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        return BuildConceptExportPages(snapshot);
+    }
+
+    /// <summary>
+    /// Pins one immutable Docs snapshot for the lifetime of a project-backed export host and returns all export facts
+    /// projected from that exact snapshot.
+    /// </summary>
+    /// <remarks>
+    /// Once pinned, ordinary page, route, health, and Markdown-fence asset reads on this aggregator resolve through the
+    /// pinned snapshot. Cache invalidation cannot replace it while the export child remains alive. The short-lived
+    /// project-export host owns the pin until its process exits.
+    /// </remarks>
+    /// <param name="cancellationToken">Token observed while waiting for snapshot generation.</param>
+    /// <returns>All export-facing projections from the same snapshot sequence.</returns>
+    internal async Task<AppSurfaceDocsPinnedExportSnapshot> PinProjectExportSnapshotAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        var pinned = Interlocked.CompareExchange(ref _projectExportSnapshot, snapshot, null);
+        if (pinned is not null && !ReferenceEquals(pinned, snapshot))
+        {
+            throw new InvalidOperationException("This Docs runtime already pinned a different snapshot for project export.");
+        }
+
+        var health = snapshot.HarvestHealth with
+        {
+            Harvesters = snapshot.HarvestHealth.Harvesters.ToArray(),
+            Diagnostics = snapshot.HarvestHealth.Diagnostics.ToArray()
+        };
+        return new AppSurfaceDocsPinnedExportSnapshot(
+            snapshot.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            snapshot.DocsByPath.Values.OrderBy(node => node.Path).ToArray(),
+            snapshot.RouteManifest,
+            BuildConceptExportPages(snapshot),
+            health);
+    }
+
+    private static IReadOnlyList<AppSurfaceDocsConceptExportPage> BuildConceptExportPages(CachedDocsSnapshot snapshot)
+    {
         var landingSourcePaths = snapshot.PublicSections
             .Where(section => section.LandingDoc is not null)
             .Select(section => section.LandingDoc!.Path)
@@ -1236,8 +1284,13 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     /// <see cref="AppSurfaceDocsOptions.CacheExpirationMinutes"/>.
     /// </remarks>
     /// <returns>A cached snapshot containing both docs and search-index payload.</returns>
-    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshDownloadSources = false) =>
-        HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshDownloadSources));
+    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshDownloadSources = false)
+    {
+        var pinned = Volatile.Read(ref _projectExportSnapshot);
+        return pinned is not null
+            ? Task.FromResult(pinned)
+            : HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshDownloadSources));
+    }
 
     private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForFreshDownloadSources)
     {
@@ -1423,8 +1476,17 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                     var sanitizedContent = string.IsNullOrEmpty(n.Content)
                         ? string.Empty
                         : _sanitizer.Sanitize(n.Content) ?? string.Empty;
+                    var materializedFenceContent = AppSurfaceDocsMarkdownFenceProviderSet.MaterializeAfterSanitization(
+                        sanitizedContent,
+                        n.MarkdownFenceMounts);
 
-                    return n with { Content = sanitizedContent, CanonicalPath = null };
+                    return n with
+                    {
+                        Content = materializedFenceContent.Content,
+                        CanonicalPath = null,
+                        MarkdownFenceAssets = materializedFenceContent.Assets,
+                        MarkdownFenceMounts = null
+                    };
                 })
             .ToList();
 
@@ -1998,6 +2060,13 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 or DocHarvestDiagnosticCodes.JavaScriptMalformedPublicDoclet
                 or DocHarvestDiagnosticCodes.JavaScriptLifecycleConflict
                 or DocHarvestDiagnosticCodes.JavaScriptMalformedLifecycle);
+        }
+
+        if (harvester is MarkdownHarvester && ParticipatesInStrictHealth(harvester))
+        {
+            return diagnostics.FirstOrDefault(static diagnostic =>
+                diagnostic.Code.StartsWith("appsurfacedocs.markdown_fence.", StringComparison.Ordinal)
+                && diagnostic.Severity >= DocHarvestDiagnosticSeverity.Error);
         }
 
         if (harvester is not PythonDocHarvester || !ParticipatesInStrictHealth(harvester))
@@ -3623,7 +3692,8 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                         RichAuthoringTabsTokens = (namespaceNode.RichAuthoringTabsTokens ?? [])
                             .Concat(readmeNode.RichAuthoringTabsTokens ?? [])
                             .Distinct(StringComparer.Ordinal)
-                            .ToArray()
+                            .ToArray(),
+                        MarkdownFenceAssets = MergeMarkdownFenceAssets(namespaceNode, readmeNode)
                     };
 
                     var typedNamespaceIndex = nodes.FindIndex(n => string.Equals(n.Path, namespaceNode.Path, StringComparison.OrdinalIgnoreCase));
@@ -3665,7 +3735,8 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                     RichAuthoringTabsTokens = (namespaceNode.RichAuthoringTabsTokens ?? [])
                         .Concat(readmeNode.RichAuthoringTabsTokens ?? [])
                         .Distinct(StringComparer.Ordinal)
-                        .ToArray()
+                        .ToArray(),
+                    MarkdownFenceAssets = MergeMarkdownFenceAssets(namespaceNode, readmeNode)
                 };
 
                 var namespaceIndex = nodes.FindIndex(n => string.Equals(n.Path, namespaceNode.Path, StringComparison.OrdinalIgnoreCase));
@@ -3679,6 +3750,16 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         }
 
         return diagnostics;
+    }
+
+    private static IReadOnlyList<AppSurfaceDocsMarkdownFencePageAssetReference> MergeMarkdownFenceAssets(
+        DocNode first,
+        DocNode second)
+    {
+        return (first.MarkdownFenceAssets ?? [])
+            .Concat(second.MarkdownFenceAssets ?? [])
+            .DistinctBy(asset => (asset.ProviderId, asset.AssetId, asset.RoutePath))
+            .ToArray();
     }
 
     private static string BuildTypedNamespaceReaderText(

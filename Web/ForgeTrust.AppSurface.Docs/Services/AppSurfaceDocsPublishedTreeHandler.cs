@@ -5,6 +5,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using AngleSharp;
+using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
 using ForgeTrust.AppSurface.ReleaseContracts;
 using ForgeTrust.AppSurface.Web.Theming;
@@ -540,7 +542,8 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
             || string.Equals(path, "outline-client.js", StringComparison.OrdinalIgnoreCase)
             || string.Equals(path, "rich-authoring-client.js", StringComparison.OrdinalIgnoreCase)
             || string.Equals(path, "minisearch.min.js", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(path, "search-index.json", StringComparison.OrdinalIgnoreCase))
+            || string.Equals(path, "search-index.json", StringComparison.OrdinalIgnoreCase)
+            || DocFenceArchiveModule.IsModulePath(path))
         {
             return true;
         }
@@ -732,7 +735,16 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
                 rewrittenHtml = _conceptSwitching.RewriteGuide(
                     httpContext, mount, relativeFilePath, rewrittenHtml, _logger);
             }
-            SetSuccessHeaders(httpContext, contentType, fileInfo, relativeFilePath, rewrittenHtml);
+            IReadOnlyCollection<string> viewerScripts = [];
+            if (mount.VerifiedReleaseArchive is { } archive
+                && archive.FrozenRouteManifest.HtmlUsesExportRootUrls
+                && rewrittenHtml.Contains(DocFenceArchiveModule.ProviderAttribute, StringComparison.Ordinal))
+            {
+                var mountPath = httpContext.Request.PathBase.Add(new PathString(mount.MountRootPath)).Value!;
+                (rewrittenHtml, viewerScripts) = BindFenceModuleIntegrity(rewrittenHtml, mountPath, archive);
+            }
+
+            SetSuccessHeaders(httpContext, contentType, fileInfo, relativeFilePath, rewrittenHtml, viewerScripts);
             await WriteUtf8TextAsync(httpContext, rewrittenHtml, contentType);
             return;
         }
@@ -867,7 +879,8 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         string contentType,
         IFileInfo fileInfo,
         string relativeFilePath,
-        string? html = null)
+        string? html = null,
+        IReadOnlyCollection<string>? viewerScripts = null)
     {
         httpContext.Response.StatusCode = StatusCodes.Status200OK;
         httpContext.Response.ContentType = contentType;
@@ -882,7 +895,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         {
             ArgumentNullException.ThrowIfNull(html);
             httpContext.Response.Headers["Content-Security-Policy"] = BuildHtmlContentSecurityPolicy(
-                html, AppSurfaceDocsConceptSwitching.IsRuntimeAuthorized(httpContext));
+                html, AppSurfaceDocsConceptSwitching.IsRuntimeAuthorized(httpContext), viewerScripts ?? []);
         }
         else if (IsSvgPath(relativeFilePath))
         {
@@ -890,7 +903,35 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         }
     }
 
-    private static string BuildHtmlContentSecurityPolicy(string html, bool authorizeSwitchRuntime)
+    private static (string Html, IReadOnlyCollection<string> ViewerScripts) BindFenceModuleIntegrity(
+        string html,
+        string mount,
+        AppSurfaceDocsVerifiedReleaseArchive archive)
+    {
+        var document = new HtmlParser().ParseDocument(html);
+        var viewerScripts = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var script in document.QuerySelectorAll(DocFenceArchiveModule.Selector))
+        {
+            var integrity = DocFenceArchiveModule.GetIntegrity(
+                script.GetAttribute("src"),
+                mount,
+                script.GetAttribute(DocFenceArchiveModule.ProviderAttribute),
+                script.GetAttribute(DocFenceArchiveModule.AssetAttribute),
+                member => archive.TryGetFile(member, out var file) ? file.Sha256 : null);
+            if (integrity is not null)
+            {
+                script.SetAttribute("integrity", integrity);
+                viewerScripts.Add(integrity);
+            }
+        }
+
+        return viewerScripts.Count > 0 ? (document.ToHtml(), viewerScripts) : (html, viewerScripts);
+    }
+
+    private static string BuildHtmlContentSecurityPolicy(
+        string html,
+        bool authorizeSwitchRuntime,
+        IReadOnlyCollection<string> viewerScripts)
     {
         var document = new HtmlParser().ParseDocument(html);
         var switchEnabled = authorizeSwitchRuntime && document.QuerySelectorAll("script[data-docs-switch-runtime]").Any(script =>
@@ -906,7 +947,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
                 ToCspSha256(script.TextContent),
                 AppSurfaceThemePreferenceCsp.ScriptHash,
                 StringComparison.Ordinal));
-        if (!bootstrapEnabled && !switchEnabled)
+        if (!bootstrapEnabled && !switchEnabled && viewerScripts.Count == 0)
         {
             // Existing published trees may carry host-authored inline styles outside the Docs/theme markers. Preserve
             // their established CSP until a preference bootstrap opts the document into the strict, hash-complete path.
@@ -925,6 +966,10 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         var builder = new StringBuilder("sandbox allow-same-origin allow-scripts; default-src 'self'; script-src");
         if (bootstrapEnabled) builder.Append(" '").Append(AppSurfaceThemePreferenceCsp.ScriptHash).Append('\'');
         if (switchEnabled) builder.Append(" '").Append(DocConceptSwitchRuntime.RuntimeCspHashSource).Append('\'');
+        foreach (var viewerScript in viewerScripts)
+        {
+            builder.Append(" '").Append(viewerScript).Append('\'');
+        }
         builder.Append("; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'");
         if (styleHashes.Length > 0)
         {

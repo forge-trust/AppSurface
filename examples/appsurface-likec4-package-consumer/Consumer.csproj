@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ForgeTrust.AppSurface.Docs" Version="$(AppSurfacePackageVersion)" />
+    <PackageReference Include="ForgeTrust.AppSurface.Docs.LikeC4" Version="$(AppSurfacePackageVersion)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AppSurfaceDocsLikeC4Project Include="Architecture" Name="razorwire" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="architecture.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

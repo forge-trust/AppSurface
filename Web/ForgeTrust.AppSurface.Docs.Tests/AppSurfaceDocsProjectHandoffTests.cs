@@ -1,0 +1,674 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using FakeItEasy;
+using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.Docs.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Routing.Patterns;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace ForgeTrust.AppSurface.Docs.Tests;
+
+public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
+{
+    private const string ModuleSource = "export default { name: 'handoff-fixture' };";
+    private const string ModuleAssetId = "module-v1";
+    private const string ModuleProviderId = "handofftest";
+    private readonly string _root = Directory.CreateTempSubdirectory("appsurface-project-handoff-").FullName;
+
+    [Fact]
+    public void AddAppSurfaceDocsProjectExportHandoff_ShouldRegisterProducerAndDeduplicatingEndpointRegistry()
+    {
+        var services = new ServiceCollection();
+        services.AddAppSurfaceDocsProjectExportHandoff();
+        services.AddAppSurfaceDocsProjectExportHandoff();
+
+        var producer = Assert.Single(services, descriptor =>
+            descriptor.ServiceType == typeof(IHostedService)
+            && descriptor.ImplementationType == typeof(AppSurfaceDocsProjectHandoffService));
+        Assert.Equal(ServiceLifetime.Singleton, producer.Lifetime);
+
+        using var serviceProvider = services.BuildServiceProvider();
+        var registry = serviceProvider.GetRequiredService<AppSurfaceDocsProjectExportEndpointRegistry>();
+        var endpoints = CreateExportEndpoints("default", allowAnonymous: true);
+        var routeBuilder = CreateEndpointRouteBuilder(endpoints);
+
+        registry.Register(routeBuilder);
+        registry.Register(routeBuilder);
+
+        Assert.Equal(4, registry.GetEndpoints().Count);
+    }
+
+    [Fact]
+    public void HandoffService_ShouldValidateConstructorDependencies()
+    {
+        var configuration = new ConfigurationBuilder().Build();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        using var applicationLifetime = new TestHostApplicationLifetime();
+        var logger = NullLogger<AppSurfaceDocsProjectHandoffService>.Instance;
+
+        Assert.Throws<ArgumentNullException>(() =>
+            new AppSurfaceDocsProjectHandoffService(null!, services, applicationLifetime, logger));
+        Assert.Throws<ArgumentNullException>(() =>
+            new AppSurfaceDocsProjectHandoffService(configuration, null!, applicationLifetime, logger));
+        Assert.Throws<ArgumentNullException>(() =>
+            new AppSurfaceDocsProjectHandoffService(configuration, services, null!, logger));
+        Assert.Throws<ArgumentNullException>(() =>
+            new AppSurfaceDocsProjectHandoffService(configuration, services, applicationLifetime, null!));
+    }
+
+    [Fact]
+    public async Task StartedAsync_WithoutHandoffMode_ShouldLeaveReceiptDestinationUntouched()
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration(mode: null, destination);
+        using var serviceProvider = new ServiceCollection().BuildServiceProvider();
+
+        await RunAfterApplicationStartedAsync(configuration, serviceProvider);
+
+        Assert.False(File.Exists(destination));
+    }
+
+    [Fact]
+    public async Task StartedAsync_PreviewMode_ShouldPublishTheSelectedDocsRootWithoutExportMetadata()
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("preview", destination, "preview-run");
+        await using var serviceProvider = BuildDocsServices(configuration);
+
+        await RunAfterApplicationStartedAsync(configuration, serviceProvider, startedBeforeHostedService: true);
+
+        using var receipt = await ReadReceiptAsync(destination);
+        var document = receipt.RootElement;
+        Assert.Equal(1, document.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal("preview", document.GetProperty("mode").GetString());
+        Assert.Equal("preview-run", document.GetProperty("runId").GetString());
+        Assert.Equal("default", document.GetProperty("instanceName").GetString());
+        Assert.Equal("/manuals/next", document.GetProperty("docsRootPath").GetString());
+        Assert.False(document.TryGetProperty("routeRootPath", out _));
+        Assert.False(document.TryGetProperty("routes", out _));
+        Assert.False(document.TryGetProperty("assets", out _));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                File.GetUnixFileMode(destination));
+        }
+    }
+
+    [Fact]
+    public async Task StartedAsync_CanceledBeforeApplicationStarted_ShouldNotPublishReceipt()
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("preview", destination, "canceled-run");
+        using var serviceProvider = new ServiceCollection().BuildServiceProvider();
+        using var applicationLifetime = new TestHostApplicationLifetime();
+        using var handoff = new AppSurfaceDocsProjectHandoffService(
+            configuration,
+            serviceProvider,
+            applicationLifetime,
+            NullLogger<AppSurfaceDocsProjectHandoffService>.Instance);
+
+        await handoff.StartAsync(CancellationToken.None);
+        await handoff.StopAsync(CancellationToken.None);
+
+        Assert.True(handoff.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.False(File.Exists(destination));
+    }
+
+    [Fact]
+    public async Task StartedAsync_ReceiptMoveFailure_ShouldRemoveTemporaryReceipt()
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        Directory.CreateDirectory(destination);
+        var configuration = CreateConfiguration("preview", destination, "move-failure-run");
+        using var serviceProvider = BuildDocsServices(configuration);
+
+        var error = await Record.ExceptionAsync(() => RunAfterApplicationStartedAsync(configuration, serviceProvider));
+
+        Assert.NotNull(error);
+        Assert.True(Directory.Exists(destination));
+        Assert.Empty(Directory.EnumerateFiles(HandoffDirectory, "handoff-*.tmp"));
+    }
+
+    [Fact]
+    public async Task StartedAsync_EligibleExport_ShouldPublishPinnedRouteConceptAndAssetMetadata()
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "export-run");
+        var otherInstanceEndpoints = CreateExportEndpoints("private", allowAnonymous: false);
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            new HandoffTestFenceProvider(ModuleAssetId, Encoding.UTF8.GetBytes(ModuleSource)),
+            [.. CreateExportEndpoints("default", allowAnonymous: true, includeInstanceMetadata: false), .. otherInstanceEndpoints],
+            restrictiveFallback: true);
+
+        await RunAfterApplicationStartedAsync(configuration, serviceProvider);
+
+        using var receipt = await ReadReceiptAsync(destination);
+        var document = receipt.RootElement;
+        Assert.True(document.GetProperty("exportEligible").GetBoolean());
+        Assert.Equal("export-run", document.GetProperty("runId").GetString());
+        Assert.Equal("default", document.GetProperty("instanceName").GetString());
+        Assert.Equal("/manuals/next", document.GetProperty("docsRootPath").GetString());
+        Assert.Equal("/manuals", document.GetProperty("routeRootPath").GetString());
+
+        var route = Assert.Single(document.GetProperty("routes").EnumerateArray());
+        Assert.Equal("Guide.md", route.GetProperty("sourcePath").GetString());
+        Assert.True(route.GetProperty("sourcePathIsMarkdown").GetBoolean());
+        var canonicalRoute = route.GetProperty("canonicalRoutePath").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(canonicalRoute));
+
+        var concept = Assert.Single(document.GetProperty("concepts").EnumerateArray());
+        Assert.Equal(canonicalRoute, concept.GetProperty("canonicalRoutePath").GetString());
+        Assert.Equal("Architecture", concept.GetProperty("title").GetString());
+
+        var asset = Assert.Single(document.GetProperty("assets").EnumerateArray());
+        var expectedHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(ModuleSource)));
+        Assert.Equal(ModuleProviderId, asset.GetProperty("providerId").GetString());
+        Assert.Equal(ModuleAssetId, asset.GetProperty("assetId").GetString());
+        Assert.Equal("/manuals/next/_fence-assets/handofftest/module-v1.js", asset.GetProperty("routePath").GetString());
+        Assert.Equal(Encoding.UTF8.GetByteCount(ModuleSource), asset.GetProperty("length").GetInt64());
+        Assert.Equal(expectedHash, asset.GetProperty("sha256").GetString());
+        Assert.Equal("text/javascript", asset.GetProperty("contentType").GetString());
+
+        var expectedGeneration = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(
+        [
+            new AppSurfaceDocsProjectHandoffAsset(
+                ModuleProviderId,
+                ModuleAssetId,
+                "/manuals/next/_fence-assets/handofftest/module-v1.js",
+                Encoding.UTF8.GetByteCount(ModuleSource),
+                expectedHash,
+                "text/javascript")
+        ]);
+        Assert.Equal(expectedGeneration, document.GetProperty("assetGenerationId").GetString());
+        Assert.Matches("^[a-f0-9]{64}$", document.GetProperty("snapshotId").GetString());
+        Assert.True(document.GetProperty("maxRewrittenFileSizeBytes").GetInt32() > 0);
+    }
+
+    [Fact]
+    public async Task StartedAsync_RestrictiveFallbackDenial_ShouldOmitRouteAndAssetMetadata()
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "denied-run");
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            new HandoffTestFenceProvider(ModuleAssetId, Encoding.UTF8.GetBytes(ModuleSource)),
+            CreateExportEndpoints("default", allowAnonymous: false),
+            restrictiveFallback: true);
+
+        await RunAfterApplicationStartedAsync(configuration, serviceProvider);
+
+        using var receipt = await ReadReceiptAsync(destination);
+        var document = receipt.RootElement;
+        Assert.False(document.GetProperty("exportEligible").GetBoolean());
+        Assert.Contains("protected by a host authorization policy", document.GetProperty("rejection").GetString(), StringComparison.OrdinalIgnoreCase);
+        Assert.False(document.TryGetProperty("snapshotId", out _));
+        Assert.False(document.TryGetProperty("assetGenerationId", out _));
+        Assert.False(document.TryGetProperty("routes", out _));
+        Assert.False(document.TryGetProperty("concepts", out _));
+        Assert.False(document.TryGetProperty("diagnostics", out _));
+        Assert.False(document.TryGetProperty("assets", out _));
+    }
+
+    [Fact]
+    public async Task StartedAsync_StrictExport_ShouldProjectFenceDiagnosticsAndRejectTheSnapshot()
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "strict-run", strict: true);
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            new HandoffTestFenceProvider(
+                "../module",
+                Encoding.UTF8.GetBytes(ModuleSource),
+                diagnostics:
+                [
+                    new AppSurfaceDocsMarkdownFenceDiagnostic(
+                        "appsurfacedocs.markdown_fence.handofftest.bad diagnostic",
+                        DocHarvestDiagnosticSeverity.Error,
+                        "Provider diagnostic.",
+                        "The fixture supplied an unusual diagnostic code.",
+                        "Use a stable diagnostic code."),
+                    .. Enumerable.Range(1, 8).Select(index => new AppSurfaceDocsMarkdownFenceDiagnostic(
+                        $"appsurfacedocs.markdown_fence.handofftest.code_{index}",
+                        DocHarvestDiagnosticSeverity.Error,
+                        $"Provider diagnostic {index}.",
+                        "The fixture supplied a diagnostic.",
+                        "Use a stable diagnostic code.")),
+                    new AppSurfaceDocsMarkdownFenceDiagnostic(
+                        "appsurfacedocs.markdown_fence.handofftest.warning",
+                        DocHarvestDiagnosticSeverity.Warning,
+                        "Provider warning.",
+                        "The fixture supplied a warning.",
+                        "Review the warning.")
+                ]),
+            CreateExportEndpoints("default", allowAnonymous: true));
+
+        await RunAfterApplicationStartedAsync(configuration, serviceProvider);
+
+        using var receipt = await ReadReceiptAsync(destination);
+        var document = receipt.RootElement;
+        Assert.False(document.GetProperty("exportEligible").GetBoolean());
+        Assert.Contains("strict export", document.GetProperty("rejection").GetString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            "appsurfacedocs.markdown_fence.handofftest.bad?diagnostic",
+            document.GetProperty("rejection").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("handofftest.code_7", document.GetProperty("rejection").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("handofftest.code_8", document.GetProperty("rejection").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("handofftest.warning", document.GetProperty("rejection").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "appsurfacedocs.markdown_fence.handofftest.invalid_mount_data",
+            document.GetProperty("rejection").GetString(),
+            StringComparison.Ordinal);
+        Assert.Empty(document.GetProperty("assets").EnumerateArray());
+        Assert.Contains(
+            document.GetProperty("diagnostics").EnumerateArray(),
+            diagnostic => diagnostic.GetProperty("code").GetString()
+                == "appsurfacedocs.markdown_fence.handofftest.invalid_mount_data");
+    }
+
+    [Fact]
+    public async Task StartedAsync_StrictExport_ShouldRejectFailedHarvestHealthWithHardDiagnosticCodes()
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "failed-harvest-run", strict: true);
+        using var serviceProvider = BuildDocsServices(
+            configuration,
+            endpoints: CreateExportEndpoints("default", allowAnonymous: true),
+            harvesters: [new FailedHandoffHarvester()]);
+
+        await RunAfterApplicationStartedAsync(configuration, serviceProvider);
+
+        using var receipt = await ReadReceiptAsync(destination);
+        var document = receipt.RootElement;
+        Assert.False(document.GetProperty("exportEligible").GetBoolean());
+        Assert.Contains("Failing diagnostic codes include", document.GetProperty("rejection").GetString(), StringComparison.Ordinal);
+        Assert.Contains(
+            document.GetProperty("diagnostics").EnumerateArray(),
+            diagnostic => diagnostic.GetProperty("severity").GetString() is "Error" or "Fatal");
+    }
+
+    [Fact]
+    public async Task StartedAsync_OversizedReferencedAsset_ShouldFailWithoutPublishingPartialReceipt()
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "oversized-run");
+        var provider = new HandoffTestFenceProvider(ModuleAssetId, new byte[32 * 1024 * 1024 + 1]);
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            provider,
+            CreateExportEndpoints("default", allowAnonymous: true));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, serviceProvider));
+
+        Assert.Contains("module asset exceeds", error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(destination));
+    }
+
+    [Fact]
+    public async Task StartedAsync_MissingReferencedAsset_ShouldFailWithoutPublishingReceipt()
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "missing-asset-run");
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            new HandoffTestFenceProvider(
+                ModuleAssetId,
+                Encoding.UTF8.GetBytes(ModuleSource),
+                returnAsset: false),
+            CreateExportEndpoints("default", allowAnonymous: true));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, serviceProvider));
+
+        Assert.Contains("is missing from its selected Docs instance", error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(destination));
+    }
+
+    [Fact]
+    public void ComputeGenerationId_ShouldBeStableAcrossAssetOrdering()
+    {
+        var assets = new[]
+        {
+            new AppSurfaceDocsProjectHandoffAsset("second", "module-b", "/docs/b.js", 2, "b", "text/javascript"),
+            new AppSurfaceDocsProjectHandoffAsset("first", "module-a", "/docs/a.js", 1, "a", "text/javascript")
+        };
+
+        Assert.Equal(
+            AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets),
+            AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets.Reverse().ToArray()));
+        Assert.Matches("^[a-f0-9]{64}$", AppSurfaceDocsProjectHandoffService.ComputeGenerationId([]));
+    }
+
+    [Theory]
+    [InlineData("unsupported", "valid", "run-1", "The project handoff mode is unsupported.")]
+    [InlineData("preview", "valid", "../unsafe", "destination or run identity is missing or invalid")]
+    [InlineData("preview", "valid", " ", "destination or run identity is missing or invalid")]
+    [InlineData("preview", "valid", "too-long", "destination or run identity is missing or invalid")]
+    [InlineData("preview", "missing-path", "run-1", "destination or run identity is missing or invalid")]
+    [InlineData("preview", "wrong-name", "run-1", "must be the private handoff.json file")]
+    [InlineData("preview", "missing-directory", "run-1", "directory does not exist")]
+    public async Task StartedAsync_MalformedConfiguration_ShouldFailBeforeWritingReceipt(
+        string mode,
+        string destinationKind,
+        string? runId,
+        string message)
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = destinationKind switch
+        {
+            "valid" => TestPathUtils.PathUnder(HandoffDirectory, "handoff.json"),
+            "missing-path" => null,
+            "wrong-name" => TestPathUtils.PathUnder(HandoffDirectory, "receipt.json"),
+            "missing-directory" => TestPathUtils.PathUnder(
+                TestPathUtils.PathUnder(_root, "missing"),
+                "handoff.json"),
+            _ => TestPathUtils.PathUnder(HandoffDirectory, "handoff.json")
+        };
+        var configuredRunId = runId == "too-long" ? new string('a', 65) : runId;
+        var configuration = CreateConfiguration(mode, destination, configuredRunId);
+        using var serviceProvider = new ServiceCollection().BuildServiceProvider();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, serviceProvider));
+
+        Assert.Contains(message, error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(destination));
+    }
+
+    private string SourceRoot => TestPathUtils.PathUnder(_root, "source");
+
+    private string HandoffDirectory => TestPathUtils.PathUnder(_root, "private");
+
+    private IConfiguration CreateConfiguration(
+        string? mode,
+        string? destination,
+        string? runId = "handoff-run",
+        bool strict = false)
+    {
+        var values = new Dictionary<string, string?>
+        {
+            ["AppSurfaceDocs:Source:RepositoryRoot"] = SourceRoot,
+            ["AppSurfaceDocs:Routing:RouteRootPath"] = "/manuals",
+            ["AppSurfaceDocs:Routing:DocsRootPath"] = "/manuals/next",
+            [AppSurfaceDocsProjectHandoffService.RunIdConfigurationKey] = runId,
+            [AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey] = "default",
+            [AppSurfaceDocsProjectHandoffService.StrictConfigurationKey] = strict.ToString()
+        };
+        if (mode is not null)
+        {
+            values[AppSurfaceDocsProjectHandoffService.ModeConfigurationKey] = mode;
+        }
+
+        if (destination is not null)
+        {
+            values[AppSurfaceDocsProjectHandoffService.PathConfigurationKey] = destination;
+        }
+
+        return new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+    }
+
+    private ServiceProvider BuildDocsServices(
+        IConfiguration configuration,
+        HandoffTestFenceProvider? fenceProvider = null,
+        IReadOnlyList<Endpoint>? endpoints = null,
+        bool restrictiveFallback = false,
+        IReadOnlyList<IDocHarvester>? harvesters = null)
+    {
+        Directory.CreateDirectory(SourceRoot);
+        var services = new ServiceCollection();
+        var environment = A.Fake<IWebHostEnvironment>();
+        A.CallTo(() => environment.EnvironmentName).Returns(Environments.Development);
+        A.CallTo(() => environment.ApplicationName).Returns(typeof(AppSurfaceDocsWebModule).Assembly.FullName!);
+        A.CallTo(() => environment.ContentRootPath).Returns(_root);
+        A.CallTo(() => environment.WebRootPath).Returns(_root);
+        A.CallTo(() => environment.ContentRootFileProvider)
+            .Returns(new Microsoft.Extensions.FileProviders.NullFileProvider());
+        A.CallTo(() => environment.WebRootFileProvider)
+            .Returns(new Microsoft.Extensions.FileProviders.NullFileProvider());
+
+        services.AddSingleton(configuration);
+        services.AddSingleton<IHostEnvironment>(environment);
+        services.AddSingleton<IWebHostEnvironment>(environment);
+        services.AddLogging();
+        if (fenceProvider is not null)
+        {
+            services.AddSingleton<ForgeTrust.AppSurface.Docs.IAppSurfaceDocsMarkdownFenceProvider>(fenceProvider);
+        }
+
+        if (restrictiveFallback)
+        {
+            services.AddAuthentication();
+            services.AddAuthorization(options =>
+                options.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+        }
+
+        services.AddAppSurfaceDocs();
+        if (harvesters is not null)
+        {
+            foreach (var registration in services
+                         .Where(descriptor => descriptor.ServiceType == typeof(IDocHarvester))
+                         .ToArray())
+            {
+                services.Remove(registration);
+            }
+
+            foreach (var harvester in harvesters)
+            {
+                services.AddSingleton<IDocHarvester>(harvester);
+            }
+        }
+
+        services.AddAppSurfaceDocsProjectExportHandoff();
+
+        var serviceProvider = services.BuildServiceProvider();
+        if (endpoints is not null)
+        {
+            serviceProvider.GetRequiredService<AppSurfaceDocsProjectExportEndpointRegistry>()
+                .Register(CreateEndpointRouteBuilder(endpoints));
+        }
+
+        return serviceProvider;
+    }
+
+    private static IEndpointRouteBuilder CreateEndpointRouteBuilder(IReadOnlyList<Endpoint> endpoints)
+    {
+        var routeBuilder = A.Fake<IEndpointRouteBuilder>();
+        A.CallTo(() => routeBuilder.DataSources)
+            .Returns(new List<EndpointDataSource> { new DefaultEndpointDataSource(endpoints) });
+        return routeBuilder;
+    }
+
+    private static IReadOnlyList<Endpoint> CreateExportEndpoints(
+        string instanceName,
+        bool allowAnonymous,
+        bool includeInstanceMetadata = true)
+    {
+        return Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>()
+            .Select(role =>
+            {
+                var builder = new RouteEndpointBuilder(
+                    static _ => Task.CompletedTask,
+                    RoutePatternFactory.Parse($"/__handoff/{instanceName}/{role}"),
+                    order: 0);
+                builder.Metadata.Add(new AppSurfaceDocsProjectExportEndpoint(role));
+                if (includeInstanceMetadata)
+                {
+                    builder.Metadata.Add(new AppSurfaceDocsEndpointMetadata(instanceName));
+                }
+                if (allowAnonymous)
+                {
+                    builder.Metadata.Add(new AllowAnonymousAttribute());
+                }
+
+                return (Endpoint)builder.Build();
+            })
+            .ToArray();
+    }
+
+    private async Task WriteMarkdownAsync(string relativePath, string markdown)
+    {
+        var path = TestPathUtils.PathUnder(SourceRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, markdown, Encoding.UTF8);
+    }
+
+    private static async Task<JsonDocument> ReadReceiptAsync(string path)
+    {
+        await using var receiptStream = File.OpenRead(path);
+        return await JsonDocument.ParseAsync(receiptStream);
+    }
+
+    private static async Task RunAfterApplicationStartedAsync(
+        IConfiguration configuration,
+        IServiceProvider services,
+        bool startedBeforeHostedService = false)
+    {
+        using var applicationLifetime = new TestHostApplicationLifetime();
+        using var handoff = new AppSurfaceDocsProjectHandoffService(
+            configuration,
+            services,
+            applicationLifetime,
+            NullLogger<AppSurfaceDocsProjectHandoffService>.Instance);
+
+        if (startedBeforeHostedService)
+        {
+            applicationLifetime.StartApplication();
+        }
+
+        await handoff.StartAsync(CancellationToken.None);
+        if (!startedBeforeHostedService)
+        {
+            applicationLifetime.StartApplication();
+        }
+
+        await handoff.ExecuteTask!;
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root))
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+    }
+
+    private sealed class HandoffTestFenceProvider(
+        string assetId,
+        byte[] assetBytes,
+        bool returnAsset = true,
+        IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic>? diagnostics = null)
+        : ForgeTrust.AppSurface.Docs.IAppSurfaceDocsMarkdownFenceProvider
+    {
+        private readonly bool _returnAsset = returnAsset;
+        private readonly IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic> _diagnostics = diagnostics ?? [];
+
+        internal int AssetReadCount { get; private set; }
+
+        public string Id => ModuleProviderId;
+
+        public IReadOnlyCollection<string> Directives => [ModuleProviderId];
+
+        public ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceRenderResult Render(
+            ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceContext context)
+        {
+            return new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceRenderResult(
+                "{\"fixture\":true}",
+                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetReference(assetId),
+                _diagnostics);
+        }
+
+        public ValueTask<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?> GetAssetAsync(
+            ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceInstanceContext instance,
+            string requestedAssetId,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_returnAsset || !string.Equals(requestedAssetId, ModuleAssetId, StringComparison.Ordinal))
+            {
+                return ValueTask.FromResult<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?>(null);
+            }
+
+            AssetReadCount++;
+            Stream stream = new MemoryStream(assetBytes, writable: false);
+            return ValueTask.FromResult<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?>(
+                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript"));
+        }
+    }
+
+    private sealed class TestHostApplicationLifetime : IHostApplicationLifetime, IDisposable
+    {
+        private readonly CancellationTokenSource _applicationStarted = new();
+        private readonly CancellationTokenSource _applicationStopping = new();
+        private readonly CancellationTokenSource _applicationStopped = new();
+
+        public CancellationToken ApplicationStarted => _applicationStarted.Token;
+
+        public CancellationToken ApplicationStopping => _applicationStopping.Token;
+
+        public CancellationToken ApplicationStopped => _applicationStopped.Token;
+
+        internal bool StopRequested { get; private set; }
+
+        internal void StartApplication() => _applicationStarted.Cancel();
+
+        public void StopApplication()
+        {
+            StopRequested = true;
+            _applicationStopping.Cancel();
+        }
+
+        public void Dispose()
+        {
+            _applicationStarted.Dispose();
+            _applicationStopping.Dispose();
+            _applicationStopped.Dispose();
+        }
+    }
+
+    private sealed class FailedHandoffHarvester : IDocHarvester
+    {
+        public Task<IReadOnlyList<DocNode>> HarvestAsync(string rootPath, CancellationToken cancellationToken = default)
+        {
+            return Task.FromException<IReadOnlyList<DocNode>>(
+                new InvalidOperationException("The isolated handoff harvester failed."));
+        }
+    }
+}

@@ -1591,8 +1591,14 @@ jobs:
             --environment Production \
             --startup-timeout-seconds 30
 
+      - name: Setup Node.js for LikeC4 diagrams
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
       - name: Export AppSurface Docs static site with CDN validation
         env:
+          AppSurfaceDocs__Source__RepositoryRoot: ${{ github.workspace }}
           AppSurfaceDocs__Contributor__DefaultBranch: ${{ github.head_ref || github.ref_name }}
           AppSurfaceDocs__Contributor__SourceRef: ${{ github.sha }}
           AppSurfaceDocs__Contributor__SourceUrlTemplate: https://github.com/${{ github.repository }}/blob/{branch}/{path}
@@ -1609,15 +1615,15 @@ jobs:
           AppSurfaceDocs__Harvest__JavaScript__IncludeGlobs__0: Web/ForgeTrust.RazorWire/assets/contracts/razorwire-public-contracts.js
         run: |
           printf '%s\n' '/' '/docs' > "$RUNNER_TEMP/appsurface-docs-seeds.txt"
-          # CI docs export can spend just over 10s in cold host startup while generating the first harvest snapshot.
+          # Project startup includes an isolated publish and the first LikeC4 build.
           dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj -c Release --no-build --no-restore -- \
             docs export \
-            --repo . \
+            --project Web/ForgeTrust.AppSurface.Docs.RepositoryHost/ForgeTrust.AppSurface.Docs.RepositoryHost.csproj \
             --mode cdn \
             --seeds "$RUNNER_TEMP/appsurface-docs-seeds.txt" \
             --output "$RUNNER_TEMP/appsurface-docs-pages" \
             --public-origin https://forge-trust.com \
-            --startup-timeout-seconds 30 \
+            --startup-timeout-seconds 180 \
             --strict
 
       - name: Hydrate release-pinned docs archives

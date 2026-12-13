@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>ForgeTrust.AppSurface.Docs.LikeC4</PackageId>
+    <PackageDescription>Interactive LikeC4 architecture diagrams for AppSurface Docs.</PackageDescription>
+    <PackageTags>appsurface;docs;likec4;architecture;diagrams</PackageTags>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddAppSurfaceDocsLikeC4BuildFilesToPackage</TargetsForTfmSpecificContentInPackage>
+    <_AppSurfaceDocsLikeC4TasksOutputDirectory>$(MSBuildProjectDirectory)/Tasks/bin/$(Configuration)/net10.0</_AppSurfaceDocsLikeC4TasksOutputDirectory>
+    <_AppSurfaceDocsLikeC4TasksOutputDirectory Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)/bin/ForgeTrust.AppSurface.Docs.LikeC4.Tasks/$(Configuration.ToLowerInvariant())</_AppSurfaceDocsLikeC4TasksOutputDirectory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="Tasks/**/*.cs" />
+    <EmbeddedResource Remove="Tasks/**" />
+    <None Remove="Tasks/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Docs.Tests" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>AppSurfaceDocsLikeC4PackageVersion</_Parameter1>
+      <_Parameter2>$(PackageVersion)</_Parameter2>
+    </AssemblyAttribute>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj" />
+    <ProjectReference Include="Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="buildTransitive/ForgeTrust.AppSurface.Docs.LikeC4.targets" Pack="true" PackagePath="buildTransitive/" />
+    <None Include="assets/package.json" Pack="true" PackagePath="buildTransitive/assets/" />
+    <None Include="assets/package-lock.json" Pack="true" PackagePath="buildTransitive/assets/" />
+    <None Include="assets/scripts/**/*.mjs" Pack="true" PackagePath="buildTransitive/assets/scripts/%(RecursiveDir)" />
+    <None Include="assets/src/**/*.mjs" Pack="true" PackagePath="buildTransitive/assets/src/%(RecursiveDir)" />
+    <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
+  </ItemGroup>
+
+  <Target Name="AddAppSurfaceDocsLikeC4BuildFilesToPackage">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll;$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Core.dll" PackagePath="buildTransitive/tasks/" />
+      <TfmSpecificPackageFile Include="$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.deps.json" PackagePath="buildTransitive/tasks/" />
+    </ItemGroup>
+  </Target>
+</Project>

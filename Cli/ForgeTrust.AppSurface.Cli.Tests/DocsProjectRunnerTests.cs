@@ -1,0 +1,302 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.Testing;
+using ForgeTrust.RazorWire.Cli;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace ForgeTrust.AppSurface.Cli.Tests;
+
+public sealed class DocsProjectRunnerTests : IDisposable
+{
+    private const string RunId = "export-run";
+    private const string Instance = "architecture";
+    private const string DocsRoot = "/product/docs";
+    private const string ViewerRoute = DocsRoot + "/_fence-assets/likec4/viewer.js";
+    private const string Viewer = "export {};";
+    private const string StrictSetting = "--AppSurfaceDocs:Harvest:FailOnFailure";
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-project-export-runner-");
+
+    [Theory]
+    [InlineData(false, null, null, false)]
+    [InlineData(true, StrictSetting, "true", true)]
+    [InlineData(false, StrictSetting, "false", false)]
+    [InlineData(false, StrictSetting, null, false)]
+    [InlineData(false, StrictSetting, "invalid", false)]
+    [InlineData(true, StrictSetting + "=true", null, true)]
+    [InlineData(false, StrictSetting + "=false", null, false)]
+    [InlineData(false, StrictSetting + "=invalid", null, false)]
+    public async Task ExportsTheFrozenConsumingProject(
+        bool explicitSeeds,
+        string? strictArgument,
+        string? strictValue,
+        bool expectedStrict)
+    {
+        await WriteHandoffAsync(EligibleHandoff());
+        var launcher = new ProjectLauncher(HandoffPath);
+        var exporter = new Exporter(writeArchive: true);
+        var runner = CreateRunner(exporter, launcher);
+        var hostArguments = new List<string> { "--other" };
+        if (strictArgument is not null)
+        {
+            hostArguments.Add(strictArgument);
+        }
+
+        if (strictValue is not null)
+        {
+            hostArguments.Add(strictValue);
+        }
+
+        var args = Args(hostArguments.ToArray(), explicitSeeds);
+        await runner.ExportAsync(args, CancellationToken.None);
+
+        Assert.Equal("Production", launcher.EnvironmentName);
+        Assert.True(launcher.SkipHttpReadinessProbe);
+        Assert.Equal("export", launcher.Mode);
+        Assert.Equal(Instance, launcher.InstanceName);
+        Assert.Equal(expectedStrict, launcher.StrictHarvest);
+        Assert.True(launcher.Process.Disposed);
+
+        var context = Assert.IsType<ExportContext>(exporter.Context);
+        Assert.Equal(launcher.Process.BaseUrl, context.BaseUrl);
+        Assert.Equal(args.SeedRoutesPath, context.SeedRoutesPath);
+        Assert.Equal(explicitSeeds ? new[] { "/requested" } : new[] { DocsRoot }, context.InitialSeedRoutes);
+        Assert.Equal(DocsRoot + "/guide", Assert.Single(context.AdditionalSeedRoutes));
+        Assert.True(context.ReleaseArchiveManifestEnabled);
+        Assert.NotNull(context.ReleaseArchiveManifest);
+
+        using var routeManifest = JsonDocument.Parse(await File.ReadAllTextAsync(
+            TestPathUtils.PathUnder(OutputPath, ".appsurface-docs-route-manifest.json")));
+        Assert.Equal("Guide.md", routeManifest.RootElement.GetProperty("entries")[0].GetProperty("sourcePath").GetString());
+        Assert.Contains(context.RedirectArtifacts, redirect => redirect.AliasRoute == DocsRoot + "/Guide.md");
+        Assert.Contains(context.RedirectArtifacts, redirect => redirect.AliasRoute == DocsRoot + "/old");
+    }
+
+    [Fact]
+    public async Task DenialStopsBeforeTheCrawlerAndDisposesTheConsumingProcess()
+    {
+        await WriteHandoffAsync(AppSurfaceDocsProjectHandoffDocument.CreateExportFailure(
+            RunId, Instance, DocsRoot, "/product", "The instance requires authentication."));
+        var launcher = new ProjectLauncher(HandoffPath);
+        var exporter = new Exporter(writeArchive: true);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateRunner(exporter, launcher).ExportAsync(Args([]), CancellationToken.None));
+
+        Assert.Contains("requires authentication", error.Message, StringComparison.Ordinal);
+        Assert.Null(exporter.Context);
+        Assert.True(launcher.Process.Disposed);
+        Assert.False(Directory.Exists(OutputPath));
+    }
+
+    [Fact]
+    public async Task ExportThatOmitsTheReleaseManifestFailsAndDisposesTheConsumingProcess()
+    {
+        await WriteHandoffAsync(EligibleHandoff());
+        var launcher = new ProjectLauncher(HandoffPath);
+        var exporter = new Exporter(writeArchive: false);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateRunner(exporter, launcher).ExportAsync(Args([], environment: "Staging"), CancellationToken.None));
+
+        Assert.Contains("required release archive manifest", error.Message, StringComparison.Ordinal);
+        Assert.True(launcher.Process.Disposed);
+        Assert.Equal("Staging", launcher.EnvironmentName);
+    }
+
+    [Fact]
+    public async Task ReportsMissingProjectLauncher()
+    {
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateRunner(new Exporter(writeArchive: false), null).ExportAsync(Args([]), CancellationToken.None));
+
+        Assert.Contains("publishing is not configured", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PreviewReportsChildExitAfterTryingToOpenTheConfiguredDocsRoot()
+    {
+        await WriteHandoffAsync(AppSurfaceDocsProjectHandoffDocument.CreatePreview(RunId, Instance, DocsRoot));
+        var launcher = new ProjectLauncher(HandoffPath);
+        var browser = new BrowserThatCannotOpen();
+        var runner = new AppSurfaceDocsStandaloneHostRunner(
+            NullLogger<AppSurfaceDocsStandaloneHostRunner>.Instance,
+            browser,
+            new AppSurfaceDocsStandalonePreviewHostStarter(),
+            new AppSurfaceDocsHarvestSummaryReader(),
+            launcher);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            runner.RunProjectAsync(Args([]).HostArgs, CancellationToken.None));
+
+        Assert.Contains("preview is no longer available", error.Message, StringComparison.Ordinal);
+        Assert.Equal(new Uri(launcher.Process.BaseUrl + DocsRoot), browser.LastAttempt);
+        Assert.Equal("Development", launcher.EnvironmentName);
+        Assert.Equal("preview", launcher.Mode);
+        Assert.True(launcher.SkipHttpReadinessProbe);
+        Assert.True(launcher.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task PreviewRequiresAProjectLaunchAndAProjectCapableRunner()
+    {
+        var browser = new BrowserThatCannotOpen();
+        var runner = new AppSurfaceDocsStandaloneHostRunner(
+            NullLogger<AppSurfaceDocsStandaloneHostRunner>.Instance, browser);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            runner.RunProjectAsync(Args([]).HostArgs with { ProjectLaunch = null }, CancellationToken.None));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            runner.RunProjectAsync(Args([]).HostArgs, CancellationToken.None));
+
+        Assert.Contains("publishing is not configured", error.Message, StringComparison.Ordinal);
+        Assert.Null(browser.LastAttempt);
+    }
+
+    [Fact]
+    public async Task StandaloneOnlyRunnerRejectsAConsumingProjectInsteadOfLaunchingAnotherHost()
+    {
+        IAppSurfaceDocsHostRunner runner = new StandaloneOnlyRunner();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            runner.RunProjectAsync(Args([]).HostArgs, CancellationToken.None));
+
+        Assert.Contains("does not support consuming-project preview", error.Message, StringComparison.Ordinal);
+    }
+
+    private static AppSurfaceDocsInProcessExportRunner CreateRunner(Exporter exporter, ProjectLauncher? launcher) =>
+        new(
+            NullLogger<AppSurfaceDocsInProcessExportRunner>.Instance,
+            exporter,
+            new StandaloneHostMustNotRun(),
+            NoOpAppSurfaceDocsExportContextConfigurator.Instance,
+            launcher);
+
+    private AppSurfaceDocsExportArgs Args(string[] arguments, bool explicitSeeds = false, string? environment = null)
+    {
+        var host = new AppSurfaceDocsHostArgs(_root.FullName, arguments, TimeSpan.FromSeconds(10), environment)
+        {
+            ProjectLaunch = new AppSurfaceDocsProjectLaunch(
+                TestPathUtils.PathUnder(_root.FullName, "consumer.csproj"), "net10.0", Instance)
+        };
+        return new AppSurfaceDocsExportArgs(
+            host, OutputPath,
+            explicitSeeds ? TestPathUtils.PathUnder(_root.FullName, "seeds.txt") : null,
+            ["/requested"], ExportMode.Cdn, ExportRedirectStrategy.Html, "http://127.0.0.1:0");
+    }
+
+    private static AppSurfaceDocsProjectHandoffDocument EligibleHandoff()
+    {
+        AppSurfaceDocsProjectHandoffRoute[] routes =
+        [
+            new("Guide.md", "guide", DocsRoot + "/guide",
+                [new("Guide.md", DocsRoot + "/Guide.md", "MarkdownSource")],
+                [new("old", DocsRoot + "/old", "DeclaredRedirect")], true)
+        ];
+        AppSurfaceDocsProjectHandoffConcept[] concepts = [new("guide", "en", "architecture", "Architecture", false, false)];
+        AppSurfaceDocsProjectHandoffAsset[] assets =
+        [
+            new("likec4", "viewer", ViewerRoute, Encoding.UTF8.GetByteCount(Viewer),
+                Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Viewer))), "text/javascript")
+        ];
+        var digest = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId(DocsRoot, "/product", routes, concepts, [], assets);
+        var generation = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets);
+        return AppSurfaceDocsProjectHandoffDocument.CreateExport(
+            RunId, Instance, DocsRoot, "/product", digest, generation, true, null, routes, concepts, [], assets, 4096);
+    }
+
+    private string HandoffPath => TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+
+    private string OutputPath => TestPathUtils.PathUnder(_root.FullName, "output");
+
+    private Task WriteHandoffAsync(AppSurfaceDocsProjectHandoffDocument receipt) =>
+        File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(receipt, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+
+    public void Dispose() => _root.Delete(recursive: true);
+
+    private sealed class BrowserThatCannotOpen : IAppSurfaceDocsBrowserLauncher
+    {
+        internal Uri? LastAttempt { get; private set; }
+
+        public Task<AppSurfaceDocsBrowserLaunchResult> TryOpenAsync(Uri url, CancellationToken cancellationToken)
+        {
+            LastAttempt = url;
+            return Task.FromResult(AppSurfaceDocsBrowserLaunchResult.Failure("No browser is available."));
+        }
+    }
+
+    private sealed class StandaloneOnlyRunner : IAppSurfaceDocsHostRunner
+    {
+        public Task RunAsync(string[] args, TimeSpan? startupTimeout, CancellationToken cancellationToken) =>
+            throw new NotSupportedException("The caller selected a consuming project.");
+    }
+
+    private sealed class StandaloneHostMustNotRun : IAppSurfaceDocsExportHostStarter
+    {
+        public Task<IHost> BuildAndStartAsync(
+            AppSurfaceDocsExportArgs args, string environmentName, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("The project exporter unexpectedly selected a standalone host.");
+    }
+
+    private sealed class ProjectLauncher(string handoffPath) : IAppSurfaceDocsProjectHostLauncher
+    {
+        internal ProjectProcess Process { get; } = new(handoffPath);
+        internal string? EnvironmentName { get; private set; }
+        internal bool SkipHttpReadinessProbe { get; private set; }
+        internal string? Mode { get; private set; }
+        internal string? InstanceName { get; private set; }
+        internal bool StrictHarvest { get; private set; }
+
+        public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
+            AppSurfaceDocsHostArgs args, string environmentName, CancellationToken cancellationToken,
+            bool skipHttpReadinessProbe, string? handoffMode, string? instanceName, bool strictHarvest)
+        {
+            EnvironmentName = environmentName;
+            SkipHttpReadinessProbe = skipHttpReadinessProbe;
+            Mode = handoffMode;
+            InstanceName = instanceName;
+            StrictHarvest = strictHarvest;
+            return Task.FromResult<IAppSurfaceDocsProjectHostProcess>(Process);
+        }
+    }
+
+    private sealed class ProjectProcess(string handoffPath) : IAppSurfaceDocsProjectHostProcess
+    {
+        public string HandoffPath { get; } = handoffPath;
+        public string BaseUrl => "http://127.0.0.1:5017";
+        public string RunId => DocsProjectRunnerTests.RunId;
+        internal bool Disposed { get; private set; }
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class Exporter(bool writeArchive) : IRazorWireStaticExporter
+    {
+        internal ExportContext? Context { get; private set; }
+
+        public async Task ExportAsync(ExportContext context, CancellationToken cancellationToken)
+        {
+            Context = context;
+            if (!writeArchive)
+            {
+                return;
+            }
+
+            var viewerPath = TestPathUtils.PathUnder(context.OutputPath, "product", "docs", "_fence-assets", "likec4", "viewer.js");
+            Directory.CreateDirectory(Path.GetDirectoryName(viewerPath)!);
+            await File.WriteAllTextAsync(viewerPath, Viewer, cancellationToken);
+            Assert.Equal(2, context.ReleaseArchiveArtifactFinalizers.Count);
+            await context.ReleaseArchiveArtifactFinalizers[1](context, cancellationToken);
+
+            context.ReleaseArchiveManifest = await ReleaseArchiveManifestWriter.WriteAsync(context.OutputPath, cancellationToken);
+        }
+    }
+}

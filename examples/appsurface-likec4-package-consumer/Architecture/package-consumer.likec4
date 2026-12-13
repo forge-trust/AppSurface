@@ -1,0 +1,30 @@
+specification {
+  deploymentNode environment
+  deploymentNode appHost {
+    style {
+      icon ./icons/razorwire-runtime.svg
+    }
+  }
+}
+
+deployment {
+  environment package_consumer 'Package consumer' {
+    appHost docs_host 'Docs host' {
+      instanceOf mvc
+    }
+  }
+}
+
+views {
+  view package_overview {
+    title 'Packaged consumer overview'
+    include mvc with { navigateTo package_deployment }
+    include island
+    autoLayout TopBottom
+  }
+
+  deployment view package_deployment {
+    title 'Packaged consumer deployment'
+    include package_consumer.**
+  }
+}

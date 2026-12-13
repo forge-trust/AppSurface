@@ -1,0 +1,327 @@
+using ForgeTrust.AppSurface.Testing;
+using ForgeTrust.RazorWire.Cli;
+using Microsoft.Extensions.Logging;
+
+namespace ForgeTrust.AppSurface.Cli.Tests;
+
+public sealed class DocsProjectHostLauncherTests : IDisposable
+{
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-project-launcher-test-");
+    private readonly ILoggerFactory _loggerFactory = LoggerFactory.Create(_ => { });
+
+    private string ProjectPath => TestPathUtils.PathUnder(_root.FullName, "Pilot.csproj");
+
+    [Fact]
+    public async Task StartAsync_UsesAnIsolatedPublishAndPrivateHandoffForTheSelectedProject()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess("http://127.0.0.1:51234");
+        var processFactory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(executor, processFactory);
+
+        var child = await launcher.StartAsync(
+            CreateHostArgs(
+                [
+                    "--environment", "Development",
+                    "--AppSurfaceDocs:Harvest:FailOnFailure", "true",
+                    "--keep", "value"
+                ],
+                TimeSpan.FromSeconds(5)),
+            "Staging",
+            CancellationToken.None,
+            skipHttpReadinessProbe: true,
+            handoffMode: "export",
+            instanceName: "architecture",
+            strictHarvest: true);
+
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var publishOutput = GetArgument(publish.Arguments, "-o");
+        var runDirectory = Directory.GetParent(publishOutput)!.FullName;
+        var artifactsPath = GetArgument(publish.Arguments, "--artifacts-path");
+        var processSpec = Assert.IsType<ProcessLaunchSpec>(processFactory.LastSpec);
+        var handoffPath = TestPathUtils.PathUnder(runDirectory, "handoff.json");
+
+        Assert.Equal(TestPathUtils.PathUnder(runDirectory, "artifacts"), artifactsPath);
+        Assert.Equal("net10.0", GetArgument(publish.Arguments, "-f"));
+        Assert.Equal("http://127.0.0.1:51234", child.BaseUrl);
+        Assert.Equal(handoffPath, child.HandoffPath);
+        Assert.Equal(32, child.RunId.Length);
+        Assert.False(child.HasExited);
+        Assert.True(Directory.Exists(runDirectory));
+        Assert.False(File.Exists(handoffPath));
+        Assert.Contains("Pilot.dll", processSpec.Arguments[0], StringComparison.Ordinal);
+        Assert.Contains("--keep", processSpec.Arguments);
+        Assert.Contains("value", processSpec.Arguments);
+        Assert.DoesNotContain("--environment", processSpec.Arguments);
+        Assert.DoesNotContain("Development", processSpec.Arguments);
+        Assert.DoesNotContain("--AppSurfaceDocs:Harvest:FailOnFailure", processSpec.Arguments);
+        Assert.Equal("Staging", processSpec.EnvironmentOverrides["ASPNETCORE_ENVIRONMENT"]);
+        Assert.Equal("Staging", processSpec.EnvironmentOverrides["DOTNET_ENVIRONMENT"]);
+        Assert.Equal("export", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Mode"]);
+        Assert.Equal(handoffPath, processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Path"]);
+        Assert.Equal(child.RunId, processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__RunId"]);
+        Assert.Equal("architecture", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Instance"]);
+        Assert.Equal("True", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Strict"]);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                File.GetUnixFileMode(runDirectory));
+        }
+
+        await child.DisposeAsync();
+
+        Assert.True(process.Disposed);
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public async Task StartAsync_PreservesStrictHostArgumentForPreviewAndDefaultsTheInstance()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess("http://localhost:51235");
+        var processFactory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(executor, processFactory);
+
+        var child = await launcher.StartAsync(
+            CreateHostArgs(["--AppSurfaceDocs:Harvest:FailOnFailure", "true"], TimeSpan.FromSeconds(5)),
+            "Development",
+            CancellationToken.None,
+            skipHttpReadinessProbe: true,
+            handoffMode: "preview");
+
+        var processSpec = Assert.IsType<ProcessLaunchSpec>(processFactory.LastSpec);
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
+
+        Assert.Contains("--AppSurfaceDocs:Harvest:FailOnFailure", processSpec.Arguments);
+        Assert.Contains("true", processSpec.Arguments);
+        Assert.Equal("default", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Instance"]);
+        Assert.Equal("preview", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Mode"]);
+        Assert.Equal("False", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Strict"]);
+
+        await child.DisposeAsync();
+
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public async Task StartAsync_ReportsStartupTimeoutAndRemovesThePrivateRun()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess();
+        var processFactory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(executor, processFactory);
+        var args = CreateHostArgs([], TimeSpan.FromMilliseconds(100));
+
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => launcher.StartAsync(
+            args,
+            "Production",
+            CancellationToken.None,
+            skipHttpReadinessProbe: true,
+            handoffMode: "export"));
+
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
+        Assert.Contains("0.1 seconds", failure.Message, StringComparison.Ordinal);
+        Assert.True(process.Disposed);
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public async Task StartAsync_WhenCallerCancelsDuringLaunch_CleansTheChildAndPrivateRun()
+    {
+        await WriteProjectAsync();
+        using var cancellation = new CancellationTokenSource();
+        var executor = new CapturingCommandExecutor();
+        var process = new CapturingTargetAppProcess(onStart: cancellation.Cancel);
+        var processFactory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(executor, processFactory);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => launcher.StartAsync(
+            CreateHostArgs([], TimeSpan.FromSeconds(5)),
+            "Production",
+            cancellation.Token,
+            skipHttpReadinessProbe: true,
+            handoffMode: "export"));
+
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
+        Assert.True(process.Disposed);
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public async Task StartAsync_WhenPublishFails_RemovesThePrivateRun()
+    {
+        await WriteProjectAsync();
+        var executor = new CapturingCommandExecutor(publishExitCode: 17);
+        var process = new CapturingTargetAppProcess("http://127.0.0.1:51236");
+        var processFactory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(executor, processFactory);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => launcher.StartAsync(
+            CreateHostArgs([], TimeSpan.FromSeconds(5)),
+            "Production",
+            CancellationToken.None,
+            handoffMode: "export"));
+
+        var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
+        var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
+        Assert.Contains("exit code 17", failure.Message, StringComparison.Ordinal);
+        Assert.False(process.Started);
+        Assert.False(Directory.Exists(runDirectory));
+    }
+
+    [Fact]
+    public async Task StartAsync_RejectsMissingProjectLaunchAndBlankEnvironment()
+    {
+        var launcher = CreateLauncher(new CapturingCommandExecutor(), new CapturingTargetAppProcessFactory(new CapturingTargetAppProcess()));
+        var noProject = new AppSurfaceDocsHostArgs(_root.FullName, [], TimeSpan.FromSeconds(1), "Production");
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() => launcher.StartAsync(noProject, "Production", CancellationToken.None));
+        await WriteProjectAsync();
+        var project = CreateHostArgs([], TimeSpan.FromSeconds(1));
+        await Assert.ThrowsAsync<ArgumentException>(() => launcher.StartAsync(project, " ", CancellationToken.None));
+    }
+
+    private AppSurfaceDocsProjectHostLauncher CreateLauncher(
+        CapturingCommandExecutor executor,
+        CapturingTargetAppProcessFactory processFactory)
+    {
+        var resolver = new ExportSourceResolver(
+            _loggerFactory,
+            processFactory,
+            new ThrowingHttpClientFactory(),
+            executor)
+        {
+            ListeningUrlTimeout = TimeSpan.FromSeconds(10)
+        };
+        return new AppSurfaceDocsProjectHostLauncher(resolver, _loggerFactory.CreateLogger<AppSurfaceDocsProjectHostLauncher>());
+    }
+
+    private AppSurfaceDocsHostArgs CreateHostArgs(IReadOnlyList<string> forwardedArgs, TimeSpan? timeout) =>
+        new(_root.FullName, forwardedArgs.ToArray(), timeout, "Production")
+        {
+            ProjectLaunch = new AppSurfaceDocsProjectLaunch(ProjectPath, "net10.0", "architecture")
+        };
+
+    private async Task WriteProjectAsync()
+    {
+        await File.WriteAllTextAsync(
+            ProjectPath,
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><AssemblyName>Pilot</AssemblyName></PropertyGroup></Project>");
+    }
+
+    private static string GetArgument(IReadOnlyList<string> arguments, string name)
+    {
+        for (var index = 0; index + 1 < arguments.Count; index++)
+        {
+            if (string.Equals(arguments[index], name, StringComparison.Ordinal))
+            {
+                return arguments[index + 1];
+            }
+        }
+
+        throw new Xunit.Sdk.XunitException($"Expected argument '{name}' with a value.");
+    }
+
+    public void Dispose()
+    {
+        _loggerFactory.Dispose();
+        _root.Delete(recursive: true);
+    }
+
+    private sealed record CommandInvocation(
+        string FileName,
+        IReadOnlyList<string> Arguments,
+        string WorkingDirectory);
+
+    private sealed class CapturingCommandExecutor(int publishExitCode = 0) : ICommandExecutor
+    {
+        public List<CommandInvocation> Invocations { get; } = [];
+
+        public async Task<ProcessResult> ExecuteCommandAsync(
+            string fileName,
+            IReadOnlyList<string> args,
+            string workingDirectory,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Invocations.Add(new CommandInvocation(fileName, args.ToArray(), workingDirectory));
+            if (args[0] == "msbuild")
+            {
+                return new ProcessResult(0, "Pilot", string.Empty);
+            }
+
+            if (args[0] == "publish")
+            {
+                var outputDirectory = GetArgument(args, "-o");
+                if (publishExitCode == 0)
+                {
+                    var assemblyPath = TestPathUtils.PathUnder(outputDirectory, "Pilot.dll");
+                    await File.WriteAllTextAsync(assemblyPath, string.Empty, cancellationToken);
+                }
+
+                return new ProcessResult(publishExitCode, string.Empty, string.Empty);
+            }
+
+            throw new InvalidOperationException($"Unexpected command '{string.Join(' ', args)}'.");
+        }
+    }
+
+    private sealed class CapturingTargetAppProcessFactory(CapturingTargetAppProcess process) : ITargetAppProcessFactory
+    {
+        public ProcessLaunchSpec? LastSpec { get; private set; }
+
+        public ITargetAppProcess Create(ProcessLaunchSpec spec)
+        {
+            LastSpec = spec;
+            return process;
+        }
+    }
+
+    private sealed class CapturingTargetAppProcess(
+        string? listeningAddress = null,
+        Action? onStart = null) : ITargetAppProcess
+    {
+        public event Action<string>? OutputLineReceived;
+        public event Action<string>? ErrorLineReceived
+        {
+            add { }
+            remove { }
+        }
+        public event Action? Exited;
+
+        public bool Started { get; private set; }
+        public bool Disposed { get; private set; }
+        public bool HasExited { get; private set; }
+
+        public void Start()
+        {
+            Started = true;
+            onStart?.Invoke();
+            if (listeningAddress is not null)
+            {
+                OutputLineReceived?.Invoke($"Now listening on: {listeningAddress}");
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            HasExited = true;
+            Exited?.Invoke();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ThrowingHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) =>
+            throw new InvalidOperationException("The private handoff launcher must skip the generic HTTP probe.");
+    }
+}

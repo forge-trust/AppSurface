@@ -44,6 +44,23 @@ public sealed class AppSurfaceDocsInstance
     public string Name => _declaration.Name;
 
     /// <summary>
+    /// Opts this named Docs product into one registered Markdown fence provider.
+    /// </summary>
+    /// <typeparam name="TProvider">The provider implementation registered in the host service collection.</typeparam>
+    /// <returns>This instance handle for fluent configuration.</returns>
+    /// <remarks>
+    /// This registration applies only to this named Docs product. Register the provider implementation as a service
+    /// before endpoint finalization. The provider must be stateless across render calls because it can serve several
+    /// documentation pages for this product.
+    /// </remarks>
+    public AppSurfaceDocsInstance AddMarkdownFenceProvider<TProvider>()
+        where TProvider : class, IAppSurfaceDocsMarkdownFenceProvider
+    {
+        _declaration.AddMarkdownFenceProvider(typeof(TProvider));
+        return this;
+    }
+
+    /// <summary>
     /// Declares this Docs product's endpoint mapping and returns a convention builder for host authorization metadata.
     /// </summary>
     /// <param name="endpoints">The application's endpoint route builder.</param>
@@ -164,7 +181,8 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         AppSurfaceDocsHarvestCoordinator? harvestCoordinator,
         AppSurfaceDocsAssetVersioner assetVersioner,
         bool ownsHarvestLifetime,
-        AppSurfaceDocsPublishedTreeHandler? publishedTreeHandler = null)
+        AppSurfaceDocsPublishedTreeHandler? publishedTreeHandler = null,
+        AppSurfaceDocsMarkdownFenceProviderSet? markdownFenceProviders = null)
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         Options = options ?? throw new ArgumentNullException(nameof(options));
@@ -181,6 +199,11 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         HarvestCoordinator = harvestCoordinator;
         AssetVersioner = assetVersioner ?? throw new ArgumentNullException(nameof(assetVersioner));
         PublishedTreeHandler = publishedTreeHandler;
+        MarkdownFenceProviders = markdownFenceProviders
+                                 ?? new AppSurfaceDocsMarkdownFenceProviderSet(
+                                     [],
+                                     new AppSurfaceDocsMarkdownFenceInstanceContext(Name, DocsUrlBuilder.CurrentDocsRootPath, DocsUrlBuilder.RouteRootPath),
+                                     DocsUrlBuilder);
         OwnedHarvestLifetime = ownsHarvestLifetime ? Aggregator.HarvestLifetime : null;
     }
 
@@ -227,6 +250,34 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
 
     internal AppSurfaceDocsPublishedTreeHandler? PublishedTreeHandler { get; }
 
+    internal AppSurfaceDocsMarkdownFenceProviderSet MarkdownFenceProviders { get; }
+
+    internal async Task<AppSurfaceDocsMarkdownFenceAssetContent?> GetMarkdownFenceAssetAsync(
+        string providerId,
+        string assetId,
+        CancellationToken cancellationToken)
+    {
+        if (!AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(providerId)
+            || !AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(assetId, maximumLength: 128)
+            || !MarkdownFenceProviders.ProvidersById.TryGetValue(providerId, out var provider))
+        {
+            return null;
+        }
+
+        var expectedPath = DocsUrlBuilder.BuildMarkdownFenceAssetUrl(providerId, assetId);
+        var docs = await Aggregator.GetDocsAsync(cancellationToken).ConfigureAwait(false);
+        var isPublished = docs.Any(doc => doc.MarkdownFenceAssets?.Any(asset =>
+            string.Equals(asset.ProviderId, providerId, StringComparison.Ordinal)
+            && string.Equals(asset.AssetId, assetId, StringComparison.Ordinal)
+            && string.Equals(asset.RoutePath, expectedPath, StringComparison.Ordinal)) == true);
+        if (!isPublished)
+        {
+            return null;
+        }
+
+        return await provider.GetAssetAsync(MarkdownFenceProviders.Instance, assetId, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Gets the aggregator lifetime when this runtime owns its shutdown and disposal.</summary>
     /// <remarks>The legacy runtime uses a borrowed aggregator and leaves lifetime management to the host.</remarks>
     internal AppSurfaceDocsHarvestLifetime? OwnedHarvestLifetime { get; }
@@ -246,6 +297,7 @@ internal sealed class AppSurfaceDocsInstanceDeclaration
 
     private readonly object _gate = new();
     private readonly List<Action<EndpointBuilder>> _conventions = [];
+    private readonly List<Type> _markdownFenceProviderTypes = [];
     private IEndpointRouteBuilder? _mappedEndpoints;
     private bool _finalized;
 
@@ -270,10 +322,49 @@ internal sealed class AppSurfaceDocsInstanceDeclaration
     /// <summary>Gets the controlled harvest inputs for this runtime, if supplied by a test.</summary>
     internal HarvestTestInputs? TestInputs { get; }
 
+    internal IReadOnlyList<Type> MarkdownFenceProviderTypes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _markdownFenceProviderTypes.ToArray();
+            }
+        }
+    }
+
     /// <summary>Supplies controllable inputs to the normal factory for one named Docs runtime.</summary>
     /// <param name="Harvesters">Harvesters whose work the test controls.</param>
     /// <param name="CacheTimeProvider">Optional clock shared by the runtime's Memo and memory cache.</param>
     internal sealed record HarvestTestInputs(IReadOnlyList<IDocHarvester> Harvesters, TimeProvider? CacheTimeProvider = null);
+
+    public void AddMarkdownFenceProvider(Type providerType)
+    {
+        ArgumentNullException.ThrowIfNull(providerType);
+        if (!providerType.IsClass || providerType.IsAbstract || !typeof(IAppSurfaceDocsMarkdownFenceProvider).IsAssignableFrom(providerType))
+        {
+            throw new ArgumentException(
+                "A named Docs Markdown fence provider must be a concrete class implementing IAppSurfaceDocsMarkdownFenceProvider.",
+                nameof(providerType));
+        }
+
+        lock (_gate)
+        {
+            if (_finalized)
+            {
+                throw new InvalidOperationException(
+                    $"AppSurface Docs instance '{Name}' cannot add a Markdown fence provider after finalization.");
+            }
+
+            if (_markdownFenceProviderTypes.Contains(providerType))
+            {
+                throw new InvalidOperationException(
+                    $"Markdown fence provider '{providerType.FullName}' is already registered for Docs instance '{Name}'.");
+            }
+
+            _markdownFenceProviderTypes.Add(providerType);
+        }
+    }
 
     public IEndpointConventionBuilder Map(IEndpointRouteBuilder endpoints)
     {
@@ -786,7 +877,8 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
             services.GetRequiredService<DocAggregator>(),
             services.GetService<AppSurfaceDocsHarvestCoordinator>(),
             services.GetRequiredService<AppSurfaceDocsAssetVersioner>(),
-            ownsHarvestLifetime: false);
+            ownsHarvestLifetime: false,
+            markdownFenceProviders: services.GetRequiredService<AppSurfaceDocsMarkdownFenceProviderSet>());
     }
 
     private static AppSurfaceDocsRuntime CreateNamedRuntime(
@@ -800,6 +892,10 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         var environment = services.GetRequiredService<IWebHostEnvironment>();
         var sanitizer = services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>();
         var docsUrlBuilder = new DocsUrlBuilder(options);
+        var markdownFenceProviders = new AppSurfaceDocsMarkdownFenceProviderSet(
+            declaration.MarkdownFenceProviderTypes.Select(providerType => ResolveMarkdownFenceProvider(services, providerType)),
+            new AppSurfaceDocsMarkdownFenceInstanceContext(name, docsUrlBuilder.CurrentDocsRootPath, docsUrlBuilder.RouteRootPath),
+            docsUrlBuilder);
         var pathPolicy = new AppSurfaceDocsHarvestPathPolicy(
             options,
             loggerFactory.CreateLogger<AppSurfaceDocsHarvestPathPolicy>());
@@ -837,7 +933,8 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                     loggerFactory.CreateLogger<MarkdownHarvester>(),
                     loggerFactory,
                     options,
-                    pathPolicy),
+                    pathPolicy,
+                    markdownFenceProviders),
                 new CSharpDocHarvester(
                     options,
                     loggerFactory.CreateLogger<CSharpDocHarvester>(),
@@ -884,7 +981,8 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
                 new AppSurfaceDocsHarvestCoordinator(aggregator, progress),
                 assetVersioner,
                 ownsHarvestLifetime: true,
-                publishedTreeHandler: publishedTree);
+                publishedTreeHandler: publishedTree,
+                markdownFenceProviders: markdownFenceProviders);
         }
         catch
         {
@@ -892,6 +990,23 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
             lifetime.Dispose();
             throw;
         }
+    }
+
+    private static IAppSurfaceDocsMarkdownFenceProvider ResolveMarkdownFenceProvider(
+        IServiceProvider services,
+        Type providerType)
+    {
+        if (services.GetService(providerType) is IAppSurfaceDocsMarkdownFenceProvider registeredProvider)
+        {
+            return registeredProvider;
+        }
+
+        var provider = services.GetServices<IAppSurfaceDocsMarkdownFenceProvider>()
+            .FirstOrDefault(candidate => candidate.GetType() == providerType);
+        return provider
+               ?? throw new InvalidOperationException(
+                   $"Named AppSurface Docs Markdown fence provider '{providerType.FullName}' is not registered in the host service collection. "
+                   + $"Register it before mapping instance '{providerType.Name}'.");
     }
 
     private static AppSurfaceDocsPublishedTreeHandler? CreateNamedPublishedTree(

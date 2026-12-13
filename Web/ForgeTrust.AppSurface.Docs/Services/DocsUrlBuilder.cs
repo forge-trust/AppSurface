@@ -314,6 +314,30 @@ public sealed class DocsUrlBuilder
     }
 
     /// <summary>
+    /// Builds the authorized module route for one registered Markdown fence provider asset.
+    /// </summary>
+    /// <param name="providerId">The provider's stable route-safe identifier.</param>
+    /// <param name="assetId">The provider's stable route-safe module identifier.</param>
+    /// <returns>The live Docs route path ending in <c>.js</c>.</returns>
+    /// <exception cref="ArgumentException">An identifier is empty or contains characters outside ASCII letters, digits, hyphens, and underscores.</exception>
+    public string BuildMarkdownFenceAssetUrl(string providerId, string assetId)
+    {
+        if (!AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(providerId))
+        {
+            throw new ArgumentException("Markdown fence provider IDs must be 1-64 route-safe ASCII characters.", nameof(providerId));
+        }
+
+        if (!AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(assetId, maximumLength: 128))
+        {
+            throw new ArgumentException("Markdown fence asset IDs must be 1-128 route-safe ASCII characters.", nameof(assetId));
+        }
+
+        return JoinPath(
+            _currentDocsRootPath,
+            $"_fence-assets/{providerId}/{assetId}.js");
+    }
+
+    /// <summary>
     /// Builds the exact-version root URL for one published docs release.
     /// </summary>
     /// <param name="version">The exact published version identifier.</param>

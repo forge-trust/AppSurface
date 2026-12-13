@@ -558,6 +558,35 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         Assert.Null(document.QuerySelector("h1")?.GetAttribute("nonce"));
     }
 
+
+    [Fact]
+    public async Task GenerateAsync_BindsOnlyArchivedFenceModulesToTheStaticCsp()
+    {
+        var fixture = await CreateFixtureAsync(includePolicyMarkup: true);
+        var outputRoot = TestPathUtils.PathUnder(_root, "fence-policy-serving");
+        await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manuals/docs");
+
+        var guidePath = TestPathUtils.PathUnder(
+            outputRoot, "manuals", "docs", "v", "1.0.0", "export", "start.html");
+        var document = new HtmlParser().ParseDocument(await File.ReadAllTextAsync(guidePath));
+        var policy = document.Head!.FirstElementChild!.GetAttribute("content")!;
+        var module = document.QuerySelector("script[data-appsurfacedocs-fence-asset=viewer]");
+        var unlisted = document.QuerySelector("script[data-appsurfacedocs-fence-asset=unlisted]");
+        var integrity = CspHash(FenceViewer);
+
+        Assert.Equal("/manuals/docs/v/1.0.0/docs/_fence-assets/likec4/viewer.js", module?.GetAttribute("src"));
+        Assert.Equal(integrity, module?.GetAttribute("integrity"));
+        Assert.NotNull(unlisted);
+        Assert.Null(unlisted.GetAttribute("integrity"));
+        Assert.Contains("'" + integrity + "'", policy, StringComparison.Ordinal);
+        Assert.Contains("connect-src 'none'", policy, StringComparison.Ordinal);
+        Assert.DoesNotContain("unsafe-inline", policy, StringComparison.Ordinal);
+        Assert.Equal(FenceViewer, await File.ReadAllTextAsync(TestPathUtils.PathUnder(
+            outputRoot, "manuals", "docs", "v", "1.0.0", "docs", "_fence-assets", "likec4", "viewer.js")));
+    }
+
+    private const string FenceViewer = "export const archive = '1.0.0';";
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
@@ -649,12 +678,23 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var policyMarkup = includePolicyMarkup
             ? "<script data-as-theme-preference-bootstrap nonce=\"bootstrap-nonce\">" + ReadThemeBootstrapScript()
                 + "</script><style nonce=\"style-nonce\">html { color: navy; }</style>"
+                + """
+                <script type="module" src="/docs/_fence-assets/likec4/viewer.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="viewer"></script>
+                <script type="module" src="/docs/_fence-assets/likec4/unlisted.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="unlisted"></script>
+                """
             : string.Empty;
         var html = "<!doctype html><html lang=\"en\"><head><title>" + title + "</title>"
             + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + policyMarkup + "</head>"
             + "<body><main><h1" + (includePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
             + "</h1><p>" + htmlContent + "</p>" + legacyAssetBody + "</main></body></html>";
         await File.WriteAllTextAsync(Path.Combine(exactTreePath, artifact), html, new UTF8Encoding(false));
+        if (includePolicyMarkup)
+        {
+            var viewer = TestPathUtils.PathUnder(exactTreePath, "docs", "_fence-assets", "likec4", "viewer.js");
+            Directory.CreateDirectory(Path.GetDirectoryName(viewer)!);
+            await File.WriteAllTextAsync(viewer, FenceViewer, new UTF8Encoding(false));
+        }
+
         if (legacyRouteManifest)
         {
             await File.WriteAllTextAsync(Path.Combine(exactTreePath, "theme.css"), "main { color: black; }");

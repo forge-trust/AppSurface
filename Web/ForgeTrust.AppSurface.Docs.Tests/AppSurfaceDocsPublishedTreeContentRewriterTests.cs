@@ -5,6 +5,28 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
 {
     [Fact]
+    public void RewriteHtml_RebasesAnArchivedFenceModuleAndPreservesItsMountIdentity()
+    {
+        const string html =
+            """
+            <figure data-appsurfacedocs-fence-asset="razorwire-immutable"><div></div></figure>
+            <script type="module" src="/docs/_fence-assets/likec4/razorwire-immutable.js"></script>
+            """;
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs/releases/1.2.3",
+            requestPathBase: "/product",
+            htmlUsesExportRootUrls: true);
+
+        Assert.Contains(
+            """<script type="module" src="/product/docs/releases/1.2.3/docs/_fence-assets/likec4/razorwire-immutable.js">""",
+            rewritten,
+            StringComparison.Ordinal);
+        Assert.Contains("data-appsurfacedocs-fence-asset=\"razorwire-immutable\"", rewritten, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RewriteHtml_ShouldKeepFrozenCurrentPointerTargetWithinEachMountedDocsTree()
     {
         const string currentTreePointer = "<a href=\"/docs/releases/v1.2.4\">Current</a><a href=\"/docs/releases/current\">Pointer</a>";

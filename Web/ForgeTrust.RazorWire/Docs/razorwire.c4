@@ -1,0 +1,304 @@
+// From the repository root: npx --yes likec4@1.61.1 start Web/ForgeTrust.RazorWire/Docs
+// Start at index. Select an update path to follow it through examples/razorwire-mvc.
+
+specification {
+  element server {
+    style {
+      color indigo
+    }
+  }
+  element browser {
+    style {
+      shape browser
+      color slate
+    }
+  }
+  element fragment {
+    style {
+      color blue
+    }
+  }
+  element channel {
+    style {
+      color green
+    }
+  }
+  element enhancement {
+    style {
+      color sky
+    }
+  }
+  element artifact {
+    style {
+      shape document
+      color amber
+    }
+  }
+}
+
+model {
+  mvc = server 'ASP.NET Core MVC' {
+    summary 'Controllers choose what changes. Razor renders the HTML.'
+    description '''
+      Register `RazorWireWebModule` to add RazorWire services and map endpoints.
+      Import the ForgeTrust.RazorWire Tag Helpers in `_ViewImports.cshtml` and
+      render `<rw:scripts />` once in the layout.
+
+      The application owns validation, authorization and data. An `rw:auth-view`
+      can choose which controls to render from a policy result. Enforce the policy
+      on the endpoint as well.
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/README.md#add-the-module 'Set up RazorWire'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire.Auth.AspNetCore/README.md 'Render policy results'
+  }
+
+  island = fragment 'Island' {
+    technology 'Turbo Frame'
+    summary 'Load one region independently, such as a sidebar.'
+    description '''
+      `<rw:island>` emits a `<turbo-frame>` with a unique ID. Supply inline
+      content or set `src` to fetch a matching frame. Use `loading="lazy"` to
+      wait for visibility and `permanent="true"` to keep it across visits
+      that share the same ID.
+
+      With `swr="true"`, the island stays visible during a refresh. A stream
+      change to that region invalidates an older in-flight snapshot.
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/README.md#rwisland 'Island options'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/swr-stream-ordering.md 'Refresh and stream ordering'
+  }
+
+  reply = fragment 'Form response' {
+    technology 'Turbo Stream over HTTP'
+    summary 'Update several elements after a single form submission.'
+    description '''
+      A Turbo Stream is HTML containing ordered actions. Use `rw-active="true"`
+      on the form for loading feedback and local error handling. Call
+      `this.RazorWireStream()` to compose them and `BuildResult()` to return
+      them from MVC. The browser finds each target by ID, even outside a frame.
+
+      `Update` changes the contents of an element. `Replace` swaps the element
+      itself. Both encode text. Use a Razor partial or view component for markup.
+      An explicit `OpenDialog` action can present a result that needs attention.
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/dialog-responses.md 'Server-selected dialogs'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/form-loading.md 'Pending submissions'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/form-failures.md 'Form validation and failures'
+  }
+
+  live = channel 'Live channel' {
+    technology 'Turbo Stream over server-sent events'
+    summary 'Push a new chat message to everyone on the channel.'
+    description '''
+      `<rw:stream-source channel="reactivity" />` connects an EventSource to
+      the stream endpoint. The endpoint validates the name, checks authorization
+      and reserves capacity before subscribing to the hub. Subscriptions default
+      to deny. The MVC demo opts into `AllowAll` for its public channel.
+
+      Live delivery is the default. For catch-up, retain messages when publishing
+      and request `replay="true"` on the source. The in-memory hub bounds replay
+      to 25 messages per channel. Reconnecting can repeat an action.
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/stream-authorization.md 'Authorize subscriptions'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/README.md#rwstream-source 'Stream sources and replay'
+  }
+
+  runtime = browser 'Turbo + RazorWire' {
+    summary 'Apply the returned HTML to the current page and keep the rest in place.'
+    description '''
+      The layout loads bundled Turbo before RazorWire by default. Turbo handles
+      visits, frames and stream actions. RazorWire connects event sources and
+      adds form feedback, dialogs and optional [[view:enhancements|browser behaviors]].
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/README.md#enable-taghelpers-and-scripts 'Scripts and load order'
+  }
+
+  mvc -> island 'Renders a matching frame'
+  mvc -> reply 'Returns ordered actions'
+  mvc -> live 'Publishes rendered actions'
+  island -> runtime 'Fills one frame by ID'
+  reply -> runtime 'Updates the submitting tab'
+  live -> runtime 'Reaches connected tabs'
+
+  // Participants in the MVC example.
+  page = browser 'Browser tab' {
+    description 'The /Reactivity page contains a sidebar with a counter and a shared chat feed.'
+  }
+  razor = server 'Razor views' {
+    description 'Views, partials and view components supply application markup and stable element IDs.'
+  }
+  builder = server 'Stream builder' {
+    technology 'RazorWireStreamBuilder'
+    description 'Collects actions. BuildResult() creates an MVC result. RenderAsync(viewContext) renders HTML for publication.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Bridge/RazorWireStreamBuilder.cs 'Builder API'
+  }
+  hub = channel 'Stream hub' {
+    technology 'IRazorWireStreamHub'
+    description 'The default in-memory hub delivers published HTML to channel subscribers in this server process.'
+  }
+  sender = browser 'Sender' {
+    description 'The tab posting a message can also subscribe to the channel.'
+  }
+  subscriber = browser 'Subscriber' {
+    description 'Each connected tab receives the channel event through EventSource.'
+  }
+
+  builtins = enhancement 'Built-in behaviors' {
+    summary 'Enhance navigation, section copy or form fields with markup.'
+    description 'The runtime detects markup and loads the matching manager on demand. Form interactions handle local toggles and collection rows. MVC still validates the submitted values.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/form-interactions.md 'Form interactions'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/page-navigation.md 'Page navigation'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/section-copy.md 'Section copy'
+  }
+  behaviors = enhancement 'Behavior Kit' {
+    summary 'Attach small app behaviors to HTML that Turbo can replace.'
+    description 'Use <rw:scripts behavior-kit="true" /> before registering behavior roots or visit hooks. Return cleanup logic for resources such as listeners.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/behavior-kit.md 'Behavior lifecycle'
+  }
+  module = enhancement 'Client island' {
+    summary 'Mount a JavaScript component inside one island.'
+    description 'Set client-module on rw:island. RazorWire calls mount(root, props) with parsed client-props. The default strategy is load. Choose visible or idle to defer work.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/razorwire-mvc/README.md#islands 'Client module example'
+  }
+  runtime -> builtins 'Detects markup'
+  runtime -> behaviors 'Runs registered behaviors'
+  runtime -> module 'Imports a module'
+
+  exporter = server 'RazorWire CLI' {
+    technology 'razorwire export'
+    summary 'Crawl rendered pages and rewrite references for the chosen host.'
+    description 'Export public HTML. For protected content in rw:auth-view, supply an explicit rw:auth-anonymous fallback. The exporter omits the allowed content in both modes.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire.Cli/README.md 'Export a site'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/static-auth-projection.md 'Public export boundaries'
+  }
+  cdn = artifact 'Static site' {
+    technology 'CDN mode · default'
+    description 'Serve generated HTML and assets from files. Export rejects antiforgery tokens because a static host cannot refresh them.'
+    link https://github.com/forge-trust/AppSurface/tree/main/examples/razorwire-brochure-starter 'Brochure starter'
+  }
+  hybrid = artifact 'Static shell' {
+    technology 'Hybrid mode'
+    description 'Serve public files and route live islands, forms and streams to a backend. Eligible forms fetch fresh antiforgery tokens on interaction.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/hybrid-hosting.md 'Hybrid routing'
+  }
+  exporter -> mvc 'Crawls the app at build time'
+  exporter -> cdn 'Rewrites links to files'
+  exporter -> hybrid 'Keeps live routes'
+  hybrid -> runtime 'Loads scripts'
+  runtime -> mvc 'Requests live updates'
+}
+
+views {
+  view index {
+    title 'RazorWire · How does HTML reach the page?'
+    description '''
+      Choose an [[view:sidebar|island]] to load one region. Use a Turbo Stream to
+      [[view:counter|answer a form]] or [[view:chat|broadcast an update]].
+      Explore [[view:enhancements|browser behaviors]] and [[view:hosting|static export]].
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/razorwire-mvc/README.md 'Run the MVC example'
+    include mvc with { navigateTo hosting }
+    include island with { navigateTo sidebar }
+    include reply with { navigateTo counter }
+    include live with { navigateTo chat }
+    include runtime with { navigateTo enhancements }
+    exclude runtime -> mvc
+    autoLayout TopBottom
+  }
+
+  dynamic view sidebar {
+    variant sequence
+    title 'Load the counter in a sidebar'
+    description '''
+      On `/Reactivity`, the sidebar loads when it becomes visible. The page and
+      frame response must agree on `permanent-island`. Next, [[view:counter|click the counter]].
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/razorwire-mvc/Views/Reactivity/Index.cshtml 'Sidebar declaration'
+    page -> mvc 'GET /Reactivity'
+    mvc -> razor 'Render the page with rw:island and rw:scripts'
+    page <- mvc 'HTML with a lazy frame and a placeholder'
+    page -> runtime 'Load Turbo and RazorWire'
+    runtime -> mvc 'GET /Reactivity/Sidebar when visible'
+    mvc -> razor 'Wrap _Sidebar with RazorWireBridge.Frame' {
+      notes 'The _Sidebar partial invokes the Counter view component, which renders the scores and the form.'
+    }
+    runtime <- mvc 'Return the frame with ID permanent-island'
+    page <- runtime 'Fill the sidebar with the counter form' {
+      navigateTo counter
+    }
+    include page, runtime, mvc, razor
+    autoLayout TopBottom
+  }
+
+  dynamic view counter {
+    variant sequence
+    title 'Update two scores with one POST'
+    description '''
+      Click **+** in the sidebar. The response goes directly to the submitting tab.
+      Compare this with the [[view:chat|chat broadcast]].
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/razorwire-mvc/Controllers/ReactivityController.cs 'IncrementCounter action'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/antiforgery.md 'Antiforgery in forms'
+    page -> mvc 'POST /Reactivity/IncrementCounter' {
+      notes 'MVC validates the antiforgery token. The action increments the instance count and the posted clientCount. IsTurboRequest() checks the Accept header for text/vnd.turbo-stream.html.'
+    }
+    alt {
+      when 'Turbo submits the rw-active form and accepts a stream' {
+        mvc -> builder 'Update both scores and replace the hidden input' {
+          notes 'Update targets instance-score-value and session-score-value. ReplacePartial renders _CounterInput with the next clientCount and preserves the client-count-input ID.'
+        }
+        opt 'Increment and show result' {
+          mvc -> builder 'Update the main column and call OpenDialog'
+        }
+        mvc <- builder 'BuildResult() returns an MVC result'
+        runtime <- mvc 'Return text/vnd.turbo-stream.html'
+        page <- runtime 'Apply each action to its target'
+      }
+      else 'Ordinary HTML submission' {
+        page <- mvc 'For a native post, redirect to a local page'
+      }
+    }
+    include page, runtime, mvc, builder
+    autoLayout TopBottom
+  }
+
+  dynamic view chat {
+    variant sequence
+    title 'Broadcast a message and reset one form'
+    description '''
+      The sender can also be a subscriber. The POST response and the server-sent
+      event (SSE) travel independently and can arrive in either order.
+    '''
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/razorwire-mvc/Controllers/ReactivityController.cs 'PublishMessage action'
+    subscriber -> live 'Open EventSource at /_rw/streams/reactivity'
+    live -> hub 'Subscribe after validation, authorization and admission' {
+      notes 'The sample allows public subscriptions. For private channels, register IRazorWireStreamAuthorizer. A denied request ends before SSE starts.'
+    }
+    sender -> mvc 'POST /Reactivity/PublishMessage'
+    mvc -> mvc 'Save the message and render _MessageItem' {
+      notes 'RazorWireBridge.CreateStream() queues Remove("messages-empty") and PrependPartial("messages", "_MessageItem", item). RenderAsync(viewContext) produces the stream HTML.'
+    }
+    mvc -> hub 'PublishAsync on reactivity'
+    hub -> live 'Deliver HTML to each subscription'
+    parallel {
+      sender <- mvc 'HTTP reply replaces the message form'
+      subscriber <- live 'SSE prepends the new message to the list'
+    }
+    include sender, mvc, hub, live, subscriber
+    autoLayout TopBottom
+  }
+
+  view enhancements {
+    title 'Choose a browser behavior'
+    description 'Start with the markup in a Razor view. Choose the smallest behavior that handles the interaction.'
+    include runtime, builtins, behaviors, module
+    autoLayout TopBottom
+  }
+
+  view hosting {
+    title 'Serve a static site or keep live routes'
+    description 'Export is optional. A hosted MVC app can serve the entire page directly. Hybrid sites still need a running backend for live requests.'
+    include exporter, mvc, cdn, hybrid, runtime
+    autoLayout TopBottom
+  }
+}

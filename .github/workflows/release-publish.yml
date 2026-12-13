@@ -137,6 +137,11 @@ jobs:
       - name: Prepare pinned Aspire CLI bundle
         run: dnx --yes aspire.cli@13.6.5 -- setup --install-path "$HOME/.aspire" --non-interactive
 
+      - name: Setup Node.js for LikeC4 diagrams
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
       - name: Build AppSurface Docs exporter
         run: dotnet build ForgeTrust.AppSurface.slnx -c Release
 
@@ -161,6 +166,7 @@ jobs:
 
       - name: Export current docs root and exact docs tree
         env:
+          AppSurfaceDocs__Source__RepositoryRoot: ${{ github.workspace }}
           VERSION: ${{ needs.validate-release.outputs.version }}
           EXISTING_PAGES_ROOT: ${{ runner.temp }}/appsurface-existing-pages
           AppSurfaceDocs__Contributor__DefaultBranch: ${{ needs.validate-release.outputs.base_ref }}
@@ -184,12 +190,12 @@ jobs:
           printf '%s\n' '/' '/docs' > "${RUNNER_TEMP}/appsurface-docs-seeds.txt"
           dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj -c Release --no-build --no-restore -- \
             docs export \
-            --repo . \
+            --project Web/ForgeTrust.AppSurface.Docs.RepositoryHost/ForgeTrust.AppSurface.Docs.RepositoryHost.csproj \
             --mode cdn \
             --seeds "${RUNNER_TEMP}/appsurface-docs-seeds.txt" \
             --output "${EXISTING_PAGES_ROOT}" \
             --public-origin https://forge-trust.com \
-            --startup-timeout-seconds 30 \
+            --startup-timeout-seconds 180 \
             --strict
           cp -R "${EXISTING_PAGES_ROOT}/." "${exact_tree}/"
 
@@ -274,16 +280,9 @@ jobs:
           pages_staging="${RUNNER_TEMP}/appsurface-docs-pages"
           plan="${RUNNER_TEMP}/docs-publication-plan.json"
           summary="${RUNNER_TEMP}/docs-publication-summary.md"
-          max_rewritten_file_size_bytes=4194304
-          # Static publication checks every hydrated archive, not just the release being published.
-          existing_catalog="${EXISTING_PAGES_ROOT}/versions.json"
-          retains_preview_11=false
-          if [[ -f "${existing_catalog}" ]]; then
-            retains_preview_11="$(jq -r 'any(.versions[]; .version == "0.2.0-preview.11")' "${existing_catalog}")"
-          fi
-          if [[ "${VERSION}" == "0.2.0-preview.11" || "${retains_preview_11}" == "true" ]]; then
-            max_rewritten_file_size_bytes=16777216
-          fi
+          # The repository's full search index exceeds 16 MiB. Use the same bounded
+          # budget for this release, hydrated releases, and the later archive verification.
+          max_rewritten_file_size_bytes=20971520
           case "${PROMOTE_RECOMMENDED}" in
             true|false) ;;
             *)
