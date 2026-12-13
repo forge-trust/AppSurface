@@ -13,6 +13,7 @@ using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecuti
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageRunTests
 {
     [Theory]

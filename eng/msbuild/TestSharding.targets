@@ -1,0 +1,70 @@
+<Project>
+  <!--
+    Test sharding for `dotnet test`.
+
+    A test project opts in by listing host names in its project file:
+
+      <TestHosts>coverage-workflow;coverage-native</TestHosts>
+
+    and tagging test classes (or methods) with a matching xUnit trait:
+
+      [Trait("TestHost", "coverage-workflow")]
+
+    An unfiltered `dotnet test` then starts one test host per named host plus one `default` host for every
+    test that carries none of the listed host names. The hosts run side by side, so groups that must stay
+    serial inside one process (they change environment variables, the working directory or the console) no
+    longer queue behind each other. The hosts partition the assembly: `default` is defined as "not in any
+    named host", so an untagged or mistyped trait still runs exactly once.
+
+    Sharding steps aside (one host, the SDK's stock behavior) whenever the caller filters tests, lists tests,
+    collects coverage or other data, requests blame or diagnostics, or names a logger output file. Those
+    runs either select a subset already or own exactly one result file per project. Pass
+    -p:TestSharding=false to turn it off for any other run.
+
+    See guides/test-sharding.md.
+  -->
+  <PropertyGroup>
+    <_TestHostLoggerNamesFile Condition="$([System.String]::Copy('$(VSTestLogger)').IndexOf('LogFile', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0">true</_TestHostLoggerNamesFile>
+    <_TestHostDispatch>false</_TestHostDispatch>
+    <_TestHostDispatch Condition="'$(TestHost)' == ''
+        and '$(TestSharding)' != 'false'
+        and '$(VSTestTestCaseFilter)' == ''
+        and '$(VSTestListTests)' == ''
+        and '$(VSTestCollect)' == ''
+        and '$(VSTestBlame)' == ''
+        and '$(VSTestBlameCrash)' == ''
+        and '$(VSTestBlameHang)' == ''
+        and '$(VSTestDiag)' == ''
+        and '$(VSTestSetting)' == ''
+        and '$(RunSettingsFilePath)' == ''
+        and '$(_TestHostLoggerNamesFile)' != 'true'">true</_TestHostDispatch>
+  </PropertyGroup>
+
+  <!-- Inside one test host: select its tests. `default` takes everything outside the named hosts. -->
+  <PropertyGroup Condition="'$(TestHost)' != ''">
+    <_TestHostNames>$([System.Text.RegularExpressions.Regex]::Replace('$(TestHosts)', '\s', ''))</_TestHostNames>
+    <VSTestTestCaseFilter Condition="'$(TestHost)' == 'default'">TestHost!=$(_TestHostNames.Trim(';').Replace(';', '&amp;TestHost!='))</VSTestTestCaseFilter>
+    <VSTestTestCaseFilter Condition="'$(TestHost)' != 'default'">TestHost=$(TestHost)</VSTestTestCaseFilter>
+  </PropertyGroup>
+
+  <!--
+    Replaces the SDK's VSTest entry point (Microsoft.TestPlatform.targets) for host-enabled projects. The
+    two _VSTest* calls are the SDK's own body, kept so an unsharded run and each named host behave exactly
+    as stock `dotnet test`.
+  -->
+  <Target Name="VSTest" DependsOnTargets="ShowInfoMessageIfProjectHasNoIsTestProjectProperty">
+    <CallTarget Targets="_TestHostDispatch" Condition="'$(_TestHostDispatch)' == 'true'" />
+    <CallTarget Targets="_VSTestConsole" Condition="'$(_TestHostDispatch)' != 'true' and ($(_MSBUILDTLENABLED) == '0' OR !$(VsTestUseMSBuildOutput) OR $(MSBUILDENSURESTDOUTFORTASKPROCESSES) == '1')" />
+    <CallTarget Targets="_VSTestMSBuild" Condition="'$(_TestHostDispatch)' != 'true' and $(_MSBUILDTLENABLED) == '1' AND $(VsTestUseMSBuildOutput)" />
+  </Target>
+
+  <Target Name="_TestHostDispatch">
+    <!-- Build once here; the test hosts below must not race to build the same outputs. -->
+    <CallTarget Condition="'$(VSTestNoBuild)' != 'true'" Targets="BuildProject" />
+    <ItemGroup>
+      <_TestHostName Include="default;$(TestHosts)" />
+      <_TestHostHost Include="@(_TestHostName->'$(MSBuildProjectFullPath)')" AdditionalProperties="TestHost=%(Identity);VSTestNoBuild=true" />
+    </ItemGroup>
+    <MSBuild Projects="@(_TestHostHost)" Targets="VSTest" BuildInParallel="true" />
+  </Target>
+</Project>

@@ -11,6 +11,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Locks the v3 command envelope to its closed request and terminal-result contract.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageFanInV3CommandTests
 {
     private const string Profile = "coverlet-collector-cobertura-v1";

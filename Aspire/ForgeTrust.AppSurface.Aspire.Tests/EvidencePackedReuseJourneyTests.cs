@@ -9,6 +9,7 @@ using ValidationProgram = ForgeTrust.AppSurface.Evidence.Validation.Program;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Trait("TestHost", "packed-reuse")]
 public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
 {
     private const string DiagnosticsParentVariable = "APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS";

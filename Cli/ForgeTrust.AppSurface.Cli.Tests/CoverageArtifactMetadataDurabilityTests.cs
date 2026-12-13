@@ -3,6 +3,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
+[Trait("TestGroup", "lifecycle-cli")]
 public sealed class CoverageArtifactMetadataDurabilityTests
 {
     [Fact]

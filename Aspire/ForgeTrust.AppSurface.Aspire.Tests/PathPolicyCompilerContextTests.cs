@@ -7,6 +7,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Trait("TestHost", "packed-reuse")]
 public sealed class PathPolicyCompilerContextTests
 {
     [Fact]

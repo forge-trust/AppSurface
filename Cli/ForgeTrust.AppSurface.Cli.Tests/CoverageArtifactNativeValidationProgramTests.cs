@@ -8,6 +8,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 // The native collector retains the entrypoint's raw MoveNext records separately from
 // the folded primary report. Exercise the actual receipt/exit boundary in that cohort.
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageArtifactNativeValidationProgramTests
 {
     [Theory]

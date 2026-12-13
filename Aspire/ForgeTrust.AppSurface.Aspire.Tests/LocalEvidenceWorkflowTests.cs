@@ -9,6 +9,7 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Collection("Native evidence program")]
+[Trait("TestHost", "packed-reuse")]
 public sealed class LocalEvidenceWorkflowTests : IDisposable
 {
     private const string PolicyPath = ".github/evidence.policy.json";

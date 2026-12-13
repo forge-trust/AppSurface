@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
+    <!-- One test host per name; see guides/test-sharding.md. Names match [Trait("TestHost", ...)]. -->
+    <TestHosts>coverage-workflow;coverage-native;coverage-state;evidence-reuse</TestHosts>
   </PropertyGroup>
 
   <ItemGroup>

@@ -8,6 +8,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 // Keep these lifecycle tests in native fan-in because raw MoveNext branches require
 // real execution; see CoverageFanInComposedPatchTests.RetainedNativeMethodBranchesRequireRealFullObservationBeforePatchAcceptance.
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageArtifactNativeValidationExecutionTests
 {
     private const string ProducerId = "ordinary-recipe";

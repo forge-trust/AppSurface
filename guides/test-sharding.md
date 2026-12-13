@@ -1,0 +1,116 @@
+# Test sharding
+
+Some test classes change state that belongs to the whole process: environment variables, the working
+directory, `Console.Out` or `Environment.ExitCode`. xUnit can only keep those classes safe by running
+them one after another, in collections marked `DisableParallelization`. In a large test project that
+serial queue sets the length of the whole test run.
+
+Test sharding gives each such group its own test host process. The groups stay serial inside their
+process and run side by side with each other. No test is removed, skipped or changed.
+
+## How it works
+
+A test project opts in with a `TestHosts` property that lists host names:
+
+```xml
+<PropertyGroup>
+  <TestHosts>coverage-workflow;coverage-native</TestHosts>
+</PropertyGroup>
+```
+
+Test classes or methods join a host with an xUnit trait named `TestHost`:
+
+```csharp
+[Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-workflow")]
+public sealed class CoverageFanInWorkflowTests
+```
+
+For an unfiltered `dotnet test` (or [`task test`](../CONTRIBUTING.md#repository-tasks)), the
+[sharding targets](https://github.com/forge-trust/AppSurface/blob/main/eng/msbuild/TestSharding.targets)
+build the project once and then start one host per listed name, plus a `default` host. Each named
+host runs the tests whose trait matches its name. The `default` host runs every test that matches
+none of the listed names. The console prints one result summary per host.
+
+The hosts therefore always cover the whole assembly exactly once. A test with no trait, or with a
+trait value that is not listed in `TestHosts`, runs in the `default` host.
+
+## When sharding steps aside
+
+The project runs in a single host, exactly as the stock SDK target would run it, when the caller:
+
+- filters tests (`--filter`) or lists them (`--list-tests`);
+- collects coverage or other data (`--collect`), which includes
+  [`appsurface coverage run`](../Cli/ForgeTrust.AppSurface.Cli/README.md) and the CI coverage jobs;
+- requests blame or diagnostics (`--blame*`, `--diag`) or passes a runsettings file;
+- names a logger output file (a `LogFileName`, `LogFilePath` or `LogFilePrefix` logger argument);
+- passes `-p:TestSharding=false`.
+
+These runs already select a subset or expect one result file per project. A logger without a file
+name, such as `--logger trx`, stays sharded and writes one file per host.
+
+## When to add or change a host
+
+Add a host when a serial collection or one long serial class is the last thing running in a
+project that otherwise finishes much earlier. Check the per-host durations that `dotnet test` prints
+before and after.
+
+- Put all classes that share a non-parallel collection in as few hosts as the timing needs. Every
+  host pays test discovery and start-up once.
+- Prefer a class-level trait. Use method-level traits only to split one long class, and then remove
+  the class-level trait: a test that carries two listed host names runs in both hosts.
+- Hosts of one project run at the same time, so tests in different hosts must not share fixed
+  ports, fixed file paths or other machine-wide resources. Tests that already tolerate other test
+  projects running beside them meet this bar.
+- Leave ordinary parallel-safe classes untagged. They already run concurrently in the `default`
+  host.
+
+Choose a different approach when the tests do not need process-wide state at all. Removing the
+shared state and the non-parallel collection is better than adding a host.
+
+## Test groups are a separate label
+
+A test host says where a test runs. A test group says which named set a test belongs to, so a filter can
+select it:
+
+```csharp
+[Trait("TestHost", "coverage-state")]
+[Trait("TestGroup", "lifecycle-cli")]
+public sealed class CoverageFanInSolutionCoverageProducerTests
+```
+
+```bash
+dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests --filter "TestGroup=lifecycle-cli"
+```
+
+- A test has at most one host and may carry several groups.
+- Moving a class to another host never changes its groups, and the reverse.
+- A group is not listed in the project file and starts no host. A filtered run uses a single host.
+- A new class joins a group only when it carries the trait. A selector that should pick up new classes by
+  name, such as `FullyQualifiedName~CoverageFanIn`, stays a name filter.
+
+`lifecycle-cli` is the first group. It marks the three classes that the
+[native selector inventory](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-coverage-test-selectors.txt)
+lists by class name under the same set name. The inventory is still what CI reads; the
+[design note](../docs/designs/test-groups-and-hosts.md) covers the plan to select groups from
+[evidence policy](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md).
+
+## Pitfalls
+
+- Keep `TestHosts` and the trait values in step. A renamed host that is still used in a trait is
+  not lost, but it moves to the `default` host and lengthens it. Each sharded project has a
+  `TestHostContractTests` class that fails on this drift and on a test with two host names; add
+  the same test, built on the [host contract helper](../tests/ForgeTrust.AppSurface.Testing/README.md#keep-test-hosts-and-traits-in-step),
+  when a new project opts in.
+- Sharding only applies to the VSTest path used by `dotnet test`. IDE test runners start their own
+  single host and ignore `TestHosts`.
+- A sharded project prints several summaries. Add the totals when comparing test counts with an
+  unsharded run.
+- Hosts compete for CPU. Splitting a CPU-bound group into many hosts can lengthen each one.
+
+## Current hosts
+
+| Project | Hosts |
+| --- | --- |
+| [`ForgeTrust.AppSurface.Cli.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj) | `coverage-workflow`, `coverage-native`, `coverage-state`, `evidence-reuse` |
+| [`ForgeTrust.AppSurface.Aspire.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj) | `path-policy-a`, `path-policy-b`, `native-consumer`, `packed-reuse` |

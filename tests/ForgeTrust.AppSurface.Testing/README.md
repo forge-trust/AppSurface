@@ -86,3 +86,19 @@ Preserve the root and every child segment when replacing a flagged expression. P
 Use direct `Path` operations for primitives such as temp-root lookup and filename extraction, or when a test specifically needs platform path semantics. A helper implementation may use the primitive it wraps. For authored relative links that must resolve `..` segments before a separate containment assertion, document that requirement and use a reviewed occurrence-specific exception. The [allowlist](./path-policy-allowlist.yml) requires an exact unique occurrence, category, and reason. Its current entries cover the [PathUnder implementation](./TestPathUtils.cs), which joins a validated relative value before checking containment, and the [RazorWire README link test](../../Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs), which resolves authored links using platform semantics before asserting containment. An unchanged occurrence may survive line movement. An edited expression, duplicate, copied call, or new filesystem use needs a fresh review and cannot inherit another occurrence’s exception.
 
 Repository scans ignore generated build output, Git metadata, gstack artifacts, and local dependency cache copies such as `.pnpm-store` so restored tooling snapshots do not create unrelated policy failures.
+
+## Keep test hosts and traits in step
+
+Projects that opt in to [test sharding](../../guides/test-sharding.md) list host names in a `TestHosts`
+property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(assembly, projectFile)`
+compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
+listed, a duplicate or reserved (`default`) listed name, and a test that carries two host names and would run in
+two hosts. Each sharded project asserts that the result is empty in one test.
+
+```csharp
+Assert.Empty(TestHostContract.FindProblems(typeof(TestHostContractTests).Assembly, projectFile));
+```
+
+The check reads xUnit attributes by type name, so this helper project still has no package references. It does
+not decide how tests should be grouped; the guide covers when a host is worth adding.
+[Contract implementation](TestHostContract.cs)

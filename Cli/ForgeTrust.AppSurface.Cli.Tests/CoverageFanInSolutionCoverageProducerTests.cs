@@ -11,6 +11,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 // Keep the orchestration contracts in the native coverage collector's test project.
 // Retained collector method records must observe these branches, not just the normalized primary report.
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
+[Trait("TestGroup", "lifecycle-cli")]
 public sealed class CoverageFanInSolutionCoverageProducerTests
 {
     private const string NativeV3DiffBase = "0123456789abcdef0123456789abcdef01234567";

@@ -9,6 +9,7 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
+[Trait("TestHost", "evidence-reuse")]
 public sealed class EvidenceSdkIdentityFailureCoverageTests
 {
     // These tests wait for a successful handoff, including publication on slower Windows runners.
