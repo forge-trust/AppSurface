@@ -279,11 +279,13 @@ internal static class PathPolicyCompilation
             .ConfigureAwait(false);
         var family = PathPolicyFixtureFeed.GetPackageFamily(relativeProject);
         var docsOverlayArgument = workspace.ProjectSettings.GetDocsOverlayArgument(family);
-        var fixtureFeed = restoreArguments is null && docsOverlayArgument is null && family is { } packageFamily
-            ? await workspace.GetFixtureFeedAsync(packageFamily, cancellationToken).ConfigureAwait(false)
-            : null;
+        if (restoreArguments is null && docsOverlayArgument is null && family is { } packageFamily)
+        {
+            var fixtureFeed = await workspace.GetFixtureFeedAsync(packageFamily, cancellationToken).ConfigureAwait(false);
+            restoreArguments = fixtureFeed.GetRestoreArguments(relativeProject);
+        }
         var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, workspace.Configuration,
-            targetFramework: targetFramework, fixtureFeed: fixtureFeed, restoreArguments: restoreArguments);
+            targetFramework: targetFramework, restoreArguments: restoreArguments);
         if (docsOverlayArgument is not null)
             arguments.Add(docsOverlayArgument);
 
@@ -309,8 +311,7 @@ internal static class PathPolicyCompilation
     }
 
     private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
-        string? artifactsPath = null, string? targetFramework = null, PathPolicyFixtureFeed? fixtureFeed = null,
-        IReadOnlyList<string>? restoreArguments = null)
+        string? artifactsPath = null, string? targetFramework = null, IReadOnlyList<string>? restoreArguments = null)
     {
         var arguments = new List<string> { "build", inputPath };
         if (artifactsPath is not null)
@@ -323,11 +324,9 @@ internal static class PathPolicyCompilation
             "-getItem:CscCommandLineArgs,Compile",
             EvaluationProperties,
         ]);
-        if (fixtureFeed is not null)
-            fixtureFeed.AddCompilerArguments(relativeInput, arguments);
         if (restoreArguments is not null)
             arguments.AddRange(restoreArguments);
-        else if (fixtureFeed is null && HasLockFile(inputPath))
+        else if (HasLockFile(inputPath))
             arguments.Add("-p:RestoreLockedMode=true");
         if (!string.IsNullOrEmpty(targetFramework))
             arguments.Add("-p:TargetFramework=" + targetFramework);

@@ -175,18 +175,19 @@ internal sealed class PathPolicyFixtureFeed
         return new(root, family);
     }
 
-    /// <summary>Adds the fixture's exact versions, isolated package cache, and fresh per-project lock path.</summary>
+    /// <summary>Prepares restore arguments for this fixture feed and creates the project's private lock directory.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
-    /// <param name="arguments">The SDK build arguments to extend with the fixture restore inputs.</param>
-    internal void AddCompilerArguments(string project, List<string> arguments)
+    /// <returns>SDK arguments that select the isolated source map, package cache, lock path, and package versions.</returns>
+    internal IReadOnlyList<string> GetRestoreArguments(string project)
     {
         var lockRoot = Directory.CreateDirectory(PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project))).FullName;
-        arguments.AddRange([
+        List<string> arguments =
+        [
             "-p:RestoreConfigFile=" + PathUtils.PathUnder(_root, "NuGet.Config"),
             "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, "packages"),
             "-p:NuGetLockFilePath=" + PathUtils.PathUnder(lockRoot, "packages.lock.json"),
             "-p:RestoreLockedMode=false",
-        ]);
+        ];
         switch (_family)
         {
             case PathPolicyFixturePackages.ConfigHistorical:
@@ -201,5 +202,6 @@ internal sealed class PathPolicyFixtureFeed
                 arguments.AddRange(["-p:AppSurfacePackageVersion=" + CandidateVersion, "-p:ManagePackageVersionsCentrally=false"]);
                 break;
         }
+        return arguments;
     }
 }
