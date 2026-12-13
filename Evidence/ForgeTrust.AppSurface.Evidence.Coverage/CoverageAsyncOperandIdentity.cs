@@ -217,7 +217,8 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
 
     public string GetArrayType(string elementType, ArrayShape shape) =>
         Shape("array", elementType, FormattableString.Invariant($"{shape.Rank}"),
-            string.Join(",", shape.Sizes), string.Join(",", shape.LowerBounds));
+            string.Join(",", shape.Sizes.Select(static size => size.ToString(CultureInfo.InvariantCulture))),
+            string.Join(",", shape.LowerBounds.Select(static bound => bound.ToString(CultureInfo.InvariantCulture))));
 
     public string GetByReferenceType(string elementType) => Shape("byref", elementType);
     public string GetFunctionPointerType(MethodSignature<string> signature) => Shape("pointer", Signature(signature));

@@ -61,17 +61,16 @@ internal static class CoverageAsyncMethodMetadata
                     || !TryGetTypeName(metadata, moveNextOwner, out var stateMachineType)
                     || !HasAsyncStateMachineAttribute(metadata, kickoff, stateMachineType)) continue;
 
-                if (!TryGetSequencePoints(debug, candidate.MoveNext, sourceRoot, out var file, out var lines,
-                    out var checksum, out var pointShape)) continue;
+                if (ReadSequencePoints(debug, candidate.MoveNext, sourceRoot) is not { } sequencePoints) continue;
                 var body = pe.GetMethodBody(moveNext.RelativeVirtualAddress);
                 var il = body.GetILBytes();
                 if (il is not { Length: > 0 }) continue;
                 if (operands.Read(kickoff, moveNext, body, il) is not { } bodyIdentity) continue;
 
-                var fingerprint = Fingerprint(assemblyName, sourceType, sourceMethod, stateMachineType, file,
-                    checksum, bodyIdentity.Operands, pointShape, bodyIdentity.ExceptionRegions);
+                var fingerprint = Fingerprint(assemblyName, sourceType, sourceMethod, stateMachineType,
+                    sequencePoints, bodyIdentity);
                 results.Add(new CoverageAsyncMethod(assemblyName, sourceType, sourceMethod, stateMachineType,
-                    file, lines, fingerprint));
+                    sequencePoints.File, sequencePoints.Lines, fingerprint));
             }
 
             return results.OrderBy(static method => method.File, StringComparer.Ordinal)
@@ -138,26 +137,26 @@ internal static class CoverageAsyncMethodMetadata
         return count == 1 && match;
     }
 
-    private static bool TryGetSequencePoints(MetadataReader pdb, MethodDefinitionHandle moveNext, string sourceRoot,
-        out string file, out IReadOnlyList<int> lines, out string checksum, out string pointShape)
+    /// <summary>Reads the file, hash, and points from a single supported PDB document.</summary>
+    /// <returns>The evidence for pairing, or null when the sequence points cannot qualify.</returns>
+    private static SequencePointEvidence? ReadSequencePoints(
+        MetadataReader pdb, MethodDefinitionHandle moveNext, string sourceRoot)
     {
-        file = checksum = pointShape = string.Empty;
-        lines = [];
         var info = pdb.GetMethodDebugInformation(MetadataTokens.MethodDebugInformationHandle(MetadataTokens.GetRowNumber(moveNext)));
         var points = info.GetSequencePoints().ToArray();
-        if (points.Length == 0) return false;
+        if (points.Length == 0) return null;
         var documentHandle = default(DocumentHandle);
         var visibleLines = new SortedSet<int>();
         var shape = new StringBuilder();
         foreach (var point in points)
         {
             var current = point.Document.IsNil ? info.Document : point.Document;
-            if (current.IsNil || (!documentHandle.IsNil && current != documentHandle)) return false;
+            if (current.IsNil || (!documentHandle.IsNil && current != documentHandle)) return null;
             documentHandle = current;
             if (point.IsHidden) shape.Append(CultureInfo.InvariantCulture, $"{point.Offset}:h;");
             else
             {
-                if (point.StartLine <= 0 || point.EndLine < point.StartLine) return false;
+                if (point.StartLine <= 0 || point.EndLine < point.StartLine) return null;
                 visibleLines.Add(point.StartLine);
                 shape.Append(CultureInfo.InvariantCulture,
                     $"{point.Offset}:{point.StartLine}:{point.StartColumn}:{point.EndLine}:{point.EndColumn};");
@@ -168,7 +167,9 @@ internal static class CoverageAsyncMethodMetadata
         var digest = pdb.GetBlobBytes(document.Hash);
         var documentName = pdb.GetString(document.Name);
         if (visibleLines.Count == 0 || pdb.GetGuid(document.HashAlgorithm) != Sha256DocumentHash || digest.Length != 32)
-            return false;
+            return null;
+
+        string file;
         try
         {
             // Deterministic SDK builds map the checkout source root to /_/.
@@ -177,13 +178,13 @@ internal static class CoverageAsyncMethodMetadata
         }
         catch (InvalidDataException)
         {
-            return false;
+            return null;
         }
-        lines = visibleLines.ToArray();
-        checksum = Convert.ToHexString(digest);
-        pointShape = shape.ToString();
-        return true;
+        return new(file, visibleLines.ToArray(), Convert.ToHexString(digest), shape.ToString());
     }
+
+    /// <summary>One PDB document's normalized path, visible lines, SHA-256 checksum, and encoded sequence points.</summary>
+    private readonly record struct SequencePointEvidence(string File, IReadOnlyList<int> Lines, string Checksum, string Shape);
 
     private static bool HasMoveNextSignature(MetadataReader metadata, BlobHandle signatureHandle)
     {
@@ -195,11 +196,15 @@ internal static class CoverageAsyncMethodMetadata
             && signature.RemainingBytes == 0;
     }
 
-    private static string Fingerprint(string assembly, string type, string method, string stateMachine, string file,
-        string checksum, string operands, string points, string exceptionRegions)
+    private static string Fingerprint(string assembly, string type, string method, string stateMachine,
+        SequencePointEvidence sequencePoints, (string Operands, string ExceptionRegions) body)
     {
         var shape = new StringBuilder();
-        foreach (var value in new[] { assembly, type, method, stateMachine, file, checksum, operands, points, exceptionRegions })
+        foreach (var value in new[]
+        {
+            assembly, type, method, stateMachine, sequencePoints.File, sequencePoints.Checksum,
+            body.Operands, sequencePoints.Shape, body.ExceptionRegions
+        })
             shape.Append(CultureInfo.InvariantCulture, $"{value.Length}:{value};");
         return "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(shape.ToString())));
     }

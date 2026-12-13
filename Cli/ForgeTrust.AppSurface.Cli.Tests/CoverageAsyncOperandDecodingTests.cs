@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
@@ -61,6 +62,31 @@ public sealed class CoverageAsyncOperandDecodingTests
         Assert.NotNull(left);
         Assert.NotNull(right);
         Assert.NotEqual(left, right);
+    }
+
+    [Fact]
+    public void ArrayIdentityUsesInvariantBoundsAndDistinguishesDifferentBounds()
+    {
+        using var pe = new PEReader(File.OpenRead(typeof(CoverageAsyncOperandDecodingTests).Assembly.Location));
+        var identity = new CoverageAsyncOperandIdentity(pe.GetMetadataReader());
+        var shape = new ArrayShape(2, [3, 4], [-1, 0]);
+        var priorCulture = CultureInfo.CurrentCulture;
+        var alternateCulture = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        alternateCulture.NumberFormat.NegativeSign = "~";
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+            var expected = identity.GetArrayType("Int32", shape);
+
+            CultureInfo.CurrentCulture = alternateCulture;
+            Assert.Equal(expected, identity.GetArrayType("Int32", shape));
+            Assert.NotEqual(expected, identity.GetArrayType("Int32", new ArrayShape(2, [3, 4], [-2, 0])));
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = priorCulture;
+        }
     }
 
     private static string? ReadFixture(byte[]? il = null, string methodName = nameof(Probe))
