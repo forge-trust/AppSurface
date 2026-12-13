@@ -116,7 +116,7 @@ def main():
     repo=Path(__file__).resolve().parents[2]
     sdk_pin_bytes = (repo / 'global.json').read_bytes()
     root=Path(tempfile.mkdtemp(prefix='i888-normal-prepared-',dir='/private/tmp')).resolve()
-    stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes)
+    stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes, required_version=SDK_VERSION)
     for name in ('host', 'source', 'probe-source'):
         (root/name).mkdir()
     bootstrap=repo/'tests/keycloak-identity-feasibility/acceptance-apphost'

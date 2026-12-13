@@ -1,5 +1,6 @@
 """Check the isolated replay inputs, worker payload and preparation guards."""
 
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -19,20 +20,31 @@ from replay_environment import (NORMAL_REPLAY_APPHOST_ASSEMBLY, NORMAL_REPLAY_AP
                                 docker_endpoint, dotnet_host, parse_single_inspect, prepare_offline_nuget,
                                 prepared_file_manifest, read_json_receipt, render_msbuild_references,
                                 require_fixture_rejection, run_offline_build,
-                                supervised_lease_directory, verify_prepared_closure)
+                                sdk_pin_version, stage_and_verify_sdk_pin, supervised_lease_directory,
+                                verify_prepared_closure)
 from worker_payload import (PURE_LIBRARY, WORKER_DLL, WORKER_ENTRYPOINT_FILES, WORKER_OUTPUT_DIRECTORY,
                             WORKER_PREFIX, WORKER_RUNTIME_CONFIG, read_worker_payload_entries,
                             verify_staged_worker_payload, worker_payload_manifest, worker_payload_target, write_worker_payload)
 
 
 SDK_PIN_PATH = Path(__file__).resolve().parents[2] / "global.json"
+REPLAY_SDK_PIN = json.dumps({"sdk": {"version": SDK_VERSION, "rollForward": "disable"}}).encode()
 
 
-def mock_sdk_version_check(test_case):
-    def verify(_dotnet, directory):
-        test_case.assertEqual(SDK_PIN_PATH.read_bytes(), (directory / "global.json").read_bytes())
+@contextmanager
+def mock_qualified_replay_sdk(test_case):
+    read_bytes = Path.read_bytes
 
-    return patch("replay_environment.verify_sdk_version", side_effect=verify)
+    def read_replay_pin(path):
+        return REPLAY_SDK_PIN if path == SDK_PIN_PATH else read_bytes(path)
+
+    def verify(_dotnet, directory, expected_version):
+        test_case.assertEqual(REPLAY_SDK_PIN, (directory / "global.json").read_bytes())
+        test_case.assertEqual(SDK_VERSION, expected_version)
+
+    with patch.object(Path, "read_bytes", read_replay_pin), \
+            patch("replay_environment.verify_sdk_version", side_effect=verify):
+        yield
 
 
 class NormalPreparationStagingTests(unittest.TestCase):
@@ -265,7 +277,7 @@ class NormalPreparationStagingTests(unittest.TestCase):
     def test_driver_receipt_hashes_compiled_sources_and_consumed_composition_receipt(self):
         script = self.root / "repo/tests/keycloak-identity-feasibility/prepare-normal-supervised.py"
         script.parent.mkdir(parents=True)
-        (script.parents[2] / "global.json").write_bytes(SDK_PIN_PATH.read_bytes())
+        (script.parents[2] / "global.json").write_bytes(REPLAY_SDK_PIN)
         (script.parent / "normal-supervised-apphost").mkdir()
         (script.parent / "lifecycle-probe").mkdir()
         apphost_input = script.parent / "normal-supervised-apphost/Program.cs"
@@ -350,7 +362,7 @@ class NormalPreparationStagingTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(self.preparer, "__file__", str(script)), \
                 patch.object(self.preparer.tempfile, "mkdtemp", return_value=str(prepared)), \
                 patch.object(self.preparer, "dotnet_host", return_value=dotnet) as resolve_sdk, \
-                mock_sdk_version_check(self), patch.object(self.preparer.os, "umask"), \
+                mock_qualified_replay_sdk(self), patch.object(self.preparer.os, "umask"), \
                 patch.object(self.preparer, "stage_acceptance_bootstrap", side_effect=stage_bootstrap), \
                 patch.object(self.preparer, "stage_candidate_packages", side_effect=stage_packages), \
                 patch.object(self.preparer, "stage_verified_composition", side_effect=stage_composition), \
@@ -432,7 +444,7 @@ class WorkerConsumerSdkTests(unittest.TestCase):
 
         with patch.object(sys, "argv", [str(path), "--dotnet", str(dotnet)]), \
                 patch.object(upgrade.subprocess, "run", side_effect=select_newer_sdk) as run:
-            with self.assertRaisesRegex(ValueError, f"replay SDK must be {SDK_VERSION}"):
+            with self.assertRaisesRegex(ValueError, "replay SDK must be " + sdk_pin_version(sdk_pin)):
                 upgrade.main()
             self.assertEqual(1, run.call_count)
 
@@ -564,14 +576,15 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
 
                     with patch.object(smoke, "stage_consumer", side_effect=stage_fixture), \
                             patch.object(smoke.subprocess, "run", side_effect=select_newer_sdk) as run:
-                        with self.assertRaisesRegex(ValueError, f"replay SDK must be {SDK_VERSION}"):
+                        with self.assertRaisesRegex(ValueError, "replay SDK must be " + sdk_pin_version(sdk_pin)):
                             smoke.prove_publish(dotnet, "osx-arm64", None, {}, {}, layout_root,
                                                 sdk_pin=sdk_pin, self_extract=self_extract)
                     self.assertEqual(1, run.call_count)
 
     def test_cache_change_during_publish_stops_both_layouts_before_launch(self):
         smoke = self.smoke
-        sdk_pin = (Path(__file__).resolve().parents[2] / "global.json").read_bytes()
+        alternate_version = "10.0.999"
+        sdk_pin = json.dumps({"sdk": {"version": alternate_version, "rollForward": "disable"}}).encode()
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
             dotnet = root / "dotnet"
@@ -583,7 +596,8 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
             def run(command, *, cwd, env=None, **_kwargs):
                 self.assertEqual(dotnet, command[0])
                 if command[1] == "--version":
-                    return CompletedProcess(command, 0, stdout=f"{SDK_VERSION}\n")
+                    self.assertEqual(sdk_pin, (cwd / "global.json").read_bytes())
+                    return CompletedProcess(command, 0, stdout=f"{alternate_version}\n")
                 if command[1] == "restore":
                     obj = cwd / "obj"
                     obj.mkdir()
@@ -786,7 +800,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
                 with patch.object(sys, "argv", argv), \
                         patch.object(self.preparer.tempfile, "mkdtemp", return_value=str(prepared)), \
                         patch.object(self.preparer, "dotnet_host", return_value=self.dotnet), \
-                        mock_sdk_version_check(self), patch.object(self.preparer.os, "umask"), \
+                        mock_qualified_replay_sdk(self), patch.object(self.preparer.os, "umask"), \
                         patch.object(self.preparer, "run_offline_build") as build:
                     with self.assertRaisesRegex(ValueError, "candidate pure and recursive worker closure differ"):
                         self.preparer.main()
@@ -869,7 +883,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
                 patch.object(Path, "read_text", read_assets), \
                 patch.object(self.preparer.tempfile, "mkdtemp", return_value=str(missing_prepared)), \
                 patch.object(self.preparer, "dotnet_host", return_value=self.dotnet), \
-                mock_sdk_version_check(self), patch.object(self.preparer.os, "umask"), \
+                mock_qualified_replay_sdk(self), patch.object(self.preparer.os, "umask"), \
                 patch.object(self.preparer, "run_offline_build") as build:
             with self.assertRaisesRegex(ValueError, "missing the required 'net10.0' target"):
                 self.preparer.main()
@@ -944,7 +958,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
                 patch.object(Path, "read_bytes", read_source), \
                 patch.object(self.preparer.tempfile, "mkdtemp", return_value=str(prepared)), \
                 patch.object(self.preparer, "dotnet_host", return_value=self.dotnet), \
-                mock_sdk_version_check(self), patch.object(self.preparer.os, "umask"), \
+                mock_qualified_replay_sdk(self), patch.object(self.preparer.os, "umask"), \
                 patch.object(self.preparer, "run_offline_build", side_effect=publish_fixture):
             self.preparer.main()
 
@@ -1160,7 +1174,7 @@ class ReplayEnvironmentTests(unittest.TestCase):
 
                 with patch("replay_environment.subprocess.run", side_effect=select_unexpected_sdk) as run, \
                         patch("replay_environment.run_offline_build") as build:
-                    with self.assertRaisesRegex(ValueError, f"replay SDK must be {SDK_VERSION}"):
+                    with self.assertRaisesRegex(ValueError, "replay SDK must be " + sdk_pin_version(sdk_pin)):
                         getattr(verifier, verify_name)(dotnet, *arguments, build_root)
                     run.assert_called_once()
                     build.assert_not_called()
@@ -1213,6 +1227,14 @@ class ReplayEnvironmentTests(unittest.TestCase):
         self.assertEqual(dotnet, dotnet_host(None, str(sdk)))
         with self.assertRaisesRegex(ValueError, "differs"):
             dotnet_host(self.root, str(sdk))
+
+    def test_qualified_replay_rejects_a_different_checkout_pin_before_sdk_selection(self):
+        pin = json.dumps({"sdk": {"version": "10.0.999", "rollForward": "disable"}}).encode()
+        with patch("replay_environment.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, f"replay SDK must be {SDK_VERSION}"):
+                stage_and_verify_sdk_pin(self.root / "dotnet", self.root, pin, required_version=SDK_VERSION)
+        run.assert_not_called()
+        self.assertFalse((self.root / "global.json").exists())
 
     def test_cleanup_keeps_the_recorded_socket(self):
         system_socket = "unix:///var/run/docker.sock"
@@ -1505,7 +1527,7 @@ class WorkerAnchorReceiptTests(unittest.TestCase):
                 "--evidence", str(self.evidence), "--sdk", str(self.root / "sdk")]
         with patch.object(sys, "argv", argv), patch.object(self.anchor.tempfile, "mkdtemp", return_value=str(self.staged)), \
                 patch.object(self.anchor, "dotnet_host", return_value=self.root / "sdk/dotnet"), \
-                mock_sdk_version_check(self), patch.object(self.anchor.os, "umask"), \
+                mock_qualified_replay_sdk(self), patch.object(self.anchor.os, "umask"), \
                 patch("replay_environment.subprocess.run", side_effect=run_sdk) as sdk:
             return self.anchor.main(), sdk
 
@@ -1558,7 +1580,7 @@ class WorkerAnchorReceiptTests(unittest.TestCase):
         script = self.root / "repo/tests/keycloak-identity-feasibility" / self.script.name
         probe = script.parent / "memory-library-probe" / "Program.cs"
         probe.parent.mkdir(parents=True)
-        (script.parents[2] / "global.json").write_bytes(SDK_PIN_PATH.read_bytes())
+        (script.parents[2] / "global.json").write_bytes(REPLAY_SDK_PIN)
         probe.write_bytes(b"original probe source")
 
         def replace_during_restore(command, **kwargs):

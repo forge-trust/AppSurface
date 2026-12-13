@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 
 from memory_fixture import MEMORY_READER_ASSEMBLY, require_memory_reader_payload
-from replay_environment import (dotnet_host, prepared_file_manifest, run_offline_build,
+from replay_environment import (SDK_VERSION, dotnet_host, prepared_file_manifest, run_offline_build,
                                 stage_and_verify_sdk_pin, stage_source_file)
 from worker_payload import (PURE_LIBRARY, contains_worker_payload, open_worker_package_pair,
                             stage_payload_file, verify_staged_worker_payload, worker_payload_manifest,
@@ -55,7 +55,7 @@ def main():
 </Project>
 ''')
     dotnet = dotnet_host(args.sdk)
-    stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes)
+    stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes, required_version=SDK_VERSION)
     publish = root / "fixture-publish"
     publish_log = args.evidence / "1.log"
     result = run_offline_build(dotnet, project, cache_root=root, publish_to=publish,

@@ -15,7 +15,7 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
 
-SDK_VERSION = '10.0.402'
+SDK_VERSION = '10.0.402'  # Qualified SDK for the retained replay fixtures.
 NORMAL_REPLAY_APPHOST_ASSEMBLY = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests'
 NORMAL_REPLAY_APPHOST_DLL = f'{NORMAL_REPLAY_APPHOST_ASSEMBLY}.dll'
 NORMAL_REPLAY_CLOSURE_DIRECTORIES = ('host', 'payload', 'browser', 'dcp', 'dashboard')
@@ -259,17 +259,33 @@ def dotnet_host(sdk: Path | None, recorded_sdk: str | None = None) -> Path:
     return dotnet
 
 
-def verify_sdk_version(dotnet: Path, directory: Path) -> None:
+def sdk_pin_version(sdk_pin: bytes) -> str:
+    """Read the expected SDK version from the global.json bytes supplied by the caller."""
+    try:
+        version = json.loads(sdk_pin)['sdk']['version']
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError('global.json must specify an SDK version') from error
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError('global.json must specify an SDK version')
+    return version
+
+
+def verify_sdk_version(dotnet: Path, directory: Path, expected_version: str) -> None:
+    """Require the active SDK to match the expected version in the specified working directory."""
     result = subprocess.run([dotnet, '--version'], cwd=directory, capture_output=True, text=True,
                             timeout=15, check=True)
-    if result.stdout.strip() != SDK_VERSION:
-        raise ValueError(f'replay SDK must be {SDK_VERSION}')
+    if result.stdout.strip() != expected_version:
+        raise ValueError(f'replay SDK must be {expected_version}')
 
 
-def stage_and_verify_sdk_pin(dotnet: Path, directory: Path, sdk_pin: bytes) -> None:
-    """Stage the checkout pin in a private consumer and verify SDK selection from there."""
+def stage_and_verify_sdk_pin(dotnet: Path, directory: Path, sdk_pin: bytes, *,
+                             required_version: str | None = None) -> None:
+    """Stage the exact pin bytes and check SDK selection, optionally requiring a qualified replay version."""
+    version = sdk_pin_version(sdk_pin)
+    if required_version is not None and version != required_version:
+        raise ValueError(f'replay SDK must be {required_version}')
     (directory / 'global.json').write_bytes(sdk_pin)
-    verify_sdk_version(dotnet, directory)
+    verify_sdk_version(dotnet, directory, version)
 
 
 @dataclass(frozen=True)

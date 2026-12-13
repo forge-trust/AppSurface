@@ -13,8 +13,8 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
-from replay_environment import (OfflineNuGetConfiguration, prepare_offline_nuget, stage_and_verify_sdk_pin,
-                                verify_prepared_closure, verify_sdk_version)
+from replay_environment import (OfflineNuGetConfiguration, prepare_offline_nuget, sdk_pin_version,
+                                stage_and_verify_sdk_pin, verify_prepared_closure, verify_sdk_version)
 from worker_payload import (PURE_LIBRARY, WORKER_ENTRYPOINT_FILES, WORKER_OUTPUT_DIRECTORY, WORKER_PREFIX,
                             WORKER_RUNTIME_CONFIG, open_package_snapshot, read_worker_payload_entries,
                             require_worker_entrypoint, verify_staged_worker_payload, worker_payload_manifest,
@@ -155,8 +155,8 @@ def main() -> None:
     parser.add_argument('--dotnet', type=Path, required=True, help='Absolute path to the pinned SDK host')
     dotnet = parser.parse_args().dotnet.resolve(strict=True)
     repo = FIXTURE.parents[2]
-    verify_sdk_version(dotnet, repo)
     sdk_pin = (repo / 'global.json').read_bytes()
+    verify_sdk_version(dotnet, repo, sdk_pin_version(sdk_pin))
     platform_id = (platform.system(), platform.machine())
     rid = {('Darwin', 'arm64'): 'osx-arm64', ('Linux', 'x86_64'): 'linux-x64',
            ('Linux', 'aarch64'): 'linux-arm64'}.get(platform_id)

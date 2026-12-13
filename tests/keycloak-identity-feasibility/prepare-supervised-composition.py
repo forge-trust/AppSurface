@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from replay_environment import (dotnet_host, prepared_file_manifest, render_msbuild_project,
+from replay_environment import (SDK_VERSION, dotnet_host, prepared_file_manifest, render_msbuild_project,
                                 render_msbuild_references, run_offline_build, stage_source_file,
                                 stage_and_verify_sdk_pin)
 from worker_payload import (PURE_LIBRARY, PURE_LIBRARY_MEMBER, composition_reference_hashes, open_package_snapshot,
@@ -52,7 +52,7 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     sdk_pin_bytes = (repo / 'global.json').read_bytes()
     root = Path(tempfile.mkdtemp(prefix='i888-compose-prepared-', dir='/private/tmp')).resolve()
-    stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes)
+    stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes, required_version=SDK_VERSION)
     for name in ('code', 'source', 'browser'):
         (root/name).mkdir()
     packages = {}
