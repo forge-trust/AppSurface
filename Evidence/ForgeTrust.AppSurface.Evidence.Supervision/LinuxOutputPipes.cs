@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -73,7 +74,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
             return AcquireOwnedHandles(CreatePair,
                 static (stdout, stderr, stdoutWrite, stderrWrite) => new LinuxOutputPipes(stdout, stderr, stdoutWrite, stderrWrite));
         }
-        catch (Exception error) when (SupervisionOutputPipeOwnership.Recoverable(error))
+        catch (Exception error) when (Recoverable(error))
         {
             throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
         }
@@ -111,7 +112,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
             foreach (var item in new IDisposable?[] { stderr, stdout, stderrRead, stdoutRead, stderrWrite, stdoutWrite })
             {
                 try { item?.Dispose(); }
-                catch (Exception closeError) when (SupervisionOutputPipeOwnership.Recoverable(closeError)) { }
+                catch (Exception closeError) when (Recoverable(closeError)) { }
             }
             throw;
         }
@@ -405,10 +406,6 @@ internal sealed class SupervisionOutputPipeOwnership : IAsyncDisposable
         if (fatalFailure is not null) ExceptionDispatchInfo.Throw(fatalFailure);
         if (failure is not null) throw Rejected(failure.Value);
     }
-
-    /// <summary>Identifies failures that may be sanitized after all owned operations have settled.</summary>
-    internal static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 
     private static SupervisionOutputPipeException Rejected(SupervisionOutputPipeFailure failure) => new(failure);
 }

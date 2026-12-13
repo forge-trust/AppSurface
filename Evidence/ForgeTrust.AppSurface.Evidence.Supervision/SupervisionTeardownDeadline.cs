@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -190,6 +191,4 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
         if (value <= TimeSpan.Zero || value > maximum) throw new ArgumentOutOfRangeException(name);
     }
     private static InvalidOperationException Unavailable() => new("The teardown schedule is unavailable.");
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 }

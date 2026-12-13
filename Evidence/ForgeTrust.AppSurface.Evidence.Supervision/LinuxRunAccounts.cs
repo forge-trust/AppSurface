@@ -450,19 +450,8 @@ internal sealed class LinuxRunAccounts
         return StartClose(token, custody);
     }
 
-    private Task StartClose(CancellationToken token, LinuxRunWorkspace.RootCustody? custody)
-    {
-        var dispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task execution;
-        lock (_gate)
-        {
-            if (_closeTask is not null) return _closeTask;
-            execution = CloseCoreAsync(dispatch.Task, token, custody);
-            _closeTask = execution;
-        }
-        dispatch.SetResult();
-        return execution;
-    }
+    private Task StartClose(CancellationToken token, LinuxRunWorkspace.RootCustody? custody) =>
+        SupervisionCleanup.StartCloseOnce(_gate, ref _closeTask, dispatch => CloseCoreAsync(dispatch, token, custody));
 
     private async Task CloseCoreAsync(Task dispatch, CancellationToken token, LinuxRunWorkspace.RootCustody? custody)
     {
@@ -586,6 +575,10 @@ internal sealed class LinuxRunAccounts
 /// </remarks>
 internal static partial class LinuxRunAccountNss
 {
+    /// <summary>Queries copied NSS-shaped records only; it carries no owner, admission or mutation authority.</summary>
+    internal sealed record NssLookups(Func<string, uint?, LinuxRunAccountUser?> User,
+        Func<string, uint?, LinuxRunAccountGroup?> Group);
+
     private const int MaximumBufferBytes = 65_536;
     private const int MaximumSupplementaryGroups = 64;
     private const int RangeErrorCode = 34;
@@ -628,6 +621,98 @@ internal static partial class LinuxRunAccountNss
     internal static Task RequireNamesAbsentAfterCleanupAsync(LinuxOwnerActivation owner, CancellationToken token) =>
         ObserveAbsenceAsync(owner, token, cleanup: true);
 
+    /// <summary>Validates and selects the reserved generated name before cleanup NSS work is dispatched.</summary>
+    internal static string SelectCleanupName(LinuxRunAccountNames names, LinuxRunAccountCommand command)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+        ArgumentNullException.ThrowIfNull(command);
+        var name = command.Arguments[^1];
+        if (command.Operation is not (LinuxRunAccountOperation.DeleteUser or LinuxRunAccountOperation.DeleteGroup)
+            || name != names.Worker && name != names.Subject && name != names.Results) throw Mismatch();
+        return name;
+    }
+
+    /// <summary>Applies cleanup identity policy to copied NSS records in the existing lookup order.</summary>
+    /// <remarks>The caller validates the command before dispatch. Tests supply detached records only.</remarks>
+    internal static bool IsCleanupNameAbsent(LinuxRunAccountNames names, LinuxRunAccountOperation operation,
+        string name, LinuxRunAccountSnapshot? expected, NssLookups lookups,
+        Action<LinuxRunAccountUser> requirePrimaryOnly)
+    {
+        if (operation == LinuxRunAccountOperation.DeleteUser)
+        {
+            var user = lookups.User(name, null);
+            if (user is null) return true;
+            if (expected is not null)
+            {
+                var uid = name == names.Worker ? expected.WorkerUid : expected.SubjectUid;
+                var gid = name == names.Worker ? expected.WorkerGid : expected.SubjectGid;
+                if (user.Uid != uid || user.Gid != gid) throw Mismatch();
+                RequireReverseUser(user, lookups.User(name, uid));
+            }
+            requirePrimaryOnly(user);
+        }
+        else if (operation == LinuxRunAccountOperation.DeleteGroup)
+        {
+            var group = lookups.Group(name, null);
+            if (group is null) return true;
+            if (expected is not null)
+            {
+                var gid = name == names.Worker ? expected.WorkerGid
+                    : name == names.Subject ? expected.SubjectGid : expected.ResultsGid;
+                var reverse = lookups.Group(name, gid);
+                if (group.Gid != gid) throw Mismatch();
+                RequireReverseGroup(name, gid, reverse);
+            }
+        }
+        else throw Mismatch();
+        return false;
+    }
+
+    /// <summary>Requires all forward generated user and group lookups to report absence in their original order.</summary>
+    internal static void RequireNamesAbsent(LinuxRunAccountNames names, NssLookups lookups, Action check)
+    {
+        foreach (var name in new[] { names.Worker, names.Subject, names.Results })
+        {
+            check();
+            if (lookups.User(name, null) is not null) throw Mismatch();
+            check();
+            if (lookups.Group(name, null) is not null) throw Mismatch();
+            check();
+        }
+    }
+
+    /// <summary>Validates detached forward and reverse records without creating an account owner or admission.</summary>
+    internal static LinuxRunAccountSnapshot ReadCopiedRecords(LinuxRunAccountNames names, NssLookups lookups,
+        Action<LinuxRunAccountUser> requirePrimaryOnly, Action check)
+    {
+        check();
+        var worker = lookups.User(names.Worker, null) ?? throw Mismatch();
+        check();
+        var subject = lookups.User(names.Subject, null) ?? throw Mismatch();
+        check();
+        var workerGroup = lookups.Group(names.Worker, null) ?? throw Mismatch();
+        check();
+        var subjectGroup = lookups.Group(names.Subject, null) ?? throw Mismatch();
+        check();
+        var results = lookups.Group(names.Results, null) ?? throw Mismatch();
+        var snapshot = LinuxRunAccountSnapshot.Parse(names, worker, subject, workerGroup, subjectGroup, results);
+        foreach (var user in new[] { worker, subject })
+        {
+            check();
+            RequireReverseUser(user, lookups.User(user.Name, user.Uid));
+            check();
+            requirePrimaryOnly(user);
+        }
+        foreach (var group in new[] { workerGroup, subjectGroup, results })
+        {
+            check();
+            var reverse = RequireReverseGroup(group.Name, group.Gid, lookups.Group(group.Name, group.Gid));
+            if (!reverse.Members.IsEmpty) throw Mismatch();
+        }
+        check();
+        return snapshot;
+    }
+
     /// <summary>Observes a reserved deletion target absent, or verifies its known created identity before deletion.</summary>
     /// <remarks>
     /// This is not account deletion authority: only the private account owner selects its retained obligations.
@@ -642,38 +727,11 @@ internal static partial class LinuxRunAccountNss
         Check(owner, token, cleanup: true);
         RequirePlatform();
         var names = LinuxRunAccountNames.Create(owner.RunId);
-        var name = command.Arguments[^1];
-        if (command.Operation is not (LinuxRunAccountOperation.DeleteUser or LinuxRunAccountOperation.DeleteGroup)
-            || name != names.Worker && name != names.Subject && name != names.Results) throw Mismatch();
+        var name = SelectCleanupName(names, command);
         var absent = await Task.Run(() =>
         {
             Check(owner, token, cleanup: true);
-            if (command.Operation == LinuxRunAccountOperation.DeleteUser)
-            {
-                var user = User(name, null);
-                if (user is null) return true;
-                if (expected is not null)
-                {
-                    var uid = name == names.Worker ? expected.WorkerUid : expected.SubjectUid;
-                    var gid = name == names.Worker ? expected.WorkerGid : expected.SubjectGid;
-                    if (user.Uid != uid || user.Gid != gid) throw Mismatch();
-                    RequireReverseUser(user, User(name, uid));
-                }
-                RequirePrimaryOnly(user);
-            }
-            else
-            {
-                var group = Group(name, null);
-                if (group is null) return true;
-                if (expected is not null)
-                {
-                    var gid = name == names.Worker ? expected.WorkerGid
-                        : name == names.Subject ? expected.SubjectGid : expected.ResultsGid;
-                    var reverse = Group(name, gid);
-                    if (group.Gid != gid) throw Mismatch();
-                    RequireReverseGroup(name, gid, reverse);
-                }
-            }
+            if (IsCleanupNameAbsent(names, command.Operation, name, expected, new(User, Group), RequirePrimaryOnly)) return true;
             Check(owner, token, cleanup: true);
             return false;
         }, CancellationToken.None).ConfigureAwait(false);
@@ -689,47 +747,13 @@ internal static partial class LinuxRunAccountNss
         var names = LinuxRunAccountNames.Create(owner.RunId);
         await Task.Run(() =>
         {
-            foreach (var name in new[] { names.Worker, names.Subject, names.Results })
-            {
-                Check(owner, token, cleanup);
-                if (User(name, null) is not null) throw Mismatch();
-                Check(owner, token, cleanup);
-                if (Group(name, null) is not null) throw Mismatch();
-                Check(owner, token, cleanup);
-            }
+            RequireNamesAbsent(names, new(User, Group), () => Check(owner, token, cleanup));
         }, CancellationToken.None).ConfigureAwait(false);
         Check(owner, token, cleanup);
     }
 
-    private static LinuxRunAccountSnapshot Read(LinuxOwnerActivation owner, LinuxRunAccountNames names, CancellationToken token)
-    {
-        Check(owner, token);
-        var worker = User(names.Worker, null) ?? throw Mismatch();
-        Check(owner, token);
-        var subject = User(names.Subject, null) ?? throw Mismatch();
-        Check(owner, token);
-        var workerGroup = Group(names.Worker, null) ?? throw Mismatch();
-        Check(owner, token);
-        var subjectGroup = Group(names.Subject, null) ?? throw Mismatch();
-        Check(owner, token);
-        var results = Group(names.Results, null) ?? throw Mismatch();
-        var snapshot = LinuxRunAccountSnapshot.Parse(names, worker, subject, workerGroup, subjectGroup, results);
-        foreach (var user in new[] { worker, subject })
-        {
-            Check(owner, token);
-            RequireReverseUser(user, User(user.Name, user.Uid));
-            Check(owner, token);
-            RequirePrimaryOnly(user);
-        }
-        foreach (var group in new[] { workerGroup, subjectGroup, results })
-        {
-            Check(owner, token);
-            var reverse = RequireReverseGroup(group.Name, group.Gid, Group(group.Name, group.Gid));
-            if (!reverse.Members.IsEmpty) throw Mismatch();
-        }
-        Check(owner, token);
-        return snapshot;
-    }
+    private static LinuxRunAccountSnapshot Read(LinuxOwnerActivation owner, LinuxRunAccountNames names, CancellationToken token) =>
+        ReadCopiedRecords(names, new(User, Group), RequirePrimaryOnly, () => Check(owner, token));
 
     /// <summary>Requires the reverse numeric user lookup to return the same complete copied user record.</summary>
     /// <remarks>The caller performs both native lookups. Comparing records cannot establish ownership or release.</remarks>

@@ -222,6 +222,99 @@ public sealed class LinuxWorkerResourceCloseTests
         }
     }
 
+    [Fact]
+    public async Task FailedUnitGroupJoinStillJoinsTheMonitorOutputAndFinalBackend()
+    {
+        var calls = new List<string>();
+        var monitor = Signal();
+        var waitStarted = Signal();
+        using var backend = new DeadlineClose(() => calls.Add("backend-close"));
+
+        var finalization = LinuxWorkerProcess.FinalizeWorkerResourcesAsync(
+            dispatched: true,
+            waitForStoppedUnitAndGroup: () =>
+            {
+                calls.Add("unit-group");
+                waitStarted.SetResult();
+                return Task.FromException(new IOException("private fixture detail"));
+            },
+            monitor: monitor.Task,
+            finalizeOutput: () =>
+            {
+                Assert.True(monitor.Task.IsCompleted);
+                calls.Add("output");
+                return Task.FromResult((Closed: true, Failed: false));
+            },
+            disposeObservations: () => calls.Add("observations"),
+            sampleFinalState: () =>
+            {
+                calls.Add("sample");
+                return Task.FromResult((UnitJoined: true, GroupJoined: true));
+            },
+            backend: backend,
+            checkAfterBackendClose: () =>
+            {
+                calls.Add("check");
+                Assert.Throws<ObjectDisposedException>(() => _ = backend.Token);
+                return true;
+            });
+
+        try
+        {
+            await waitStarted.Task.WaitAsync(Guard);
+            Assert.False(finalization.IsCompleted);
+            Assert.Equal(["unit-group"], calls);
+
+            monitor.SetResult();
+            Assert.False(await finalization.WaitAsync(Guard));
+        }
+        finally
+        {
+            monitor.TrySetResult();
+            await finalization.WaitAsync(Guard);
+        }
+
+        Assert.Equal(["unit-group", "output", "observations", "sample", "backend-close", "check"], calls);
+    }
+
+    [Fact]
+    public async Task ObservationCloseFailureStillRunsFinalSamplingAndRejectsSettlement()
+    {
+        var calls = new List<string>();
+        using var backend = new DeadlineClose(() => calls.Add("backend-close"));
+
+        var settled = await LinuxWorkerProcess.FinalizeWorkerResourcesAsync(
+            dispatched: false,
+            waitForStoppedUnitAndGroup: () => throw new InvalidOperationException("No dispatch should be joined."),
+            monitor: Task.CompletedTask,
+            finalizeOutput: () =>
+            {
+                calls.Add("output");
+                return Task.FromResult((Closed: true, Failed: false));
+            },
+            disposeObservations: () =>
+            {
+                calls.Add("observations");
+                throw new IOException("private fixture detail");
+            },
+            sampleFinalState: () =>
+            {
+                calls.Add("sample");
+                return Task.FromResult((UnitJoined: true, GroupJoined: true));
+            },
+            backend: backend,
+            checkAfterBackendClose: () =>
+            {
+                calls.Add("check");
+                Assert.Throws<ObjectDisposedException>(() => _ = backend.Token);
+                return true;
+            });
+
+        Assert.False(settled);
+        Assert.Equal(["output", "observations", "sample", "backend-close", "check"], calls);
+        Assert.Throws<ObjectDisposedException>(() => backend.Token);
+    }
+
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class ListenerClose(Func<ValueTask> close) : IAsyncDisposable

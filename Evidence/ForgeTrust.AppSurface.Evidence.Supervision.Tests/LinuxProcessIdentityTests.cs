@@ -160,6 +160,7 @@ public sealed class LinuxProcessIdentityTests
     [InlineData("0::/system.slice/canary:worker.service\n")]
     [InlineData("0::/system.slice/canary\\worker.service\n")]
     [InlineData("0::/system.slice/worker\t.service\n")]
+    [InlineData("0::/system.slice/worker\u0001.service\n")]
     [InlineData("0::/system.slice/worker.service\r\n")]
     public void UnifiedCgroupRequiresOneCompleteCanonicalRow(string text) =>
         Reject(() => LinuxProcessData.ParseCgroup(Bytes(text)));
@@ -243,6 +244,16 @@ public sealed class LinuxProcessIdentityTests
             after with { ControlGroup = before.ControlGroup + "/child" }));
     }
 
+    [Fact]
+    public void TwoStatReadsRequireTheSamePidAndStartTimeButAllowSchedulingChanges()
+    {
+        var first = new LinuxProcessStat(123, 987654, 'S');
+        LinuxProcessData.RequireStatReadContinuity(first, first with { State = 'R' });
+
+        Reject(() => LinuxProcessData.RequireStatReadContinuity(first, first with { Pid = 124 }));
+        Reject(() => LinuxProcessData.RequireStatReadContinuity(first, first with { StartTimeTicks = 987655 }));
+    }
+
     [Theory]
     [InlineData(true, 0x81a4)]
     [InlineData(false, 0x416d)]
@@ -260,6 +271,63 @@ public sealed class LinuxProcessIdentityTests
     {
         LinuxProcessData.RequireProcNodeType(0x41c0, directory: true);
         LinuxProcessData.RequireProcNodeType(0x81a4, directory: false);
+        LinuxProcessData.RequireProcInode(1);
+        Reject(() => LinuxProcessData.RequireProcInode(0));
+    }
+
+    [Fact]
+    public void ReadRoundSamplesBoundedProcRecordsIntoDetachedFacts()
+    {
+        using var status = OpenSample(Status());
+        using var stat = OpenSample(Stat());
+        using var cgroup = OpenSample(Bytes("0::/system.slice/" + Worker.Value + "\n"));
+        SafeFileHandle[] handles =
+        [
+            status.SafeFileHandle,
+            status.SafeFileHandle,
+            status.SafeFileHandle,
+            stat.SafeFileHandle,
+            cgroup.SafeFileHandle,
+        ];
+        var stage = LinuxControlFailureStage.Unknown;
+
+        var sample = LinuxProcessIdentity.ReadRound(handles, CancellationToken.None, ref stage);
+
+        Assert.Equal(Sample(), sample);
+        Assert.Equal(LinuxControlFailureStage.ProcessReadContinuity, stage);
+    }
+
+    [Fact]
+    public void ReadRoundReportsTheFailedProcRecordCheckpointWithoutLeakingInput()
+    {
+        using var status = OpenSample(Status());
+        using var stat = OpenSample(Stat());
+        using var cgroup = OpenSample(Bytes("0::/system.slice/../private-canary\n"));
+        SafeFileHandle[] handles =
+        [
+            status.SafeFileHandle,
+            status.SafeFileHandle,
+            status.SafeFileHandle,
+            stat.SafeFileHandle,
+            cgroup.SafeFileHandle,
+        ];
+        var stage = LinuxControlFailureStage.Unknown;
+        EvidenceAdmissionException? failure = null;
+
+        try
+        {
+            LinuxProcessIdentity.ReadRound(handles, CancellationToken.None, ref stage);
+        }
+        catch (EvidenceAdmissionException error)
+        {
+            failure = error;
+        }
+
+        var rejected = failure ?? throw new InvalidOperationException("Malformed cgroup data unexpectedly passed.");
+        Assert.Equal("ASEVD402", rejected.Code);
+        Assert.Null(rejected.InnerException);
+        Assert.DoesNotContain("private-canary", rejected.ToString(), StringComparison.Ordinal);
+        Assert.Equal(LinuxControlFailureStage.ProcessCgroupParse, stage);
     }
 
     [Theory]
@@ -321,6 +389,20 @@ public sealed class LinuxProcessIdentityTests
         Assert.Equal(cancellation.Token, error.CancellationToken);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InvalidCaptureSelectionIsSanitizedAtTheNativeBoundary(bool owner)
+    {
+        var error = Assert.Throws<EvidenceAdmissionException>(() => owner
+            ? LinuxProcessIdentity.CaptureOwner(0, Owner, CancellationToken.None)
+            : LinuxProcessIdentity.CaptureWorker(0, 65010, 65011, Worker, CancellationToken.None));
+
+        Assert.Equal("ASEVD402", error.Code);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("private-canary", error.ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void CancelledReadPreservesTheOriginalTokenWithoutReadingTheDescriptor()
     {
@@ -337,6 +419,14 @@ public sealed class LinuxProcessIdentityTests
     private static FileStream OpenSample() =>
         new(TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-proc-sample-" + Guid.NewGuid().ToString("N")),
             FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096, FileOptions.DeleteOnClose);
+
+    private static FileStream OpenSample(byte[] contents)
+    {
+        var file = OpenSample();
+        file.Write(contents);
+        file.Flush();
+        return file;
+    }
 
     private static void RequireWorker(LinuxProcessSample sample) =>
         LinuxProcessData.RequireExpected(sample, 123, 65010, 65011, Worker, LinuxProcessSamplingRole.Worker);

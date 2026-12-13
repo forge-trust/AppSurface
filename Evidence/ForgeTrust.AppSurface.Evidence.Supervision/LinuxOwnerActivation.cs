@@ -218,11 +218,9 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     private readonly SupervisionSingleAttempt _accountCreation = new();
     private readonly SupervisionSingleAttempt _workerCreation = new();
     private readonly SupervisionTeardownDeadline _teardown = new(TimeProvider.System);
+    private readonly LinuxOwnerActivationFailureGuard _failureGuard = new();
     private int _workerReserved;
     private int _closed;
-    private int _failed;
-    private int _cleanupRejected;
-    private readonly object _workAdmissionGate = new();
 
     /// <summary>Serializes synchronous workload registration/dispatch with admission closure.</summary>
     /// <remarks>
@@ -231,7 +229,7 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     /// managed admission-close path uses this same gate, including failed/canceled recheck latches,
     /// containment and disposal.
     /// </remarks>
-    internal object WorkAdmissionGate => _workAdmissionGate;
+    internal object WorkAdmissionGate => _failureGuard.WorkAdmissionGate;
 
     private LinuxOwnerActivation(EvidenceProtectedLaunchInput input, LinuxOwnerFacts facts,
         LinuxProcessIdentity identity, LinuxOwnerGuard guard, Guid runId)
@@ -266,11 +264,15 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     {
         CloseWorkAdmission();
         RequireCleanup(default);
-        var seconds = _input.Request.CleanupSeconds
-            + (Volatile.Read(ref _workerReserved) != 0 ? _input.Request.CollectionSeconds : 0);
+        var seconds = TeardownAllowanceSeconds(_input.Request.CleanupSeconds, _input.Request.CollectionSeconds,
+            Volatile.Read(ref _workerReserved) != 0);
         _teardown.Begin(_input.Remaining, TimeSpan.FromSeconds(seconds));
         RequireCleanup(default);
     }
+
+    /// <summary>Calculates the one root teardown allowance from cleanup and any reserved worker collection.</summary>
+    internal static int TeardownAllowanceSeconds(int cleanupSeconds, int collectionSeconds, bool workerReserved) =>
+        cleanupSeconds + (workerReserved ? collectionSeconds : 0);
 
     /// <summary>Gets the borrowed owner-owned teardown token after the explicit irreversible transition.</summary>
     /// <remarks>No consumer may cancel, dispose or replace its source; local request tokens remain separate.</remarks>
@@ -355,7 +357,7 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     /// <summary>Rechecks the actual live owner, consumed marker and original deadline; any failure stays latched.</summary>
     internal void RequireActive(CancellationToken token)
     {
-        if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _failed) != 0) throw LinuxOwnerFacts.Invalid();
+        if (Volatile.Read(ref _closed) != 0 || _failureGuard.AdmissionFailed) throw LinuxOwnerFacts.Invalid();
         RecheckRetainedOwner(token, duringCleanup: false);
     }
 
@@ -364,14 +366,14 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     internal void RequireCleanup(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _cleanupRejected) != 0)
+        if (Volatile.Read(ref _closed) != 0 || _failureGuard.CleanupRejected)
             throw LinuxOwnerFacts.Invalid();
         RecheckRetainedOwner(token, duringCleanup: true);
     }
 
     private void RecheckRetainedOwner(CancellationToken token, bool duringCleanup)
     {
-        try
+        _failureGuard.RunRecheck(token, duringCleanup, () =>
         {
             // Active admission observes caller cancellation after checking its latched state.
             if (!duringCleanup) token.ThrowIfCancellationRequested();
@@ -380,21 +382,7 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
             _guard.Recheck(token);
             RequireOriginalDeadline(allowStopping: duringCleanup);
             token.ThrowIfCancellationRequested();
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            if (!duringCleanup) CloseWorkAdmission();
-            throw;
-        }
-        catch
-        {
-            lock (_workAdmissionGate)
-            {
-                Interlocked.Exchange(ref _failed, 1);
-                Interlocked.Exchange(ref _cleanupRejected, 1);
-            }
-            throw;
-        }
+        });
     }
 
     private void RequireOriginalDeadline(bool allowStopping)
@@ -424,14 +412,14 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     /// <remarks>Used for interrupted read-only inspection. This never clears either failure latch or grants cleanup.</remarks>
     internal void CloseWorkAdmission()
     {
-        lock (_workAdmissionGate) Interlocked.Exchange(ref _failed, 1);
+        _failureGuard.CloseWorkAdmission();
     }
 
     /// <summary>Closes retained guard handles after users and pending starts join; never rearms a generation.</summary>
     public void Dispose()
     {
         bool close;
-        lock (_workAdmissionGate) close = Interlocked.Exchange(ref _closed, 1) == 0;
+        lock (_failureGuard.WorkAdmissionGate) close = Interlocked.Exchange(ref _closed, 1) == 0;
         if (close)
         {
             try { _teardown.Dispose(); }
@@ -456,4 +444,58 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     [StructLayout(LayoutKind.Sequential)] private struct NativeTime { internal long Seconds; internal long Nanoseconds; }
     [LibraryImport("libc", EntryPoint = "clock_gettime", SetLastError = true)]
     private static partial int ClockGetTime(int clock, out NativeTime time);
+}
+
+/// <summary>Monotonically closes owner work admission and rejects cleanup after an observed owner failure.</summary>
+/// <remarks>This guard only latches negative state. It cannot create or restore owner authority.</remarks>
+internal sealed class LinuxOwnerActivationFailureGuard
+{
+    private readonly object _workAdmissionGate = new();
+    private int _admissionFailed;
+    private int _cleanupRejected;
+
+    /// <summary>Gets the shared gate used to serialize dispatch with admission closure and owner disposal.</summary>
+    internal object WorkAdmissionGate => _workAdmissionGate;
+
+    /// <summary>Gets whether active work admission has been irreversibly closed.</summary>
+    internal bool AdmissionFailed => Volatile.Read(ref _admissionFailed) != 0;
+
+    /// <summary>Gets whether owner cleanup has been irreversibly rejected.</summary>
+    internal bool CleanupRejected => Volatile.Read(ref _cleanupRejected) != 0;
+
+    /// <summary>Runs a retained-owner recheck and permanently applies its negative failure transition.</summary>
+    /// <remarks>A canceled active check closes admission. Other observed failures close admission and reject cleanup.</remarks>
+    internal void RunRecheck(CancellationToken token, bool duringCleanup, Action recheck)
+    {
+        try
+        {
+            recheck();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (!duringCleanup) CloseWorkAdmission();
+            throw;
+        }
+        catch
+        {
+            RejectAfterFailure();
+            throw;
+        }
+    }
+
+    /// <summary>Closes active admission under the dispatch gate without rejecting cleanup.</summary>
+    internal void CloseWorkAdmission()
+    {
+        lock (_workAdmissionGate) Interlocked.Exchange(ref _admissionFailed, 1);
+    }
+
+    /// <summary>Closes admission and rejects cleanup after a retained-owner recheck failure.</summary>
+    private void RejectAfterFailure()
+    {
+        lock (_workAdmissionGate)
+        {
+            Interlocked.Exchange(ref _admissionFailed, 1);
+            Interlocked.Exchange(ref _cleanupRejected, 1);
+        }
+    }
 }

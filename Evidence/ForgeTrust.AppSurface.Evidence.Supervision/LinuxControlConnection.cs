@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -180,9 +181,6 @@ internal sealed partial class LinuxControlConnection : IDisposable, IAsyncDispos
 
     private static EvidenceAdmissionException PeerRejected() =>
         new("ASEVD402", "The protected control peer could not be authenticated.");
-
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PeerCredentials
@@ -423,6 +421,4 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
         Dispose();
         return new(failure);
     }
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 }

@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -55,9 +56,19 @@ internal static class LinuxControlListenerPolicy
     /// <param name="token">The pending accept's original cancellation token.</param>
     /// <returns>The original accepted socket, still requiring retained-owner and peer validation.</returns>
     /// <exception cref="SupervisionAcceptShutdownException">Original cancellation or an interrupted accept after the owner's close.</exception>
-    internal static async Task<Socket> AcceptSocketAsync(Socket socket, Func<bool> ownerClosedListener, CancellationToken token)
+    internal static Task<Socket> AcceptSocketAsync(Socket socket, Func<bool> ownerClosedListener, CancellationToken token) =>
+        AcceptSocketAsync(acceptToken => socket.AcceptAsync(acceptToken), ownerClosedListener, token);
+
+    /// <summary>Applies the listener shutdown policy to the original accept operation.</summary>
+    /// <param name="accept">The one original socket accept operation, invoked with its retained cancellation token.</param>
+    /// <param name="ownerClosedListener">Reads whether the listener owner actually closed its socket.</param>
+    /// <param name="token">The pending accept's original cancellation token.</param>
+    /// <returns>The exact socket returned by the original accept operation.</returns>
+    /// <remarks>This narrow operation seam lets portable tests supply native accept outcomes without constructing a privileged listener.</remarks>
+    internal static async Task<Socket> AcceptSocketAsync(Func<CancellationToken, ValueTask<Socket>> accept,
+        Func<bool> ownerClosedListener, CancellationToken token)
     {
-        try { return await socket.AcceptAsync(token).ConfigureAwait(false); }
+        try { return await accept(token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         { throw new SupervisionAcceptShutdownException(); }
         catch (ObjectDisposedException) when (ownerClosedListener())
@@ -228,8 +239,8 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             RequireNamed(parent, sealedSocket);
             workspace.RequireOwnedBy(owner, accounts, token);
             socket.Listen(LinuxControlListenerPolicy.MaximumConnections);
-            if (!LinuxProtectedMetadata.From(StatFd(parent)).SameAncestorAs(parentMetadata))
-                throw LinuxControlListenerPolicy.Invalid();
+            LinuxProtectedMetadata.From(StatFd(parent)).RequireSameObject(parentMetadata,
+                LinuxControlListenerPolicy.Invalid, ancestor: true);
             RequireNamed(parent, sealedSocket);
             workspace.RequireOwnedBy(owner, accounts, token);
             var result = new LinuxControlListener(owner, accounts, workspace, socket, parent, named,
@@ -335,10 +346,10 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         return new(completion.Task);
     }
 
-    private async Task<LinuxControlConnection> AcceptActualAsync(CancellationToken token)
+    private Task<LinuxControlConnection> AcceptActualAsync(CancellationToken token)
     {
         var stage = LinuxControlFailureStage.ListenerState;
-        try
+        return RunAcceptWithFailureHandlingAsync(async () =>
         {
             lock (_gate)
             {
@@ -366,20 +377,55 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
                     return LinuxControlConnection.Accept(accepted, _owner, worker);
                 }
             }, static accepted => accepted.Dispose()).ConfigureAwait(false);
-        }
+        }, () => stage, (failureStage, error) =>
+        {
+            lock (_gate) RecordAcceptFailure(_failures, failureStage, error, Fail);
+        });
+    }
+
+    /// <summary>Runs one original accept pipeline with the listener's cancellation and failure policy.</summary>
+    /// <param name="accept">The retained accept and peer-validation operation.</param>
+    /// <param name="activeStage">Reads the checkpoint reached by that original operation.</param>
+    /// <param name="recordFailure">Records and quarantines a caught failure under the owner's state lock.</param>
+    /// <returns>The original validated connection, or the original cancellation / fixed unexpected rejection.</returns>
+    /// <remarks>Expected owner-close shutdown passes through without failure capture. Other cancellation is latched then rethrown.</remarks>
+    internal static async Task<TResult> RunAcceptWithFailureHandlingAsync<TResult>(Func<Task<TResult>> accept,
+        Func<LinuxControlFailureStage> activeStage, Action<LinuxControlFailureStage, Exception> recordFailure)
+    {
+        ArgumentNullException.ThrowIfNull(accept);
+        ArgumentNullException.ThrowIfNull(activeStage);
+        ArgumentNullException.ThrowIfNull(recordFailure);
+        try { return await accept().ConfigureAwait(false); }
         catch (SupervisionAcceptShutdownException) { throw; }
         catch (OperationCanceledException error)
         {
-            lock (_gate) { _failures.Capture(stage, null, error); Fail(); }
+            recordFailure(activeStage(), error);
             throw;
         }
         catch (Exception error) when (Recoverable(error))
         {
-            if (stage == LinuxControlFailureStage.ListenerNativeAccept && error is SocketException socketError)
-                stage = LinuxControlFailure.NativeAcceptStage(socketError.SocketErrorCode);
-            lock (_gate) { _failures.Capture(stage, null, error); Fail(); }
+            recordFailure(activeStage(), error);
             throw LinuxControlListenerPolicy.Invalid();
         }
+    }
+
+    /// <summary>Captures an unexpected accept failure and quarantines the listener's workspace.</summary>
+    /// <param name="failures">The listener's first-failure latch.</param>
+    /// <param name="stage">The active accept checkpoint when the original exception was caught.</param>
+    /// <param name="error">The original caught exception, projected to closed diagnostic data.</param>
+    /// <param name="quarantine">The owning listener's failure action.</param>
+    /// <remarks>Native accept socket errors are projected to a finite diagnostic stage. The listener invokes this
+    /// under its state lock. Expected owner-close shutdown bypasses this method.</remarks>
+    internal static void RecordAcceptFailure(LinuxControlFailureLatch failures,
+        LinuxControlFailureStage stage, Exception error, Action quarantine)
+    {
+        ArgumentNullException.ThrowIfNull(failures);
+        ArgumentNullException.ThrowIfNull(error);
+        ArgumentNullException.ThrowIfNull(quarantine);
+        if (stage == LinuxControlFailureStage.ListenerNativeAccept && error is SocketException socketError)
+            stage = LinuxControlFailure.NativeAcceptStage(socketError.SocketErrorCode);
+        failures.Capture(stage, null, error);
+        quarantine();
     }
 
     private void Check(CancellationToken token)
@@ -400,7 +446,7 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         _workspace.RequireControlOwnedBy(_owner, _accounts, token);
         stage = LinuxControlFailureStage.ListenerParent;
         var parent = LinuxProtectedMetadata.From(StatFd(_parent));
-        if (!parent.SameAncestorAs(_parentMetadata)) throw LinuxControlListenerPolicy.Invalid();
+        parent.RequireSameObject(_parentMetadata, LinuxControlListenerPolicy.Invalid, ancestor: true);
         stage = LinuxControlFailureStage.ListenerSocketMetadata;
         LinuxControlListenerPolicy.RequireSameSocket(LinuxProtectedMetadata.From(StatFd(_namedSocket)),
             _socketMetadata, _workspace.Layout.WorkerGid);
@@ -434,25 +480,54 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         token.ThrowIfCancellationRequested();
     }
 
-    private async Task DisposeActualAsync(ValueTask drain, TaskCompletionSource completion)
+    private Task DisposeActualAsync(ValueTask drain, TaskCompletionSource completion) =>
+        DrainAndCloseOwnedResourcesAsync(drain, _namedSocket, _parent, _failures,
+            () => { lock (_gate) return _failed || _accepts.Failed; },
+            () => { lock (_gate) Fail(); }, completion);
+
+    /// <summary>Joins the original drain, closes both retained path handles, and settles shared disposal completion.</summary>
+    /// <param name="drain">The one registered original accept and connection-close drain.</param>
+    /// <param name="namedSocket">The retained descriptor for the named control socket.</param>
+    /// <param name="parent">The retained descriptor for its protected parent directory.</param>
+    /// <param name="failures">The listener's sticky diagnostic latch.</param>
+    /// <param name="hasEarlierFailure">Checks listener or accept-owner failure after every close was attempted.</param>
+    /// <param name="quarantine">The owning listener's failure action, invoked before rejecting.</param>
+    /// <param name="completion">The shared task observed by every DisposeAsync caller.</param>
+    /// <returns>A worker task that always settles <paramref name="completion"/>.</returns>
+    /// <remarks>Named socket and parent disposal are each attempted after the drain, even when an earlier step fails.</remarks>
+    internal static async Task DrainAndCloseOwnedResourcesAsync(ValueTask drain, IDisposable namedSocket,
+        IDisposable parent, LinuxControlFailureLatch failures, Func<bool> hasEarlierFailure, Action quarantine,
+        TaskCompletionSource completion)
     {
+        ArgumentNullException.ThrowIfNull(completion);
+        Exception? fatal = null;
         var failed = false;
-        try { await drain.ConfigureAwait(false); }
-        catch (Exception error) when (Recoverable(error))
-        { _failures.Capture(LinuxControlFailureStage.ListenerAdmissionDrain, null, error); failed = true; }
-        try { _namedSocket.Dispose(); }
-        catch (Exception error) when (Recoverable(error))
-        { _failures.Capture(LinuxControlFailureStage.ListenerNamedSocketClose, null, error); failed = true; }
-        try { _parent.Dispose(); }
-        catch (Exception error) when (Recoverable(error))
-        { _failures.Capture(LinuxControlFailureStage.ListenerParentClose, null, error); failed = true; }
-        lock (_gate) failed |= _failed || _accepts.Failed;
-        if (failed)
+        void Record(Exception error, LinuxControlFailureStage stage)
         {
-            lock (_gate) Fail();
-            completion.TrySetException(LinuxControlListenerPolicy.Invalid());
+            failed = true;
+            if (Recoverable(error)) failures.Capture(stage, null, error);
+            else fatal ??= error;
         }
-        else completion.TrySetResult();
+
+        try { await drain.ConfigureAwait(false); }
+        catch (Exception error) { Record(error, LinuxControlFailureStage.ListenerAdmissionDrain); }
+        try { namedSocket.Dispose(); }
+        catch (Exception error) { Record(error, LinuxControlFailureStage.ListenerNamedSocketClose); }
+        try { parent.Dispose(); }
+        catch (Exception error) { Record(error, LinuxControlFailureStage.ListenerParentClose); }
+        try { failed |= hasEarlierFailure(); }
+        catch (Exception error) { Record(error, LinuxControlFailureStage.ListenerState); }
+
+        if (!failed)
+        {
+            completion.TrySetResult();
+            return;
+        }
+
+        // All original closes and quarantine precede publication, including on a process-level fault.
+        try { quarantine(); }
+        catch (Exception error) { Record(error, LinuxControlFailureStage.ListenerState); }
+        completion.TrySetException(fatal ?? LinuxControlListenerPolicy.Invalid());
     }
 
     private void CloseSocket()
@@ -490,11 +565,8 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
     private static void RequireNamed(SafeFileHandle parent, LinuxProtectedMetadata expected)
     {
         using var named = OpenAt2(Fd(parent), LinuxControlListenerPolicy.SocketName, PathFlags, 0, ChildResolution);
-        if (LinuxProtectedMetadata.From(StatFd(named)) != expected) throw LinuxControlListenerPolicy.Invalid();
+        LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(expected, LinuxControlListenerPolicy.Invalid);
     }
-
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 
     [DllImport("libc", EntryPoint = "fchownat", SetLastError = true)]
     private static extern int FchownAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,

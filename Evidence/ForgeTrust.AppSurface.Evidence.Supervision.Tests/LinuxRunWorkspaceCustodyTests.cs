@@ -103,4 +103,59 @@ public sealed class LinuxRunWorkspaceCustodyTests
         Assert.Equal(2, checks);
         Assert.Same(custodyFailure, Assert.Single(failures));
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task OriginalCloseJoinsWorkerBeforeWorkspaceAndPreservesFirstFailure(bool workerFails, bool workspaceFails)
+    {
+        var worker = new PendingDisposal();
+        var closed = 0;
+        var failures = new LinuxCustodyFailureLatch();
+        var closing = LinuxRunWorkspace.RootCustody.CloseOriginalOwnersAsync(worker, () =>
+        {
+            closed++;
+            if (workspaceFails) throw new UnauthorizedAccessException("workspace-canary");
+        }, failures);
+
+        Assert.False(closing.IsCompleted);
+        Assert.Equal(0, closed);
+        if (workerFails) worker.Completion.SetException(new IOException("worker-canary"));
+        else worker.Completion.SetResult();
+
+        if (workerFails || workspaceFails)
+        {
+            var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => closing.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal("ASEVD402", error.Code);
+            Assert.Null(error.InnerException);
+            var failure = Assert.IsType<LinuxCustodyFailure>(failures.First);
+            Assert.Equal(SupervisionCustodyFailure.LocalCloseFailed, failure.Procedure);
+            Assert.Equal(LinuxCustodyOperation.OriginalOwnerClose, failure.Operation);
+            Assert.Null(failure.NodeKind);
+            Assert.Equal(workerFails ? EvidenceNativeObservationErrorKind.Io : EvidenceNativeObservationErrorKind.AccessDenied,
+                failure.ErrorKind);
+            Assert.DoesNotContain("canary", failure.ToJson());
+        }
+        else
+        {
+            await closing.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(failures.First);
+        }
+        Assert.Equal(1, closed);
+        Assert.Equal(1, worker.Attempts);
+    }
+
+    private sealed class PendingDisposal : IAsyncDisposable
+    {
+        internal TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Attempts { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            Attempts++;
+            return new ValueTask(Completion.Task);
+        }
+    }
 }

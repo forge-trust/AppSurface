@@ -6,6 +6,32 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class LinuxEmptyObservationExecutionTests
 {
     [Fact]
+    public void FinalCleanupFailurePrecedesCancellationAndAnEarlierFailureStaysVisible()
+    {
+        var cancelled = new CancellationToken(canceled: true);
+        var failures = new EvidenceNativeObservationFailureLatch();
+        failures.Capture(EvidenceNativeObservationPhase.WorkerExit, new IOException("canary"));
+        failures.Capture(EvidenceNativeObservationPhase.WorkerClose, new InvalidOperationException());
+
+        var cleanup = Assert.Throws<EvidenceNativeObservationException>(() =>
+            LinuxEmptyObservationExecution.RequireResult(null, true, true, failures, cancelled));
+        Assert.Same(failures.First, cleanup.Failure);
+        Assert.Equal(EvidenceNativeObservationPhase.WorkerExit, cleanup.Failure.Phase);
+        Assert.DoesNotContain("canary", cleanup.Message);
+        var caller = Assert.Throws<OperationCanceledException>(() =>
+            LinuxEmptyObservationExecution.RequireResult(null, true, false, failures, cancelled));
+        Assert.Equal(cancelled, caller.CancellationToken);
+    }
+
+    [Fact]
+    public void MissingManifestFailsEvenWhenNoEarlierExceptionWasCaptured()
+    {
+        var missing = Assert.Throws<EvidenceNativeObservationException>(() =>
+            LinuxEmptyObservationExecution.RequireResult(null, false, false, new(), default));
+        Assert.Equal(EvidenceNativeObservationPhase.ResultCheck, missing.Failure.Phase);
+    }
+
+    [Fact]
     public void DeliberateDeadlineDisposalDoesNotMakeCapturedFinalClosesExpired()
     {
         var clock = new Clock();

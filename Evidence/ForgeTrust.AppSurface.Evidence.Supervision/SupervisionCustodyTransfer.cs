@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -37,6 +38,11 @@ internal sealed class SupervisionCustodyTransfer
     private Task? _run;
     private CancellationToken _originalToken;
     private SupervisionCustodyFailure _firstFailure;
+
+    /// <summary>Retains closed phase details before exception normalization. This data has no custody authority.</summary>
+    /// <remarks>Only the original serial procedure updates the current checkpoint. Other threads
+    /// may observe the latched first failure, never a writable native owner.</remarks>
+    internal LinuxCustodyFailureLatch Diagnostics { get; } = new();
 
     /// <summary>Gets the first closed failure classification; later cleanup cannot replace or clear it.</summary>
     internal SupervisionCustodyFailure FirstFailure
@@ -153,8 +159,13 @@ internal sealed class SupervisionCustodyTransfer
             var actual = procedure() ?? throw Rejected();
             await actual.ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { RecordFailure(SupervisionCustodyFailure.Cancelled); }
-        catch (Exception) { RecordFailure(failure); }
+        catch (Exception error)
+        {
+            // Preserve the callback's original stage, even when cancellation determines the joined result.
+            if (Recoverable(error))
+                Diagnostics.CaptureCurrent(failure, error);
+            RecordFailure(error is OperationCanceledException ? SupervisionCustodyFailure.Cancelled : failure);
+        }
         finally { _insideProcedure.Value = previous; }
     }
 

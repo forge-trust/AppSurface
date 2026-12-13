@@ -287,9 +287,100 @@ public sealed class LinuxOwnerActivationTests
     {
         var before = Marker();
         Assert.True(LinuxOwnerGuard.SameMarkerObject(before, before with { ChangeSeconds = 5 }));
-        Assert.False(LinuxOwnerGuard.SameMarkerObject(before, before with { Inode = 999 }));
-        Assert.False(LinuxOwnerGuard.SameMarkerObject(before, before with { ModifySeconds = 5 }));
-        Assert.False(LinuxOwnerGuard.SameMarkerObject(before, before with { DeviceMinor = 2 }));
+        Assert.True(LinuxOwnerGuard.SameMarkerObject(before, before with { ChangeNanoseconds = 5 }));
+
+        var replacements = new[]
+        {
+            before with { DeviceMajor = 2 },
+            before with { DeviceMinor = 2 },
+            before with { Inode = 999 },
+            before with { Uid = 123 },
+            before with { Gid = 123 },
+            before with { Mode = 0x8181 },
+            before with { LinkCount = 2 },
+            before with { Length = 34 },
+            before with { ModifySeconds = 5 },
+            before with { ModifyNanoseconds = 5 }
+        };
+        Assert.All(replacements, after => Assert.False(LinuxOwnerGuard.SameMarkerObject(before, after)));
+    }
+
+    [Fact]
+    public void RootTeardownAllowanceIncludesCollectionOnlyAfterWorkerReservation()
+    {
+        Assert.Equal(7, LinuxOwnerActivation.TeardownAllowanceSeconds(7, 13, workerReserved: false));
+        Assert.Equal(20, LinuxOwnerActivation.TeardownAllowanceSeconds(7, 13, workerReserved: true));
+    }
+
+    [Fact]
+    public void ActiveRecheckCancellationClosesAdmissionButKeepsCleanupEligible()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var error = Assert.Throws<OperationCanceledException>(() => guard.RunRecheck(cancellation.Token,
+            duringCleanup: false, () => throw new OperationCanceledException(cancellation.Token)));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.True(guard.AdmissionFailed);
+        Assert.False(guard.CleanupRejected);
+    }
+
+    [Fact]
+    public void SuccessfulRecheckDoesNotChangeFailureLatches()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+        var checkedOwner = false;
+
+        guard.RunRecheck(CancellationToken.None, duringCleanup: false, () => checkedOwner = true);
+
+        Assert.True(checkedOwner);
+        Assert.False(guard.AdmissionFailed);
+        Assert.False(guard.CleanupRejected);
+    }
+
+    [Fact]
+    public void CleanupCancellationPreservesTheFailureLatches()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var error = Assert.Throws<OperationCanceledException>(() => guard.RunRecheck(cancellation.Token,
+            duringCleanup: true, () => throw new OperationCanceledException(cancellation.Token)));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.False(guard.AdmissionFailed);
+        Assert.False(guard.CleanupRejected);
+    }
+
+    [Fact]
+    public void NonCancellationRecheckFailureClosesAdmissionAndRejectsCleanupPermanently()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+
+        Assert.Throws<InvalidOperationException>(() => guard.RunRecheck(CancellationToken.None,
+            duringCleanup: false, () => throw new InvalidOperationException("Expected test failure.")));
+
+        Assert.True(guard.AdmissionFailed);
+        Assert.True(guard.CleanupRejected);
+
+        guard.CloseWorkAdmission();
+        Assert.True(guard.AdmissionFailed);
+        Assert.True(guard.CleanupRejected);
+    }
+
+    [Fact]
+    public void UncanceledOperationCancellationIsARecheckFailure()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+
+        Assert.Throws<OperationCanceledException>(() => guard.RunRecheck(CancellationToken.None,
+            duringCleanup: false, () => throw new OperationCanceledException()));
+
+        Assert.True(guard.AdmissionFailed);
+        Assert.True(guard.CleanupRejected);
     }
 
     [Fact]

@@ -17,17 +17,14 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
     private readonly string _requestHash;
     private readonly LinuxProtectedDeployment _tool;
     private readonly LinuxProtectedDeployment _runtime;
-    private readonly long _startedAt;
-    private readonly TimeSpan _allowance;
-    private int _closed;
-    private int _expired;
+    private readonly Lifetime _lifetime;
 
     private EvidenceProtectedLaunchInput(string requestPath, EvidenceSupervisorRequest request, List<LinuxProtectedNode> requestNodes,
         LinuxProtectedNode requestFile, LinuxProtectedDeployment tool, LinuxProtectedDeployment runtime,
-        long startedAt, TimeSpan allowance, string requestHash, string entryHash, string policyHash)
+        LinuxInputDeadline deadline, string requestHash, string entryHash, string policyHash)
     {
         RequestPath = requestPath; Request = request; _requestNodes = requestNodes; _requestFile = requestFile; _requestHash = requestHash;
-        _tool = tool; _runtime = runtime; _startedAt = startedAt; _allowance = allowance;
+        _tool = tool; _runtime = runtime; _lifetime = new Lifetime(deadline);
         EntrySha256 = entryHash; PolicySha256 = policyHash;
     }
 
@@ -40,25 +37,35 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
     /// <summary>Gets SHA-256 measured from the retained protected policy file.</summary>
     internal string PolicySha256 { get; }
 
-    /// <summary>Copies the original monotonic remainder for private diagnostics, without checking or changing admission.</summary>
-    /// <remarks>A negative value describes expiry. This never replaces <see cref="Remaining"/> or any execution guard.</remarks>
-    internal TimeSpan DiagnosticRemaining => _allowance - TimeProvider.System.GetElapsedTime(_startedAt);
+    /// <summary>Gets the unexpired remainder of the original retained input lifetime.</summary>
+    internal TimeSpan Remaining => _lifetime.Remaining;
 
-    /// <summary>Gets the original monotonic remainder; expiry remains latched and cannot be reset by retry.</summary>
-    internal TimeSpan Remaining
+    /// <summary>Shares one monotonic deadline and sticky close/expiry state across all reads.</summary>
+    /// <remarks>Holds no input, descriptor or owner. Only the private factory binds this to a deployment.</remarks>
+    internal sealed class Lifetime(LinuxInputDeadline deadline)
     {
-        get
+        private int _closed;
+        private int _expired;
+
+        /// <summary>Gets the unchanged original deadline for bounded native operations.</summary>
+        internal LinuxInputDeadline Deadline { get; } = deadline;
+
+        /// <summary>Rejects closed or expired inputs without giving later reads a fresh allowance.</summary>
+        internal TimeSpan Remaining
         {
-            if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _expired) != 0)
-                throw LinuxProtectedDeployment.InvalidDeployment();
-            var remaining = _allowance - TimeProvider.System.GetElapsedTime(_startedAt);
-            if (remaining <= TimeSpan.Zero)
+            get
             {
+                if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _expired) != 0)
+                    throw LinuxProtectedDeployment.InvalidDeployment();
+                var remaining = Deadline.Allowance - TimeProvider.System.GetElapsedTime(Deadline.StartedAt);
+                if (remaining > TimeSpan.Zero) return remaining;
                 Interlocked.Exchange(ref _expired, 1);
                 throw LinuxProtectedDeployment.InvalidDeployment();
             }
-            return remaining;
         }
+
+        /// <summary>Closes further use before the first caller releases the original descriptors.</summary>
+        internal bool TryClose() => Interlocked.Exchange(ref _closed, 1) == 0;
     }
 
     /// <summary>Opens the real protected request and full deployment trees, binding the executing image.</summary>
@@ -81,10 +88,9 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
             var requestHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
             var request = EvidenceSupervisorRequest.Parse(bytes);
             var allowance = request.JobDeadlineUtc - startedUtc;
-            if (allowance <= TimeSpan.Zero || allowance > TimeSpan.FromHours(1)
-                || clock.GetElapsedTime(startedAt) >= allowance) throw LinuxProtectedDeployment.InvalidDeployment();
-            if (Environment.ProcessPath != request.RuntimeHost || Assembly.GetEntryAssembly()?.Location != request.EntryPath)
-                throw LinuxProtectedDeployment.InvalidDeployment();
+            RequireLaunchWindow(allowance, clock.GetElapsedTime(startedAt));
+            RequireExecutingImage(request.RuntimeHost, request.EntryPath, Environment.ProcessPath,
+                Assembly.GetEntryAssembly()?.Location);
             var deadline = new LinuxInputDeadline(startedAt, allowance);
             deadline.Check(token);
             tool = LinuxProtectedDeployment.Open(request.ToolRoot, token, deadline);
@@ -92,10 +98,10 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
             _ = runtime.RequireFile(Relative(request.RuntimeRoot, request.RuntimeHost), executable: true);
             var entryHash = tool.RequireFile(Relative(request.ToolRoot, request.EntryPath));
             var policyHash = tool.RequireFile(Relative(request.ToolRoot, request.PolicyFile));
-            if (request.DiffFile is not null && tool.RequireFile(Relative(request.ToolRoot, request.DiffFile)) != request.DiffSha256)
-                throw LinuxProtectedDeployment.InvalidDeployment();
+            if (request.DiffFile is not null)
+                LinuxProtectedDeployment.RequireDigest(tool.RequireFile(Relative(request.ToolRoot, request.DiffFile)), request.DiffSha256);
             var result = new EvidenceProtectedLaunchInput(requestPath, request, nodes, file, tool, runtime,
-                startedAt, allowance, requestHash, entryHash, policyHash);
+                deadline, requestHash, entryHash, policyHash);
             result.Recheck(token);
             tool = runtime = null; // Ownership transfers only after every final recheck.
             return result;
@@ -114,7 +120,7 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
     {
         _ = Remaining;
         foreach (var node in _requestNodes) { token.ThrowIfCancellationRequested(); _ = Remaining; node.Recheck(); }
-        if (_requestFile.Hash(token, new LinuxInputDeadline(_startedAt, _allowance)) != _requestHash) throw LinuxProtectedDeployment.InvalidDeployment();
+        LinuxProtectedDeployment.RequireDigest(_requestFile.Hash(token, _lifetime.Deadline), _requestHash);
         _tool.Recheck(token);
         if (!ReferenceEquals(_tool, _runtime)) _runtime.Recheck(token);
         token.ThrowIfCancellationRequested();
@@ -127,28 +133,58 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
         ReadSelectedBytes(Request.PolicyFile, PolicySha256, token);
 
     /// <summary>Reads only the retained protected diff when declared; null remains absence, not an empty fabricated diff.</summary>
-    internal byte[]? ReadDiffBytes(CancellationToken token) => Request.DiffFile is null
-        ? null : ReadSelectedBytes(Request.DiffFile, Request.DiffSha256!, token);
+    internal byte[]? ReadDiffBytes(CancellationToken token) => ReadDeclaredDiffBytes(Request.DiffFile,
+        Request.DiffSha256, (path, digest) => ReadSelectedBytes(path, digest, token));
+
+    /// <summary>Returns the declared diff through its retained-byte reader, preserving an absent diff as null.</summary>
+    internal static byte[]? ReadDeclaredDiffBytes(string? path, string? digest, Func<string, string, byte[]> read)
+    {
+        if (path is null) return null;
+        if (digest is null) throw LinuxProtectedDeployment.InvalidDeployment();
+        return read(path, digest);
+    }
 
     private byte[] ReadSelectedBytes(string path, string digest, CancellationToken token)
     {
         Recheck(token);
-        var bytes = _tool.ReadFile(Relative(Request.ToolRoot, path), token, new LinuxInputDeadline(_startedAt, _allowance));
-        if (EvidenceDigest.Sha256(bytes) != digest) throw LinuxProtectedDeployment.InvalidDeployment();
+        var bytes = _tool.ReadFile(Relative(Request.ToolRoot, path), token, _lifetime.Deadline);
+        RequireSelectedDigest(bytes, digest);
         Recheck(token);
         return bytes;
+    }
+
+    /// <summary>Requires copied selected bytes to match the digest authenticated from the launch request.</summary>
+    internal static void RequireSelectedDigest(byte[] bytes, string digest)
+    {
+        LinuxProtectedDeployment.RequireDigest(EvidenceDigest.Sha256(bytes), digest);
+    }
+
+    /// <summary>Checks the original request deadline against its bounded startup allowance.</summary>
+    internal static void RequireLaunchWindow(TimeSpan allowance, TimeSpan elapsed)
+    {
+        if (allowance <= TimeSpan.Zero || allowance > TimeSpan.FromHours(1) || elapsed >= allowance)
+            throw LinuxProtectedDeployment.InvalidDeployment();
+    }
+
+    /// <summary>Checks that sampled process and entry image paths match the protected request.</summary>
+    internal static void RequireExecutingImage(string runtimeHost, string entryPath,
+        string? processPath, string? entryLocation)
+    {
+        if (processPath != runtimeHost || entryLocation != entryPath)
+            throw LinuxProtectedDeployment.InvalidDeployment();
     }
 
     /// <summary>Closes inputs after all readers and accepted/pending unit-start operations have joined.</summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        if (!_lifetime.TryClose()) return;
         _runtime.Dispose();
         if (!ReferenceEquals(_tool, _runtime)) _tool.Dispose();
         LinuxProtectedDeployment.Close(_requestNodes);
     }
 
-    private static string Relative(string root, string path)
+    /// <summary>Gets a selected relative path only when it is beneath the supplied root.</summary>
+    internal static string Relative(string root, string path)
     {
         if (!path.StartsWith(root + "/", StringComparison.Ordinal)) throw LinuxProtectedDeployment.InvalidDeployment();
         return path[(root.Length + 1)..];

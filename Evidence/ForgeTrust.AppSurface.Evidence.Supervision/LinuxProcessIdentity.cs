@@ -4,6 +4,7 @@ using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -182,6 +183,14 @@ internal static class LinuxProcessData
             throw LinuxProcessIdentity.Rejected();
     }
 
+    /// <summary>Requires the first and last stat reads in one sample round to retain PID and start time.</summary>
+    /// <remarks>These detached facts reject PID reuse during sampling and establish no retained process identity.</remarks>
+    internal static void RequireStatReadContinuity(LinuxProcessStat first, LinuxProcessStat last)
+    {
+        if (first.Pid != last.Pid || first.StartTimeTicks != last.StartTimeTicks)
+            throw LinuxProcessIdentity.Rejected();
+    }
+
     /// <summary>Checks detached fstatfs result/type data with the original proc filesystem predicates.</summary>
     /// <remarks>No descriptor, live process or authority is constructed from these values.</remarks>
     internal static void RequireProcFileSystem(int result, long type, ref LinuxControlFailureStage stage)
@@ -207,6 +216,13 @@ internal static class LinuxProcessData
     internal static void RequireProcNodeType(ushort mode, bool directory)
     {
         if ((mode & 0xf000) != (directory ? 0x4000 : 0x8000)) throw LinuxProcessIdentity.Rejected();
+    }
+
+    /// <summary>Requires a nonzero proc inode before retaining detached node metadata.</summary>
+    /// <remarks>The value check creates no descriptor or live process identity.</remarks>
+    internal static void RequireProcInode(ulong inode)
+    {
+        if (inode == 0) throw LinuxProcessIdentity.Rejected();
     }
 
     /// <summary>Reports the first unequal field and retains the original complete metadata equality guard.</summary>
@@ -295,16 +311,10 @@ internal sealed class LinuxProcessIdentity : IDisposable
     internal uint Uid { get; }
     /// <summary>Gets the independently selected complete GID tuple value.</summary>
     internal uint Gid { get; }
-    /// <summary>Gets the initial kernel start-time ticks used to reject PID reuse.</summary>
-    internal ulong StartTimeTicks => _initial.Stat.StartTimeTicks;
     /// <summary>Gets the root-selected generated unit name.</summary>
     internal LinuxUnitName Unit { get; }
     /// <summary>Gets the closed selected sampling role.</summary>
     internal LinuxProcessSamplingRole Role { get; }
-    /// <summary>Gets the initial unified group path; it is not proof that that group is empty.</summary>
-    internal string ControlGroup => _initial.ControlGroup;
-    /// <summary>Gets detached initial data; it cannot be converted back into this live object.</summary>
-    internal LinuxProcessSample SampledFacts => _initial;
     /// <summary>Gets first closed recheck-fault data; null establishes no successful inspection.</summary>
     /// <remarks>Caller cancellation remains unlatched; no exception or sampled kernel tuple is retained.</remarks>
     internal LinuxControlFailure? FirstFailure => _failures.First;
@@ -347,8 +357,8 @@ internal sealed class LinuxProcessIdentity : IDisposable
             handles.Clear(); // Native ownership transfers only after repeated live facts and named bindings.
             return result;
         }
-        catch (OperationCanceledException) { Close(handles); throw; }
-        catch (Exception error) when (Recoverable(error)) { Close(handles); throw Rejected(); }
+        catch (OperationCanceledException) { CloseInReverse(handles); throw; }
+        catch (Exception error) when (Recoverable(error)) { CloseInReverse(handles); throw Rejected(); }
     }
 
     /// <summary>Rereads proc facts and named bindings; absence, mutation or reuse rejects permanently.</summary>
@@ -391,7 +401,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
         {
             if (_closed) return;
             _closed = true;
-            if (!Close(_handles)) throw Rejected();
+            if (!CloseInReverse(_handles)) throw Rejected();
         }
     }
 
@@ -443,7 +453,13 @@ internal sealed class LinuxProcessIdentity : IDisposable
         return ReadRound(handles, token, ref stage);
     }
 
-    private static LinuxProcessSample ReadRound(SafeFileHandle[] handles, CancellationToken token,
+    /// <summary>Samples one stat/status/cgroup round from caller-owned proc descriptors.</summary>
+    /// <param name="handles">The five retained descriptors in proc root, process, status, stat, cgroup order.</param>
+    /// <param name="token">The caller's sampling or cleanup token.</param>
+    /// <param name="stage">The last completed closed checkpoint, updated before each read and parse.</param>
+    /// <returns>Detached facts after the first and last stat samples agree.</returns>
+    /// <remarks>The caller authenticates descriptors and separately binds this data to a retained process identity.</remarks>
+    internal static LinuxProcessSample ReadRound(SafeFileHandle[] handles, CancellationToken token,
         ref LinuxControlFailureStage stage)
     {
         stage = LinuxControlFailureStage.ProcessFirstStatRead;
@@ -463,7 +479,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
         stage = LinuxControlFailureStage.ProcessLastStatParse;
         var last = LinuxProcessData.ParseStat(lastBytes);
         stage = LinuxControlFailureStage.ProcessReadContinuity;
-        if (first.Pid != last.Pid || first.StartTimeTicks != last.StartTimeTicks) throw Rejected();
+        LinuxProcessData.RequireStatReadContinuity(first, last);
         return new(last, ids.Uids, ids.Gids, group);
     }
 
@@ -491,7 +507,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
     {
         RequireProc(handle);
         var stat = StatFd(handle);
-        if (stat.Inode == 0) throw Rejected();
+        LinuxProcessData.RequireProcInode(stat.Inode);
         LinuxProcessData.RequireProcNodeType(stat.Mode, directory);
         return new(stat.DeviceMajor, stat.DeviceMinor, stat.Inode, stat.Uid, stat.Gid, stat.Mode);
     }
@@ -502,20 +518,6 @@ internal sealed class LinuxProcessIdentity : IDisposable
         var result = FstatFs(handle, out var data);
         LinuxProcessData.RequireProcFileSystem(result, data.Type, ref stage);
     }
-
-    private static bool Close(IEnumerable<SafeFileHandle> handles)
-    {
-        var success = true;
-        foreach (var handle in handles.Reverse())
-        {
-            try { handle.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { success = false; }
-        }
-        return success;
-    }
-
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 
     /// <summary>Creates a fixed rejection without comm, proc bytes, native details or inner exception.</summary>
     internal static EvidenceAdmissionException Rejected() =>

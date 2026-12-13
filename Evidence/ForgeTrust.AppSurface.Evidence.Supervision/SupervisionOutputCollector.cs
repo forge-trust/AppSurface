@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -179,7 +180,7 @@ internal sealed class SupervisionOutputCollector
             failure = SupervisionOutputFailure.Cancelled;
             state.Stop(failure);
         }
-        catch (Exception error) when (error is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        catch (Exception error) when (Recoverable(error))
         {
             failure = SupervisionOutputFailure.ReadFailed;
             state.Stop(failure);
@@ -224,7 +225,7 @@ internal sealed class SupervisionOutputCollector
             {
                 stop.Cancel();
             }
-            catch (Exception error) when (error is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            catch (Exception error) when (Recoverable(error))
             {
                 Volatile.Write(ref _stopSignalFailed, 1);
             }

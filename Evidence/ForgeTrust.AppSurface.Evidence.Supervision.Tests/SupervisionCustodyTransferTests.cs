@@ -6,6 +6,76 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class SupervisionCustodyTransferTests
 {
     [Fact]
+    public async Task NonrecoverableCallbackFaultsFailTheTransferWithoutRenderingDiagnostics()
+    {
+        foreach (var error in new Exception[] { new OutOfMemoryException(), new StackOverflowException(), new AccessViolationException() })
+        {
+            var transfer = new SupervisionCustodyTransfer();
+            var stages = SuccessCallbacks();
+            stages[1] = () => Task.FromException(error);
+            await Assert.ThrowsAsync<EvidenceAdmissionException>(() => Run(transfer, stages).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(SupervisionCustodyFailure.PreflightFailed, transfer.FirstFailure);
+            Assert.False(transfer.SuccessfulCompleted);
+            Assert.Null(transfer.Diagnostics.First);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(4, false)]
+    public async Task TransferPreservesTheOriginalNodeWhenALaterCallbackChangesTheCheckpoint(int stage, bool cancel)
+    {
+        var transfer = new SupervisionCustodyTransfer();
+        var stages = SuccessCallbacks();
+        var diagnostics = transfer.Diagnostics;
+        Assert.Null(diagnostics.Reported);
+        stages[stage] = () =>
+        {
+            diagnostics.At(LinuxCustodyOperation.HashRead, LinuxCustodyNodeKind.Plan);
+            if (cancel) throw new OperationCanceledException("private-plan-canary");
+            throw new IOException("private-plan-canary");
+        };
+        if (stage != 4)
+            stages[4] = () =>
+            {
+                diagnostics.At(LinuxCustodyOperation.OwnerIdentity, null);
+                return Task.FromException(new InvalidOperationException("cleanup-canary"));
+            };
+
+        var rejected = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            Run(transfer, stages).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("ASEVD410", rejected.Code);
+        Assert.Equal(FailureFor(stage), diagnostics.First!.Procedure);
+        diagnostics.Report(transfer.FirstFailure, rejected);
+        var report = Assert.IsType<LinuxCustodyFailure>(diagnostics.Reported);
+        Assert.Equal(cancel ? SupervisionCustodyFailure.Cancelled : FailureFor(stage), report.Procedure);
+        Assert.Equal(cancel ? EvidenceNativeObservationErrorKind.Cancelled : EvidenceNativeObservationErrorKind.Io,
+            report.ErrorKind);
+        Assert.Equal(LinuxCustodyOperation.HashRead, report.Operation);
+        Assert.Equal(LinuxCustodyNodeKind.Plan, report.NodeKind);
+        Assert.DoesNotContain("canary", report.ToJson());
+        diagnostics.ReportAfterTransfer(SupervisionCustodyFailure.None, new UnauthorizedAccessException());
+        Assert.Same(report, diagnostics.Reported);
+    }
+
+    [Fact]
+    public async Task AFailedReadAfterACompletedTransferHasNoInventedTransferFailure()
+    {
+        var transfer = new SupervisionCustodyTransfer();
+        await Run(transfer, SuccessCallbacks()).WaitAsync(TimeSpan.FromSeconds(5));
+        var diagnostics = transfer.Diagnostics;
+        diagnostics.At(LinuxCustodyOperation.FileRead, LinuxCustodyNodeKind.Summary);
+        diagnostics.ReportAfterTransfer(transfer.FirstFailure, new IOException());
+        Assert.Equal(LinuxCustodyNodeKind.Summary, diagnostics.CurrentNode);
+        Assert.Equal(LinuxCustodyOperation.FileRead, diagnostics.Reported!.Operation);
+        Assert.Equal(SupervisionCustodyFailure.None, diagnostics.Reported.Procedure);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, diagnostics.Reported.ErrorKind);
+    }
+
+    [Fact]
     public async Task AllNodesPreflightBeforeMutationAndSuccessWaitsForActualFinalRecheck()
     {
         var transfer = new SupervisionCustodyTransfer();

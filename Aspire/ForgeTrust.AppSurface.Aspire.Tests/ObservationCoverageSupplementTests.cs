@@ -437,6 +437,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("relative input", "must be absolute")]
     [InlineData("input is a regular file", "input directory is missing")]
     [InlineData("relative output", "must be absolute")]
+    [InlineData("missing output directory", "Observation coverage input path is missing.")]
     [InlineData("relative CLI", "must be absolute")]
     [InlineData("missing CLI", "must be absolute")]
     [InlineData("same directory", "must be disjoint")]
@@ -458,6 +459,7 @@ public sealed class ObservationCoverageSupplementTests
             case "relative input": input = "inputs"; break;
             case "input is a regular file": input = fixture.CandidateCli; break;
             case "relative output": output = "coverage"; break;
+            case "missing output directory": output = TestPathUtils.PathUnder(fixture.Root, "missing-coverage"); break;
             case "relative CLI": cli = "appsurface"; break;
             case "missing CLI": cli = TestPathUtils.PathUnder(fixture.Root, "missing-appsurface"); break;
             case "same directory": output = input; break;
@@ -749,12 +751,17 @@ public sealed class ObservationCoverageSupplementTests
     [Theory]
     [InlineData("case", "\"N05\"")]
     [InlineData("case", "null")]
+    [InlineData("case", "42")]
     [InlineData("passed", "false")]
+    [InlineData("passed", "1")]
     [InlineData("skipped", "true")]
+    [InlineData("skipped", "0")]
     [InlineData("procedure_sha256", "null")]
     [InlineData("procedure_sha256", "\"bad digest\"")]
+    [InlineData("procedure_sha256", "42")]
     [InlineData("evidence_sha256", "null")]
     [InlineData("evidence_sha256", "\"bad digest\"")]
+    [InlineData("evidence_sha256", "42")]
     public async Task ComposeAsync_RejectsAnUnsuccessfulOrUnboundReplayCase(string field, string json)
     {
         using var fixture = new Fixture();
@@ -843,6 +850,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("method-only hits", "no observed source lines")]
     [InlineData("Supervision zero hits", "module with no observed source lines")]
     [InlineData("negative class hit count", "invalid line observation")]
+    [InlineData("non-numeric class hit count", "invalid line observation")]
     [InlineData("foreign Supervision class", "outside its native replay module scope")]
     [InlineData("missing Supervision class name", "outside its native replay module scope")]
     [InlineData("Qualification zero hits", "module with no observed source lines")]
@@ -850,6 +858,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("more covered than valid branches", "invalid branch observation")]
     [InlineData("invalid method line", "invalid line observation")]
     [InlineData("missing class line number", "invalid line observation")]
+    [InlineData("non-numeric class line number", "invalid line observation")]
     [InlineData("missing filename", "missing its source filename")]
     public async Task ComposeAsync_RequiresUsableClassObservations(string invalidReport, string diagnostic)
     {
@@ -885,6 +894,9 @@ public sealed class ObservationCoverageSupplementTests
             case "negative class hit count":
                 classLines[0].SetAttributeValue("hits", -1);
                 break;
+            case "non-numeric class hit count":
+                classLines[0].SetAttributeValue("hits", "many");
+                break;
             case "foreign Supervision class":
                 coverageClass.SetAttributeValue("name", Fixture.QualificationExecutionClass);
                 break;
@@ -910,6 +922,9 @@ public sealed class ObservationCoverageSupplementTests
                 break;
             case "missing class line number":
                 classLines[0].SetAttributeValue("number", null);
+                break;
+            case "non-numeric class line number":
+                classLines[0].SetAttributeValue("number", "first");
                 break;
             case "missing filename":
                 coverageClass.Attribute("filename")!.Remove();
@@ -1251,10 +1266,11 @@ public sealed class ObservationCoverageSupplementTests
     [Theory]
     [InlineData("<!DOCTYPE coverage>", "unrecognized DTD declaration")]
     [InlineData(ReportGeneratorDoctype + "\n" + ReportGeneratorDoctype, "unexpected DTD declaration")]
+    [InlineData("<!DOCTYPE coverage", "unrecognized DTD declaration")]
     public async Task ComposeAsync_RejectsOtherMergeOutputDoctypes(string declaration, string diagnostic)
     {
         using var fixture = new Fixture();
-        var report = declaration + "\n" + fixture.ReportGeneratorOutput();
+        var report = declaration.EndsWith('>') ? declaration + "\n" + fixture.ReportGeneratorOutput() : declaration;
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
             fixture.ComposeAsync(fixture.MergeCallback(report)));

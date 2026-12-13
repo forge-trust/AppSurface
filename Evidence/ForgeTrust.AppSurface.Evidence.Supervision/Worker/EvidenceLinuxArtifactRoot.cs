@@ -194,15 +194,14 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
     internal async ValueTask WriteAsync(string relativePath, ReadOnlyMemory<byte> contents, CancellationToken cancellationToken)
     {
         ValidateRelativePath(relativePath);
-        if (contents.Length > MaximumFileBytes) throw new InvalidDataException("Artifact exceeds the per-file byte limit.");
+        ValidateFileSize(contents.Length);
         await _sync.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
             EnsureRootBinding();
-            if (_totalBytes > MaximumTotalBytes - contents.Length)
-                throw new InvalidDataException("Artifact storage limit exceeded.");
+            ValidateTotalSize(_totalBytes, contents.Length);
             var (parentFd, leaf) = OpenParent(relativePath, create: true, cancellationToken);
             SafeFileHandle? file = null;
             FileStream? stream = null;
@@ -211,8 +210,7 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
                 file = OpenAt2(parentFd, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, ArtifactFileMode, DescendantResolveFlags);
                 var bound = IdentityOf(file);
                 var fileInfo = StatFd(file);
-                if (!IsRegular(fileInfo) || fileInfo.Uid != _uid || fileInfo.Gid != _gid || (fileInfo.Mode & PermissionMask) != ArtifactFileMode || fileInfo.Nlink != 1)
-                    throw new IOException("Artifact file owner or mode is unsafe.");
+                RequireFilePolicy(fileInfo, _uid, _gid, "Artifact file owner or mode is unsafe.");
                 stream = new FileStream(file, FileAccess.ReadWrite, 4096, isAsync: false);
                 file = null;
                 await stream.WriteAsync(contents, cancellationToken).ConfigureAwait(false);
@@ -260,9 +258,7 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
             var before = RequireFileBinding(relativePath, retained.Handle, retained.Identity, expectedLength);
             await RequireRetainedBytesAsync(retained.Handle, expectedLength, expectedSha256, cancellationToken).ConfigureAwait(false);
             var after = RequireFileBinding(relativePath, retained.Handle, retained.Identity, expectedLength);
-            if (before.ChangeSeconds != after.ChangeSeconds || before.ChangeNanoseconds != after.ChangeNanoseconds
-                || before.ModifySeconds != after.ModifySeconds || before.ModifyNanoseconds != after.ModifyNanoseconds)
-                throw new IOException("Artifact contents changed while they were being verified.");
+            RequireUnchangedTimes(before, after);
         }
         finally { _sync.Release(); }
     }
@@ -358,11 +354,28 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
         RequireNamedIdentity(_parent, _slotName, _root, DirectoryMode, DescendantResolveFlags, "Artifact root name was replaced or unlinked.");
     }
 
+    /// <summary>Checks one copied file sample at both creation and subsequent retained-file verification.</summary>
+    internal static void RequireFilePolicy(Statx info, uint uid, uint gid, string message)
+    {
+        if (!IsRegular(info) || info.Uid != uid || info.Gid != gid
+            || (info.Mode & PermissionMask) != ArtifactFileMode || info.Nlink != 1)
+            throw new IOException(message);
+    }
+
+    /// <summary>Checks for a content or metadata change across the counted read, at kernel timestamp precision.</summary>
+    internal static void RequireUnchangedTimes(Statx before, Statx after)
+    {
+        if (before.ChangeSeconds != after.ChangeSeconds || before.ChangeNanoseconds != after.ChangeNanoseconds
+            || before.ModifySeconds != after.ModifySeconds || before.ModifyNanoseconds != after.ModifyNanoseconds)
+            throw new IOException("Artifact contents changed while they were being verified.");
+    }
+
     private Statx RequireFileBinding(string path, SafeFileHandle handle, EvidenceLinuxArtifactIdentity identity, long length)
     {
         var info = StatFd(handle);
-        if (!Matches(info, identity) || !IsRegular(info) || info.Nlink != 1 || info.Size != (ulong)length || info.Uid != _uid || info.Gid != _gid || (info.Mode & PermissionMask) != ArtifactFileMode)
-            throw new IOException("Retained artifact identity, link count, owner, mode or size changed.");
+        const string changed = "Retained artifact identity, link count, owner, mode or size changed.";
+        if (!Matches(info, identity) || info.Size != (ulong)length) throw new IOException(changed);
+        RequireFilePolicy(info, _uid, _gid, changed);
         var (parentFd, leaf) = OpenParent(path, create: false, CancellationToken.None);
         try
         {
@@ -417,6 +430,19 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
 
     private void ThrowIfDisposed() { if (_disposed) throw new ObjectDisposedException(nameof(EvidenceLinuxArtifactRoot)); }
     private static IOException IoError(string message) => new(message, new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+
+    /// <summary>Enforces the per-file limit without allocating a buffer proportional to the requested size.</summary>
+    internal static void ValidateFileSize(long length)
+    {
+        if (length > MaximumFileBytes) throw new InvalidDataException("Artifact exceeds the per-file byte limit.");
+    }
+
+    /// <summary>Enforces the aggregate limit while the root's write lock protects the current total.</summary>
+    internal static void ValidateTotalSize(long totalBytes, long length)
+    {
+        if (totalBytes > MaximumTotalBytes - length)
+            throw new InvalidDataException("Artifact storage limit exceeded.");
+    }
 
     private sealed record RetainedFile(SafeFileHandle Handle, EvidenceLinuxArtifactIdentity Identity, long Length, FileStream Stream);
 

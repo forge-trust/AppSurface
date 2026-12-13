@@ -38,6 +38,14 @@ internal readonly record struct LinuxProtectedMetadata(uint DeviceMajor, uint De
         DeviceMajor == expected.DeviceMajor && DeviceMinor == expected.DeviceMinor && Inode == expected.Inode
         && Uid == expected.Uid && Gid == expected.Gid && Mode == expected.Mode;
 
+    /// <summary>Rejects a changed retained object using the calling owner's closed failure code.</summary>
+    /// <remarks>Exact by default. Only live directory ancestors tolerate child-list churn.</remarks>
+    internal void RequireSameObject(LinuxProtectedMetadata expected, Func<EvidenceAdmissionException> invalid,
+        bool ancestor = false)
+    {
+        if (ancestor ? !SameAncestorAs(expected) : this != expected) throw invalid();
+    }
+
     internal static LinuxProtectedMetadata From(Statx value) => new(value.DeviceMajor, value.DeviceMinor,
         value.Inode, value.Uid, value.Gid, value.Mode, value.Nlink, value.Size,
         value.ChangeSeconds, value.ChangeNanoseconds, value.ModifySeconds, value.ModifyNanoseconds);
@@ -193,11 +201,11 @@ internal sealed class LinuxProtectedNode
         var current = LinuxProtectedMetadata.From(StatFd(_handle));
         _deadline?.Check(default);
         RequireMetadata(current);
-        if (!MatchesMetadata(current)) throw LinuxProtectedDeployment.InvalidDeployment();
+        current.RequireSameObject(Metadata, LinuxProtectedDeployment.InvalidDeployment, _ancestor);
         if (_parent is null) return;
         using var named = OpenAt2(Fd(_parent._handle), _name, 0x200000 | 0x80000,
             0, _allowMount ? ParentResolution : ChildResolution);
-        if (!MatchesMetadata(LinuxProtectedMetadata.From(StatFd(named)))) throw LinuxProtectedDeployment.InvalidDeployment();
+        LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(Metadata, LinuxProtectedDeployment.InvalidDeployment, _ancestor);
         _deadline?.Check(default);
     }
 
@@ -277,8 +285,6 @@ internal sealed class LinuxProtectedNode
         if (_ancestor) metadata.RequireAncestor(_sharedRead);
         else metadata.Require(_directory, _sharedRead, _maximumBytes);
     }
-    private bool MatchesMetadata(LinuxProtectedMetadata metadata) =>
-        _ancestor ? metadata.SameAncestorAs(Metadata) : metadata == Metadata;
     private static void Check(CancellationToken token, LinuxInputDeadline? deadline)
     {
         token.ThrowIfCancellationRequested(); deadline?.Check(token);
@@ -324,17 +330,14 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
                 if (depth > 32) throw InvalidDeployment();
                 foreach (var name in parent.ReadNames(token))
                 {
-                    if (owned.Count >= MaximumNodes) throw InvalidDeployment();
-                    var relative = prefix + name;
-                    if (Encoding.UTF8.GetByteCount(relative) > 4096) throw InvalidDeployment();
+                    var relative = ChildName(owned.Count, prefix, name);
                     var isDirectory = parent.IsChildDirectory(name);
                     var child = parent.OpenChild(name, isDirectory, token);
                     owned.Add(child);
                     if (isDirectory) Walk(child, relative + "/", depth + 1);
                     else
                     {
-                        if (child.Metadata.Length > (ulong)(MaximumTotalBytes - bytes)) throw InvalidDeployment();
-                        bytes += checked((long)child.Metadata.Length);
+                        bytes = CountFile(bytes, child.Metadata.Length);
                         files.Add(relative, (child, child.Hash(token)));
                     }
                 }
@@ -343,23 +346,55 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
         catch { Close(owned); throw; }
     }
 
+    /// <summary>Checks node and UTF-8 path budgets before opening the next enumerated child.</summary>
+    internal static string ChildName(int owned, string prefix, string name)
+    {
+        if (owned >= MaximumNodes) throw InvalidDeployment();
+        var relative = prefix + name;
+        if (Encoding.UTF8.GetByteCount(relative) > 4096) throw InvalidDeployment();
+        return relative;
+    }
+
+    /// <summary>Charges a measured file against the original tree limit before hashing its contents.</summary>
+    internal static long CountFile(long bytes, ulong length)
+    {
+        if (bytes is < 0 or > MaximumTotalBytes || length > (ulong)(MaximumTotalBytes - bytes)) throw InvalidDeployment();
+        return bytes + (long)length;
+    }
+
     /// <summary>Returns the retained digest only for an inventoried exact relative file.</summary>
     internal string RequireFile(string relativePath, bool executable = false)
     {
-        ThrowIfClosed();
-        if (!_files.TryGetValue(relativePath, out var file) || (executable && (file.Node.Metadata.Mode & 0x49) != 0x49))
-            throw InvalidDeployment();
+        var file = Lookup(relativePath);
+        if (executable) RequireExecutable(file.Node.Metadata);
         return file.Hash;
+    }
+
+    private (LinuxProtectedNode Node, string Hash) Lookup(string relativePath)
+    {
+        ThrowIfClosed();
+        return _files.TryGetValue(relativePath, out var file) ? file : throw InvalidDeployment();
+    }
+
+    /// <summary>Requires execute permission for the owner, group and other identities of a measured tool.</summary>
+    internal static void RequireExecutable(LinuxProtectedMetadata metadata)
+    {
+        if ((metadata.Mode & 0x49) != 0x49) throw InvalidDeployment();
+    }
+
+    /// <summary>Rejects a changed or missing digest before using an inventoried input.</summary>
+    internal static void RequireDigest(string measured, string? expected)
+    {
+        if (expected is null || measured != expected) throw InvalidDeployment();
     }
 
     /// <summary>Copies counted bytes from an already inventoried file and verifies their original measured digest.</summary>
     /// <remarks>This exposes no descriptor, pathname-opening callback or execution capability.</remarks>
     internal byte[] ReadFile(string relativePath, CancellationToken token, LinuxInputDeadline deadline)
     {
-        ThrowIfClosed();
-        if (!_files.TryGetValue(relativePath, out var file)) throw InvalidDeployment();
+        var file = Lookup(relativePath);
         var bytes = file.Node.ReadBounded(EvidenceCanonicalJson.MaximumInputBytes, token, deadline);
-        if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != file.Hash) throw InvalidDeployment();
+        RequireDigest(Convert.ToHexStringLower(SHA256.HashData(bytes)), file.Hash);
         deadline.Check(token);
         file.Node.Recheck();
         ThrowIfClosed();
@@ -373,7 +408,7 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
         ThrowIfClosed();
         foreach (var node in _owned) { token.ThrowIfCancellationRequested(); node.Recheck(); }
         foreach (var file in _files.Values)
-            if (file.Node.Hash(token) != file.Hash) throw InvalidDeployment();
+            RequireDigest(file.Node.Hash(token), file.Hash);
         foreach (var node in _owned) { token.ThrowIfCancellationRequested(); node.Recheck(); }
         token.ThrowIfCancellationRequested();
     }

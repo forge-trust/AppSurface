@@ -692,6 +692,44 @@ internal sealed class LinuxCustodyFailure
 internal sealed class LinuxCustodyFailureLatch
 {
     private LinuxCustodyFailure? _first;
+    private LinuxCustodyFailure? _reported;
+    private LinuxCustodyOperation _operation;
+
+    /// <summary>Gets the node of the current serial native operation, when one is selected.</summary>
+    internal LinuxCustodyNodeKind? CurrentNode { get; private set; }
+
+    /// <summary>Gets the finalized transfer cause, or the first callback failure while joining.</summary>
+    internal LinuxCustodyFailure? Reported => Volatile.Read(ref _reported) ?? First;
+
+    /// <summary>Marks the next operation on the single original transfer, without calling any user code.</summary>
+    internal void At(LinuxCustodyOperation operation, LinuxCustodyNodeKind? node)
+    {
+        _operation = operation;
+        CurrentNode = node;
+    }
+
+    /// <summary>Projects the failure before later native cleanup changes the active operation.</summary>
+    internal void CaptureCurrent(SupervisionCustodyFailure procedure, Exception error) =>
+        Capture(procedure, CurrentNode, _operation, error);
+
+    /// <summary>Records a post-transfer read or release failure without changing the joined transfer outcome.</summary>
+    internal void ReportAfterTransfer(SupervisionCustodyFailure procedure, Exception error)
+    {
+        CaptureCurrent(SupervisionCustodyFailure.None, error);
+        Report(procedure, error);
+    }
+
+    /// <summary>Publishes the original procedure cause once, after its callbacks have joined.</summary>
+    internal void Report(SupervisionCustodyFailure procedure, Exception error)
+    {
+        try
+        {
+            var detail = LinuxCustodyFailure.FromTransfer(procedure, First, error);
+            Interlocked.CompareExchange(ref _reported, detail, null);
+        }
+        catch (Exception) { /* Diagnostic projection cannot change the original outcome. */ }
+    }
+
     /// <summary>Gets closed data only; absence proves neither a successful procedure nor native custody.</summary>
     internal LinuxCustodyFailure? First => Volatile.Read(ref _first);
     /// <summary>Captures before normalization; allocation or projection failure cannot change the original outcome.</summary>
@@ -758,10 +796,18 @@ internal sealed class EvidenceNativeObservationFailure
             _ => null,
         };
         return new(phase, kind, FilterCode(code), accountFailure,
-            phase is EvidenceNativeObservationPhase.ServerRun or EvidenceNativeObservationPhase.ServerCompletion ? control : null,
-            phase is EvidenceNativeObservationPhase.Custody or EvidenceNativeObservationPhase.CleanupCustody
-                    or EvidenceNativeObservationPhase.FileVerification or EvidenceNativeObservationPhase.AccountsClose ? custody : null);
+            UsesControl(phase) ? control : null,
+            UsesCustody(phase) ? custody : null);
     }
+
+    /// <summary>Limits both sampling and disclosure of server diagnostics to the two control phases.</summary>
+    internal static bool UsesControl(EvidenceNativeObservationPhase phase) =>
+        phase is EvidenceNativeObservationPhase.ServerRun or EvidenceNativeObservationPhase.ServerCompletion;
+
+    /// <summary>Limits custody diagnostics to transfer, verification and account release.</summary>
+    internal static bool UsesCustody(EvidenceNativeObservationPhase phase) =>
+        phase is EvidenceNativeObservationPhase.Custody or EvidenceNativeObservationPhase.CleanupCustody
+            or EvidenceNativeObservationPhase.FileVerification or EvidenceNativeObservationPhase.AccountsClose;
 
     /// <summary>Filters detached code data; this never creates an admission exception or execution authority.</summary>
     internal static string? FilterCode(string? code) => code is "ASEVD402" or "ASEVD404" or "ASEVD407"

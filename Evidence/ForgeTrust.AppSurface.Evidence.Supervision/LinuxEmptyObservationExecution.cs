@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -37,11 +38,8 @@ internal static partial class LinuxEmptyObservationExecution
             try
             {
                 failures.Capture(phase, error,
-                phase is EvidenceNativeObservationPhase.ServerRun or EvidenceNativeObservationPhase.ServerCompletion
-                    ? controlOwners?.Server.FirstFailure : null,
-                phase is EvidenceNativeObservationPhase.Custody or EvidenceNativeObservationPhase.CleanupCustody
-                    or EvidenceNativeObservationPhase.FileVerification or EvidenceNativeObservationPhase.AccountsClose
-                    ? workspace?.FirstCustodyFailure : null);
+                    EvidenceNativeObservationFailure.UsesControl(phase) ? controlOwners?.Server.FirstFailure : null,
+                    EvidenceNativeObservationFailure.UsesCustody(phase) ? workspace?.FirstCustodyFailure : null);
             }
             catch (Exception) { } // Diagnostic capture cannot replace the actual execution/cleanup error.
         }
@@ -114,13 +112,8 @@ internal static partial class LinuxEmptyObservationExecution
                 serverTask, worker is null ? null : worker.StopAndJoinAsync).ConfigureAwait(false);
             cleanupFailed |= resourceCloser.Failed;
             if (failed && worker is not null && owner is not null)
-                try
-                {
-                    owner.RequireControlIdentity(cleanupToken);
-                    if (worker.CaptureObservationWorkerFailure() is { } marker)
-                        await Console.Error.WriteLineAsync(marker.AsMemory(), cleanupToken).ConfigureAwait(false);
-                }
-                catch (Exception error) when (Recoverable(error)) { } // The original failure and cleanup still own the outcome.
+                await ReportWorkerFailureAsync(owner.RequireControlIdentity, () => worker.Output,
+                    static (text, ct) => Console.Error.WriteLineAsync(text, ct), cleanupToken).ConfigureAwait(false);
             if (custody is null && controlOwners is { } run)
                 try
                 {
@@ -142,16 +135,33 @@ internal static partial class LinuxEmptyObservationExecution
                 return (clock.GetTimestamp(), owner.CleanupRemaining);
             }, serverLifetime, job, owner, input, backend);
         }
-        if (cleanupFailed || resourceCloser.Failed)
-        {
-            throw failures.Rejected();
-        }
+        return RequireResult(manifest, failed, cleanupFailed || resourceCloser.Failed, failures, token);
+    }
+
+    /// <summary>Returns the original detached data only after cleanup, caller cancellation and run failure checks.</summary>
+    /// <remarks>All native joins and verification stay in the caller. This check cannot manufacture a manifest.</remarks>
+    internal static EvidenceManifest RequireResult(EvidenceManifest? manifest, bool failed, bool cleanupFailed,
+        EvidenceNativeObservationFailureLatch failures, CancellationToken token)
+    {
+        if (cleanupFailed) throw failures.Rejected();
         token.ThrowIfCancellationRequested();
-        if (failed || manifest is null)
-        {
-            throw failures.Rejected();
-        }
+        if (failed || manifest is null) throw failures.Rejected();
         return manifest;
+    }
+
+    /// <summary>Reports only a closed failure marker after checking identity and reading the joined pumps.</summary>
+    /// <remarks>Diagnostic failures cannot replace an earlier fault or prevent custody and cleanup.</remarks>
+    internal static async ValueTask ReportWorkerFailureAsync(Action<CancellationToken> requireIdentity,
+        Func<SupervisionOutputReceipt?> joinedOutput, Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine,
+        CancellationToken token)
+    {
+        try
+        {
+            requireIdentity(token);
+            if (LinuxObservationWorkerFailure.Read(joinedOutput()) is { } marker)
+                await writeLine(marker.AsMemory(), token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (Recoverable(error)) { }
     }
 
     /// <summary>Checks captured timing data after native owners close; it neither renews a deadline nor issues authority.</summary>
@@ -285,8 +295,6 @@ internal static partial class LinuxEmptyObservationExecution
         }
     }
 
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
     private static EvidenceAdmissionException Rejected() =>
         new("ASEVD410", "The protected empty Observation execution or final cleanup could not be established.");
 }

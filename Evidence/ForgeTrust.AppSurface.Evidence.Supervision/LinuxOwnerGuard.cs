@@ -59,7 +59,7 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
             var expected = Encoding.ASCII.GetBytes(id.ToString("N") + "\n");
             RequireMarkerBytes(file, expected, token);
             using (var named = OpenAt2(directory, "armed", PathFlags, 0, Resolution | 1))
-                if (LinuxProtectedMetadata.From(StatFd(named)) != before) throw LinuxOwnerFacts.Invalid();
+                LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(before, LinuxOwnerFacts.Invalid);
             token.ThrowIfCancellationRequested();
             RequireDirectories(directories);
             if (RenameAt2(directory, "armed", directory, "consumed", 1) != 0) throw LinuxOwnerFacts.Invalid();
@@ -89,12 +89,12 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
         RequireDirectories(_directories);
         RequireMarkerParent(_directories[^1].Metadata);
         var directory = Fd(_directories[^1].Handle);
-        if (LinuxProtectedMetadata.From(StatFd(_file)) != _metadata) throw LinuxOwnerFacts.Invalid();
+        LinuxProtectedMetadata.From(StatFd(_file)).RequireSameObject(_metadata, LinuxOwnerFacts.Invalid);
         using (var named = OpenAt2(directory, "consumed", PathFlags, 0, Resolution | 1))
-            if (LinuxProtectedMetadata.From(StatFd(named)) != _metadata) throw LinuxOwnerFacts.Invalid();
+            LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(_metadata, LinuxOwnerFacts.Invalid);
         RequireArmedAbsent(directory);
         RequireMarkerBytes(_file, _expected, token);
-        if (LinuxProtectedMetadata.From(StatFd(_file)) != _metadata) throw LinuxOwnerFacts.Invalid();
+        LinuxProtectedMetadata.From(StatFd(_file)).RequireSameObject(_metadata, LinuxOwnerFacts.Invalid);
         RequireDirectories(_directories);
         token.ThrowIfCancellationRequested();
     }
@@ -126,11 +126,11 @@ internal sealed partial class LinuxOwnerGuard : IDisposable
             var item = directories[i];
             var current = LinuxProtectedMetadata.From(StatFd(item.Handle));
             current.RequireAncestor(false);
-            if (!current.SameAncestorAs(item.Metadata)) throw LinuxOwnerFacts.Invalid();
+            current.RequireSameObject(item.Metadata, LinuxOwnerFacts.Invalid, ancestor: true);
             if (i > 0)
             {
                 using var named = OpenAt2(Fd(directories[i - 1].Handle), item.Name, PathFlags, 0, Resolution);
-                if (!LinuxProtectedMetadata.From(StatFd(named)).SameAncestorAs(item.Metadata)) throw LinuxOwnerFacts.Invalid();
+                LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(item.Metadata, LinuxOwnerFacts.Invalid, ancestor: true);
             }
         }
     }

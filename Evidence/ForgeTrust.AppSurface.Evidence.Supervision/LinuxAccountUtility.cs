@@ -145,13 +145,9 @@ internal sealed class LinuxAccountUtility
                 if (pipes is not null) pipes.CloseWriteCopies();
                 if (startAttempted)
                 {
-                    while (true)
-                    {
-                        stage = LinuxAccountUtilityStage.GroupRead;
-                        owner.RequireCleanup(stopDeadline.Token);
-                        if (GroupEmpty(LinuxCgroupProbe.Read(pending.Unit, stopDeadline.Token))) break;
-                        await Task.Delay(TimeSpan.FromMilliseconds(25), stopDeadline.Token).ConfigureAwait(false);
-                    }
+                    stage = LinuxAccountUtilityStage.GroupRead;
+                    await WaitForEmptyGroupAsync(owner.RequireCleanup, ct => LinuxCgroupProbe.Read(pending.Unit, ct),
+                        stopDeadline.Token).ConfigureAwait(false);
                 }
             }
             catch (Exception error) { Capture(error); failure = true; }
@@ -193,14 +189,35 @@ internal sealed class LinuxAccountUtility
             }
         }
         stage = LinuxAccountUtilityStage.FinalOwnerCheck;
+        RequireFinalOwner(cancelled, failure, token, Capture, () => RequireOwner(owner, cleanup, token));
+    }
+
+    /// <summary>Rechecks the owner before every group sample, using the original stop token for each wait.</summary>
+    /// <remarks>The executor still requires the actual start, stop, pump and final group joins after this loop.</remarks>
+    internal static async Task WaitForEmptyGroupAsync(Action<CancellationToken> requireCleanup,
+        Func<CancellationToken, LinuxCgroupSample> readGroup, CancellationToken token)
+    {
+        while (true)
+        {
+            requireCleanup(token);
+            if (GroupEmpty(readGroup(token))) return;
+            await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Preserves caller cancellation observed during execution and rejects later cancellation as a failed join.</summary>
+    /// <remarks>Runs only after teardown. A final owner failure retains its original exception and diagnostic.</remarks>
+    internal static void RequireFinalOwner(bool cancelled, bool failure, CancellationToken token,
+        Action<Exception> capture, Action requireOwner)
+    {
         if (cancelled) throw new OperationCanceledException(token);
         if (failure || token.IsCancellationRequested)
         {
-            if (token.IsCancellationRequested) Capture(new OperationCanceledException(token));
+            if (token.IsCancellationRequested) capture(new OperationCanceledException(token));
             throw LinuxSystemdBackend.InvalidControl();
         }
-        try { RequireOwner(owner, cleanup, token); }
-        catch (Exception error) { Capture(error); throw; }
+        try { requireOwner(); }
+        catch (Exception error) { capture(error); throw; }
     }
 
     /// <summary>Retains observed caller cancellation before any teardown operation can fail.</summary>

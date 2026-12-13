@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Testing;
+using RootCustody = ForgeTrust.AppSurface.Evidence.Supervision.LinuxRunWorkspace.RootCustody;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -10,6 +11,32 @@ public sealed class LinuxRunWorkspaceTests
 {
     private static readonly Guid Id = Guid.Parse("4523b7bf-72a3-4fc7-a367-86857556e574");
     private static readonly LinuxRunAccountSnapshot Accounts = new(65010, 65011, 65012, 65013, 65014);
+
+    [Fact]
+    public void WorkspaceMutationsRequireAnExactFullWidthZero()
+    {
+        LinuxWorkspaceLayout.RequireMutation(0);
+        Reject(() => LinuxWorkspaceLayout.RequireMutation(-1));
+        Reject(() => LinuxWorkspaceLayout.RequireMutation(1L << 32));
+    }
+
+    [Fact]
+    public void FailedIntermediateCloseStillUnwindsTheParentLast()
+    {
+        var order = new List<int>();
+        var handles = Enumerable.Range(1, 3).Select(id => new CloseProbe(() =>
+        {
+            order.Add(id);
+            if (id == 2) throw new IOException();
+        }));
+        Assert.False(SupervisionCleanup.CloseInReverse(handles));
+        Assert.Equal([3, 2, 1], order);
+    }
+
+    private sealed class CloseProbe(Action close) : IDisposable
+    {
+        public void Dispose() => close();
+    }
 
     [Fact]
     public void ClosedLayoutSeparatesWorkerAndSubjectDirectoriesWithoutAllocatingArtifactSlot()
@@ -474,6 +501,91 @@ public sealed class LinuxRunWorkspaceTests
         var value = Metadata(mode: 0x8120, uid: 0, gid: 65011) with { LinkCount = 1, Length = 65537 };
         Reject(() => LinuxWorkspaceLayout.RequireDescriptor(value, 65011, 65537));
         Reject(() => LinuxWorkspaceLayout.RequireDescriptor(value with { Length = 0 }, 65011, 0));
+    }
+
+    [Fact]
+    public void RetainedDirectoryAllowsChildChurnOnlyWhenItIsALiveAncestor()
+    {
+        var original = Directory(LinuxWorkspaceLayout.Create(Id, Accounts).GenerationDirectory);
+        var changed = original with { ChangeSeconds = original.ChangeSeconds + 1, Length = original.Length + 1 };
+        original.RequireSameObject(original, LinuxWorkspaceLayout.Invalid);
+        changed.RequireSameObject(original, LinuxWorkspaceLayout.Invalid, ancestor: true);
+        Reject(() => changed.RequireSameObject(original, LinuxWorkspaceLayout.Invalid));
+        Reject(() => (original with { Inode = 72 }).RequireSameObject(original, LinuxWorkspaceLayout.Invalid, ancestor: true));
+        Reject(() => (original with { Mode = 0x41ff }).RequireSameObject(original, LinuxWorkspaceLayout.Invalid, ancestor: true));
+    }
+
+    [Fact]
+    public void BothWorkspaceAndCustodyRequireTheFixedRunParent()
+    {
+        LinuxWorkspaceLayout.RequireGenerationParent("/", "run");
+        Reject(() => LinuxWorkspaceLayout.RequireGenerationParent(null, "run"));
+        Reject(() => LinuxWorkspaceLayout.RequireGenerationParent("/var", "run"));
+        Reject(() => LinuxWorkspaceLayout.RequireGenerationParent("/", "Run"));
+    }
+
+    [Fact]
+    public void CustodyReadLimitIsRestrictedToTheThreeEvidenceFiles()
+    {
+        Assert.Equal(4096, RootCustody.EvidenceFileLimit(LinuxCustodyNodeKind.Summary));
+        Assert.Equal(EvidenceCanonicalJson.MaximumInputBytes, RootCustody.EvidenceFileLimit(LinuxCustodyNodeKind.Manifest));
+        Assert.Equal(EvidenceCanonicalJson.MaximumInputBytes, RootCustody.EvidenceFileLimit(LinuxCustodyNodeKind.Plan));
+        Reject(() => RootCustody.EvidenceFileLimit(LinuxCustodyNodeKind.Descriptor));
+        Reject(() => RootCustody.EvidenceFileLimit((LinuxCustodyNodeKind)(-1)));
+    }
+
+    [Fact]
+    public void CustodyReadsAnExactExtentAndChecksTheOriginalDeadlineBeforeEachChunk()
+    {
+        using var file = OpenFileSample();
+        var payload = new byte[4097];
+        payload[^1] = 1;
+        RandomAccess.Write(file.SafeFileHandle, payload, 0);
+        file.Position = 19;
+        var digest = Convert.ToHexStringLower(SHA256.HashData(payload));
+        var checkpoints = new List<LinuxCustodyOperation>();
+        var limit = RootCustody.EvidenceFileLimit(LinuxCustodyNodeKind.Plan);
+        var bytes = RootCustody.ReadVerifiedExtent(file.SafeFileHandle, (ulong)payload.Length, limit,
+            digest, () => checkpoints.Add(LinuxCustodyOperation.Cancellation), checkpoints.Add);
+        Assert.Equal(payload, bytes);
+        Assert.Equal(19, file.Position);
+        Assert.Equal([LinuxCustodyOperation.Cancellation, LinuxCustodyOperation.FileRead,
+            LinuxCustodyOperation.Cancellation, LinuxCustodyOperation.FileRead, LinuxCustodyOperation.HashEof], checkpoints);
+
+        using var original = new CancellationTokenSource();
+        var cancelled = Assert.Throws<OperationCanceledException>(() =>
+            RootCustody.ReadVerifiedExtent(file.SafeFileHandle, (ulong)payload.Length, limit, digest,
+                original.Token.ThrowIfCancellationRequested, _ => original.Cancel()));
+        Assert.Equal(original.Token, cancelled.CancellationToken);
+    }
+
+    [Fact]
+    public void CustodyRejectsChangedContentLengthsAndMissingOrReplacedHashes()
+    {
+        using var file = OpenFileSample();
+        var payload = new byte[4096];
+        var handle = file.SafeFileHandle;
+        RandomAccess.Write(handle, payload, 0);
+        var limit = RootCustody.EvidenceFileLimit(LinuxCustodyNodeKind.Summary);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(payload));
+        byte[] Read(ulong length, string? hash) =>
+            RootCustody.ReadVerifiedExtent(handle, length, limit, hash, () => { }, _ => { });
+
+        foreach (var invalid in new[] { -1, 0, EvidenceCanonicalJson.MaximumInputBytes + 1 })
+            Reject(() => RootCustody.ReadVerifiedExtent(handle, 4096, invalid, digest, () => { }, _ => { }));
+        Assert.Equal(payload, Read(4096, digest));
+        Reject(() => Read(0, digest));
+        Reject(() => Read(4097, digest));
+        Reject(() => Read(ulong.MaxValue, digest));
+        Reject(() => Read(4096, null));
+        Reject(() => Read(4096, "canary"));
+        RandomAccess.Write(handle, [1], 4095);
+        Reject(() => Read(4096, digest));
+        RandomAccess.SetLength(handle, 4095);
+        Reject(() => Read(4096, digest));
+        RandomAccess.SetLength(handle, 4097);
+        Reject(() => Read(4096, digest));
+        Assert.False(handle.IsClosed);
     }
 
     private static LinuxProtectedMetadata Directory(LinuxWorkspaceDirectoryPolicy policy) =>

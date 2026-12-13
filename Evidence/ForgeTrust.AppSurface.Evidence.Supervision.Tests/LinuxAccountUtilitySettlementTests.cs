@@ -91,6 +91,70 @@ public sealed class LinuxAccountUtilitySettlementTests
         Assert.True(LinuxAccountUtility.StartStopTasksJoined(startAttempted: true, pending));
     }
 
+    [Fact]
+    public async Task PopulatedOrFrozenGroupNeedsAnotherOwnerCheckBeforeSettlement()
+    {
+        var samples = new Queue<LinuxCgroupSample>([
+            new(true, true, false, 0, 29, 123),
+            new(true, false, true, 0, 29, 123),
+            new(true, false, false, 0, 29, 123),
+        ]);
+        var calls = new List<string>();
+        using var deadline = new CancellationTokenSource(Guard);
+        await LinuxAccountUtility.WaitForEmptyGroupAsync(
+            token => { Assert.Equal(deadline.Token, token); calls.Add("owner"); },
+            token => { Assert.Equal(deadline.Token, token); calls.Add("group"); return samples.Dequeue(); },
+            deadline.Token);
+        Assert.Empty(samples);
+        Assert.Equal(["owner", "group", "owner", "group", "owner", "group"], calls);
+    }
+
+    [Fact]
+    public async Task StopCancellationDuringGroupReadPreventsASecondProbe()
+    {
+        using var stop = new CancellationTokenSource(Guard);
+        var checks = 0;
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LinuxAccountUtility.WaitForEmptyGroupAsync(_ => checks++, _ =>
+            {
+                stop.Cancel();
+                return new(true, true, false, 0, 29, 123);
+            }, stop.Token));
+        Assert.Equal(stop.Token, cancelled.CancellationToken);
+        Assert.Equal(1, checks);
+    }
+
+    [Fact]
+    public void TerminalCheckDistinguishesCallerAndLateCancellationFromFailedCleanup()
+    {
+        var cancelled = new CancellationToken(canceled: true);
+        var errors = new List<Exception>();
+        var checks = 0;
+        void Check(bool interrupted, bool failed, CancellationToken token) =>
+            LinuxAccountUtility.RequireFinalOwner(interrupted, failed, token, errors.Add, () => checks++);
+
+        var caller = Assert.Throws<OperationCanceledException>(() => Check(true, true, cancelled));
+        Assert.Equal(cancelled, caller.CancellationToken);
+        Assert.Throws<EvidenceAdmissionException>(() => Check(false, true, default));
+        Assert.Empty(errors);
+        Assert.Throws<EvidenceAdmissionException>(() => Check(false, false, cancelled));
+        Assert.Equal(cancelled, Assert.IsType<OperationCanceledException>(Assert.Single(errors)).CancellationToken);
+        Assert.Equal(0, checks);
+        Check(false, false, default);
+        Assert.Equal(1, checks);
+    }
+
+    [Fact]
+    public void FailedFinalOwnerCheckIsRecordedAndRethrownIntact()
+    {
+        var original = new IOException();
+        var errors = new List<Exception>();
+        var error = Assert.Throws<IOException>(() =>
+            LinuxAccountUtility.RequireFinalOwner(false, false, default, errors.Add, () => throw original));
+        Assert.Same(original, error);
+        Assert.Same(original, Assert.Single(errors));
+    }
+
     private static SupervisionPendingStart Pending() =>
         new(LinuxUnitName.Create(LinuxUnitRole.AccountUtility, Guid.NewGuid()));
 }

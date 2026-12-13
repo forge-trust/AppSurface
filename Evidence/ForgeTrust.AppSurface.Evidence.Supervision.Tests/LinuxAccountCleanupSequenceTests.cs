@@ -7,6 +7,34 @@ public sealed class LinuxAccountCleanupSequenceTests
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(5);
 
+    [Fact]
+    public async Task RejectedPrecheckPublishesNothingAndEveryLaterCallerJoinsTheOriginalFailedClose()
+    {
+        Task? retained = null;
+        var gate = new object();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new IOException();
+        Task Close(Func<Task, Task> register) => SupervisionCleanup.StartCloseOnce(gate, ref retained, register);
+
+        Assert.Throws<OperationCanceledException>(() => { _ = Close(_ => throw new OperationCanceledException()); });
+        Assert.Null(retained);
+        var first = Close(async dispatch =>
+        {
+            Assert.True(Monitor.IsEntered(gate));
+            Assert.False(dispatch.IsCompleted);
+            await dispatch;
+            Assert.False(Monitor.IsEntered(gate));
+            Assert.NotNull(retained);
+            await release.Task;
+            throw failed;
+        });
+        Assert.Same(first, Close(_ => throw new InvalidOperationException()));
+        Assert.False(first.IsCompleted);
+        release.SetResult();
+        Assert.Same(failed, await Assert.ThrowsAsync<IOException>(() => first.WaitAsync(TimeSpan.FromSeconds(5))));
+        Assert.Same(first, Close(_ => throw new InvalidOperationException()));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -88,6 +116,41 @@ public sealed class LinuxAccountCleanupSequenceTests
         Assert.Same(commands[0], Assert.Single(checks));
         Assert.Equal(0, custodyRechecks);
         Assert.Equal(LinuxRunAccountOperation.DeleteGroup, Assert.IsType<LinuxAccountFailure>(failures.First).Operation);
+    }
+
+    [Fact]
+    public async Task FailedNameCheckNeverDispatchesDeletionButContinuesIndependentCleanup()
+    {
+        var commands = ReserveAccounts();
+        var checks = new List<LinuxRunAccountCommand>();
+        var deletions = new List<LinuxRunAccountCommand>();
+        var custodyRechecks = new List<LinuxRunAccountCommand>();
+        var settlementChecks = 0;
+        var failures = new LinuxAccountFailureLatch();
+
+        var succeeded = await LinuxRunAccounts.CloseReservedAccountsAsync(commands, command =>
+        {
+            checks.Add(command);
+            if (ReferenceEquals(command, commands[0]))
+                return Task.FromException<bool>(new IOException("private NSS lookup failure"));
+            return Task.FromResult(false);
+        }, command =>
+        {
+            deletions.Add(command);
+            return Task.CompletedTask;
+        }, () => custodyRechecks.Add(checks[^1]), () => settlementChecks++, failures).WaitAsync(Guard);
+
+        Assert.False(succeeded);
+        Assert.Equal(commands.ToArray(), checks.ToArray());
+        Assert.DoesNotContain(commands[0], deletions);
+        Assert.Equal(commands.Skip(1).ToArray(), deletions.ToArray());
+        Assert.Equal(commands.Skip(1).ToArray(), custodyRechecks.ToArray());
+        Assert.Equal(commands.Length, settlementChecks);
+
+        var first = Assert.IsType<LinuxAccountFailure>(failures.First);
+        Assert.Equal(LinuxAccountPreparationStage.CleanupNameCheck, first.PreparationStage);
+        Assert.Equal(commands[0].Operation, first.Operation);
+        Assert.DoesNotContain("private NSS lookup failure", first.ToJson());
     }
 
     private static ImmutableArray<LinuxRunAccountCommand> ReserveAccounts()

@@ -5,6 +5,7 @@ using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -131,6 +132,26 @@ internal sealed class LinuxWorkspaceLayout
         if (bytes is < 1 or > MaximumDescriptorBytes || workerGid is 0 or uint.MaxValue
             || value.Inode == 0 || value.Uid != 0 || value.Gid != workerGid || value.Mode != 0x8120
             || value.LinkCount != 1 || value.Length != (ulong)bytes) throw Invalid(); // Regular 0440.
+    }
+
+    /// <summary>Checks a zero-on-success syscall immediately, before the next workspace mutation.</summary>
+    /// <remarks>Includes the full-width return from the socket mode syscall.</remarks>
+    internal static void RequireMutation(long status)
+    {
+        if (status != 0) throw Invalid();
+    }
+
+    /// <summary>Rejects an absent or changed retained digest before publishing any bytes.</summary>
+    internal static void RequireDigest(string? actual, string? retained)
+    {
+        if (retained is null || actual != retained) throw Invalid();
+    }
+
+    /// <summary>Requires the literal generation parent beneath the retained filesystem root.</summary>
+    /// <remarks>Directory names alone never authenticate the handles or their ownership.</remarks>
+    internal static void RequireGenerationParent(string? root, string parent)
+    {
+        if (root != "/" || parent != "run") throw Invalid();
     }
 
     /// <summary>Requires a fresh root-owned, empty regular file with exactly one link before sealing.</summary>
@@ -265,7 +286,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception error) when (Recoverable(error)) { throw LinuxWorkspaceLayout.Invalid(); }
-        finally { Close(nodes.Select(static node => node.Handle)); }
+        finally { CloseInReverse(nodes.Select(static node => node.Handle)); }
     }
 
     /// <summary>Checks only the private original references before accounts reserve this pending workspace.</summary>
@@ -296,7 +317,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 handle = OpenAt2(Fd(parent.Handle), broker.Name, DirectoryFlags, 0, ChildResolution);
                 var current = LinuxProtectedMetadata.From(StatFd(handle));
                 LinuxWorkspaceLayout.RequireDirectory(current, _layout.BrokerDirectory);
-                if (!current.SameAncestorAs(broker.Metadata)) throw LinuxWorkspaceLayout.Invalid();
+                current.RequireSameObject(broker.Metadata, LinuxWorkspaceLayout.Invalid, ancestor: true);
                 RequireOwnedBy(owner, accounts, token);
                 var result = handle; handle = null;
                 return result;
@@ -312,8 +333,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     {
         lock (_gate)
         {
-            if (!ReferenceEquals(owner, _owner) || !ReferenceEquals(accounts, _accounts))
-                throw LinuxWorkspaceLayout.Invalid();
+            RequireAccountOwner(accounts, owner);
             Recheck(token);
         }
     }
@@ -330,8 +350,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         token.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            if (!ReferenceEquals(owner, _owner) || !ReferenceEquals(accounts, _accounts))
-                throw LinuxWorkspaceLayout.Invalid();
+            RequireAccountOwner(accounts, owner);
             try { RecheckCore(default, InspectionPurpose.Control); }
             catch (Exception error) when (Recoverable(error))
             { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
@@ -361,20 +380,20 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 LinuxWorkspaceLayout.RequireCreatedDescriptor(created);
                 RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, created);
                 Check(token);
-                if (Fchown(writer, 0, _layout.WorkerGid) != 0 || Fchmod(writer, 0x1a0) != 0)
-                    throw LinuxWorkspaceLayout.Invalid();
+                LinuxWorkspaceLayout.RequireMutation(Fchown(writer, 0, _layout.WorkerGid));
+                LinuxWorkspaceLayout.RequireMutation(Fchmod(writer, 0x1a0));
                 WriteDescriptorBytes(writer, snapshot, () => Check(token));
-                if (Fsync(writer) != 0) throw LinuxWorkspaceLayout.Invalid();
+                LinuxWorkspaceLayout.RequireMutation(Fsync(writer));
                 Check(token);
-                if (Fchmod(writer, 0x120) != 0) throw LinuxWorkspaceLayout.Invalid();
+                LinuxWorkspaceLayout.RequireMutation(Fchmod(writer, 0x120));
                 var sealedMetadata = LinuxProtectedMetadata.From(StatFd(writer));
                 LinuxWorkspaceLayout.RequireDescriptor(sealedMetadata, _layout.WorkerGid, snapshot.Length);
                 RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, sealedMetadata);
                 reader = OpenAt2(Fd(parent.Handle), LinuxWorkspaceLayout.DescriptorName,
                     0x80000 | 0x800, 0, ChildResolution);
-                if (LinuxProtectedMetadata.From(StatFd(reader)) != sealedMetadata) throw LinuxWorkspaceLayout.Invalid();
+                LinuxProtectedMetadata.From(StatFd(reader)).RequireSameObject(sealedMetadata, LinuxWorkspaceLayout.Invalid);
                 var hash = HashDescriptor(reader, sealedMetadata, token);
-                if (hash != Convert.ToHexStringLower(SHA256.HashData(snapshot))) throw LinuxWorkspaceLayout.Invalid();
+                LinuxWorkspaceLayout.RequireDigest(hash, Convert.ToHexStringLower(SHA256.HashData(snapshot)));
                 writer.Dispose(); writer = null;
                 RecheckDirectories(token);
                 RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, sealedMetadata);
@@ -386,7 +405,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
             { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
             finally
             {
-                var closed = Close(new[] { writer, reader }.OfType<SafeFileHandle>());
+                var closed = CloseInReverse(new[] { writer, reader }.OfType<SafeFileHandle>());
                 if (!closed) _quarantined = true;
             }
         }
@@ -421,8 +440,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 checked((int)_descriptorMetadata.Length));
             var parent = _controlRoot ?? throw LinuxWorkspaceLayout.Invalid();
             RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, _descriptorMetadata);
-            if (HashDescriptor(_descriptor, _descriptorMetadata, token, purpose) != _descriptorHash)
-                throw LinuxWorkspaceLayout.Invalid();
+            LinuxWorkspaceLayout.RequireDigest(HashDescriptor(_descriptor, _descriptorMetadata, token, purpose), _descriptorHash);
             RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, _descriptorMetadata);
         }
         RecheckDirectories(token, purpose);
@@ -470,7 +488,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     internal static bool CloseRetainedWorkspaceHandles(List<SafeFileHandle> directories, SafeFileHandle? descriptor)
     {
         if (descriptor is not null) directories.Add(descriptor);
-        return Close(directories);
+        return CloseInReverse(directories);
     }
 
     private DirectoryNode AddAncestor(DirectoryNode? parent, string name, CancellationToken token)
@@ -491,10 +509,9 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     {
         Check(token); RecheckDirectories(token);
         LinuxWorkspaceLayout.RequireParent(policy, parent.Policy);
-        if (policy.ParentName is null && (parent.Name != "run" || parent.Parent?.Name != "/"))
-            throw LinuxWorkspaceLayout.Invalid();
+        if (policy.ParentName is null) LinuxWorkspaceLayout.RequireGenerationParent(parent.Parent?.Name, parent.Name);
         var name = policy.ParentName is null ? _layout.Name : policy.Name;
-        if (MkdirAt(Fd(parent.Handle), name, 0x1c0) != 0) throw LinuxWorkspaceLayout.Invalid();
+        LinuxWorkspaceLayout.RequireMutation(MkdirAt(Fd(parent.Handle), name, 0x1c0));
         Check(token);
         var handle = OpenAt2(Fd(parent.Handle), name, DirectoryFlags, 0, ChildResolution);
         var node = new DirectoryNode(handle, parent, name, policy);
@@ -503,8 +520,8 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         LinuxWorkspaceLayout.RequireCreatedDirectory(created);
         RequireSameNamed(parent.Handle, name, created);
         Check(token);
-        if (Fchown(handle, policy.Uid, policy.Gid) != 0 || Fchmod(handle, policy.Permissions) != 0)
-            throw LinuxWorkspaceLayout.Invalid();
+        LinuxWorkspaceLayout.RequireMutation(Fchown(handle, policy.Uid, policy.Gid));
+        LinuxWorkspaceLayout.RequireMutation(Fchmod(handle, policy.Permissions));
         node.Metadata = LinuxProtectedMetadata.From(StatFd(handle));
         LinuxWorkspaceLayout.RequireDirectory(node.Metadata, policy);
         RequireSameNamed(parent.Handle, name, node.Metadata);
@@ -521,12 +538,11 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
             var current = LinuxProtectedMetadata.From(StatFd(node.Handle));
             if (node.Policy is null) LinuxWorkspaceLayout.RequireAncestor(current);
             else LinuxWorkspaceLayout.RequireDirectory(current, node.Policy);
-            if (!current.SameAncestorAs(node.Metadata)) throw LinuxWorkspaceLayout.Invalid();
+            current.RequireSameObject(node.Metadata, LinuxWorkspaceLayout.Invalid, ancestor: true);
             if (node.Parent is null)
             {
                 using var named = OpenAt2(-100, "/", PathFlags, 0, 0);
-                if (!LinuxProtectedMetadata.From(StatFd(named)).SameAncestorAs(node.Metadata))
-                    throw LinuxWorkspaceLayout.Invalid();
+                LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(node.Metadata, LinuxWorkspaceLayout.Invalid, ancestor: true);
             }
             else RequireSameNamed(node.Parent.Handle, node.Name, node.Metadata, node.Policy is null);
             Check(token, purpose);
@@ -538,19 +554,18 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     {
         using var named = OpenAt2(Fd(parent), name, PathFlags, 0, allowMount ? ParentResolution : ChildResolution);
         var current = LinuxProtectedMetadata.From(StatFd(named));
-        if ((expected.Mode & 0xf000) == 0x4000
-            ? !current.SameAncestorAs(expected) : current != expected) throw LinuxWorkspaceLayout.Invalid();
+        current.RequireSameObject(expected, LinuxWorkspaceLayout.Invalid, ancestor: (expected.Mode & 0xf000) == 0x4000);
     }
 
     private string HashDescriptor(SafeFileHandle file, LinuxProtectedMetadata expected, CancellationToken token,
         InspectionPurpose purpose = InspectionPurpose.Work)
     {
         Check(token, purpose);
-        if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
+        LinuxProtectedMetadata.From(StatFd(file)).RequireSameObject(expected, LinuxWorkspaceLayout.Invalid);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void CheckRead() => Check(token, purpose);
         ReadDescriptorExtent(file, expected.Length, hash, CheckRead);
-        if (LinuxProtectedMetadata.From(StatFd(file)) != expected) throw LinuxWorkspaceLayout.Invalid();
+        LinuxProtectedMetadata.From(StatFd(file)).RequireSameObject(expected, LinuxWorkspaceLayout.Invalid);
         Check(token, purpose);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
@@ -617,18 +632,6 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
 
     private enum InspectionPurpose { Work, Control }
 
-    private static bool Close(IEnumerable<SafeFileHandle> handles)
-    {
-        var success = true;
-        foreach (var handle in handles.Reverse())
-        {
-            try { handle.Dispose(); }
-            catch (Exception error) when (Recoverable(error)) { success = false; }
-        }
-        return success;
-    }
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
     private sealed class DirectoryNode(SafeFileHandle handle, DirectoryNode? parent, string name,
         LinuxWorkspaceDirectoryPolicy? policy)
     {

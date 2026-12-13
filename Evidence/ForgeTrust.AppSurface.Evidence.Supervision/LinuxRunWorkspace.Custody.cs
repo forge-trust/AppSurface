@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -46,7 +47,7 @@ internal sealed partial class LinuxRunWorkspace
         Task<RootCustody> execution;
         lock (_gate)
         {
-            if (!ReferenceEquals(owner, _owner) || !ReferenceEquals(accounts, _accounts)) throw LinuxWorkspaceLayout.Invalid();
+            RequireAccountOwner(accounts, owner);
             if (_custodyExecution is not null)
             {
                 if (!ReferenceEquals(input, _custodyInput) || !ReferenceEquals(worker, _custodyWorker)
@@ -84,14 +85,10 @@ internal sealed partial class LinuxRunWorkspace
         private int _issued;
         private bool _closed;
         private bool _failed;
-        private readonly LinuxCustodyFailureLatch _failures = new();
-        private LinuxCustodyFailure? _reportedFailure;
-        private LinuxCustodyNodeKind? _diagnosticNode;
-        private LinuxCustodyOperation _diagnosticOperation;
         private Task? _accountClose;
 
         /// <summary>Gets immutable original transfer-fault data only, never the privately issued holder.</summary>
-        internal LinuxCustodyFailure? FirstFailure => Volatile.Read(ref _reportedFailure) ?? _failures.First;
+        internal LinuxCustodyFailure? FirstFailure => _transfer.Diagnostics.Reported;
         private readonly AsyncLocal<bool> _insideAccountClose = new();
 
         private RootCustody(LinuxRunWorkspace workspace, EvidenceProtectedLaunchInput input,
@@ -121,7 +118,7 @@ internal sealed partial class LinuxRunWorkspace
             }
             catch (Exception error) when (Recoverable(error))
             {
-                custody.ReportTransferFailure(error);
+                custody._transfer.Diagnostics.Report(custody._transfer.FirstFailure, error);
                 custody._failed = true;
                 workspace.Quarantine();
                 try { custody.Dispose(); }
@@ -132,79 +129,62 @@ internal sealed partial class LinuxRunWorkspace
 
         private Task ValidateSettlementAsync()
         {
-            try
-            {
-                At(LinuxCustodyOperation.Settlement, null);
-                _worker.RequireCustodyOwner(_input, _owner, _accounts, _workspace, _server, default);
-                At(LinuxCustodyOperation.AccountOwner, null);
-                _accounts.RequireControlOwnedBy(_owner, default);
-                return Task.CompletedTask;
-
-            }
-            catch (Exception error) when (Recoverable(error))
-            {
-                Capture(SupervisionCustodyFailure.SettlementValidationFailed, error);
-                throw;
-            }
+            At(LinuxCustodyOperation.Settlement, null);
+            _worker.RequireCustodyOwner(_input, _owner, _accounts, _workspace, _server, default);
+            At(LinuxCustodyOperation.AccountOwner, null);
+            _accounts.RequireControlOwnedBy(_owner, default);
+            return Task.CompletedTask;
         }
 
         private Task PreflightAsync(CancellationToken token)
         {
-            try
+            Check(token);
+            At(LinuxCustodyOperation.NodeSelection, null);
+            var ancestors = _workspace._nodes.Where(static node => node.Policy is null).ToArray();
+            if (ancestors.Length != 2) throw LinuxWorkspaceLayout.Invalid();
+            LinuxWorkspaceLayout.RequireGenerationParent(ancestors[0].Name, ancestors[1].Name);
+            var slash = Add(null, "/", null, ancestors[0].Metadata, DirectoryFlags, 0, token);
+            var run = Add(slash, "run", null, ancestors[1].Metadata, DirectoryFlags, ParentResolution, token);
+            var generation = AddDirectory(run, _workspace._layout.Name, LinuxCustodyNodeKind.Generation, token);
+            var control = AddDirectory(generation, "worker", LinuxCustodyNodeKind.Control, token);
+            var broker = AddDirectory(control, "broker", LinuxCustodyNodeKind.Broker, token);
+            var output = AddDirectory(generation, "output", LinuxCustodyNodeKind.Output, token);
+            var raw = AddDirectory(generation, "raw-results", LinuxCustodyNodeKind.RawResults, token);
+            _ = raw;
+            var descriptor = Add(control, LinuxWorkspaceLayout.DescriptorName, LinuxCustodyNodeKind.Descriptor,
+                _workspace._descriptorMetadata, 0x800 | 0x80000, ChildResolution, token);
+            descriptor.Hash = Hash(descriptor, token);
+            At(LinuxCustodyOperation.HashComparison, LinuxCustodyNodeKind.Descriptor);
+            LinuxWorkspaceLayout.RequireDigest(descriptor.Hash, _workspace._descriptorHash);
+            At(LinuxCustodyOperation.Settlement, LinuxCustodyNodeKind.Socket);
+            Add(broker, LinuxControlListenerPolicy.SocketName, LinuxCustodyNodeKind.Socket,
+                _server.RequireCustodySocket(token), PathFlags, ChildResolution, token);
+            var outputNames = Names(output, token);
+            At(LinuxCustodyOperation.InventoryPolicy, LinuxCustodyNodeKind.Output);
+            LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Output, outputNames);
+            if (outputNames.Count != 0)
             {
-                Check(token);
-                At(LinuxCustodyOperation.NodeSelection, null);
-                var ancestors = _workspace._nodes.Where(static node => node.Policy is null).ToArray();
-                if (ancestors.Length != 2 || ancestors[0].Name != "/" || ancestors[1].Name != "run") throw LinuxWorkspaceLayout.Invalid();
-                var slash = Add(null, "/", null, ancestors[0].Metadata, DirectoryFlags, 0, token);
-                var run = Add(slash, "run", null, ancestors[1].Metadata, DirectoryFlags, ParentResolution, token);
-                var generation = AddDirectory(run, _workspace._layout.Name, LinuxCustodyNodeKind.Generation, token);
-                var control = AddDirectory(generation, "worker", LinuxCustodyNodeKind.Control, token);
-                var broker = AddDirectory(control, "broker", LinuxCustodyNodeKind.Broker, token);
-                var output = AddDirectory(generation, "output", LinuxCustodyNodeKind.Output, token);
-                var raw = AddDirectory(generation, "raw-results", LinuxCustodyNodeKind.RawResults, token);
-                _ = raw;
-                var descriptor = Add(control, LinuxWorkspaceLayout.DescriptorName, LinuxCustodyNodeKind.Descriptor,
-                    _workspace._descriptorMetadata, 0x800 | 0x80000, ChildResolution, token);
-                descriptor.Hash = Hash(descriptor, token);
-                At(LinuxCustodyOperation.HashComparison, LinuxCustodyNodeKind.Descriptor);
-                if (_workspace._descriptorHash is null || descriptor.Hash != _workspace._descriptorHash) throw LinuxWorkspaceLayout.Invalid();
-                At(LinuxCustodyOperation.Settlement, LinuxCustodyNodeKind.Socket);
-                Add(broker, LinuxControlListenerPolicy.SocketName, LinuxCustodyNodeKind.Socket,
-                    _server.RequireCustodySocket(token), PathFlags, ChildResolution, token);
-                var outputNames = Names(output, token);
-                At(LinuxCustodyOperation.InventoryPolicy, LinuxCustodyNodeKind.Output);
-                LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Output, outputNames);
-                if (outputNames.Count != 0)
+                var slot = Add(output, LinuxWorkspaceLayout.ArtifactSlot, LinuxCustodyNodeKind.Slot,
+                    null, DirectoryFlags, ChildResolution, token);
+                var files = Names(slot, token);
+                At(LinuxCustodyOperation.InventoryPolicy, LinuxCustodyNodeKind.Slot);
+                LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Slot, files);
+                foreach (var name in files)
                 {
-                    var slot = Add(output, LinuxWorkspaceLayout.ArtifactSlot, LinuxCustodyNodeKind.Slot,
-                        null, DirectoryFlags, ChildResolution, token);
-                    var files = Names(slot, token);
-                    At(LinuxCustodyOperation.InventoryPolicy, LinuxCustodyNodeKind.Slot);
-                    LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Slot, files);
-                    foreach (var name in files)
-                    {
-                        var kind = LinuxRunWorkspace.KindForEvidenceName(name);
-                        // Inspect through O_PATH before content open, so special files cannot stall a read.
-                        At(LinuxCustodyOperation.Open, kind);
-                        using var probe = OpenAt2(Fd(slot.Handle), name, PathFlags, 0, ChildResolution);
-                        var expected = LinuxProtectedMetadata.From(Inspect(probe, kind));
-                        At(LinuxCustodyOperation.OriginalPolicy, kind);
-                        LinuxCustodyData.RequireOriginal(kind, expected, _workspace._layout.AccountData);
-                        var file = Add(slot, name, kind, expected, 0x800 | 0x80000, ChildResolution, token);
-                        file.Hash = Hash(file, token);
-                    }
+                    var kind = LinuxRunWorkspace.KindForEvidenceName(name);
+                    // Inspect through O_PATH before content open, so special files cannot stall a read.
+                    At(LinuxCustodyOperation.Open, kind);
+                    using var probe = OpenAt2(Fd(slot.Handle), name, PathFlags, 0, ChildResolution);
+                    var expected = LinuxProtectedMetadata.From(Inspect(probe, kind));
+                    At(LinuxCustodyOperation.OriginalPolicy, kind);
+                    LinuxCustodyData.RequireOriginal(kind, expected, _workspace._layout.AccountData);
+                    var file = Add(slot, name, kind, expected, 0x800 | 0x80000, ChildResolution, token);
+                    file.Hash = Hash(file, token);
                 }
-                RecheckTree(terminal: false, token);
-                Check(token);
-                return Task.CompletedTask;
-
             }
-            catch (Exception error) when (Recoverable(error))
-            {
-                Capture(SupervisionCustodyFailure.PreflightFailed, error);
-                throw;
-            }
+            RecheckTree(terminal: false, token);
+            Check(token);
+            return Task.CompletedTask;
         }
 
         private CustodyNode AddDirectory(CustodyNode parent, string name, LinuxCustodyNodeKind kind, CancellationToken token)
@@ -235,8 +215,8 @@ internal sealed partial class LinuxRunWorkspace
                 LinuxCustodyData.RequireOriginal(kind.Value, node.Original, _workspace._layout.AccountData);
             }
             At(LinuxCustodyOperation.BaselineComparison, kind);
-            if (expected is { } baseline && (IsDirectory(node.Original)
-                ? !node.Original.SameAncestorAs(baseline) : node.Original != baseline)) throw LinuxWorkspaceLayout.Invalid();
+            if (expected is { } baseline)
+                node.Original.RequireSameObject(baseline, LinuxWorkspaceLayout.Invalid, ancestor: IsDirectory(node.Original));
             RequireNamed(node, node.Original);
             Check(token);
             return node;
@@ -244,70 +224,61 @@ internal sealed partial class LinuxRunWorkspace
 
         private Task MutateAsync(CancellationToken token)
         {
-            try
+            RecheckTree(terminal: false, token);
+            foreach (var node in _nodes.Where(static node => node.Kind.HasValue))
             {
-                RecheckTree(terminal: false, token);
-                foreach (var node in _nodes.Where(static node => node.Kind.HasValue))
+                Check(token);
+                RequireNamed(node, node.Original);
+                LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)).RequireSameObject(node.Original, LinuxWorkspaceLayout.Invalid);
+                var permissions = IsDirectory(node.Original) ? 0x1c0u : node.Kind == LinuxCustodyNodeKind.Socket ? 0x180u : 0x100u;
+                if (node.Kind == LinuxCustodyNodeKind.Socket)
                 {
-                    Check(token);
-                    RequireNamed(node, node.Original);
-                    if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != node.Original) throw LinuxWorkspaceLayout.Invalid();
-                    var permissions = IsDirectory(node.Original) ? 0x1c0u : node.Kind == LinuxCustodyNodeKind.Socket ? 0x180u : 0x100u;
-                    if (node.Kind == LinuxCustodyNodeKind.Socket)
-                    {
-                        if (ChangeSocketOwner(node) != 0
-                            || ChangeSocketMode(node, permissions) != 0)
-                            throw LinuxWorkspaceLayout.Invalid();
-                    }
-                    else if (ChangeOwner(node) != 0 || ChangeMode(node, permissions) != 0)
-                        throw LinuxWorkspaceLayout.Invalid();
-                    node.Terminal = LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind));
-                    At(LinuxCustodyOperation.TerminalPolicy, node.Kind);
-                    LinuxCustodyData.RequireTerminal(node.Kind!.Value, node.Original, node.Terminal.Value);
-                    RequireNamed(node, node.Terminal.Value);
-                    Check(token);
+                    LinuxWorkspaceLayout.RequireMutation(ChangeSocketOwner(node));
+                    LinuxWorkspaceLayout.RequireMutation(ChangeSocketMode(node, permissions));
                 }
-                RecheckTree(terminal: true, token);
-                return Task.CompletedTask;
-
+                else
+                {
+                    LinuxWorkspaceLayout.RequireMutation(ChangeOwner(node));
+                    LinuxWorkspaceLayout.RequireMutation(ChangeMode(node, permissions));
+                }
+                node.Terminal = LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind));
+                At(LinuxCustodyOperation.TerminalPolicy, node.Kind);
+                LinuxCustodyData.RequireTerminal(node.Kind!.Value, node.Original, node.Terminal.Value);
+                RequireNamed(node, node.Terminal.Value);
+                Check(token);
             }
-            catch (Exception error) when (Recoverable(error))
-            {
-                Capture(SupervisionCustodyFailure.MutationFailed, error);
-                throw;
-            }
+            RecheckTree(terminal: true, token);
+            return Task.CompletedTask;
         }
 
-        private async Task CloseOriginalOwnersAsync()
+        private Task CloseOriginalOwnersAsync() =>
+            CloseOriginalOwnersAsync(_worker, () => _workspace.CloseOriginalForCustody(this), _transfer.Diagnostics);
+
+        /// <summary>Joins the original worker disposal before closing the original workspace handles.</summary>
+        /// <remarks>Always attempts both recoverable closes. A failure preserves the first diagnostic and
+        /// rejects the transfer. This procedure cannot issue custody or grant account release.</remarks>
+        internal static async Task CloseOriginalOwnersAsync(IAsyncDisposable worker, Action closeWorkspace,
+            LinuxCustodyFailureLatch failures)
         {
             var failed = false;
-            At(LinuxCustodyOperation.OriginalOwnerClose, null);
-            try { await _worker.DisposeAsync().ConfigureAwait(false); }
+            failures.At(LinuxCustodyOperation.OriginalOwnerClose, null);
+            try { await worker.DisposeAsync().ConfigureAwait(false); }
             catch (Exception error) when (Recoverable(error))
-            { Capture(SupervisionCustodyFailure.LocalCloseFailed, error); failed = true; }
-            At(LinuxCustodyOperation.OriginalOwnerClose, null);
-            try { _workspace.CloseOriginalForCustody(this); }
+            { failures.CaptureCurrent(SupervisionCustodyFailure.LocalCloseFailed, error); failed = true; }
+            failures.At(LinuxCustodyOperation.OriginalOwnerClose, null);
+            try { closeWorkspace(); }
             catch (Exception error) when (Recoverable(error))
-            { Capture(SupervisionCustodyFailure.LocalCloseFailed, error); failed = true; }
+            { failures.CaptureCurrent(SupervisionCustodyFailure.LocalCloseFailed, error); failed = true; }
             if (failed) throw LinuxWorkspaceLayout.Invalid();
         }
 
         private Task FinalRecheckAsync(CancellationToken token)
         {
-            try
-            {
-                At(LinuxCustodyOperation.Settlement, null);
-                _worker.RequireCustodyOwner(_input, _owner, _accounts, _workspace, _server, token);
-                RecheckTree(terminal: true, token);
-                Check(token);
-                return Task.CompletedTask;
-
-            }
-            catch (Exception error) when (Recoverable(error))
-            {
-                Capture(SupervisionCustodyFailure.FinalNativeRecheckFailed, error);
-                throw;
-            }
+            At(LinuxCustodyOperation.Settlement, null);
+            _worker.RequireCustodyOwner(_input, _owner, _accounts, _workspace, _server, token);
+            RecheckTree(terminal: true, token);
+            Check(token);
+            return Task.CompletedTask;
         }
 
         /// <summary>Rechecks this actual issued holder before the exact account reservation may be released.</summary>
@@ -328,7 +299,7 @@ internal sealed partial class LinuxRunWorkspace
                     Check(token);
                 }
                 catch (Exception error) when (Recoverable(error))
-                { Capture(SupervisionCustodyFailure.None, error); ReportTransferFailure(error); _failed = true; _workspace.Quarantine(); throw LinuxWorkspaceLayout.Invalid(); }
+                { throw QuarantineAfterFailure(error); }
             }
         }
 
@@ -338,20 +309,12 @@ internal sealed partial class LinuxRunWorkspace
         /// pending. Repeated callers join the first token and task; failed cleanup cannot become successful.
         /// Account deletion does not itself grant a manifest claim or accepted consumer proof.
         /// </remarks>
-        internal Task CloseAccountsAsync(CancellationToken token)
-        {
-            var dispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Task execution;
-            lock (_sync)
+        internal Task CloseAccountsAsync(CancellationToken token) =>
+            StartCloseOnce(_sync, ref _accountClose, dispatch =>
             {
-                if (_accountClose is not null) return _accountClose;
                 Check(token);
-                execution = CloseAccountsCoreAsync(dispatch.Task, token);
-                _accountClose = execution;
-            }
-            dispatch.SetResult();
-            return execution;
-        }
+                return CloseAccountsCoreAsync(dispatch, token);
+            });
 
         private async Task CloseAccountsCoreAsync(Task dispatch, CancellationToken token)
         {
@@ -375,11 +338,7 @@ internal sealed partial class LinuxRunWorkspace
                 finally { _insideAccountClose.Value = false; }
             }
 
-            void RecordFailure(Exception error)
-            {
-                Capture(SupervisionCustodyFailure.None, error);
-                ReportTransferFailure(error);
-            }
+            void RecordFailure(Exception error) => _transfer.Diagnostics.ReportAfterTransfer(_transfer.FirstFailure, error);
         }
 
         /// <summary>Checks the original custody, joins account closure, and rechecks the retained tree.</summary>
@@ -420,36 +379,53 @@ internal sealed partial class LinuxRunWorkspace
         {
             lock (_sync)
             {
-                if (kind is not (LinuxCustodyNodeKind.Plan or LinuxCustodyNodeKind.Manifest or LinuxCustodyNodeKind.Summary)
-                    || Volatile.Read(ref _issued) == 0) throw LinuxWorkspaceLayout.Invalid();
+                var maximum = EvidenceFileLimit(kind);
+                if (Volatile.Read(ref _issued) == 0) throw LinuxWorkspaceLayout.Invalid();
                 try
                 {
                     RecheckTree(terminal: true, token);
                     At(LinuxCustodyOperation.NodeSelection, kind);
                     var node = _nodes.SingleOrDefault(node => node.Kind == kind) ?? throw LinuxWorkspaceLayout.Invalid();
                     var expected = node.Terminal ?? throw LinuxWorkspaceLayout.Invalid();
-                    var maximum = kind == LinuxCustodyNodeKind.Summary ? EvidenceEmptyObservationFiles.MaximumSummaryBytes
-                        : EvidenceCanonicalJson.MaximumInputBytes;
-                    if (expected.Length == 0 || expected.Length > (ulong)maximum) throw LinuxWorkspaceLayout.Invalid();
-                    var bytes = new byte[checked((int)expected.Length)];
-                    var offset = 0;
-                    while (offset < bytes.Length)
-                    {
-                        Check(token);
-                        At(LinuxCustodyOperation.FileRead, kind);
-                        var count = ReadRequiredChunk(node.Handle,
-                            bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)), offset, LinuxWorkspaceLayout.Invalid);
-                        offset += count;
-                    }
-                    At(LinuxCustodyOperation.HashEof, kind);
-                    RequireEndOfFile(node.Handle, offset, LinuxWorkspaceLayout.Invalid);
-                    if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != node.Hash) throw LinuxWorkspaceLayout.Invalid();
+                    var bytes = ReadVerifiedExtent(node.Handle, expected.Length, maximum, node.Hash,
+                        () => Check(token), operation => At(operation, kind));
                     RecheckTree(terminal: true, token);
                     return bytes;
                 }
                 catch (Exception error) when (Recoverable(error))
-                { Capture(SupervisionCustodyFailure.None, error); ReportTransferFailure(error); _failed = true; _workspace.Quarantine(); throw LinuxWorkspaceLayout.Invalid(); }
+                { throw QuarantineAfterFailure(error); }
             }
+        }
+
+        /// <summary>Selects the fixed count limit for the three readable evidence roles only.</summary>
+        internal static int EvidenceFileLimit(LinuxCustodyNodeKind kind) => kind switch
+        {
+            LinuxCustodyNodeKind.Plan or LinuxCustodyNodeKind.Manifest => EvidenceCanonicalJson.MaximumInputBytes,
+            LinuxCustodyNodeKind.Summary => EvidenceEmptyObservationFiles.MaximumSummaryBytes,
+            _ => throw LinuxWorkspaceLayout.Invalid(),
+        };
+
+        /// <summary>Reads and verifies the exact measured extent without advancing the retained handle.</summary>
+        /// <remarks>The holder selects the role-specific limit and rechecks the original terminal tree
+        /// before and after reading. Each chunk uses the original deadline. This returns only detached bytes.</remarks>
+        internal static byte[] ReadVerifiedExtent(SafeFileHandle handle, ulong length, int maximum, string? digest,
+            Action check, Action<LinuxCustodyOperation> at)
+        {
+            if (maximum is <= 0 or > EvidenceCanonicalJson.MaximumInputBytes || length == 0 || length > (ulong)maximum)
+                throw LinuxWorkspaceLayout.Invalid();
+            var bytes = new byte[checked((int)length)];
+            var offset = 0;
+            while (offset < bytes.Length)
+            {
+                check();
+                at(LinuxCustodyOperation.FileRead);
+                offset += ReadRequiredChunk(handle, bytes.AsSpan(offset, Math.Min(4096, bytes.Length - offset)),
+                    offset, LinuxWorkspaceLayout.Invalid);
+            }
+            at(LinuxCustodyOperation.HashEof);
+            RequireEndOfFile(handle, offset, LinuxWorkspaceLayout.Invalid);
+            LinuxWorkspaceLayout.RequireDigest(Convert.ToHexStringLower(SHA256.HashData(bytes)), digest);
+            return bytes;
         }
 
         /// <summary>Verifies all three final files only after genuine protocol completion and normal physical worker exit.</summary>
@@ -479,7 +455,7 @@ internal sealed partial class LinuxRunWorkspace
                     return manifest;
                 }
                 catch (Exception error) when (Recoverable(error))
-                { Capture(SupervisionCustodyFailure.None, error); ReportTransferFailure(error); _failed = true; _workspace.Quarantine(); throw LinuxWorkspaceLayout.Invalid(); }
+                { throw QuarantineAfterFailure(error); }
             }
         }
 
@@ -491,7 +467,7 @@ internal sealed partial class LinuxRunWorkspace
                 var expected = terminal && node.Kind.HasValue
                     ? node.Terminal ?? throw LinuxWorkspaceLayout.Invalid() : node.Original;
                 var value = LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind));
-                if (node.Kind is null ? !value.SameAncestorAs(expected) : value != expected) throw LinuxWorkspaceLayout.Invalid();
+                value.RequireSameObject(expected, LinuxWorkspaceLayout.Invalid, ancestor: node.Kind is null);
                 RequireNamed(node, expected);
                 if (node.Kind.HasValue && IsDirectory(expected))
                 {
@@ -506,7 +482,7 @@ internal sealed partial class LinuxRunWorkspace
                 {
                     var actualHash = Hash(node, token);
                     At(LinuxCustodyOperation.HashComparison, node.Kind);
-                    if (actualHash != node.Hash) throw LinuxWorkspaceLayout.Invalid();
+                    LinuxWorkspaceLayout.RequireDigest(actualHash, node.Hash);
                 }
                 Check(token);
             }
@@ -517,7 +493,8 @@ internal sealed partial class LinuxRunWorkspace
             // A new open-file description has an independent getdents cursor for each complete pass.
             At(LinuxCustodyOperation.Open, node.Kind);
             using var directory = OpenAt2(Fd(node.Handle), ".", DirectoryFlags, 0, ChildResolution);
-            if (LinuxProtectedMetadata.From(Inspect(directory, node.Kind)) != (node.Terminal ?? node.Original)) throw LinuxWorkspaceLayout.Invalid();
+            var expected = node.Terminal ?? node.Original;
+            LinuxProtectedMetadata.From(Inspect(directory, node.Kind)).RequireSameObject(expected, LinuxWorkspaceLayout.Invalid);
             var names = LinuxDirectoryData.ReadNames(new byte[4096], maximumNames: 3, buffer =>
             {
                 Check(token);
@@ -526,8 +503,7 @@ internal sealed partial class LinuxRunWorkspace
                 if (count != 0) At(LinuxCustodyOperation.InventoryDecode, node.Kind);
                 return count;
             }, LinuxWorkspaceLayout.Invalid);
-            var expected = node.Terminal ?? node.Original;
-            if (LinuxProtectedMetadata.From(Inspect(directory, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
+            LinuxProtectedMetadata.From(Inspect(directory, node.Kind)).RequireSameObject(expected, LinuxWorkspaceLayout.Invalid);
             RequireNamed(node, expected);
             Check(token);
             return names;
@@ -536,7 +512,7 @@ internal sealed partial class LinuxRunWorkspace
         private string Hash(CustodyNode node, CancellationToken token)
         {
             var expected = node.Terminal ?? node.Original;
-            if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
+            LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)).RequireSameObject(expected, LinuxWorkspaceLayout.Invalid);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var offset = LinuxRunWorkspace.AppendCountedHash(node.Handle, expected.Length, hash, () =>
             {
@@ -545,7 +521,7 @@ internal sealed partial class LinuxRunWorkspace
             });
             At(LinuxCustodyOperation.HashEof, node.Kind);
             RequireEndOfFile(node.Handle, offset, LinuxWorkspaceLayout.Invalid);
-            if (LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)) != expected) throw LinuxWorkspaceLayout.Invalid();
+            LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)).RequireSameObject(expected, LinuxWorkspaceLayout.Invalid);
             RequireNamed(node, expected); Check(token);
             At(LinuxCustodyOperation.HashFinalize, node.Kind);
             return Convert.ToHexStringLower(hash.GetHashAndReset());
@@ -553,11 +529,11 @@ internal sealed partial class LinuxRunWorkspace
 
         private void Check(CancellationToken token)
         {
-            At(LinuxCustodyOperation.Cancellation, _diagnosticNode);
+            At(LinuxCustodyOperation.Cancellation, _transfer.Diagnostics.CurrentNode);
             token.ThrowIfCancellationRequested();
-            At(LinuxCustodyOperation.HolderState, _diagnosticNode);
+            At(LinuxCustodyOperation.HolderState, _transfer.Diagnostics.CurrentNode);
             if (_closed || _failed) throw LinuxWorkspaceLayout.Invalid();
-            At(LinuxCustodyOperation.OwnerIdentity, _diagnosticNode);
+            At(LinuxCustodyOperation.OwnerIdentity, _transfer.Diagnostics.CurrentNode);
             _owner.RequireControlIdentity(token);
         }
 
@@ -571,7 +547,7 @@ internal sealed partial class LinuxRunWorkspace
             At(LinuxCustodyOperation.NamedStat, node.Kind);
             var value = LinuxProtectedMetadata.From(StatFd(named));
             At(LinuxCustodyOperation.NamedComparison, node.Kind);
-            if (node.Kind is null ? !value.SameAncestorAs(expected) : value != expected) throw LinuxWorkspaceLayout.Invalid();
+            value.RequireSameObject(expected, LinuxWorkspaceLayout.Invalid, ancestor: node.Kind is null);
         }
 
         /// <summary>Closes every root-retained handle independently; never deletes paths or releases account ownership.</summary>
@@ -582,7 +558,7 @@ internal sealed partial class LinuxRunWorkspace
                 if (_closed) return;
                 if (_accountClose is { IsCompleted: false }) throw LinuxWorkspaceLayout.Invalid();
                 _closed = true;
-                if (!Close(_nodes.Select(static node => node.Handle)))
+                if (!CloseInReverse(_nodes.Select(static node => node.Handle)))
                 { _failed = true; _workspace.Quarantine(); throw LinuxWorkspaceLayout.Invalid(); }
             }
         }
@@ -599,22 +575,15 @@ internal sealed partial class LinuxRunWorkspace
         private long ChangeSocketMode(CustodyNode node, uint permissions)
         { At(LinuxCustodyOperation.Chmod, node.Kind); return CustodyFchmodAt2(452, Fd(node.Handle), string.Empty, permissions, 0x1000); }
 
-        // One original transfer executes its callbacks serially. These assignments dispatch no callback or I/O.
-        private void At(LinuxCustodyOperation operation, LinuxCustodyNodeKind? node)
-        { _diagnosticOperation = operation; _diagnosticNode = node; }
-        private void Capture(SupervisionCustodyFailure procedure, Exception error) =>
-            _failures.Capture(procedure, _diagnosticNode, _diagnosticOperation, error);
+        private void At(LinuxCustodyOperation operation, LinuxCustodyNodeKind? node) =>
+            _transfer.Diagnostics.At(operation, node);
 
-        // Called after the original transfer task joins, before quarantine/disposal and fixed normalization.
-        private void ReportTransferFailure(Exception error)
+        private EvidenceAdmissionException QuarantineAfterFailure(Exception error)
         {
-            try
-            {
-                var procedure = _transfer.FirstFailure;
-                var detail = LinuxCustodyFailure.FromTransfer(procedure, _failures.First, error);
-                Interlocked.CompareExchange(ref _reportedFailure, detail, null);
-            }
-            catch (Exception) { /* Capture cannot alter the original transfer's outcome. */ }
+            _transfer.Diagnostics.ReportAfterTransfer(_transfer.FirstFailure, error);
+            _failed = true;
+            _workspace.Quarantine();
+            return LinuxWorkspaceLayout.Invalid();
         }
 
         private sealed class CustodyNode(SafeFileHandle handle, CustodyNode? parent, string name, LinuxCustodyNodeKind? kind)

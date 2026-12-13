@@ -206,6 +206,35 @@ public sealed class LinuxCgroupProbeTests
         Assert.Throws<ArgumentNullException>(() => LinuxCgroupProbe.Read(null!, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void ExistingLeafSampleNeverReturnsDataWhenAnOriginalNodeDisappears(int pruneAt)
+    {
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-sample-{Guid.NewGuid():N}");
+        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            bufferSize: 4096, FileOptions.DeleteOnClose);
+        RandomAccess.Write(file.SafeFileHandle, "populated 1\nfrozen 0\n"u8, 0);
+        var calls = new List<string>();
+        var missing = new IOException("pruned", new Win32Exception(2));
+        void Check(string node)
+        {
+            calls.Add(node);
+            if (calls.Count == pruneAt) throw missing;
+        }
+
+        LinuxCgroupSample Read() => LinuxCgroupProbe.SampleExistingLeaf(file.SafeFileHandle, Directory(),
+            () => Check("events"), () => Check("leaf"), () => Check("parent"), default);
+
+        if (pruneAt > 0) Assert.Same(missing, Assert.Throws<IOException>(() => Read()));
+        else Assert.Equal(new LinuxCgroupSample(true, true, false, 0, 29, 123), Read());
+        Assert.Equal(new[] { "events", "events", "leaf", "parent" }.Take(pruneAt == 0 ? 4 : pruneAt), calls);
+        Assert.False(file.SafeFileHandle.IsClosed);
+    }
+
     [Fact]
     public void CancelledReadPreservesTheOwnerTokenBeforeNativeAcquisition()
     {

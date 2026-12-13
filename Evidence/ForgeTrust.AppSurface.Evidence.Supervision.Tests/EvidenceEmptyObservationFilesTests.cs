@@ -10,6 +10,22 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class EvidenceEmptyObservationFilesTests
 {
     [Fact]
+    public void EvenVerifiedFilesCannotOverrideAFailedRunOrCleanup()
+    {
+        var plan = Plan();
+        var manifest = Verify(plan, Manifest(plan));
+        var failures = new EvidenceNativeObservationFailureLatch();
+        Assert.Same(manifest, LinuxEmptyObservationExecution.RequireResult(manifest, false, false, failures, default));
+        failures.Capture(EvidenceNativeObservationPhase.ServerJoin, new IOException());
+        foreach (var (run, cleanup) in new[] { (true, false), (false, true) })
+        {
+            var failure = Assert.Throws<EvidenceNativeObservationException>(() =>
+                LinuxEmptyObservationExecution.RequireResult(manifest, run, cleanup, failures, default));
+            Assert.Same(failures.First, failure.Failure);
+        }
+    }
+
+    [Fact]
     public void GenuinePlannerPlanAndCanonicalEmptyObservationFilesReturnDetachedData()
     {
         var plan = Plan();

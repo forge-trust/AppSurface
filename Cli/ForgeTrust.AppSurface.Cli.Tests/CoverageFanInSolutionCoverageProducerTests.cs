@@ -239,6 +239,55 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         });
     }
 
+    [Fact]
+    public async Task CollectAsync_RejectsSolutionInventoryChangedDuringCoverageCollection()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var solution = TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection);
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                Assert.Contains("--solution", request.Arguments);
+                await fixture.CompleteCommandAsync(request);
+                var document = XDocument.Load(solution);
+                document.Root!.Add(new XElement("Project",
+                    new XAttribute("Path", "tests/After.Tests/After.Tests.csproj")));
+                document.Save(solution);
+                return Success();
+            });
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+
+            Assert.Equal("The solution test-project inventory changed during coverage collection.", error.Message);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(collection, "coverage", "collection-receipt.json")));
+        });
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsMissingMergedSolutionCoverageReport()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection);
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                await fixture.CompleteCommandAsync(request);
+                File.Delete(TestPathUtils.PathUnder(ValueAfter(request.Arguments, "--output"), "coverage.cobertura.xml"));
+                return Success();
+            });
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+
+            Assert.Equal("The merged solution coverage report is missing.", error.Message);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(collection, "coverage", "collection-receipt.json")));
+        });
+    }
+
     [Theory]
     [InlineData("relative")]
     [InlineData("missing")]

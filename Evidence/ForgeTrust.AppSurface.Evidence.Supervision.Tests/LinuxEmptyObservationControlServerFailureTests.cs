@@ -95,6 +95,113 @@ public sealed class LinuxEmptyObservationControlServerFailureTests
     }
 
     [Fact]
+    public void AcceptLoopFailurePreservesEarlierListenerDiagnosticAndClosesWorkAdmission()
+    {
+        var (recorder, failures, sequence) = CreateRecorder();
+        var listenerFailure = LinuxControlFailure.Capture(
+            LinuxControlFailureStage.ListenerNativeAcceptInterrupted, null, new IOException("listener-private"));
+        var listenerReads = 0;
+
+        recorder.RecordRunLoopFailure(
+            LinuxControlFailureStage.AcceptJoin, new IOException("accept-private"), () =>
+            {
+                listenerReads++;
+                return listenerFailure;
+            });
+
+        Assert.Same(listenerFailure, failures.First);
+        Assert.True(sequence.Failed);
+        Assert.True(sequence.IsWorkAdmissionClosed);
+        Assert.Equal(1, listenerReads);
+        Assert.Throws<EvidenceAdmissionException>(() => sequence.ClaimReady());
+    }
+
+    [Fact]
+    public void NonAcceptLoopFailureDoesNotReadListenerDiagnostic()
+    {
+        var (recorder, failures, sequence) = CreateRecorder();
+        var listenerReads = 0;
+
+        recorder.RecordRunLoopFailure(
+            LinuxControlFailureStage.AcceptCancel, new IOException("cancel-private"), () =>
+            {
+                listenerReads++;
+                return null;
+            });
+
+        Assert.Equal(0, listenerReads);
+        var first = Assert.IsType<LinuxControlFailure>(failures.First);
+        Assert.Equal(LinuxControlFailureStage.AcceptCancel, first.Stage);
+        Assert.True(sequence.Failed);
+        Assert.True(sequence.IsWorkAdmissionClosed);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AnEarlyWorkerExitCannotAcknowledgeTheProtocol(bool exited, bool committed)
+    {
+        var ledger = new SupervisionWorkRegistry();
+        var (recorder, failures, _) = CreateRecorder(ledger);
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            recorder.RequireCompletedProtocol(ledger, exited ? Task.CompletedTask : pending.Task,
+                committed ? Task.CompletedTask : pending.Task));
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.Equal(exited && !committed ? LinuxControlFailureStage.WorkerTerminalTaskCompleted
+            : LinuxControlFailureStage.ProtocolIncomplete, failures.First!.Stage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommittedExitStillRequiresAllControlJoins(bool joined)
+    {
+        var ledger = new SupervisionWorkRegistry();
+        var (recorder, failures, sequence) = CreateRecorder(ledger);
+        sequence.CompleteWrite(sequence.ClaimReady(), true);
+        await sequence.StopAsync(default).WaitAsync(Guard);
+        sequence.CompleteWrite(sequence.ClaimWait(), true);
+        sequence.CompleteWrite(sequence.ClaimExit(), true);
+        if (joined) Assert.True(await ledger.CloseAndJoinControlsAsync().WaitAsync(Guard));
+
+        void Check() => recorder.RequireCompletedProtocol(ledger, Task.CompletedTask, Task.CompletedTask);
+        if (!joined)
+        {
+            Assert.Throws<EvidenceAdmissionException>(Check);
+            Assert.Equal(LinuxControlFailureStage.ProtocolIncomplete, failures.First!.Stage);
+        }
+        else
+        {
+            Check();
+            Assert.Null(failures.First);
+        }
+    }
+
+    [Fact]
+    public void FailedAcceptCancellationClosesAdmissionAndPreservesTheFirstCauseThroughReplyClose()
+    {
+        var (recorder, failures, sequence) = CreateRecorder();
+        using var accepts = new CancellationTokenSource();
+        using var registration = accepts.Token.Register(() => throw new IOException("canary"));
+        recorder.CancelAccepts(accepts);
+        Assert.True(accepts.IsCancellationRequested);
+        Assert.True(sequence.IsWorkAdmissionClosed);
+        Assert.Equal(LinuxControlFailureStage.AcceptCancel, failures.First!.Stage);
+
+        var close = Assert.Throws<EvidenceAdmissionException>(() => recorder.CloseReplyGate(new FaultingGate()));
+        Assert.Equal("ASEVD410", close.Code);
+        Assert.Equal(LinuxControlFailureStage.AcceptCancel, failures.First.Stage);
+        Assert.DoesNotContain("canary", failures.First.ToJson());
+    }
+
+    private sealed class FaultingGate : IDisposable
+    {
+        public void Dispose() => throw new IOException("canary");
+    }
+
+    [Fact]
     public async Task ExpectedOriginalSignalCancellationJoinsWithoutLatchingFailure()
     {
         var (joiner, failures, sequence) = CreateRecorder();
@@ -145,6 +252,27 @@ public sealed class LinuxEmptyObservationControlServerFailureTests
         Assert.Equal(EvidenceControlOperation.Ready, first.Operation);
         Assert.Equal(EvidenceNativeObservationErrorKind.Io, first.ErrorKind);
         Assert.Null(first.DiagnosticCode);
+    }
+
+    [Fact]
+    public void HandlerFailureAfterClaimWasConsumedIsRecordedWithoutReplacingTheFirstFailure()
+    {
+        var (recorder, failures, sequence) = CreateRecorder();
+        var claim = sequence.ClaimReady();
+        sequence.CompleteWrite(claim, succeeded: true);
+        var handlerFailure = new IOException("handler-private");
+
+        recorder.RecordHandlerFailure(LinuxControlFailureStage.PostWriteCheck, EvidenceControlOperation.Ready,
+            handlerFailure, claim, previousFailure: null);
+
+        Assert.True(sequence.Failed);
+        Assert.False(sequence.ReadyAcknowledged);
+        var first = Assert.IsType<LinuxControlFailure>(failures.First);
+        Assert.Equal(LinuxControlFailureStage.PostWriteCheck, first.Stage);
+        Assert.Equal(EvidenceControlOperation.Ready, first.Operation);
+        Assert.Equal(LinuxControlFailure.Capture(LinuxControlFailureStage.PostWriteCheck,
+            EvidenceControlOperation.Ready, handlerFailure).ErrorKind, first.ErrorKind);
+        Assert.Throws<EvidenceAdmissionException>(() => sequence.CompleteWrite(claim, succeeded: true));
     }
 
     [Fact]

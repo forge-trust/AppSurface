@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -139,11 +140,7 @@ internal sealed class LinuxEmptyObservationControlServer
         }
         finally
         {
-            var closed = true;
-            try { _replyOrder.Dispose(); }
-            catch (Exception error) when (Recoverable(error))
-            { _failures.Capture(LinuxControlFailureStage.ReplyGateClose, null, error); _sequence.RecordFailure(); closed = false; }
-            if (!closed) throw Rejected();
+            _failureRecorder.CloseReplyGate(_replyOrder);
             Interlocked.Exchange(ref _localOwnersClosed, 1);
         }
     }
@@ -206,16 +203,13 @@ internal sealed class LinuxEmptyObservationControlServer
             }
             catch (Exception error) when (Recoverable(error))
             {
-                _failures.Capture(stage, null, error,
-                    stage is LinuxControlFailureStage.Accept or LinuxControlFailureStage.AcceptJoin ? _listener.FirstFailure : null);
-                _sequence.RecordFailure();
+                _failureRecorder.RecordRunLoopFailure(stage, error, () => _listener.FirstFailure);
             }
             finally
             {
                 var ioJoined = true;
                 stage = LinuxControlFailureStage.AcceptCancel;
-                try { accepts.Cancel(); }
-                catch (Exception error) when (Recoverable(error)) { _failures.Capture(stage, null, error); _sequence.RecordFailure(); }
+                _failureRecorder.CancelAccepts(accepts);
                 // Valid EXIT intent retains live handlers through their writes. Failure without EXIT still
                 // closes all results first to interrupt their original I/O, as before.
                 var exitIntent = _exitIntent.Task.IsCompleted;
@@ -251,12 +245,7 @@ internal sealed class LinuxEmptyObservationControlServer
             RequireCleanupBound();
             stage = LinuxControlFailureStage.OwnerCheck;
             _owner.RequireControlIdentity(default);
-            if (!_sequence.ExitAcknowledged || !_ledger.IsSettled)
-            {
-                _failures.Capture(naturalExit.IsCompleted && !_exitCommitted.Task.IsCompleted
-                    ? LinuxControlFailureStage.WorkerTerminalTaskCompleted : LinuxControlFailureStage.ProtocolIncomplete, null, null);
-                throw Rejected();
-            }
+            _failureRecorder.RequireCompletedProtocol(_ledger, naturalExit, _exitCommitted.Task);
             stage = LinuxControlFailureStage.CleanupBound;
             RequireCleanupBound();
         }
@@ -494,6 +483,49 @@ internal sealed class LinuxEmptyObservationControlServer
         /// <summary>Whether any original connection failed to close. Such a failure blocks joined I/O and custody.</summary>
         internal bool ConnectionCloseFailed => Volatile.Read(ref _connectionCloseFailed) != 0;
 
+        /// <summary>Preserves the listener's earlier fault only when its accept operation failed.</summary>
+        internal void RecordRunLoopFailure(LinuxControlFailureStage stage, Exception error,
+            Func<LinuxControlFailure?> listenerFailure)
+        {
+            var earlier = stage is LinuxControlFailureStage.Accept or LinuxControlFailureStage.AcceptJoin
+                ? listenerFailure() : null;
+            _failures.Capture(stage, null, error, earlier);
+            _sequence.RecordFailure();
+        }
+
+        /// <summary>Closes admission on a failed interrupt while allowing all original I/O joins to run.</summary>
+        internal void CancelAccepts(CancellationTokenSource accepts)
+        {
+            try { accepts.Cancel(); }
+            catch (Exception error) when (Recoverable(error))
+            {
+                _failures.Capture(LinuxControlFailureStage.AcceptCancel, null, error);
+                _sequence.RecordFailure();
+            }
+        }
+
+        /// <summary>Fails the final server close if the reply gate cannot be disposed.</summary>
+        internal void CloseReplyGate(IDisposable gate)
+        {
+            try { gate.Dispose(); }
+            catch (Exception error) when (Recoverable(error))
+            {
+                _failures.Capture(LinuxControlFailureStage.ReplyGateClose, null, error);
+                _sequence.RecordFailure();
+                throw Rejected();
+            }
+        }
+
+        /// <summary>Rejects a missing exit acknowledgement or unsettled ledger after all control joins.</summary>
+        /// <remarks>Worker exit before the final write is a distinct diagnostic, never an acknowledgement.</remarks>
+        internal void RequireCompletedProtocol(SupervisionWorkRegistry ledger, Task naturalExit, Task exitCommitted)
+        {
+            if (_sequence.ExitAcknowledged && ledger.IsSettled) return;
+            _failures.Capture(naturalExit.IsCompleted && !exitCommitted.IsCompleted
+                ? LinuxControlFailureStage.WorkerTerminalTaskCompleted : LinuxControlFailureStage.ProtocolIncomplete, null, null);
+            throw Rejected();
+        }
+
         /// <summary>Closes the control sequence after a handler failure and preserves the original diagnostic.</summary>
         /// <param name="stage">The fixed server stage active when the request failed.</param>
         /// <param name="operation">The parsed control operation, when available.</param>
@@ -575,8 +607,6 @@ internal sealed class LinuxEmptyObservationControlServer
         }
     }
 
-    private static bool Recoverable(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
     private static EvidenceAdmissionException Rejected() =>
         new("ASEVD410", "The protected empty Observation control operation was rejected.");
 }

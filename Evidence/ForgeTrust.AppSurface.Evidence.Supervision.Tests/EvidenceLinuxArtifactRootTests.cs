@@ -64,6 +64,75 @@ public sealed class EvidenceLinuxArtifactRootTests
         Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CheckPlatform, operation);
     }
 
+    [Fact]
+    public void FilePolicyRejectsSubstitutionAndPrivilegeChangesAtEitherInspection()
+    {
+        var sample = new EvidenceLinuxFileSystem.Statx { Uid = 42, Gid = 43, Mode = 0x8180, Nlink = 1 };
+        EvidenceLinuxArtifactRoot.RequireFilePolicy(sample, 42, 43, "unsafe");
+        foreach (var changed in new[]
+        {
+            sample with { Uid = 43 }, sample with { Gid = 42 }, sample with { Mode = 0x4180 },
+            sample with { Mode = 0x8184 }, sample with { Mode = 0x8980 }, sample with { Nlink = 2 },
+        })
+            Assert.Throws<IOException>(() => EvidenceLinuxArtifactRoot.RequireFilePolicy(changed, 42, 43, "unsafe"));
+    }
+
+    [Theory]
+    [InlineData(96)]  // ctime seconds
+    [InlineData(104)] // ctime nanoseconds
+    [InlineData(112)] // mtime seconds
+    [InlineData(120)] // mtime nanoseconds
+    public void VerificationRejectsEveryTimestampFieldChangeAcrossTheRead(int offset)
+    {
+        Span<byte> bytes = stackalloc byte[256];
+        bytes.Clear();
+        var before = MemoryMarshal.Read<EvidenceLinuxFileSystem.Statx>(bytes);
+        EvidenceLinuxArtifactRoot.RequireUnchangedTimes(before, before);
+        bytes[offset] = 1;
+        var after = MemoryMarshal.Read<EvidenceLinuxFileSystem.Statx>(bytes);
+        Assert.Throws<IOException>(() => EvidenceLinuxArtifactRoot.RequireUnchangedTimes(before, after));
+    }
+
+    [Fact]
+    public void FileSizeValidationAcceptsTheLimitAndRejectsTheFirstOversizedValue()
+    {
+        const long maximumFileBytes = 256L * 1024 * 1024;
+
+        EvidenceLinuxArtifactRoot.ValidateFileSize(0);
+        EvidenceLinuxArtifactRoot.ValidateFileSize(maximumFileBytes);
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            EvidenceLinuxArtifactRoot.ValidateFileSize(maximumFileBytes + 1));
+
+        Assert.Equal("Artifact exceeds the per-file byte limit.", error.Message);
+    }
+
+    [Fact]
+    public void TotalSizeValidationAcceptsTheLimitAndRejectsTheFirstOverflow()
+    {
+        const long maximumTotalBytes = 256L * 1024 * 1024;
+
+        EvidenceLinuxArtifactRoot.ValidateTotalSize(0, maximumTotalBytes);
+        EvidenceLinuxArtifactRoot.ValidateTotalSize(maximumTotalBytes - 3, 3);
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            EvidenceLinuxArtifactRoot.ValidateTotalSize(maximumTotalBytes - 2, 3));
+
+        Assert.Equal("Artifact storage limit exceeded.", error.Message);
+    }
+
+    [LinuxX64ArtifactFact]
+    public void DirectoryInspectionRejectsUnsafeAbsolutePathComponents()
+    {
+        foreach (var path in new[] { "/tmp//protected", "/tmp/./protected", "/tmp/../protected" })
+        {
+            var error = Assert.Throws<ArgumentException>(() =>
+                EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(path));
+
+            Assert.Equal("path", error.ParamName);
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(160 * 1024 + 7)]

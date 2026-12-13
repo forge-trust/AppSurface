@@ -9,6 +9,66 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class LinuxProtectedDeploymentTests
 {
     [Fact]
+    public void ProtectedInputClosesOnlyOnceAndRejectsFurtherReads()
+    {
+        var deadline = new LinuxInputDeadline(TimeProvider.System.GetTimestamp(), TimeSpan.FromMinutes(1));
+        var lifetime = new EvidenceProtectedLaunchInput.Lifetime(deadline);
+        Assert.Equal(deadline, lifetime.Deadline);
+        Assert.InRange(lifetime.Remaining, TimeSpan.FromTicks(1), deadline.Allowance);
+        Assert.True(lifetime.TryClose());
+        Assert.Throws<EvidenceAdmissionException>(() => lifetime.Remaining);
+        Assert.False(lifetime.TryClose());
+    }
+
+    [Fact]
+    public void ExpiredInputStaysRejectedAndCanStillClose()
+    {
+        var elapsed = new LinuxInputDeadline(0, TimeSpan.FromTicks(1));
+        var lifetime = new EvidenceProtectedLaunchInput.Lifetime(elapsed);
+        Assert.Throws<EvidenceAdmissionException>(() => lifetime.Remaining);
+        Assert.Throws<EvidenceAdmissionException>(() => lifetime.Remaining);
+        Assert.True(lifetime.TryClose());
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.RequireDigest("measured", null));
+    }
+
+    [Fact]
+    public void LastChildMustFitBothTheNodeAndUtf8Budgets()
+    {
+        var prefix = string.Concat(Enumerable.Repeat(new string('a', 255) + "/", 15));
+        var name = new string('é', 128);
+        var last = LinuxProtectedDeployment.MaximumNodes - 1;
+        Assert.Equal(prefix + name, LinuxProtectedDeployment.ChildName(last, prefix, name));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ChildName(last, prefix, name + "x"));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ChildName(last + 1, "", "x"));
+    }
+
+    [Fact]
+    public void TreeBudgetRejectsOverflowBeforeChargingTheNextFile()
+    {
+        const long limit = 1L << 30;
+        Assert.Equal(limit, LinuxProtectedDeployment.CountFile(limit - 1, 1));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.CountFile(limit, 1));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.CountFile(1, ulong.MaxValue));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.CountFile(-1, 1));
+        Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.CountFile(limit + 1, 1));
+    }
+
+    [Fact]
+    public void InventoriedToolMustRemainExecutableForAllIdentities()
+    {
+        var tool = File() with { Mode = 0x81ed };
+        LinuxProtectedDeployment.RequireExecutable(tool);
+        foreach (var mask in new[] { 0x40, 0x08, 0x01 })
+        {
+            var changed = tool with { Mode = (ushort)(tool.Mode & ~mask) };
+            Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.RequireExecutable(changed));
+            var error = Assert.Throws<EvidenceAdmissionException>(() =>
+                changed.RequireSameObject(tool, LinuxProtectedDeployment.InvalidDeployment));
+            Assert.Equal("ASEVD402", error.Code);
+        }
+    }
+
+    [Fact]
     public void StatxSamplePreservesIdentityPermissionsAndBothTimestamps()
     {
         // The Linux x64 statx layout supplies distinct ctime and mtime values for custody rechecks.
@@ -146,6 +206,7 @@ public sealed class LinuxProtectedDeploymentTests
     }
 
     [Theory]
+    [InlineData(null)]
     [InlineData("")]
     [InlineData("/")]
     [InlineData("relative")]
@@ -156,9 +217,9 @@ public sealed class LinuxProtectedDeploymentTests
     [InlineData("/one/canary\n")]
     [InlineData("/one/canary\\name")]
     [InlineData("/one/canary:name")]
-    public void UnsafeAbsoluteSyntaxRejectsBeforeAnyNativeOpen(string path)
+    public void UnsafeAbsoluteSyntaxRejectsBeforeAnyNativeOpen(string? path)
     {
-        var error = Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ValidateAbsolute(path));
+        var error = Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ValidateAbsolute(path!));
         Assert.Equal("ASEVD402", error.Code);
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("canary", error.Message);
@@ -199,6 +260,81 @@ public sealed class LinuxProtectedDeploymentTests
             StringComparison.Ordinal);
         Assert.Null(failure.InnerException);
         Assert.DoesNotContain("relative-request.json", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LaunchWindowEnforcesTheOriginalPositiveOneHourMaximum()
+    {
+        EvidenceProtectedLaunchInput.RequireLaunchWindow(TimeSpan.FromHours(1), TimeSpan.Zero);
+        EvidenceProtectedLaunchInput.RequireLaunchWindow(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(29));
+
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireLaunchWindow(TimeSpan.Zero, TimeSpan.Zero));
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireLaunchWindow(TimeSpan.FromHours(1) + TimeSpan.FromTicks(1), TimeSpan.Zero));
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireLaunchWindow(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
+    public void ExecutingImageMustMatchBothProtectedRuntimeAndEntryPaths()
+    {
+        EvidenceProtectedLaunchInput.RequireExecutingImage("/runtime/dotnet", "/tool/app.dll",
+            "/runtime/dotnet", "/tool/app.dll");
+
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireExecutingImage("/runtime/dotnet", "/tool/app.dll",
+                "/runtime/other", "/tool/app.dll"));
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireExecutingImage("/runtime/dotnet", "/tool/app.dll",
+                "/runtime/dotnet", "/tool/other.dll"));
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireExecutingImage("/runtime/dotnet", "/tool/app.dll", null, null));
+    }
+
+    [Fact]
+    public void SelectedInputPathsMustBeStrictDescendantsOfTheirProtectedRoot()
+    {
+        Assert.Equal("entry.dll", EvidenceProtectedLaunchInput.Relative("/tool", "/tool/entry.dll"));
+        Assert.Equal("nested/entry.dll", EvidenceProtectedLaunchInput.Relative("/tool", "/tool/nested/entry.dll"));
+
+        Assert.Throws<EvidenceAdmissionException>(() => EvidenceProtectedLaunchInput.Relative("/tool", "/toolkit/entry.dll"));
+        Assert.Throws<EvidenceAdmissionException>(() => EvidenceProtectedLaunchInput.Relative("/tool", "/outside/entry.dll"));
+        Assert.Throws<EvidenceAdmissionException>(() => EvidenceProtectedLaunchInput.Relative("/tool", "/tool"));
+    }
+
+    [Fact]
+    public void DeclaredDiffReaderPreservesAbsenceAndUsesTheDeclaredDigest()
+    {
+        Assert.Null(EvidenceProtectedLaunchInput.ReadDeclaredDiffBytes(null, null,
+            (_, _) => throw new InvalidOperationException("Absent diff must not be read.")));
+
+        var readPath = string.Empty;
+        var readDigest = string.Empty;
+        var expected = new byte[] { 1, 2, 3 };
+        var actual = EvidenceProtectedLaunchInput.ReadDeclaredDiffBytes("/tool/change.diff", "expected-digest",
+            (path, digest) =>
+            {
+                readPath = path;
+                readDigest = digest;
+                return expected;
+            });
+
+        Assert.Same(expected, actual);
+        Assert.Equal("/tool/change.diff", readPath);
+        Assert.Equal("expected-digest", readDigest);
+        Assert.Throws<EvidenceAdmissionException>(() => EvidenceProtectedLaunchInput.ReadDeclaredDiffBytes(
+            "/tool/change.diff", null, (_, _) => expected));
+    }
+
+    [Fact]
+    public void SelectedBytesMustMatchTheirAuthenticatedDigest()
+    {
+        var bytes = Encoding.UTF8.GetBytes("protected input");
+        EvidenceProtectedLaunchInput.RequireSelectedDigest(bytes, EvidenceDigest.Sha256(bytes));
+
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceProtectedLaunchInput.RequireSelectedDigest(bytes, new string('0', 64)));
     }
 
     [Fact]

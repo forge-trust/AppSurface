@@ -69,14 +69,6 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         }
     }
 
-    /// <summary>Reads the ordinary child's closed failure marker after its original worker and output joins.</summary>
-    /// <remarks>The marker reports a bounded child diagnostic; it grants no successful execution or custody.</remarks>
-    internal string? CaptureObservationWorkerFailure()
-    {
-        if (!_lifetime.StopJoined || !PhysicallySettled) throw LinuxSystemdBackend.InvalidControl();
-        return LinuxObservationWorkerFailure.Read(_output);
-    }
-
     /// <summary>Claims a single holder using actual retained native owners, before startup or acquisition.</summary>
     internal static LinuxWorkerProcess Create(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxControlListener listener,
@@ -423,34 +415,16 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
 
     private async Task FinalizeAsync()
     {
-        var failed = false;
-        var groupJoined = Volatile.Read(ref _dispatchAttempted) == 0;
-        var unitJoined = groupJoined;
-        try
-        {
-            if (!groupJoined)
-            {
-                await WaitForStoppedUnitAndGroupAsync(_recipe!, _worker?.Pid, ct =>
-                {
-                    _owner.RequireCleanup(ct);
-                    return _backend!.ReadUnitAsync(Unit, ct);
-                }, ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token).ConfigureAwait(false);
-                groupJoined = true;
-                unitJoined = true;
-            }
-        }
-        catch { failed = true; }
-        var (pipesClosed, outputFailed) = await JoinMonitorAndCloseOutputAsync(_exit,
-            _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(ObserveFinalOutput) : null).ConfigureAwait(false);
-        failed |= outputFailed;
-        try { _observations?.Dispose(); }
-        catch { failed = true; unitJoined = false; }
-        if (!await TryFinishWorkerObservationAsync(SampleFinalStateAsync, _backend, CheckAfterBackendClose).ConfigureAwait(false))
-        {
-            failed = true;
-            Interlocked.Exchange(ref _physicallySettled, 0);
-        }
-        if (failed)
+        var settled = await FinalizeWorkerResourcesAsync(
+            dispatched: Volatile.Read(ref _dispatchAttempted) != 0,
+            waitForStoppedUnitAndGroup: WaitForStoppedUnitAndGroup,
+            monitor: _exit,
+            finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(ObserveFinalOutput) : null,
+            disposeObservations: () => _observations?.Dispose(),
+            sampleFinalState: SampleFinalStateAsync,
+            backend: _backend,
+            checkAfterBackendClose: CheckAfterBackendClose).ConfigureAwait(false);
+        if (!settled)
         {
             Interlocked.Exchange(ref _physicallySettled, 0);
             Fail();
@@ -465,24 +439,84 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             _output = output;
         }
 
-        async Task SampleFinalStateAsync()
+        async Task WaitForStoppedUnitAndGroup()
+        {
+            await WaitForStoppedUnitAndGroupAsync(_recipe!, _worker?.Pid, ct =>
+            {
+                _owner.RequireCleanup(ct);
+                return _backend!.ReadUnitAsync(Unit, ct);
+            }, ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token).ConfigureAwait(false);
+        }
+
+        async Task<(bool UnitJoined, bool GroupJoined)> SampleFinalStateAsync()
         {
             _owner.RequireCleanup(default);
-            if (Volatile.Read(ref _dispatchAttempted) == 0) return;
+            if (Volatile.Read(ref _dispatchAttempted) == 0) return (true, true);
             // Keep the original AddRef through the final authenticated terminal and cgroup observations.
             var stopped = await _backend!.ReadUnitAsync(Unit, _cleanupDeadline!.Token).ConfigureAwait(false);
-            unitJoined &= IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid);
+            var unitJoined = IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid);
             var finalGroup = LinuxCgroupProbe.Read(Unit, default);
-            groupJoined &= LinuxAccountUtility.GroupEmpty(finalGroup);
+            var groupJoined = LinuxAccountUtility.GroupEmpty(finalGroup);
+            return (unitJoined, groupJoined);
         }
 
         bool CheckAfterBackendClose()
         {
-            groupJoined &= _pending.Snapshot.IsSettled;
-            var settled = !failed && unitJoined && groupJoined && pipesClosed;
+            var pendingSettled = _pending.Snapshot.IsSettled;
             _owner.RequireCleanup(default);
-            return settled;
+            return pendingSettled;
         }
+    }
+
+    /// <summary>Coordinates worker joins and final checks without creating owner, admission or custody authority.</summary>
+    /// <param name="dispatched">Whether a start request may have reached the selected worker unit.</param>
+    /// <param name="waitForStoppedUnitAndGroup">Joins the selected unit and its group after dispatch.</param>
+    /// <param name="monitor">The original worker exit monitor.</param>
+    /// <param name="finalizeOutput">Joins and closes both original output pumps.</param>
+    /// <param name="disposeObservations">Closes the original observation backend.</param>
+    /// <param name="sampleFinalState">Reads the final authenticated unit and group state.</param>
+    /// <param name="backend">The original backend, retained through final sampling.</param>
+    /// <param name="checkAfterBackendClose">Checks pending-start settlement and the original owner after backend close.</param>
+    /// <returns>True only when all joins, closes and final checks complete successfully.</returns>
+    /// <remarks>This sequences existing operations. Its result grants no owner, worker, admission or custody capability.</remarks>
+    internal static async Task<bool> FinalizeWorkerResourcesAsync(bool dispatched,
+        Func<Task> waitForStoppedUnitAndGroup, Task? monitor,
+        Func<Task<(bool Closed, bool Failed)>>? finalizeOutput, Action disposeObservations,
+        Func<Task<(bool UnitJoined, bool GroupJoined)>> sampleFinalState, IDisposable? backend,
+        Func<bool> checkAfterBackendClose)
+    {
+        var failed = false;
+        var groupJoined = !dispatched;
+        var unitJoined = groupJoined;
+        if (!groupJoined)
+        {
+            try
+            {
+                await waitForStoppedUnitAndGroup().ConfigureAwait(false);
+                groupJoined = true;
+                unitJoined = true;
+            }
+            catch { failed = true; }
+        }
+
+        var (pipesClosed, outputFailed) = await JoinMonitorAndCloseOutputAsync(monitor, finalizeOutput).ConfigureAwait(false);
+        failed |= outputFailed;
+        try { disposeObservations(); }
+        catch { failed = true; unitJoined = false; }
+
+        async Task SampleAndCaptureFinalStateAsync()
+        {
+            var finalState = await sampleFinalState().ConfigureAwait(false);
+            unitJoined &= finalState.UnitJoined;
+            groupJoined &= finalState.GroupJoined;
+        }
+
+        return await TryFinishWorkerObservationAsync(SampleAndCaptureFinalStateAsync, backend,
+            () =>
+            {
+                var pendingAndOwnerValid = checkAfterBackendClose();
+                return !failed && unitJoined && groupJoined && pipesClosed && pendingAndOwnerValid;
+            }).ConfigureAwait(false);
     }
 
     /// <summary>Waits for matching stopped-unit metadata and an empty, unfrozen group.</summary>

@@ -79,13 +79,8 @@ internal static class LinuxCgroupProbe
             else
             {
                 var events = OpenNode(leaf, "cgroup.events", false, handles, token);
-                RequireNode(events, token);
-                var values = ParseEvents(ReadEvents(events.Handle, token));
-                RequireNode(events, token);
-                RequireNode(leaf, token);
-                RequireNode(parent, token);
-                result = new(true, values.Populated, values.Frozen, leaf.Metadata.DeviceMajor,
-                    leaf.Metadata.DeviceMinor, leaf.Metadata.Inode);
+                result = SampleExistingLeaf(events.Handle, leaf.Metadata, () => RequireNode(events, token),
+                    () => RequireNode(leaf, token), () => RequireNode(parent, token), token);
             }
             token.ThrowIfCancellationRequested();
         }
@@ -103,6 +98,21 @@ internal static class LinuxCgroupProbe
         if (failure is not null || result is null) throw Rejected();
         token.ThrowIfCancellationRequested();
         return result;
+    }
+
+    /// <summary>Reads the selected leaf's bounded events and rechecks every retained node before reporting it.</summary>
+    /// <remarks>Both event checks surround the actual read. Failure after acquisition, including a pruned
+    /// parent, must never be interpreted as absence. The caller retains all descriptors and supplies the
+    /// original checks. The returned data alone cannot prove worker exit.</remarks>
+    internal static LinuxCgroupSample SampleExistingLeaf(SafeFileHandle events, LinuxProtectedMetadata leaf,
+        Action checkEvents, Action checkLeaf, Action checkParent, CancellationToken token)
+    {
+        checkEvents();
+        var values = ParseEvents(ReadEvents(events, token));
+        checkEvents();
+        checkLeaf();
+        checkParent();
+        return new(true, values.Populated, values.Frozen, leaf.DeviceMajor, leaf.DeviceMinor, leaf.Inode);
     }
 
     /// <summary>Parses exactly one populated and one frozen LF row with closed 0/1 values.</summary>
