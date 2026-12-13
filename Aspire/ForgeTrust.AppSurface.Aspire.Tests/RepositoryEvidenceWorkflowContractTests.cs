@@ -1651,16 +1651,18 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         // "Re-run failed jobs" advances github.run_attempt but keeps successful jobs and their outputs. Every identity
         // that crosses a coverage job boundary must therefore come from the planning job.
         const string planned = "${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}";
+        const string plannedCandidateVersion = "${{ needs.coverage-evidence-plan.outputs.candidate_version }}";
         Assert.DoesNotContain(new YamlScalarNode("COVERAGE_CLI_CANDIDATE_VERSION"), _buildWorkflow["env"].AsMapping().Children.Keys);
         var jobs = _buildWorkflow["jobs"].AsMapping();
-        Assert.Equal("${{ github.run_attempt }}",
-            jobs["coverage-evidence-plan"].AsMapping()["outputs"].AsMapping()["evidence_attempt"].AsScalar());
+        var planOutputs = jobs["coverage-evidence-plan"].AsMapping()["outputs"].AsMapping();
+        Assert.Equal("${{ github.run_attempt }}", planOutputs["evidence_attempt"].AsScalar());
+        Assert.Equal("0.1.0-ci.${{ github.run_id }}.${{ github.run_attempt }}", planOutputs["candidate_version"].AsScalar());
         foreach (var name in new[] { "coverage-cli-candidate", "coverage-security-platform", "coverage-collection", "build" })
         {
             var job = jobs[name].AsMapping();
             Assert.Contains("coverage-evidence-plan", job["needs"].AsSequence().Select(node => node.AsScalar()));
             var environment = job["env"].AsMapping();
-            Assert.Equal("0.1.0-ci.${{ github.run_id }}." + planned, environment["COVERAGE_CLI_CANDIDATE_VERSION"].AsScalar());
+            Assert.Equal(plannedCandidateVersion, environment["COVERAGE_CLI_CANDIDATE_VERSION"].AsScalar());
             if (name != "coverage-cli-candidate") Assert.Equal(planned, environment["COVERAGE_RUN_ATTEMPT"].AsScalar());
 
             foreach (var step in job["steps"].AsSequence().Select(node => node.AsMapping())

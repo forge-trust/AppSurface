@@ -113,6 +113,7 @@ jobs:
       # consumers still agree on artifact names, the candidate version and receipts. Use it, not
       # github.run_attempt, for anything another coverage job reads. A full rerun plans again and starts over.
       evidence_attempt: ${{ github.run_attempt }}
+      candidate_version: 0.1.0-ci.${{ github.run_id }}.${{ github.run_attempt }}
       requires_coverage: ${{ steps.plan.outputs.requires_coverage }}
       requires_native_coverage: ${{ steps.plan.outputs.requires_native_coverage }}
       use_v3_fanin: ${{ steps.plan.outputs.use_v3_fanin }}
@@ -206,7 +207,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: ${{ needs.coverage-evidence-plan.outputs.candidate_version }}
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
     steps:
@@ -303,7 +304,7 @@ jobs:
       COVERAGE_RUN_SCOPE: ${{ github.repository }}
       COVERAGE_RUN_ID: ${{ github.run_id }}
       COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
-      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: ${{ needs.coverage-evidence-plan.outputs.candidate_version }}
 
     steps:
       - name: Configure Keycloak coverage directories
@@ -934,7 +935,7 @@ jobs:
       CODECOV_TOKEN_PRESENT: ${{ secrets.CODECOV_TOKEN != '' }}
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
-      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: ${{ needs.coverage-evidence-plan.outputs.candidate_version }}
 
     steps:
       - name: Checkout code
@@ -1162,7 +1163,7 @@ jobs:
       CODECOV_TOKEN_PRESENT: ${{ secrets.CODECOV_TOKEN != '' }}
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       COVERAGE_RUN_ATTEMPT: ${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
-      COVERAGE_CLI_CANDIDATE_VERSION: 0.1.0-ci.${{ github.run_id }}.${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}
+      COVERAGE_CLI_CANDIDATE_VERSION: ${{ needs.coverage-evidence-plan.outputs.candidate_version }}
       COVERAGE_V3_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.v3_diff_base }}
       COVERAGE_USE_V3_FANIN: ${{ needs.coverage-evidence-plan.outputs.use_v3_fanin }}
 
