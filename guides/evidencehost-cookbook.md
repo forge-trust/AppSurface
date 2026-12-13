@@ -15,7 +15,7 @@ This cookbook turns the [EvidenceHost guide](../start-here/evidencehost.md) into
 
 ## Direct package validation
 
-Use the [direct `--package` recipe](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#run-the-direct-package-journeys) when the question is whether a particular packed CLI package passes its fixed storage or installed-consumer journeys. It emits a digest-checked `native-validation-receipt.json`, not an EvidenceHost manifest; its `evidence-plan.json` describes the recipe but does not grant a claim. Use the policy-backed `--operation local` or `run` path when the result must satisfy the repository's changed-path manifest gate.
+Use the [direct `package-recipe` command](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#run-the-direct-package-journeys) when the question is whether a particular packed CLI package passes its fixed storage or installed-consumer journeys. It emits a digest-checked `native-validation-receipt.json`, not an EvidenceHost manifest; its `evidence-plan.json` describes the recipe but does not grant a claim. Use the policy-backed `local` or `run` path when the result must satisfy the repository's changed-path manifest gate.
 
 ## Documentation-only change
 

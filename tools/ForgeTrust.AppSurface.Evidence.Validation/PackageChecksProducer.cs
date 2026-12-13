@@ -9,7 +9,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the repository's package manifest, generated-documentation and package-artifact checks.</summary>
 internal sealed class PackageChecksProducer : IEvidenceProducer
 {
-    private const string ProducerId = "package-checks";
+    private const string ProducerId = EvidenceProducerCatalog.PackageChecksId;
     private const int MaxProofBytes = 2 * 1024 * 1024;
     private static readonly string[] AssertionIds =
     [
