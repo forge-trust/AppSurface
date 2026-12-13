@@ -10,10 +10,12 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.PackageIndex.Tests" />
+    <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/PackageEvidenceFileNames.cs" Link="PackageEvidenceFileNames.cs" />
     <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs" Link="RepositoryPackageProjectPaths.cs" />
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj" />
     <ProjectReference Include="..\ForgeTrust.AppSurface.ReleaseContracts\ForgeTrust.AppSurface.ReleaseContracts.csproj" />
   </ItemGroup>
 

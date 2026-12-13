@@ -3,6 +3,7 @@ using System.Text;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
 using RunOutcome = ForgeTrust.AppSurface.Evidence.Validation.LocalEvidenceOutput.RunOutcome;
 
@@ -245,7 +246,7 @@ public sealed class LocalEvidenceOutputTests : IDisposable
         {
             "plan/evidence-plan.json",
             "proof/package-checks/artifacts/package-artifact-manifest.json",
-            "proof/package-checks/artifacts/durable-template-consumer-proof.json",
+            $"proof/package-checks/artifacts/{PackageEvidenceFileNames.DurableTemplateConsumerReceipt}",
             "plan/nested/detail.json",
             "proof/artifacts/producer/result.bin",
             "changed-paths.json",
@@ -283,7 +284,7 @@ public sealed class LocalEvidenceOutputTests : IDisposable
             "unrelated.txt",
             "feed/candidate.nupkg",
             "proof/package-checks/artifacts/nested/report.md",
-            "proof/package-checks/artifacts/nested/durable-template-consumer-proof.json",
+            $"proof/package-checks/artifacts/nested/{PackageEvidenceFileNames.DurableTemplateConsumerReceipt}",
             "proof/package-checks/artifacts/private-child-output.json",
             "proof/package-checks/artifacts/report.txt",
             "proof/other-producer/output.log",

@@ -5,6 +5,7 @@ using System.Text;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.RepositoryTooling;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -21,7 +22,8 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
     private const string ProofPrefix = RepositoryEvidenceOutputLayout.ProofDirectoryName + "/";
     private const string ProofManifestEntry = ProofPrefix + RepositoryEvidenceOutputLayout.ManifestFileName;
     private const string ProofSummaryEntry = ProofPrefix + RepositoryEvidenceOutputLayout.SummaryFileName;
-    private const string PackageChecksDirectory = ProofPrefix + RepositoryEvidenceOutputLayout.PackageChecksDirectoryName;
+    private const string PackageChecksArtifactsDirectory = ProofPrefix + RepositoryEvidenceOutputLayout.PackageChecksDirectoryName
+        + "/" + RepositoryEvidenceOutputLayout.ArtifactsDirectoryName;
 
     private static readonly HashSet<string> ExactArchivePaths = CreateExactArchivePaths();
 
@@ -50,7 +52,7 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
         // Each scoped producer directory holds its command logs directly; its nested run/ tree is never entered.
         new(ProofPrefix + ScopedCoverageProducer.OutputDirectoryName, maximumDepth: 1,
             static path => path.EndsWith(".log", StringComparison.Ordinal)),
-        new(PackageChecksDirectory + "/artifacts", maximumDepth: 0,
+        new(PackageChecksArtifactsDirectory, maximumDepth: 0,
             static path => path.EndsWith(".md", StringComparison.Ordinal)),
     ];
 
@@ -68,8 +70,8 @@ internal sealed class LocalEvidenceArchive(EvidenceWorkspace workspace, string o
             ProofManifestEntry,
             ProofSummaryEntry,
             ProofPrefix + RepositoryEvidenceOutputLayout.SelectionFileName,
-            $"{PackageChecksDirectory}/{RepositoryEvidenceOutputLayout.ArtifactsDirectoryName}/{RepositoryEvidenceOutputLayout.PackageArtifactManifestFileName}",
-            PackageChecksDirectory + "/artifacts/durable-template-consumer-proof.json",
+            $"{PackageChecksArtifactsDirectory}/{RepositoryEvidenceOutputLayout.PackageArtifactManifestFileName}",
+            $"{PackageChecksArtifactsDirectory}/{PackageEvidenceFileNames.DurableTemplateConsumerReceipt}",
         };
 
         foreach (var stageName in RepositoryEvidenceOutputLayout.PackageCheckStageNames)
