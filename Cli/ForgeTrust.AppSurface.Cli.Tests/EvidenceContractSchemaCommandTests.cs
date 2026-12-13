@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -43,7 +44,7 @@ public sealed class EvidenceContractSchemaCommandTests
         Assert.Equal(1, await RunAsync("schema-generate"));
         Assert.Equal(expected, await File.ReadAllBytesAsync(paths.GeneratedSchema));
 
-        Task<int> RunAsync(string operation) => ValidatorProgram.RunAsync(["--operation", operation, "--repository", fixture.Path]);
+        Task<int> RunAsync(string command) => ValidatorProgram.RunAsync([command, "--repository", fixture.Path]);
     }
 
     [Theory]
@@ -146,14 +147,14 @@ public sealed class EvidenceContractSchemaCommandTests
              {"op":"add","path":"/title","value":"\uD83D\uDE00"}]
             """);
 
-        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-generate", "--repository", fixture.Path]));
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-generate", "--repository", fixture.Path]));
         using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.GeneratedSchema));
         var item = schema.RootElement.GetProperty("properties").GetProperty("item");
         Assert.Equal(JsonValueKind.Null, item.GetProperty("default").ValueKind);
         Assert.Equal(JsonValueKind.Null, item.GetProperty("const").ValueKind);
         Assert.Equal(JsonValueKind.Null, Assert.Single(item.GetProperty("examples").EnumerateArray()).ValueKind);
         Assert.Equal("\U0001F600", schema.RootElement.GetProperty("title").GetString());
-        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-verify", "--repository", fixture.Path]));
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-verify", "--repository", fixture.Path]));
     }
 
     [Fact]
@@ -166,10 +167,10 @@ public sealed class EvidenceContractSchemaCommandTests
              {"op":"add","path":"/~0parent/a~1b/~01/~1","value":true}]
             """);
 
-        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-generate", "--repository", fixture.Path]));
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-generate", "--repository", fixture.Path]));
         using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.GeneratedSchema));
         Assert.True(schema.RootElement.GetProperty("~parent").GetProperty("a/b").GetProperty("~1").GetProperty("/").GetBoolean());
-        Assert.Equal(0, await ValidatorProgram.RunAsync(["--operation", "schema-verify", "--repository", fixture.Path]));
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-verify", "--repository", fixture.Path]));
     }
 
     [Theory]
@@ -177,16 +178,17 @@ public sealed class EvidenceContractSchemaCommandTests
     [InlineData("schema-verify", "--output")]
     [InlineData("schema-generate", "--feed")]
     [InlineData("schema-verify", "--no-restore")]
-    public async Task SchemaCommandsRejectGlobalOptions(string operation, string option)
+    public async Task SchemaCommandsRejectUnrelatedOptions(string command, string option)
     {
         using var fixture = TestDirectory.Create();
         var paths = CreateSchemaMaintenanceRepository(fixture.Path,
             """{"$defs":{"Plan":{"required":["ContractVersion"]}}}""", "[]");
         var alternateOutput = TestPathUtils.PathUnder(fixture.Path, "alternate-schema.json");
 
-        await AssertSchemaCommandFailureAsync(fixture.Path, operation,
-            $"Evidence Contracts {operation} failed. Use only --operation and --repository for schema maintenance.",
-            option, alternateOutput);
+        using var console = new FakeInMemoryConsole();
+        Assert.Equal(2, await ValidatorProgram.RunAsync([command, "--repository", fixture.Path, option, alternateOutput],
+            console: console));
+        Assert.Contains(option, console.ReadErrorString(), StringComparison.Ordinal);
 
         Assert.False(File.Exists(paths.GeneratedSchema));
         Assert.False(File.Exists(alternateOutput));
@@ -195,9 +197,12 @@ public sealed class EvidenceContractSchemaCommandTests
     [Theory]
     [InlineData("schema-generate")]
     [InlineData("schema-verify")]
-    public Task SchemaCommandsReportInvalidRepositoryPaths(string operation) =>
-        AssertSchemaCommandFailureAsync("content-probe\0", operation,
-            $"Evidence Contracts {operation} failed. Supply a valid --repository path.");
+    public async Task SchemaCommandsReportInvalidRepositoryPaths(string command)
+    {
+        using var console = new FakeInMemoryConsole();
+        Assert.Equal(2, await ValidatorProgram.RunAsync([command, "--repository", "content-probe\0"], console: console));
+        Assert.Equal("Invalid option: --repository must be a valid path.", console.ReadErrorString().Trim());
+    }
 
     private static async Task AssertSchemaCommandsRejectInputAsync(string repository, string generated, string expectedDiagnostic)
     {
@@ -211,19 +216,15 @@ public sealed class EvidenceContractSchemaCommandTests
         }
     }
 
-    private static async Task AssertSchemaCommandFailureAsync(string repository, string operation, string expectedDiagnostic,
-        params string[] extraOptions)
+    private static async Task AssertSchemaCommandFailureAsync(string repository, string command, string expectedDiagnostic)
     {
-        using var standardOutput = new StringWriter();
-        using var standardError = new StringWriter();
-        var result = await ValidatorProgram.RunAsync(
-            ["--operation", operation, "--repository", repository, .. extraOptions],
-            standardOutput: standardOutput, standardError: standardError);
+        using var console = new FakeInMemoryConsole();
+        var result = await ValidatorProgram.RunAsync([command, "--repository", repository], console: console);
 
         Assert.Equal(1, result);
-        Assert.Empty(standardOutput.ToString());
-        Assert.StartsWith(expectedDiagnostic, standardError.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("content-probe", standardError.ToString(), StringComparison.Ordinal);
+        Assert.Empty(console.ReadOutputString());
+        Assert.StartsWith(expectedDiagnostic, console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("content-probe", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
     private static (string BaseSchema, string Overlay, string GeneratedSchema) CreateSchemaMaintenanceRepository(

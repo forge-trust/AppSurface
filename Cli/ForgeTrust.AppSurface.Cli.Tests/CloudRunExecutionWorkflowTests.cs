@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Deployment;
 using ForgeTrust.AppSurface.Deployment.GcpCloudRun;
@@ -196,30 +195,36 @@ public sealed class CloudRunExecutionWorkflowTests
         var candidate = TestPathUtils.PathUnder(bundle.Path, filename);
         File.Delete(candidate);
         Assert.Equal(0, MakeFifo(candidate, Convert.ToUInt32("600", 8)));
-        var releaseBlockedReader = Task.Run(async () =>
-        {
-            await Task.Delay(TimeSpan.FromSeconds(1));
-            using var handle = File.Open(candidate, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
-        });
         var observer = new RecordingObserver();
-        var stopwatch = Stopwatch.StartNew();
+        // Nothing opens the other end of the FIFO while admission runs, so a blocking open can never finish. The bound only
+        // ends that hang; reads of the other bundle files can wait several seconds for a worker on a loaded runner.
+        var admission = Task.Factory.StartNew(
+            () => new CloudRunExecutionWorkflow(observer, TimeProvider.System).RunAsync(
+                bundle.Path,
+                "job",
+                "projects/sample-project/locations/us-central1/jobs/job-1/executions/execution-1",
+                "60s",
+                "2s",
+                CancellationToken.None),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+        CloudRunExecutionWorkflowResult result;
+        try
+        {
+            result = await admission.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            if (!admission.IsCompleted)
+            {
+                // Hold the other end open until admission settles, so a blocked or late open does not outlive the test.
+                using var release = File.Open(candidate, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                await Task.WhenAny(admission, Task.Delay(TimeSpan.FromSeconds(30)));
+            }
+        }
 
-        var result = await new CloudRunExecutionWorkflow(observer, TimeProvider.System).RunAsync(
-            bundle.Path,
-            "job",
-            "projects/sample-project/locations/us-central1/jobs/job-1/executions/execution-1",
-            "60s",
-            "2s",
-            CancellationToken.None);
-
-        stopwatch.Stop();
-        await releaseBlockedReader;
-
-        // protects=bounded no-follow regular-file admission for each bundle input; fails_when=FIFO blocks to the release writer, returns another diagnostic, or calls observer; no_claim=protection from concurrent path replacement
+        // protects=bounded no-follow regular-file admission for each bundle input; fails_when=FIFO open blocks, returns another diagnostic, or calls observer; no_claim=protection from concurrent path replacement
         Assert.Equal("ASDEPLOY171", result.DiagnosticCode);
         Assert.Null(observer.Request);
-        // gstack-timing-ok: FIFO rejection must finish before the independently delayed 1s opener; this bound detects blocking open, not throughput.
-        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(750), $"FIFO rejection took {stopwatch.Elapsed}.");
     }
 
     [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]

@@ -116,7 +116,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             var proofRoot = TestPathUtils.PathUnder(scratch, "proof");
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var result = await ValidationProgram.RunAsync(
-                ["--operation", "reuse-package-proof", "--feed", feed, "--version", "0.1.0-test",
+                ["reuse-package-proof", "--feed", feed, "--version", "0.1.0-test",
                     "--output", proofRoot, "--dotnet", TestDotnetHost.ResolveExisting(), "--source-commit",
                     "0123456789abcdef0123456789abcdef01234567"], deadline.Token);
 
@@ -169,7 +169,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
 
             progress?.Record("consumer-proof", "started");
             var result = await ValidationProgram.RunAsync(
-                ["--operation", "reuse-package-proof", "--feed", feed, "--version", version,
+                ["reuse-package-proof", "--feed", feed, "--version", version,
                     "--output", proofRoot, "--dotnet", dotnet, "--source-commit", commit], deadline.Token);
             progress?.Record("consumer-proof", "completed", result);
             var reportPath = TestPathUtils.PathUnder(proofRoot, "proof.json");

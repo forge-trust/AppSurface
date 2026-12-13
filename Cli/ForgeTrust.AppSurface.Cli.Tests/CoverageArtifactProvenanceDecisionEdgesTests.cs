@@ -17,7 +17,7 @@ public sealed class CoverageArtifactProvenanceDecisionEdgesTests
     public async Task FailedStatusProbeKeepsRevisionWithoutPublishingExceptionText(string failure)
     {
         var calls = 0;
-        var reader = new CoverageArtifactProvenanceReader((_, _, _, _) =>
+        var reader = new CoverageArtifactProvenanceReader((_, _, _) =>
         {
             if (++calls == 1) return Task.FromResult<string?>(new string('a', 40));
             throw failure switch
@@ -44,7 +44,7 @@ public sealed class CoverageArtifactProvenanceDecisionEdgesTests
     public async Task InvalidHeadDoesNotAttemptStatus(string? head)
     {
         var calls = 0;
-        var reader = new CoverageArtifactProvenanceReader((_, _, _, _) => { calls++; return Task.FromResult(head); });
+        var reader = new CoverageArtifactProvenanceReader((_, _, _) => { calls++; return Task.FromResult(head); });
         var result = await reader.ReadAsync("unused", new(null, "unknown", "configuration"));
         Assert.Equal(1, calls);
         Assert.Null(result.GitRevisionFingerprint);

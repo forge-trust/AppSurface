@@ -8,16 +8,16 @@ Canonical emitted plan and manifest snapshots are described by the versioned [1.
 
 ## Maintaining the JSON Schemas
 
-The 1.2 schema is a complete, standalone JSON document generated from the 1.1 schema and the checked-in overlay at `Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.2.overlay.json`. The generator uses the repository's .NET maintenance validator and `System.Text.Json.Nodes`. The published schema is suitable for offline consumers, and the overlay remains a repository maintenance input.
+The 1.2 schema is a complete, standalone JSON document generated from the 1.1 schema and the checked-in overlay at `Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.2.overlay.json`. The [repository validator](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#maintain-the-contract-schemas) composes it with `System.Text.Json.Nodes`. The published schema is suitable for offline consumers, and the overlay remains a repository maintenance input.
 
 Run these commands from the repository root to regenerate the 1.2 schema and verify its exact checked-in bytes:
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- --operation schema-generate --repository .
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- --operation schema-verify --repository .
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- schema-generate --repository .
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation/ForgeTrust.AppSurface.Evidence.Validation.csproj -- schema-verify --repository .
 ```
 
-Both commands accept `--operation` and an optional `--repository` path, which defaults to the current directory. They report invalid schema options and repository paths on standard error and exit `1`.
+Both commands accept an optional `--repository` path, which defaults to the current directory. They exit `2` for usage errors and `1` for schema input errors, output file errors, or schema drift. Diagnostics go to standard error.
 
 Generation writes UTF-8 with LF line endings on every platform, even when the inputs use CRLF. The 1.1 source schema and each overlay operation must use unique JSON property names and valid Unicode at every nesting level. Overlay paths use `~0` for a literal tilde and `~1` for a literal slash in a property name. The `add` and `replace` operations require a `value` property and accept an explicit JSON `null`.
 

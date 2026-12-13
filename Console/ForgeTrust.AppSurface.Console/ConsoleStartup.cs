@@ -1,6 +1,4 @@
-﻿using System.Reflection;
-using CliFx;
-using ForgeTrust.AppSurface.Core;
+﻿using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -49,17 +47,7 @@ public abstract class ConsoleStartup<TModule> : AppSurfaceStartup<TModule>
         // Allow subclasses to add their own services
         ConfigureAdditionalServices(context, services);
 
-        // Register the command types from the assembly of TModule
-        var commandTypes = GetCommandTypes(context.EntryPointAssembly);
-        foreach (var commandType in commandTypes)
-        {
-            // We use the ICommand interface to register the command types
-            // This allows us to resolve them later when the command service is started
-            services.AddTransient(typeof(ICommand), commandType);
-            // Register the command type itself so it can be resolved directly by CliFx
-            services.AddTransient(commandType);
-        }
-
+        services.AddCommands(context.EntryPointAssembly);
         services.AddSingleton<IOptionSuggester, LevenshteinOptionSuggester>();
         services.AddHostedService<CommandService>();
     }
@@ -115,16 +103,5 @@ public abstract class ConsoleStartup<TModule> : AppSurfaceStartup<TModule>
         _options = new();
         _configureOptions?.Invoke(_options);
         _optionsBuilt = true;
-    }
-
-
-    // This will ensure that we register all command types from the assembly of TModule
-    private IReadOnlyList<Type> GetCommandTypes(Assembly searchAssembly)
-    {
-        var commands = searchAssembly.GetTypes()
-            .Where(t => t.IsClass && !t.IsAbstract && typeof(ICommand).IsAssignableFrom(t))
-            .ToList();
-
-        return commands;
     }
 }
