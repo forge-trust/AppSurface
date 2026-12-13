@@ -396,16 +396,25 @@ internal static partial class PathPolicyVerifier
         IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
         CancellationToken cancellationToken, IReadOnlyCollection<string>? lateSourceCandidates = null)
     {
-        var result = new List<Occurrence>();
-        var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
-        var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
         var configBaseline = new PathPolicyConfigFixtureBaseline(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
-        foreach (var configuration in Configurations)
+        // Independent trees, scratch paths and fixture feeds allow both SDKs to make progress
+        // together. Join both before cleanup and merge in configuration order for stable diagnostics.
+        var scans = await Task.WhenAll(Configurations.Select(ScanConfigurationAsync));
+        var coveredPaths = scans.SelectMany(scan => scan.Covered);
+        // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
+        var missing = requiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
+        if (missing is not null)
+            throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
+        return (scans.SelectMany(scan => scan.Findings).ToList(), scans.SelectMany(scan => scan.Expanded).ToHashSet(StringComparer.Ordinal));
+
+        async Task<(List<Occurrence> Findings, HashSet<string> Expanded, HashSet<string> Covered)> ScanConfigurationAsync(string configuration)
         {
+            var result = new List<Occurrence>();
+            var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
             var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
                 PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration,
                 configBaseline);
-            coveredPaths.UnionWith(contexts.Select(context => context.Path));
+            var covered = contexts.Select(context => context.Path).ToHashSet(StringComparer.Ordinal);
             foreach (var context in contexts)
             {
                 if (context.ExpandedOwner || expandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
@@ -421,13 +430,8 @@ internal static partial class PathPolicyVerifier
                     result.Add(Occurrence.Create(context, finding, helper, cancellationToken));
                 }
             }
+            return (result, expandedPaths, covered);
         }
-
-        // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
-        var missing = requiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
-        if (missing is not null)
-            throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
-        return (result, expandedPaths);
     }
 
     private static (string? DeclarationId, string NestedSymbolName) FindContainingMember(

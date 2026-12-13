@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,12 +9,11 @@ using Microsoft.CodeAnalysis.Text;
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
-internal static class PathPolicyCompilation
+internal static partial class PathPolicyCompilation
 {
     private const string DefaultConfiguration = "Release";
     private const string EvaluationProperties =
-        "-getProperty:TargetFramework,TargetFrameworks,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot";
-    private const int MaximumEvaluationConcurrency = 4;
+        "-getProperty:TargetFramework,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot";
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromMinutes(5);
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
@@ -106,6 +104,8 @@ internal static class PathPolicyCompilation
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
         var loadedProjects = new Dictionary<(string Project, string Framework), LoadedProjectContext>();
 
+        await LoadProjectBatchesAsync(workspace, projectSelections, inventories, loadedProjects, cancellationToken)
+            .ConfigureAwait(false);
         foreach (var selection in projectSelections.OrderBy(item => item.Owner.ToString(), StringComparer.Ordinal))
         {
             var loaded = await GetProjectContextAsync(selection.ProjectPath, selection.TargetFramework).ConfigureAwait(false);
@@ -195,68 +195,38 @@ internal static class PathPolicyCompilation
     private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(CompilerWorkspace workspace,
         IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
     {
-        using var concurrency = new SemaphoreSlim(MaximumEvaluationConcurrency);
-        var results = new ConcurrentBag<ProjectInventory>();
-        await Task.WhenAll(projectPaths.Select(async projectPath =>
-        {
-            await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                results.Add(await EvaluateProjectAsync(workspace, projectPath, cancellationToken)
-                    .ConfigureAwait(false));
-            }
-            finally
-            {
-                concurrency.Release();
-            }
-        })).ConfigureAwait(false);
+        if (projectPaths.Count == 0)
+            return new Dictionary<string, ProjectInventory>(PathComparer);
 
-        return results.OrderBy(project => project.ProjectPath, PathComparer)
-            .ToDictionary(project => project.ProjectPath, PathComparer);
-    }
+        // Keep project paths out of the MSBuild command line and item syntax. The task evaluates
+        // every project with the snapshot's SDK, sharing imports but never running project targets.
+        const string stage = "path-policy-items";
+        var driver = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".proj");
+        var inputs = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".json");
+        var output = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".result.json");
+        await File.WriteAllTextAsync(driver, """
+            <Project>
+              <UsingTask TaskName="ForgeTrust.AppSurface.Evidence.Validation.PathPolicyInventoryTask"
+                         AssemblyFile="$(PathPolicyValidator)" />
+              <Target Name="Inventory">
+                <PathPolicyInventoryTask Input="$(MSBuildThisFileDirectory)path-policy-items.json"
+                                         Output="$(MSBuildThisFileDirectory)path-policy-items.result.json" />
+              </Target>
+            </Project>
+            """, cancellationToken);
+        var request = new PathPolicyInventoryRequest(workspace.SnapshotRoot, workspace.Configuration, projectPaths);
+        await File.WriteAllTextAsync(inputs, JsonSerializer.Serialize(request), cancellationToken);
+        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
+            ["msbuild", driver, "-nologo", "-verbosity:quiet", "-target:Inventory"], workspace.SnapshotRoot);
+        start.Environment["PathPolicyValidator"] = typeof(PathPolicyCompilation).Assembly.Location;
+        await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
+            "MSBuild item evaluation", workspace.Configuration, cancellationToken).ConfigureAwait(false);
+        var inventories = JsonSerializer.Deserialize<ProjectInventory[]>(
+            await File.ReadAllTextAsync(output, cancellationToken))!;
+        if (!projectPaths.SequenceEqual(inventories.Select(item => item.ProjectPath), PathComparer))
+            throw new InvalidOperationException("MSBuild returned an incomplete path-policy project inventory.");
 
-    private static async Task<ProjectInventory> EvaluateProjectAsync(CompilerWorkspace workspace, string projectPath,
-        CancellationToken cancellationToken)
-    {
-        var initial = await RunEvaluationAsync(workspace, projectPath, null, cancellationToken)
-            .ConfigureAwait(false);
-        var targetFrameworks = initial.TargetFrameworks;
-        var contexts = new List<ProjectEvaluationContext>();
-
-        if (targetFrameworks.Count > 1 || initial.TargetFramework.Length == 0 && targetFrameworks.Count > 0)
-        {
-            foreach (var framework in targetFrameworks)
-            {
-                var inner = await RunEvaluationAsync(workspace, projectPath, framework, cancellationToken)
-                    .ConfigureAwait(false);
-                contexts.Add(new(framework, inner.CompilePaths, inner.ProjectReferences));
-            }
-        }
-        else if (initial.TargetFramework.Length > 0)
-        {
-            contexts.Add(new(initial.TargetFramework, initial.CompilePaths, initial.ProjectReferences));
-        }
-
-        return new(projectPath, contexts);
-    }
-
-    private static Task<EvaluationOutput> RunEvaluationAsync(CompilerWorkspace workspace, string projectPath,
-        string? targetFramework, CancellationToken cancellationToken)
-    {
-        var relativeProject = RelativePath(workspace.SnapshotRoot, projectPath);
-        var stage = StageName("items", targetFramework is null ? relativeProject : relativeProject + "|" + targetFramework);
-        var arguments = new List<string>
-        {
-            "msbuild", projectPath, "-nologo", "-p:Configuration=" + workspace.Configuration,
-            "-getItem:Compile,ProjectReference", EvaluationProperties,
-        };
-        if (targetFramework is not null)
-            arguments.Add("-p:TargetFramework=" + targetFramework);
-        UseFixtureBuildContext(relativeProject, arguments);
-
-        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
-            operation: "MSBuild item evaluation", owner: relativeProject, cancellationToken);
+        return inventories.ToDictionary(project => project.ProjectPath, PathComparer);
     }
 
     private static async Task<LoadedProjectContext> LoadProjectContextAsync(CompilerWorkspace workspace, string projectPath,
@@ -360,7 +330,8 @@ internal static class PathPolicyCompilation
     }
 
     private static async Task<LoadedProjectContext> CreateLoadedContextAsync(CompilerWorkspace workspace, PathPolicyOwner owner,
-        EvaluationOutput output, string projectPath, CancellationToken cancellationToken)
+        EvaluationOutput output, string projectPath, CancellationToken cancellationToken,
+        Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences = null)
     {
         var ownerLabel = owner.ToString();
         if (output.CompilerArguments.Count == 0)
@@ -373,7 +344,7 @@ internal static class PathPolicyCompilation
             throw new InvalidOperationException($"Roslyn could not parse SDK compiler arguments for '{ownerLabel}': "
                 + string.Join("; ", parsedArguments.Errors.Select(error => error.ToString())));
 
-        var references = ResolveMetadataReferences(parsedArguments, projectDirectory, ownerLabel);
+        var references = ResolveMetadataReferences(parsedArguments, projectDirectory, ownerLabel, batchReferences);
 
         var generatedFilesDirectory = ResolveGeneratedFilesDirectory(output.CompilerGeneratedFilesOutputPath,
             projectPath, workspace.SnapshotRoot, workspace.ScratchRoot, ownerLabel);
@@ -398,7 +369,8 @@ internal static class PathPolicyCompilation
     }
 
     private static IReadOnlyList<MetadataReference> ResolveMetadataReferences(
-        CSharpCommandLineArguments arguments, string baseDirectory, string owner)
+        CSharpCommandLineArguments arguments, string baseDirectory, string owner,
+        Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences)
     {
         var resolved = new List<MetadataReference>(arguments.MetadataReferences.Length);
         foreach (var reference in arguments.MetadataReferences)
@@ -410,7 +382,13 @@ internal static class PathPolicyCompilation
 
             try
             {
-                resolved.Add(MetadataReference.CreateFromFile(referencePath, reference.Properties));
+                var key = (referencePath, reference.Properties);
+                if (batchReferences is null || !batchReferences.TryGetValue(key, out var metadata))
+                {
+                    metadata = MetadataReference.CreateFromFile(referencePath, reference.Properties);
+                    batchReferences?.Add(key, metadata);
+                }
+                resolved.Add(metadata);
             }
             catch (Exception exception) when (exception is IOException or BadImageFormatException or UnauthorizedAccessException)
             {
@@ -740,9 +718,6 @@ internal static class PathPolicyCompilation
         var properties = root.GetProperty("Properties");
         var items = root.GetProperty("Items");
         var targetFramework = ReadProperty(properties, "TargetFramework");
-        var targetFrameworks = ReadProperty(properties, "TargetFrameworks")
-            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray();
         var isTest = bool.TryParse(ReadProperty(properties, "IsTestProject"), out var testProject) && testProject;
         var compilePaths = ReadItemPaths(items.GetProperty("Compile"));
         var projectReferences = items.TryGetProperty("ProjectReference", out var references)
@@ -750,7 +725,7 @@ internal static class PathPolicyCompilation
         var compilerArguments = ReadItemIdentities(items, "CscCommandLineArgs");
         var generatedFilesPath = ReadProperty(properties, "CompilerGeneratedFilesOutputPath");
         var nugetPackageRoot = ReadProperty(properties, "NuGetPackageRoot");
-        return new(targetFramework, targetFrameworks, isTest, compilePaths, projectReferences,
+        return new(targetFramework, isTest, compilePaths, projectReferences,
             compilerArguments, generatedFilesPath, nugetPackageRoot);
     }
 
@@ -778,7 +753,7 @@ internal static class PathPolicyCompilation
     {
         // The evidence producer copies these authored consumers outside the repository template.
         // Preserve their own package props and lockfile, without importing monorepo build defaults.
-        if (project.StartsWith("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal))
+        if (PathPolicyInventoryTask.IsStandaloneConsumer(project))
             arguments.AddRange(["-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false"]);
         else if (project == "examples/file-based-console/Program.cs")
             // The published-package sample uses explicit SDK package directives outside the central package table.
@@ -806,6 +781,14 @@ internal static class PathPolicyCompilation
     private static async Task<EvaluationOutput> RunSdkEvaluationAsync(string stage, System.Diagnostics.ProcessStartInfo start,
         string logPath, TimeSpan timeout, string operation, string owner, CancellationToken cancellationToken)
     {
+        var json = await RunSdkAsync(stage, start, logPath, timeout, operation, owner, cancellationToken).ConfigureAwait(false);
+        return ParseEvaluation(json);
+    }
+
+    private static async Task<string> RunSdkAsync(string stage, System.Diagnostics.ProcessStartInfo start,
+        string logPath, TimeSpan timeout, string operation, string owner, CancellationToken cancellationToken,
+        IEnumerable<ProjectSelection>? batch = null)
+    {
         PackedProofProcess.Result process;
         try
         {
@@ -818,11 +801,12 @@ internal static class PathPolicyCompilation
         }
 
         if (process.ExitCode != 0)
-            throw ProcessFailure(operation, owner, process);
-        return ParseEvaluation(process.StandardOutput);
+            throw ProcessFailure(operation, owner, process, batch);
+        return process.StandardOutput;
     }
 
-    private static InvalidOperationException ProcessFailure(string operation, string owner, PackedProofProcess.Result process)
+    private static InvalidOperationException ProcessFailure(string operation, string owner, PackedProofProcess.Result process,
+        IEnumerable<ProjectSelection>? batch)
     {
         var diagnostic = process.LogPath is { } log && File.Exists(log)
             ? File.ReadLines(log).FirstOrDefault(line => line.Contains("error ", StringComparison.OrdinalIgnoreCase)
@@ -831,6 +815,10 @@ internal static class PathPolicyCompilation
         var detail = diagnostic is null
             ? "Verify the pinned SDK, the project's restore inputs and repository build prerequisites."
             : diagnostic.Trim();
+        // MSBuild appends the absolute project path to compiler errors. Identify that owner
+        // up front, before long diagnostics are truncated for display by the command.
+        if (batch?.FirstOrDefault(item => detail.Contains(item.ProjectPath, StringComparison.Ordinal)) is { } failed)
+            owner = failed.Owner.ToString();
         return new($"{operation} failed for '{owner}' with exit code {process.ExitCode}. {detail}");
     }
 
@@ -862,13 +850,20 @@ internal static class PathPolicyCompilation
     }
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);
-    private sealed record ProjectEvaluationContext(string TargetFramework, IReadOnlyList<string> CompilePaths,
-        IReadOnlyList<string> ProjectReferences);
-    private sealed record ProjectInventory(string ProjectPath, IReadOnlyList<ProjectEvaluationContext> Contexts);
     private sealed record ProjectSelection(string ProjectPath, string TargetFramework, PathPolicyOwner Owner, bool IsExpanded);
-    private sealed record EvaluationOutput(string TargetFramework, IReadOnlyList<string> TargetFrameworks, bool IsTest,
-        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> ProjectReferences, IReadOnlyList<string> CompilerArguments, string CompilerGeneratedFilesOutputPath,
-        string NuGetPackageRoot);
+
+    /// <summary>SDK evaluation data or the compiler response from a completed build.</summary>
+    /// <param name="TargetFramework">Framework evaluated by the SDK.</param>
+    /// <param name="IsTest">Whether the owner is an MSBuild test project.</param>
+    /// <param name="CompilePaths">Source items for discovery. Batch captures leave this empty.</param>
+    /// <param name="ProjectReferences">Project items for discovery. Batch captures leave this empty.</param>
+    /// <param name="CompilerArguments">Ordered arguments from CoreCompile, empty when compilation was skipped.</param>
+    /// <param name="CompilerGeneratedFilesOutputPath">Generated source directory as reported by the SDK.</param>
+    /// <param name="NuGetPackageRoot">Package cache root used by this build, when available.</param>
+    internal sealed record EvaluationOutput(string TargetFramework, bool IsTest,
+        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> ProjectReferences, IReadOnlyList<string> CompilerArguments,
+        string CompilerGeneratedFilesOutputPath, string NuGetPackageRoot);
+
     private sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
         CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
         IReadOnlySet<string> CompilerSourcePaths, CSharpCommandLineArguments Arguments);

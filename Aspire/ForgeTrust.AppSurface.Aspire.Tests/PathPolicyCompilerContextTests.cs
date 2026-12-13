@@ -559,6 +559,136 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_BatchesSharedDependenciesAndPreservesEachCompilerContext()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Shared Lib/Shared.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Target Name="RecordBuild" BeforeTargets="Build">
+                <WriteLinesToFile File="builds.txt" Lines="$(Configuration)" />
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, "Shared Lib/Shared.cs", "public class Shared { }");
+        WriteFile(snapshot, "Linked.cs", """
+            #if TEST_OWNER
+            public class TestOwner : Shared { }
+            #else
+            public class ProductionOwner : Shared { }
+            #endif
+            """);
+        foreach (var owner in new[] { "Production", "Tests" })
+        {
+            WriteFile(snapshot, $"{owner}/Consumer.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <IsTestProject Condition="'$(MSBuildProjectName)' == 'Consumer' and $(MSBuildProjectDirectory.EndsWith('Tests'))">true</IsTestProject>
+                    <DefineConstants Condition="'$(IsTestProject)' == 'true'">$(DefineConstants);TEST_OWNER</DefineConstants>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <ProjectReference Include="../Shared Lib/Shared.csproj" />
+                    <Compile Include="../Linked.cs" />
+                  </ItemGroup>
+                  <Target Name="RemoveAfterCompilation" AfterTargets="Build">
+                    <ItemGroup><Compile Remove="../Linked.cs" /></ItemGroup>
+                  </Target>
+                </Project>
+                """);
+        }
+
+        Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync() =>
+            PathPolicyCompilation.LoadAsync(snapshot, ["Shared Lib/Shared.cs", "Linked.cs"],
+                TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        var contexts = await LoadAsync();
+
+        Assert.Equal(["Release"], File.ReadAllLines(TestPathUtils.PathUnder(snapshot, "Shared Lib", "builds.txt")));
+        var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
+        Assert.Single(Directory.EnumerateFiles(logs, "path-policy-items*.log"));
+        Assert.Single(Directory.EnumerateFiles(logs, "path-policy-batch-*.log"));
+        Assert.Empty(Directory.EnumerateFiles(logs, "path-policy-compile-*.log"));
+        Assert.Equal(["ProductionOwner", "TestOwner", "Shared"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal([false, true, false], contexts.Select(context => context.IsTest));
+        Assert.All(contexts, context => Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
+            item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+
+        // Incremental builds can omit compiler arguments. A second pass must still bind every owner.
+        var warm = await LoadAsync();
+        Assert.Equal(contexts.Select(context => context.Owner), warm.Select(context => context.Owner));
+        Assert.Equal(contexts.Select(GetDeclaredTypeName), warm.Select(GetDeclaredTypeName));
+    }
+
+    [Fact]
+    public async Task LoadAsync_PreservesCustomImportsOnUnselectedDependencies()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <CustomAfterMicrosoftCommonTargets>$(MSBuildProjectDirectory)/Library.targets</CustomAfterMicrosoftCommonTargets>
+              </PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Library.targets", """
+            <Project>
+              <PropertyGroup><DefineConstants>$(DefineConstants);LIBRARY_IMPORT</DefineConstants></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Library.cs", """
+            #if !LIBRARY_IMPORT
+            #error The dependency's own import must run
+            #endif
+            public class Library { }
+            """);
+        foreach (var name in new[] { "First", "Second" })
+        {
+            WriteFile(snapshot, $"{name}/Owner.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../Library/Library.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} : Library {{ }}");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["First/Source.cs", "Second/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["First", "Second"], contexts.Select(GetDeclaredTypeName));
+    }
+
+    [Fact]
+    public async Task LoadAsync_FailsTheEntireBatchIfOneSelectedProjectCannotCompile()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        foreach (var name in new[] { "Valid", "Broken" })
+            WriteFile(snapshot, $"{name}/Owner.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+        WriteFile(snapshot, "Valid/Source.cs", "public class Valid { }");
+        WriteFile(snapshot, "Broken/Source.cs", "public class Broken : MissingBase { }");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyCompilation.LoadAsync(snapshot, ["Valid/Source.cs", "Broken/Source.cs"],
+                TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Contains("SDK compiler-context acquisition failed for 'Broken/Owner.csproj|net10.0|Release'", error.Message,
+            StringComparison.Ordinal);
+        Assert.Contains("MissingBase", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task LoadAsync_ExpandsMultiTargetProjectReferencesAndCapturesWarmCompilerArguments()
     {
         using var scratch = new ScratchDirectory();

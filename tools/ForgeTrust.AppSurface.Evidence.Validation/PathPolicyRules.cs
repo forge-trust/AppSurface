@@ -49,9 +49,9 @@ internal static partial class PathPolicyRules
         var framework = FrameworkSymbols.Create(model.Compilation);
         var findings = new Dictionary<FindingKey, PathPolicyFinding>();
 
-        ScanDirectPathCalls(root, model, framework, findings, cancellationToken);
-
-        new PathPolicyFlowScanner(model, framework, findings, cancellationToken).Scan(root);
+        var flow = new PathPolicyFlowScanner(model, framework, findings, cancellationToken);
+        ScanDirectPathCalls(root, model, framework, findings, flow, cancellationToken);
+        flow.Scan();
 
         return findings.Values
             .OrderBy(finding => finding.Source.SpanStart)
@@ -65,6 +65,7 @@ internal static partial class PathPolicyRules
         SemanticModel model,
         FrameworkSymbols framework,
         Dictionary<FindingKey, PathPolicyFinding> findings,
+        PathPolicyFlowScanner flow,
         CancellationToken cancellationToken)
     {
         foreach (var syntax in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
@@ -100,9 +101,14 @@ internal static partial class PathPolicyRules
                 continue;
             }
 
+            // These are the only invocations that can emit a flow finding. Keep the
+            // entire enclosing body so upstream assignments and guards remain visible.
+            if (framework.IsFileSystemMethod(method))
+                flow.Include(syntax);
             if (!IsTwoArgumentFullPath(method, framework))
                 continue;
 
+            flow.Include(syntax);
             var child = FindArgument(invocation, 0);
             if (IsStaticallyRelative(child.Value.Syntax, model))
                 AddFinding(findings, CreateFullPathFinding(invocation, child));

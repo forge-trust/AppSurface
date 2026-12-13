@@ -20,31 +20,34 @@ internal static partial class PathPolicyRules
         private const string InterpolationRule = "HandBuiltPath.Interpolation";
         private const string ConcatenationRule = "HandBuiltPath.Concatenation";
 
-        internal void Scan(SyntaxNode root)
+        private readonly HashSet<SyntaxNode> _roots = [];
+
+        /// <summary>Includes all possible graph roots enclosing a bound filesystem use or two-argument GetFullPath.</summary>
+        /// <remarks>A local function or lambda needs the containing graph. Top-level statements share the compilation unit.</remarks>
+        internal void Include(InvocationExpressionSyntax invocation)
         {
-            foreach (var graph in CreateRootGraphs(root))
-                ScanGraphAndNestedFunctions(graph);
+            foreach (var node in invocation.Ancestors())
+            {
+                if (node is GlobalStatementSyntax)
+                    _roots.Add(node.Parent!);
+                else if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or EqualsValueClauseSyntax
+                         or ArrowExpressionClauseSyntax)
+                    _roots.Add(node);
+            }
         }
 
-        private IEnumerable<ControlFlowGraph> CreateRootGraphs(SyntaxNode root)
+        /// <summary>Scans each selected graph once, including nested functions and exception routes.</summary>
+        internal void Scan()
         {
-            if (root.DescendantNodes().OfType<GlobalStatementSyntax>().Any())
-            {
-                var topLevelGraph = ControlFlowGraph.Create(root, model, cancellationToken);
-                if (topLevelGraph is not null)
-                    yield return topLevelGraph;
-            }
-
-            foreach (var declaration in root.DescendantNodes().Where(node =>
-                         node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or EqualsValueClauseSyntax
-                             or ArrowExpressionClauseSyntax))
+            foreach (var declaration in _roots.OrderBy(node => node.SpanStart))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (model.GetOperation(declaration, cancellationToken) is not { Parent: null })
+                if (declaration is not CompilationUnitSyntax
+                    && model.GetOperation(declaration, cancellationToken) is not { Parent: null })
                     continue;
                 var graph = ControlFlowGraph.Create(declaration, model, cancellationToken);
                 if (graph is not null)
-                    yield return graph;
+                    ScanGraphAndNestedFunctions(graph);
             }
         }
 
