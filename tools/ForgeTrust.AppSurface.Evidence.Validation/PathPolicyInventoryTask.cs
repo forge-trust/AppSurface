@@ -13,7 +13,7 @@ internal sealed record PathPolicyInventoryRequest(string Root, string Configurat
 /// <summary>Evaluated items for a single target framework before any build targets run.</summary>
 /// <param name="TargetFramework">Framework used for compiler capture.</param>
 /// <param name="CompilePaths">Absolute paths of the evaluated Compile items, including links.</param>
-/// <param name="ProjectReferences">Absolute paths of project dependencies in this framework.</param>
+/// <param name="ProjectReferences">Dependencies visible when built directly or as a single-target project reference.</param>
 internal sealed record ProjectEvaluationContext(string TargetFramework, string[] CompilePaths, string[] ProjectReferences);
 
 /// <summary>All evaluated frameworks of a project, including an empty list for a project with no framework.</summary>
@@ -73,34 +73,35 @@ public sealed class PathPolicyInventoryTask : ITask
 
     private static ProjectInventory Evaluate(ProjectCollection collection, string project, string relative, string configuration)
     {
-        var settings = PathPolicyBuildSettings.ForEvaluation(relative, configuration);
-        var initial = collection.LoadProject(project, settings.GlobalProperties(), toolsVersion: null);
+        var settings = PathPolicyBuildSettings.ForCapture(project, relative, configuration);
+        var initial = collection.LoadProject(project, settings.CaptureProperties(), toolsVersion: null);
         var target = initial.GetPropertyValue("TargetFramework");
         var targets = initial.GetPropertyValue("TargetFrameworks")
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        // Early imports see TargetFramework when we capture an owner directly. MSBuild can
+        // drop it when building the same project as a reference. Preserve both graphs.
+        var canBatch = targets.Length == 0 && target.Length > 0 && SupportsCaptureImport(initial);
         var contexts = new List<ProjectEvaluationContext>();
-        if (targets.Length > 1 || target.Length == 0 && targets.Length > 0)
+        string[] frameworks = target.Length > 0 && targets.Length <= 1 ? [target] : targets;
+        foreach (var framework in frameworks)
         {
-            foreach (var framework in targets)
-            {
-                var inner = settings with { TargetFramework = framework };
-                contexts.Add(ReadItems(collection.LoadProject(project, inner.GlobalProperties(), toolsVersion: null), framework));
-            }
+            var inner = settings with { TargetFramework = framework };
+            var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
+            canBatch = canBatch && SupportsCaptureImport(effective);
+            var references = Paths(effective, "ProjectReference");
+            if (targets.Length == 0)
+                references = references.Union(Paths(initial, "ProjectReference"), StringComparer.Ordinal);
+            contexts.Add(new(framework, Paths(effective, "Compile").ToArray(), references.ToArray()));
         }
-        else if (target.Length > 0)
-            contexts.Add(ReadItems(initial, target));
 
-        var canBatch = targets.Length == 0 && initial.GetPropertyValue("UsingMicrosoftNETSdk") == "true"
-            && !initial.Imports.Any(import => import.ImportingElement.Project == "$(CustomAfterMicrosoftCommonTargets)");
         return new(project, canBatch, contexts);
     }
 
-    private static ProjectEvaluationContext ReadItems(Project project, string framework)
-    {
-        return new(framework, Paths("Compile"), Paths("ProjectReference"));
+    private static bool SupportsCaptureImport(Project project) =>
+        project.GetPropertyValue("UsingMicrosoftNETSdk") == "true"
+        && !project.Imports.Any(import => import.ImportingElement.Project == "$(CustomAfterMicrosoftCommonTargets)");
 
-        string[] Paths(string itemType) => project.GetItems(itemType)
-            .Select(item => item.GetMetadataValue("FullPath")).ToArray();
-    }
+    private static IEnumerable<string> Paths(Project project, string itemType) =>
+        project.GetItems(itemType).Select(item => item.GetMetadataValue("FullPath"));
 }

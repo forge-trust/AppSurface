@@ -600,6 +600,62 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Single(Directory.EnumerateFiles(logs, batch ? "path-policy-batch-*.log" : "path-policy-compile-*.log"));
     }
 
+    [Theory]
+    [InlineData("'$(TargetFramework)' == 'net10.0'")]
+    [InlineData("'$(TargetFramework)' == 'net10.0' and '$(ProvideCommandLineArgs)' == 'true' and '$(EmitCompilerGeneratedFiles)' == 'true'")]
+    public async Task LoadAsync_PreservesFrameworkConditionalImportsAndExcludesReferencingProjectsFromBatches(string condition)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        foreach (var name in new[] { "Library", "Consumer", "Unrelated" })
+            WriteFile(snapshot, $"{name}/{name}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+        WriteFile(snapshot, "Library/Directory.Build.props", $"""
+            <Project>
+              <PropertyGroup Condition="{condition}">
+                <CustomAfterMicrosoftCommonTargets>$(MSBuildThisFileDirectory)Extra.targets</CustomAfterMicrosoftCommonTargets>
+              </PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Extra.targets", """
+            <Project>
+              <PropertyGroup><DefineConstants>$(DefineConstants);CUSTOM_IMPORT</DefineConstants></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Source.cs", """
+            public class Library
+            {
+            #if CUSTOM_IMPORT
+                public string Build(string root) => System.IO.Path.Combine(root, "child");
+            #endif
+            }
+            """);
+        WriteFile(snapshot, "Consumer/Directory.Build.props", """
+            <Project>
+              <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+                <ProjectReference Include="../Library/Library.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Consumer/Source.cs", "public class Consumer : Library { }");
+        WriteFile(snapshot, "Unrelated/Source.cs", "public class Unrelated { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            ["Library/Source.cs", "Consumer/Source.cs", "Unrelated/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        var library = Assert.Single(contexts, context => context.Path == "Library/Source.cs");
+        var finding = Assert.Single(PathPolicyRules.Scan(library.Model, CancellationToken.None));
+        Assert.Equal("Path.Combine", finding.Rule);
+        Assert.Equal(["Consumer", "Library", "Unrelated"], contexts.Select(GetDeclaredTypeName));
+        var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
+        Assert.Empty(Directory.EnumerateFiles(logs, "path-policy-batch-*.log"));
+    }
+
     [Fact]
     public async Task LoadAsync_KeepsDifferentFrameworksOutOfTheSameBatch()
     {
@@ -702,18 +758,20 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(contexts.Select(GetDeclaredTypeName), warm.Select(GetDeclaredTypeName));
     }
 
-    [Fact]
-    public async Task LoadAsync_PreservesCustomImportsOnUnselectedDependencies()
+    [Theory]
+    [InlineData("true")]
+    [InlineData("'$(TargetFramework)' == ''")]
+    public async Task LoadAsync_PreservesCustomImportsOnUnselectedDependencies(string condition)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
         var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        WriteFile(snapshot, "Library/Library.csproj", """
+        WriteFile(snapshot, "Library/Library.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net10.0</TargetFramework>
+              <PropertyGroup Condition="{condition}">
                 <CustomAfterMicrosoftCommonTargets>$(MSBuildProjectDirectory)/Library.targets</CustomAfterMicrosoftCommonTargets>
               </PropertyGroup>
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
             </Project>
             """);
         WriteFile(snapshot, "Library/Library.targets", """

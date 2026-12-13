@@ -24,20 +24,18 @@ internal readonly record struct PathPolicyBuildSettings(
     /// <param name="input">Absolute project or script path in the snapshot.</param>
     /// <param name="entry">Normalized repository-relative entry path.</param>
     /// <param name="configuration">Requested build configuration.</param>
-    /// <param name="framework">Evaluated project framework. File-based programs choose their own.</param>
-    /// <param name="fixtureFeed">An isolated package fixture supplies its own lock and must build individually.</param>
-    /// <returns>Settings for a completed compiler build, including early imports conditioned on the framework.</returns>
+    /// <param name="framework">Explicit target, omitted during discovery and for file-based programs.</param>
+    /// <returns>Compiler settings for inventory and build. Isolated package fixtures supply their own locks.</returns>
     internal static PathPolicyBuildSettings ForCapture(string input, string entry, string configuration,
-        string? framework = null, PathPolicyFixtureFeed? fixtureFeed = null) =>
+        string? framework = null) =>
         ForEvaluation(entry, configuration) with
         {
             TargetFramework = framework,
-            Locked = fixtureFeed is null && File.Exists(PathUtils.PathUnder(Path.GetDirectoryName(input)!, "packages.lock.json")),
+            Locked = PathPolicyFixtureFeed.GetPackageFamily(entry) is null
+                && File.Exists(PathUtils.PathUnder(Path.GetDirectoryName(input)!, "packages.lock.json")),
         };
 
-    /// <summary>Creates a fresh property map for MSBuild evaluation or the equivalent SDK command line.</summary>
-    /// <returns>Global properties visible before the SDK imports Directory.Build.props.</returns>
-    internal Dictionary<string, string> GlobalProperties()
+    private Dictionary<string, string> GlobalProperties()
     {
         var properties = new Dictionary<string, string> { ["Configuration"] = Configuration };
         if (!string.IsNullOrEmpty(TargetFramework))
@@ -52,21 +50,30 @@ internal readonly record struct PathPolicyBuildSettings(
         return properties;
     }
 
-    /// <summary>Starts an SDK evaluation with the same properties as the in-process inventory.</summary>
-    /// <param name="input">Absolute SDK project, traversal driver or file-based entry path.</param>
+    /// <summary>Creates the compiler property map used to check imports before installing the batch capture hook.</summary>
+    /// <returns>A fresh map of the global properties common to inventory and compiler builds.</returns>
+    internal Dictionary<string, string> CaptureProperties()
+    {
+        var properties = GlobalProperties();
+        properties["ProvideCommandLineArgs"] = "true";
+        properties["EmitCompilerGeneratedFiles"] = "true";
+        if (Locked)
+            properties["RestoreLockedMode"] = "true";
+        return properties;
+    }
+
+    /// <summary>Starts a file-based SDK item query without requesting compilation or locked restore.</summary>
+    /// <param name="input">Absolute file-based entry path.</param>
     /// <returns>Mutable arguments for adding the caller's item or property queries.</returns>
     internal List<string> EvaluationArguments(string input) =>
-        ["build", input, .. GlobalProperties().Select(property => $"-p:{property.Key}={property.Value}")];
+        ["build", input, .. PropertyArguments(GlobalProperties())];
 
     /// <summary>Requests a normal Build with the compiler inputs needed for semantic analysis.</summary>
     /// <param name="input">Absolute SDK project, traversal driver or file-based entry path.</param>
     /// <returns>Mutable arguments for adding the capture transport or isolated fixture feed.</returns>
-    internal List<string> CaptureArguments(string input)
-    {
-        var arguments = EvaluationArguments(input);
-        arguments.AddRange(["-t:Build", "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true"]);
-        if (Locked)
-            arguments.Add("-p:RestoreLockedMode=true");
-        return arguments;
-    }
+    internal List<string> CaptureArguments(string input) =>
+        ["build", input, "-t:Build", .. PropertyArguments(CaptureProperties())];
+
+    private static IEnumerable<string> PropertyArguments(Dictionary<string, string> properties) =>
+        properties.Select(property => $"-p:{property.Key}={property.Value}");
 }

@@ -198,10 +198,10 @@ internal static partial class PathPolicyCompilation
 
         // Keep project paths out of the MSBuild command line and item syntax. The task evaluates
         // every project with the snapshot's SDK, sharing imports but never running project targets.
-        const string stage = "path-policy-items";
-        var driver = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".proj");
-        var inputs = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".json");
-        var output = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".result.json");
+        var stage = new SdkStage("path-policy-items", EvaluationTimeout, "MSBuild item evaluation", workspace.Configuration);
+        var driver = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".proj");
+        var inputs = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".json");
+        var output = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".result.json");
         await File.WriteAllTextAsync(driver, """
             <Project>
               <UsingTask TaskName="ForgeTrust.AppSurface.Evidence.Validation.PathPolicyInventoryTask"
@@ -217,8 +217,7 @@ internal static partial class PathPolicyCompilation
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
             ["msbuild", driver, "-nologo", "-verbosity:quiet", "-target:Inventory"], workspace.SnapshotRoot);
         start.Environment["PathPolicyValidator"] = typeof(PathPolicyCompilation).Assembly.Location;
-        await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
-            "MSBuild item evaluation", workspace.Configuration, cancellationToken).ConfigureAwait(false);
+        await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
         var inventories = JsonSerializer.Deserialize<ProjectInventory[]>(
             await File.ReadAllTextAsync(output, cancellationToken))!;
         if (!projectPaths.SequenceEqual(inventories.Select(item => item.ProjectPath), PathComparer))
@@ -233,19 +232,18 @@ internal static partial class PathPolicyCompilation
         var relativeProject = RelativePath(workspace.SnapshotRoot, projectPath);
         var owner = CreateOwner(relativeProject, targetFramework, workspace.Configuration);
         var ownerLabel = owner.ToString();
-        var stage = StageName("compile", ownerLabel);
+        var stage = new SdkStage(StageName("compile", ownerLabel), CompilationTimeout,
+            "SDK compiler-context acquisition", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
         var fixtureFeed = PathPolicyFixtureFeed.GetPackageFamily(relativeProject) is { } family
             ? await workspace.GetFixtureFeedAsync(family, cancellationToken).ConfigureAwait(false)
             : null;
-        var settings = PathPolicyBuildSettings.ForCapture(projectPath, relativeProject, workspace.Configuration,
-            targetFramework, fixtureFeed);
+        var settings = PathPolicyBuildSettings.ForCapture(projectPath, relativeProject, workspace.Configuration, targetFramework);
         var arguments = settings.CaptureArguments(projectPath);
         fixtureFeed?.AddCompilerArguments(relativeProject, arguments);
 
-        var output = await CaptureCompilerArgumentsAsync(workspace, stage, ownerLabel,
-            "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
+        var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
         return await CreateLoadedContextAsync(workspace, owner, output, projectPath, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -255,39 +253,41 @@ internal static partial class PathPolicyCompilation
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
-        var stage = StageName("script", scriptRelative);
+        var stage = new SdkStage(StageName("script", scriptRelative), CompilationTimeout,
+            "File-based compiler-context acquisition", scriptRelative);
         var settings = PathPolicyBuildSettings.ForCapture(scriptPath, scriptRelative, workspace.Configuration);
         var arguments = settings.CaptureArguments(scriptPath);
         arguments.AddRange(["--artifacts-path", artifacts]);
 
-        var output = await CaptureCompilerArgumentsAsync(workspace, stage, scriptRelative,
-            "File-based compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
+        var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
         var owner = CreateOwner(scriptRelative, output.TargetFramework, workspace.Configuration);
         return await CreateLoadedContextAsync(workspace, owner, output, scriptPath, cancellationToken)
             .ConfigureAwait(false);
     }
 
     private static async Task<CompilerCapture> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
-        string stage, string owner, string operation, List<string> arguments,
-        CancellationToken cancellationToken)
+        SdkStage stage, List<string> arguments, CancellationToken cancellationToken)
     {
         arguments.AddRange(["-getItem:CscCommandLineArgs",
             "-getProperty:TargetFramework,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot"]);
-        var output = await BuildAsync(stage + ".log", operation).ConfigureAwait(false);
+        var output = await BuildAsync(stage).ConfigureAwait(false);
         if (output.CompilerArguments.Count > 0)
             return output;
 
         // A prior build can let CoreCompile run incrementally without returning any arguments.
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
-        var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".missing");
+        var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".missing");
         arguments.Add("-p:NonExistentFile=" + forceOutput);
-        return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
+        return await BuildAsync(stage with
+        {
+            Name = stage.Name + "-capture",
+            Operation = stage.Operation + " (forced capture)",
+        }).ConfigureAwait(false);
 
-        async Task<CompilerCapture> BuildAsync(string log, string operationName)
+        async Task<CompilerCapture> BuildAsync(SdkStage attempt)
         {
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-            var json = await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, log), CompilationTimeout,
-                operationName, owner, cancellationToken).ConfigureAwait(false);
+            var json = await RunSdkAsync(attempt, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
             return ParseCompilerCapture(json);
         }
     }
@@ -297,14 +297,14 @@ internal static partial class PathPolicyCompilation
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
-        var stage = StageName("script-items", scriptRelative);
+        var stage = new SdkStage(StageName("script-items", scriptRelative), EvaluationTimeout,
+            "File-based SDK item evaluation", scriptRelative);
         var settings = PathPolicyBuildSettings.ForEvaluation(scriptRelative, workspace.Configuration);
         var arguments = settings.EvaluationArguments(scriptPath);
         arguments.AddRange(["--artifacts-path", artifacts, "-getItem:Compile,ProjectReference", "-getProperty:TargetFramework"]);
 
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-        var json = await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
-            "File-based SDK item evaluation", scriptRelative, cancellationToken).ConfigureAwait(false);
+        var json = await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         var items = document.RootElement.GetProperty("Items");
         return new(ReadProperty(document.RootElement.GetProperty("Properties"), "TargetFramework"),
@@ -739,29 +739,38 @@ internal static partial class PathPolicyCompilation
     private static string Hash(string value)
         => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..16];
 
-    private static async Task<string> RunSdkAsync(string stage, System.Diagnostics.ProcessStartInfo start,
-        string logPath, TimeSpan timeout, string operation, string owner, CancellationToken cancellationToken,
-        IEnumerable<ProjectSelection>? batch = null)
+    /// <summary>Execution limits and failure attribution for one SDK invocation.</summary>
+    /// <param name="Name">Stable stage identifier and log filename stem within this configuration.</param>
+    /// <param name="Timeout">Maximum duration of this attempt, independent of caller cancellation.</param>
+    /// <param name="Operation">Diagnostic label identifying the work that failed.</param>
+    /// <param name="Subject">Owner or configuration to report when a diagnostic has no more specific owner.</param>
+    /// <param name="ResolveOwner">Optional lookup from the complete diagnostic to a more specific compiler owner.</param>
+    private sealed record SdkStage(string Name, TimeSpan Timeout, string Operation, string Subject,
+        Func<string, string?>? ResolveOwner = null)
     {
+        /// <summary>Reports the most specific available owner before the command truncates a long diagnostic.</summary>
+        internal InvalidOperationException Failure(int exitCode, string detail) =>
+            new($"{Operation} failed for '{ResolveOwner?.Invoke(detail) ?? Subject}' with exit code {exitCode}. {detail}");
+    }
+
+    private static async Task<string> RunSdkAsync(SdkStage stage, System.Diagnostics.ProcessStartInfo start,
+        string logDirectory, CancellationToken cancellationToken)
+    {
+        var logPath = PathUtils.PathUnder(logDirectory, stage.Name + ".log");
         PackedProofProcess.Result process;
         try
         {
-            process = await PackedProofProcess.RunAsync(stage, start, logPath, cancellationToken, timeout)
+            process = await PackedProofProcess.RunAsync(stage.Name, start, logPath, cancellationToken, stage.Timeout)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"Compiler context stage '{stage}' timed out after {timeout}.");
+            throw new InvalidOperationException($"Compiler context stage '{stage.Name}' timed out after {stage.Timeout}.");
         }
 
-        if (process.ExitCode != 0)
-            throw ProcessFailure(operation, owner, process, batch);
-        return process.StandardOutput;
-    }
+        if (process.ExitCode == 0)
+            return process.StandardOutput;
 
-    private static InvalidOperationException ProcessFailure(string operation, string owner, PackedProofProcess.Result process,
-        IEnumerable<ProjectSelection>? batch)
-    {
         var diagnostic = process.LogPath is { } log && File.Exists(log)
             ? File.ReadLines(log).FirstOrDefault(line => line.Contains("error ", StringComparison.OrdinalIgnoreCase)
                 || line.Contains("error:", StringComparison.OrdinalIgnoreCase))
@@ -769,11 +778,7 @@ internal static partial class PathPolicyCompilation
         var detail = diagnostic is null
             ? "Verify the pinned SDK, the project's restore inputs and repository build prerequisites."
             : diagnostic.Trim();
-        // MSBuild appends the absolute project path to compiler errors. Identify that owner
-        // up front, before long diagnostics are truncated for display by the command.
-        if (batch?.FirstOrDefault(item => detail.Contains(item.ProjectPath, StringComparison.Ordinal)) is { } failed)
-            owner = failed.Owner.ToString();
-        return new($"{operation} failed for '{owner}' with exit code {process.ExitCode}. {detail}");
+        throw stage.Failure(process.ExitCode, detail);
     }
 
     /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
