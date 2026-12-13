@@ -4,6 +4,38 @@ namespace ForgeTrust.AppSurface.Testing.Tests;
 
 public sealed class TestGitCommandRunnerTests
 {
+    [Theory]
+    [InlineData(0, 1, "timeout")]
+    [InlineData(1, 0, "cleanupTimeout")]
+    public async Task RunAsync_RejectsAnInvalidDeadline(int seconds, int cleanupSeconds, string parameter)
+    {
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => TestGitCommandRunner.RunAsync(
+            Path.GetTempPath(), ["--version"], TimeSpan.FromSeconds(seconds), TimeSpan.FromSeconds(cleanupSeconds)));
+
+        Assert.Equal(parameter, exception.ParamName);
+    }
+
+    [Fact]
+    public async Task RunAsync_ConfirmsCleanupWhenGitIsStillRunningAtTheDeadline()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+            return;
+
+        var root = Directory.CreateTempSubdirectory("appsurface-git-timeout-");
+        try
+        {
+            var exception = await Assert.ThrowsAsync<TimeoutException>(() => TestGitCommandRunner.RunAsync(
+                root.FullName, ["-c", "alias.wait-for-timeout=!exec sleep 30", "wait-for-timeout"],
+                TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), isolateSystemAndGlobalConfig: true));
+
+            Assert.IsType<TimeoutException>(exception.InnerException);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task RunAsync_ClosesInheritedOutputPipesAfterTimeout()
     {

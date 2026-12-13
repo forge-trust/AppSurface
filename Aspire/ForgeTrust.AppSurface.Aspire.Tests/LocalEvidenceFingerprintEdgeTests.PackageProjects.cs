@@ -194,6 +194,16 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Fact]
+    public void GeneratedDirectoryPaths_EmptyInventoryDoesNotExcludeFiles()
+    {
+        var generated = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths([], CancellationToken.None);
+        var path = TestPathUtils.PathUnder(Path.GetTempPath(), "src", "Project.csproj");
+
+        Assert.False(generated.Contains(path));
+        Assert.False(generated.ContainsDirectoryOrAncestor(path));
+    }
+
+    [Fact]
     public void GeneratedDirectoryPaths_ReusesSiblingScanAcrossRepeatedAliasLookups()
     {
         var parent = TestPathUtils.PathUnder(Path.GetTempPath(), "generated-directory-matcher");

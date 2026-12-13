@@ -339,6 +339,49 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         Assert.NotEqual(original.Digest, retargeted.Digest);
     }
 
+    [Theory]
+    [InlineData("exit 23")]
+    [InlineData("printf '%s\n' 'relative.config'")]
+    [InlineData("printf '%s\n' 'configuration unavailable' >&2")]
+    public async Task CaptureAsync_DeclinesReuseWhenNuGetCannotReportVerifiedPaths(string nugetCommand)
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var dotnet = await WriteStableDotnetAsync(repository);
+        var script = $$"""
+            #!/bin/sh
+            if [ "$*" = "nuget config paths" ]; then
+                {{nugetCommand}}
+                exit
+            fi
+            cat .git/sdk-info
+            """;
+        await File.WriteAllTextAsync(dotnet, script.ReplaceLineEndings("\n") + "\n");
+
+        var snapshot = await CaptureAsync(repository, dotnet);
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.NuGetConfigurationUnavailable, snapshot.Reason);
+    }
+
+    [Fact]
+    public async Task CaptureAsync_AllowsADeletedTrackedFileDuringVisibleInputInspection()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var dotnet = await WriteStableDotnetAsync(repository);
+        File.Delete(TestPathUtils.PathUnder(repository.Root, "baseline.txt"));
+
+        var snapshot = await CaptureAsync(repository, dotnet);
+
+        Assert.NotNull(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.None, snapshot.Reason);
+    }
+
     [Fact]
     public async Task BeginAsync_DeclinesReuseWhenReportedNuGetConfigChangesDuringArchiveHashing()
     {
