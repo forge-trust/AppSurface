@@ -21,7 +21,7 @@ internal sealed class PackedStorageProducer(ValidationSettings settings,
     private readonly List<object> _transcript = [];
 
     /// <inheritdoc />
-    public string Id => "packed-storage";
+    public string Id => EvidenceProducerCatalog.PackedStorageId;
 
     /// <inheritdoc />
     public async ValueTask<EvidenceProducerResult> ProduceAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
