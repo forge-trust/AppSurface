@@ -682,6 +682,54 @@ public class ExportSourceResolverTests
         Assert.Contains(Path.Combine(tempDir.FullPath, "bin", "razorwire-export"), capturedPublishArgs);
     }
 
+    [Theory]
+    [InlineData("razorwire-project-publish.lock", "already in use")]
+    [InlineData("publish", "isolated project publish directory already exists")]
+    public async Task ResolveLaunchRequestAsync_Should_Preserve_A_Preexisting_Private_Run(
+        string existingEntry,
+        string expectedMessage)
+    {
+        using var tempDir = new TempDirectory();
+        var projectPath = TestPathUtils.PathUnder(tempDir.FullPath, "MySite.csproj");
+        await File.WriteAllTextAsync(projectPath, "<Project />");
+        var run = TestPathUtils.PathUnder(tempDir.FullPath, "run");
+        Directory.CreateDirectory(run);
+        var existing = TestPathUtils.PathUnder(run, existingEntry);
+        if (existingEntry == "publish")
+        {
+            Directory.CreateDirectory(existing);
+            existing = TestPathUtils.PathUnder(existing, "owner.txt");
+        }
+
+        await File.WriteAllTextAsync(existing, "other-run");
+        var executor = A.Fake<ICommandExecutor>();
+        A.CallTo(() => executor.ExecuteCommandAsync(
+                A<string>._,
+                A<IReadOnlyList<string>>._,
+                A<string>._,
+                A<CancellationToken>._))
+            .Returns(new ProcessResult(0, "MySite", string.Empty));
+        var resolver = CreateResolver(
+            new FakeTargetAppProcessFactory(_ => new FakeTargetAppProcess()),
+            new ThrowingHttpClientFactory(),
+            executor);
+        var request = new ExportSourceRequest(ExportSourceKind.Project, projectPath, null, [], false)
+        {
+            PrivateRunDirectory = run
+        };
+
+        var error = await Assert.ThrowsAsync<CommandException>(() => resolver.ResolveLaunchRequestAsync(request));
+
+        Assert.Contains(expectedMessage, error.Message, StringComparison.Ordinal);
+        Assert.Equal("other-run", await File.ReadAllTextAsync(existing));
+        A.CallTo(() => executor.ExecuteCommandAsync(
+                A<string>._,
+                A<IReadOnlyList<string>>.That.Matches(args => args.Count != 0 && args[0] == "publish"),
+                A<string>._,
+                A<CancellationToken>._))
+            .MustNotHaveHappened();
+    }
+
     [Fact]
     public async Task ResolveLaunchRequestAsync_Should_Isolate_Concurrent_Project_Publishes()
     {

@@ -51,6 +51,10 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     [InlineData("absolute root")]
     [InlineData("dotdot root")]
     [InlineData("query root")]
+    [InlineData("fragment root")]
+    [InlineData("backslash root")]
+    [InlineData("relative root")]
+    [InlineData("long root")]
     public async Task RejectsAReceiptFromAnUnrelatedProcessOrRoot(string scenario)
     {
         var document = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "default", "/docs");
@@ -63,6 +67,10 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
             "absolute root" => document with { DocsRootPath = "//example.test/docs" },
             "dotdot root" => document with { DocsRootPath = "/docs/../other" },
             "query root" => document with { DocsRootPath = "/docs?preview=1" },
+            "fragment root" => document with { DocsRootPath = "/docs#preview" },
+            "backslash root" => document with { DocsRootPath = "/docs\\guide" },
+            "relative root" => document with { DocsRootPath = "docs" },
+            "long root" => document with { DocsRootPath = "/" + new string('a', 2048) },
             _ => throw new ArgumentOutOfRangeException(nameof(scenario))
         };
         await WriteAsync(document);
@@ -101,12 +109,53 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         Assert.Contains("denied anonymous access", failure.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ReportsD9DenialWhenTheHostDoesNotGiveAReason()
+    {
+        await WriteAsync(CreateExport() with { ExportEligible = false, Rejection = null });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+
+        Assert.Contains("not eligible for anonymous static export", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("unrecognized")]
+    [InlineData("99")]
+    public async Task RejectsUnknownRouteAliasKinds(string kind)
+    {
+        var document = CreateExport();
+        var guide = document.Routes![1];
+        var aliases = new AppSurfaceDocsProjectHandoffAlias[] { new("/docs/old-guide", "/docs/old-guide", kind) };
+        await WriteAsync(document with { Routes = [document.Routes[0], guide with { RecoveryAliases = aliases }] });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+
+        Assert.Contains("unknown route-alias kind", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RejectsCanonicalRouteCollisionsBeforeCrawling()
+    {
+        var document = CreateExport();
+        var guide = document.Routes![1];
+        await WriteAsync(document with { Routes = [document.Routes[0], guide, guide with { SourcePath = "duplicate.md" }] });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+
+        Assert.Contains("unsafe or ambiguous route manifest", failure.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("missing routes")]
     [InlineData("missing concepts")]
     [InlineData("missing diagnostics")]
     [InlineData("missing assets")]
     [InlineData("missing route root")]
+    [InlineData("unsafe route root")]
+    [InlineData("oversized viewer inventory")]
+    [InlineData("invalid viewer provider")]
+    [InlineData("long viewer identifier")]
     [InlineData("bad rewrite limit")]
     [InlineData("bad snapshot digest")]
     [InlineData("bad generation digest")]
@@ -133,6 +182,10 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
             "missing diagnostics" => document with { Diagnostics = null },
             "missing assets" => document with { Assets = null },
             "missing route root" => document with { RouteRootPath = null },
+            "unsafe route root" => document with { RouteRootPath = "//other.test/docs" },
+            "oversized viewer inventory" => document with { Assets = Enumerable.Repeat(asset, 4097).ToArray() },
+            "invalid viewer provider" => document with { Assets = [asset with { ProviderId = "likec4%2Fother" }] },
+            "long viewer identifier" => document with { Assets = [asset with { AssetId = new string('a', 129) }] },
             "bad rewrite limit" => document with { MaxRewrittenFileSizeBytes = 0 },
             "bad snapshot digest" => document with { SnapshotId = "invalid" },
             "bad generation digest" => document with { AssetGenerationId = "invalid" },
@@ -190,6 +243,49 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         var receipt = await ReadAsync(strict: true);
 
         Assert.Equal(diagnostic, Assert.Single(receipt.Diagnostics!));
+    }
+
+    [Fact]
+    public async Task RejectsALauncherWithoutAPrivateHandoffPath()
+    {
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            AppSurfaceDocsProjectHandoffReader.ReadAsync(
+                new HostProcess(string.Empty), "preview", null, false, null, CancellationToken.None));
+
+        Assert.Contains("private handoff path", failure.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RejectsASymbolicLinkEvenWhenTheTargetContainsAValidReceipt()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var target = TestPathUtils.PathUnder(_root.FullName, "outside-handoff.json");
+        var document = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "default", "/docs");
+        await File.WriteAllTextAsync(target, JsonSerializer.Serialize(document, HandoffJson));
+        File.CreateSymbolicLink(HandoffPath, target);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync("preview"));
+
+        Assert.Contains("symbolic link", failure.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ReadsAReceiptAtomicallyPublishedAfterTheChildStarts()
+    {
+        var staged = TestPathUtils.PathUnder(_root.FullName, "handoff.pending");
+        var document = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "default", "/docs");
+        await File.WriteAllTextAsync(staged, JsonSerializer.Serialize(document, HandoffJson));
+
+        var pending = ReadAsync("preview");
+        Assert.False(pending.IsCompleted);
+        File.Move(staged, HandoffPath);
+
+        var actual = await pending;
+        Assert.Equal(document, actual);
     }
 
     [Fact]

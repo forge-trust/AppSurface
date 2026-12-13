@@ -77,16 +77,20 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project handoff file must not be a symbolic link or reparse point.");
         }
 
-        var info = new FileInfo(path);
-        if (info.Length is <= 0 or > AppSurfaceDocsProjectHandoffService.MaxHandoffBytes)
+        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var length = input.Length;
+        if (length is <= 0 or > AppSurfaceDocsProjectHandoffService.MaxHandoffBytes)
         {
             throw new InvalidOperationException("The project handoff is empty or exceeds the 8 MiB limit.");
         }
 
-        var bytes = await File.ReadAllBytesAsync(path, cancellationToken);
-        if (bytes.Length > AppSurfaceDocsProjectHandoffService.MaxHandoffBytes)
+        // Bound the read itself to the opened file's initial size, including if the writer appends data.
+        var bytes = new byte[(int)length];
+        await input.ReadExactlyAsync(bytes, cancellationToken);
+        if (await input.ReadAsync(new byte[1], cancellationToken) != 0)
         {
-            throw new InvalidOperationException("The project handoff exceeds the 8 MiB limit.");
+            throw new InvalidOperationException("The project handoff changed while it was read.");
         }
 
         AppSurfaceDocsProjectHandoffDocument? document;

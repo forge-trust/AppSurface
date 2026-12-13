@@ -162,6 +162,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             NullLogger<AppSurfaceDocsProjectHandoffService>.Instance);
 
         await handoff.StartAsync(CancellationToken.None);
+        await applicationLifetime.ApplicationStartedTokenRead.WaitAsync(TimeSpan.FromSeconds(10));
         await handoff.StopAsync(CancellationToken.None);
 
         Assert.True(handoff.ExecuteTask!.IsCompletedSuccessfully);
@@ -767,7 +768,18 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         private readonly CancellationTokenSource _applicationStopping = new();
         private readonly CancellationTokenSource _applicationStopped = new();
 
-        public CancellationToken ApplicationStarted => _applicationStarted.Token;
+        private readonly TaskCompletionSource _applicationStartedTokenRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public CancellationToken ApplicationStarted
+        {
+            get
+            {
+                _applicationStartedTokenRead.TrySetResult();
+                return _applicationStarted.Token;
+            }
+        }
+
+        internal Task ApplicationStartedTokenRead => _applicationStartedTokenRead.Task;
 
         public CancellationToken ApplicationStopping => _applicationStopping.Token;
 

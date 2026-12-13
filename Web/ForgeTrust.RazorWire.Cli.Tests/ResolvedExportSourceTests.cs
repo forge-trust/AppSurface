@@ -30,6 +30,26 @@ public sealed class ResolvedExportSourceTests
         Assert.False(process.Disposed);
     }
 
+    [Fact]
+    public async Task WaitForExitAsync_Should_Complete_For_An_AlreadyExited_Process()
+    {
+        var process = new TestTargetAppProcess();
+        process.RaiseExited();
+        var source = new ResolvedExportSource("http://127.0.0.1:51234", process);
+
+        Assert.True(source.HasExited);
+        await source.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
+    public async Task WaitForExitAsync_Should_Reject_An_Existing_Url_With_No_Owned_Process()
+    {
+        var source = new ResolvedExportSource("http://127.0.0.1:51234", null);
+
+        Assert.True(source.HasExited);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => source.WaitForExitAsync());
+    }
+
     private sealed class TestTargetAppProcess : ITargetAppProcess
     {
         public event Action<string>? OutputLineReceived;
