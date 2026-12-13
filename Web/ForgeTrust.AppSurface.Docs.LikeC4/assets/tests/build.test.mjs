@@ -11,6 +11,7 @@ import {
   listWorkspaceFiles,
   ownerIsStale,
   removeIncompleteToolchain,
+  resolveNpmInvocation,
 } from '../scripts/build.mjs'
 
 const deadProcessId = 2_000_000_000
@@ -64,6 +65,58 @@ test('runs the CLI entry point when invoked through a directory alias', async t 
 
   assert.equal(result.status, 1)
   assert.match(result.stderr, /Expected --request <path>/)
+})
+
+test('runs the npm JavaScript entry for a Windows launcher found on PATH', async t => {
+  const root = await temporaryDirectory(t)
+  const npmDirectory = path.join(root, 'npm tools')
+  const cliPath = path.join(npmDirectory, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  await mkdir(path.dirname(cliPath), { recursive: true })
+  await writeFile(cliPath, "process.stdout.write('11.16.0')")
+
+  const npm = await resolveNpmInvocation({ npmPath: 'npm', projectDirectory: root }, {
+    platform: 'win32',
+    searchPath: [path.join(root, 'missing'), `"${npmDirectory}"`].join(path.delimiter),
+  })
+  const result = spawnSync(npm.executable, [...npm.prefix, '--version'], { encoding: 'utf8' })
+
+  assert.equal(npm.executable, process.execPath)
+  assert.deepEqual(npm.prefix, [cliPath])
+  assert.equal(result.status, 0)
+  assert.equal(result.stdout, '11.16.0')
+})
+
+test('resolves a configured Windows npm shim relative to the consuming project', async t => {
+  const root = await temporaryDirectory(t)
+  const npmDirectory = path.join('npm tools', 'installation')
+  const cliPath = path.join(root, npmDirectory, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  await mkdir(path.dirname(cliPath), { recursive: true })
+  await writeFile(cliPath, '')
+
+  const npm = await resolveNpmInvocation({
+    npmPath: path.join(npmDirectory, 'npm.cmd'),
+    projectDirectory: root,
+  }, { platform: 'win32', searchPath: '' })
+
+  assert.deepEqual(npm, { executable: process.execPath, prefix: [cliPath] })
+})
+
+test('accepts a direct npm JavaScript path or a native npm executable', async t => {
+  const root = await temporaryDirectory(t)
+  const script = await resolveNpmInvocation({ npmPath: 'npm-cli.js', projectDirectory: root }, { platform: 'win32' })
+  const executable = await resolveNpmInvocation({ npmPath: 'npm.exe', projectDirectory: root }, { platform: 'win32' })
+
+  assert.deepEqual(script, { executable: process.execPath, prefix: [path.join(root, 'npm-cli.js')] })
+  assert.deepEqual(executable, { executable: 'npm.exe', prefix: [] })
+})
+
+test('reports how to configure npm when a Windows shim has no JavaScript entry', async t => {
+  const root = await temporaryDirectory(t)
+
+  await assert.rejects(resolveNpmInvocation({
+    npmPath: path.join(root, 'npm.cmd'),
+    projectDirectory: root,
+  }, { platform: 'win32' }), /Set AppSurfaceDocsLikeC4NpmPath to npm-cli\.js/)
 })
 
 test('reclaims a stale local build lock and allows the next owner to release it', async t => {

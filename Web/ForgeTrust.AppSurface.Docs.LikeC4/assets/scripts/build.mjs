@@ -98,23 +98,39 @@ async function readRequest(requestPath) {
   return request
 }
 
-function runProcess(executable, argumentsList, { cwd } = {}) {
-  const batchFile = /^npm$/i.test(executable) ? 'npm.cmd' : executable
-  const needsCommandInterpreter = process.platform === 'win32' && /\.(cmd|bat)$/i.test(batchFile)
-  let command = executable
-  let args = argumentsList
-  if (needsCommandInterpreter) {
-    if (/["%!\r\n]/.test(batchFile) || args.some(argument => !/^[a-z-]+$/i.test(argument))) {
-      fail('The Windows npm launcher cannot be quoted safely. Use AppSurfaceDocsLikeC4NpmPath to select a compatible npm executable.')
-    }
-    command = process.env.ComSpec ?? 'cmd.exe'
-    args = ['/d', '/s', '/c', `""${batchFile}" ${args.join(' ')}"`]
+async function resolveNpmInvocation({ npmPath, projectDirectory }, {
+  platform = process.platform,
+  nodeExecutable = process.execPath,
+  searchPath = process.env.PATH ?? '',
+} = {}) {
+  if (/\.(?:js|cjs|mjs)$/i.test(npmPath)) {
+    return { executable: nodeExecutable, prefix: [path.resolve(projectDirectory, npmPath)] }
   }
 
+  const launcher = path.basename(npmPath)
+  const windowsShim = platform === 'win32' && (launcher.toLowerCase() === 'npm' || /\.(?:cmd|bat)$/i.test(launcher))
+  if (!windowsShim) {
+    return { executable: npmPath, prefix: [] }
+  }
+
+  // The standard Windows npm launcher sits beside the npm package. Invoke its JavaScript entry directly.
+  const directories = npmPath === launcher
+    ? [...searchPath.split(path.delimiter)
+      .map(directory => directory.trim().replace(/^"(.*)"$/, '$1'))
+      .filter(path.isAbsolute), path.dirname(nodeExecutable)]
+    : [path.dirname(path.resolve(projectDirectory, npmPath))]
+  for (const directory of directories) {
+    const cli = path.join(directory, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    if (await fileExists(cli)) return { executable: nodeExecutable, prefix: [cli] }
+  }
+
+  fail('The Windows npm JavaScript entry point could not be found. Set AppSurfaceDocsLikeC4NpmPath to npm-cli.js or a native npm executable.')
+}
+
+function runProcess(executable, argumentsList, { cwd } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
+    const child = spawn(executable, argumentsList, {
       cwd,
-      windowsVerbatimArguments: needsCommandInterpreter,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -412,7 +428,8 @@ async function removeIncompleteToolchain(toolchainDirectory, toolchainHash) {
 
 async function acquireToolchain(request) {
   assertSupportedNodeVersion()
-  const npmVersionResult = await runProcess(request.npmPath, ['--version'], { cwd: assetsDirectory })
+  const npm = await resolveNpmInvocation(request)
+  const npmVersionResult = await runProcess(npm.executable, [...npm.prefix, '--version'], { cwd: assetsDirectory })
   const npmVersion = npmVersionResult.standardOutput.trim()
   const lockBytes = await readFile(packageLockPath)
   const packageBytes = await readFile(packageManifestPath)
@@ -448,7 +465,7 @@ async function acquireToolchain(request) {
       await writeFile(path.join(stagingDirectory, 'package.json'), packageBytes)
       await writeFile(path.join(stagingDirectory, 'package-lock.json'), lockBytes)
       console.log(`Restoring pinned LikeC4 toolchain ${expectedVersions.likec4}.`)
-      await runProcess(request.npmPath, ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stagingDirectory })
+      await runProcess(npm.executable, [...npm.prefix, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stagingDirectory })
 
       if (!await verifyToolchainVersions(stagingDirectory)) {
         fail('npm ci completed, but the installed LikeC4 toolchain does not match its pinned package versions.')
@@ -846,4 +863,5 @@ export {
   listWorkspaceFiles,
   ownerIsStale,
   removeIncompleteToolchain,
+  resolveNpmInvocation,
 }
