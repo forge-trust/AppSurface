@@ -269,10 +269,7 @@ def main():
         if time.monotonic()>=deadline:raise TimeoutError('fixture cleanup deadline')
     except Exception as error:
         if progress.removal_attempted:
-            result['failure'] = {
-                'step': progress.step, 'type': type(error).__name__, 'message': str(error)[:240],
-                'unconfirmedRemoval': progress.unconfirmed_removal,
-            }
+            result['failure'] = progress.failure_record(error)
             try:
                 require_lease()
                 after = read_marker()

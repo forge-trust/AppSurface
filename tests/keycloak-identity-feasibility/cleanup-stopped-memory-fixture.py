@@ -122,10 +122,7 @@ def main():
             require_unchanged_owner()
         except Exception as error:
             if progress.removal_attempted:
-                result["failure"] = {
-                    "step": progress.step, "type": type(error).__name__, "message": str(error)[:240],
-                    "unconfirmedRemoval": progress.unconfirmed_removal,
-                }
+                result["failure"] = progress.failure_record(error)
                 try:
                     marker_after = active.read_bytes()
                 except FileNotFoundError:

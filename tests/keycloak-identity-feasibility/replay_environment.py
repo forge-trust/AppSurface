@@ -71,6 +71,15 @@ class CleanupProgress:
     def removal_attempted(self):
         return self.unconfirmed_removal is not None or bool(self.acknowledged)
 
+    def failure_record(self, error: Exception) -> dict:
+        """Describe a failed cleanup step and any removal dispatched without acknowledgement."""
+        return {
+            'step': self.step,
+            'type': type(error).__name__,
+            'message': str(error)[:240],
+            'unconfirmedRemoval': self.unconfirmed_removal,
+        }
+
     def remove(self, operation, target, action, *args, receipt_entry=None, **kwargs):
         """Recheck ownership before dispatch and retain the acknowledged receipt entry."""
         self.step = {'operation': operation, 'target': target}
