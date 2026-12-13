@@ -25,7 +25,21 @@ internal static class PackedCandidateFeed
     /// <param name="LogDirectory">Destination for per-project logs. Defaults to a directory under the feed.</param>
     /// <param name="NoRestore">Uses assets already restored by the calling test project.</param>
     internal sealed record Request(string Repository, string Dotnet, string Output, string Version, string SourceCommit,
-        Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false);
+        Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false)
+    {
+        /// <summary>Rejects invalid option values without reading the checkout or the feed's contents.</summary>
+        /// <remarks><see cref="PrepareAsync"/> calls this first for every caller. Checks on existing archives stay in preparation.</remarks>
+        /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
+        internal void Validate()
+        {
+            ValidationInputs.CandidateVersion(Version);
+            ValidationInputs.CandidateCommit(SourceCommit);
+            DotnetHost.Resolve(Dotnet);
+            if (Selection != Mode.ExtendNeutral) ValidationInputs.FreshOutput(Output);
+            else if (ToolArchive is not null)
+                throw new ValidationUsageException("--package cannot be used with --mode extend-neutral, which keeps the feed's CLI archive.");
+        }
+    }
 
     /// <summary>A feed failure with a safe operator-facing explanation and an optional retained pack log.</summary>
     internal sealed class PreparationException(string message, string? logPath = null) : InvalidOperationException(message)
@@ -36,21 +50,19 @@ internal static class PackedCandidateFeed
 
     /// <summary>Packs the selected projects, stopping at the first failure without overwriting existing archives.</summary>
     /// <remarks>The consumers independently validate archive provenance and the restored dependency graph.</remarks>
+    /// <exception cref="ValidationUsageException">The request is invalid. No output has been created.</exception>
+    /// <exception cref="PreparationException">An archive is missing or conflicting, or a pack command failed.</exception>
     internal static async Task PrepareAsync(Request request, CancellationToken cancellationToken)
     {
+        request.Validate();
         cancellationToken.ThrowIfCancellationRequested();
-        if (!PackedCandidateIdentity.IsVersion(request.Version))
-            throw new PreparationException("A valid candidate package version is required.");
-        if (!PackedCandidateIdentity.IsSourceCommit(request.SourceCommit))
-            throw new PreparationException("A full source commit is required.");
 
         var feed = Path.GetFullPath(request.Output);
         var plan = request.Selection switch
         {
             Mode.Neutral => FreshFeed(NeutralLibraries, request.ToolArchive),
             Mode.Reuse => FreshFeed([.. NeutralLibraries, .. ReuseLibraries], request.ToolArchive),
-            Mode.ExtendNeutral when request.ToolArchive is null => new FeedPlan(ReuseLibraries, [Tool, .. NeutralLibraries]),
-            Mode.ExtendNeutral => throw new PreparationException("Extending a neutral feed uses its existing CLI archive."),
+            Mode.ExtendNeutral => new FeedPlan(ReuseLibraries, [Tool, .. NeutralLibraries]),
             _ => throw new ArgumentOutOfRangeException(nameof(request)),
         };
         ValidatePreflight(plan, feed, request.Version);
@@ -69,8 +81,6 @@ internal static class PackedCandidateFeed
 
     private static void ValidatePreflight(FeedPlan plan, string feed, string version)
     {
-        if (plan.RequiredNeutralArchives.Count == 0 && Path.Exists(feed))
-            throw new PreparationException("Candidate feed output must be fresh.");
         foreach (var package in plan.RequiredNeutralArchives)
             if (!IsRegularArchive(PathUtils.PathUnder(feed, package.ArchiveName(version))))
                 throw new PreparationException($"Missing or nonregular neutral archive for '{package.Id}'.");

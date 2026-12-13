@@ -75,9 +75,34 @@ internal class CommandService : CriticalService
 
     protected override async Task RunAsync(CancellationToken stoppingToken)
     {
-        var builder = new CommandLineApplicationBuilder();
         var serviceProvider = PrimaryServiceProvider;
         ArgumentNullException.ThrowIfNull(serviceProvider);
+        var exitCode = await ExecuteCommandAsync(serviceProvider);
+
+        // Only set the exit code if it hasn't been set already
+        // This allows other parts of the application to set a failure exit code
+        if (Environment.ExitCode == 0)
+        {
+            Environment.ExitCode = exitCode;
+        }
+    }
+
+    /// <summary>
+    /// Parses the startup arguments, runs the selected command, and returns the CliFx exit code.
+    /// </summary>
+    /// <param name="serviceProvider">Creates the selected command and supplies an optional <see cref="IConsole"/>. The caller owns it.</param>
+    /// <returns>Zero when CliFx completed normally; otherwise the parse, binding, or command failure code.</returns>
+    /// <remarks>
+    /// Use this from first-party command runtimes that own their process exit contract. Unlike
+    /// <see cref="RunInternalAsync"/>, it neither reads nor writes <see cref="Environment.ExitCode"/>, so an earlier
+    /// in-process failure cannot leak into this result. It also leaves <see cref="PrimaryServiceProvider"/> alone, so
+    /// overlapping runtimes cannot restore each other's disposed providers. <see cref="ChainedCommand"/> still resolves
+    /// its children from <see cref="PrimaryServiceProvider"/>; a runtime with chained commands must assign that property.
+    /// </remarks>
+    internal async Task<int> ExecuteCommandAsync(IServiceProvider serviceProvider)
+    {
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+        var builder = new CommandLineApplicationBuilder();
 
         foreach (var cmd in _commands)
         {
@@ -111,12 +136,7 @@ internal class CommandService : CriticalService
             CheckForUnknownOptions(console);
         }
 
-        // Only set the exit code if it hasn't been set already
-        // This allows other parts of the application to set a failure exit code
-        if (Environment.ExitCode == 0)
-        {
-            Environment.ExitCode = exitCode;
-        }
+        return exitCode;
     }
 
     /// <summary>

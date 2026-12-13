@@ -86,7 +86,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     public async Task FullCoverage_ForcesTheRepositoryWideGateWhateverTheChangeSelects(string path)
     {
         var (scoped, _) = await PlanAsync([path], "coverage");
-        var (full, selection) = await PlanAsync([path], "coverage", fullCoverage: "true");
+        var (full, selection) = await PlanAsync([path], "coverage", fullCoverage: true);
 
         Assert.DoesNotContain(scoped.Profile.Producers, producer => producer.Id == "solution-coverage");
         Assert.Equal(["solution-coverage"], full.Profile.Producers.Select(producer => producer.Id));
@@ -101,7 +101,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [InlineData("Web/ForgeTrust.AppSurface.Web.Push/X.cs", false)]
     public async Task FullCoverage_KeepsTheNativeMatrixTheChangeSelects(string path, bool expected)
     {
-        foreach (var fullCoverage in new[] { "true", "false" })
+        foreach (var fullCoverage in new[] { true, false })
         {
             var (_, selection) = await PlanAsync([path], "coverage", fullCoverage);
             Assert.Equal(expected, selection.GetProperty("requiresNativeCoverage").GetBoolean());
@@ -122,26 +122,25 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [Fact]
     public async Task FullCoverage_FalseKeepsThePathSelectedRoute()
     {
-        var (plan, _) = await PlanAsync(["Web/ForgeTrust.AppSurface.Web.Push/X.cs"], "coverage", fullCoverage: "false");
+        var (plan, _) = await PlanAsync(["Web/ForgeTrust.AppSurface.Web.Push/X.cs"], "coverage", fullCoverage: false);
 
         Assert.Equal(["scoped-web-push"], plan.Profile.Producers.Select(producer => producer.Id));
     }
 
     [Theory]
-    [InlineData("all", "true")]
-    [InlineData("packages", "true")]
-    [InlineData("native", "true")]
-    [InlineData("coverage", "yes")]
-    public async Task FullCoverage_IsOnlyABooleanOnTheCoverageLane(string scope, string value) =>
-        await Assert.ThrowsAsync<ArgumentException>(() => PlanAsync(["Web/ForgeTrust.AppSurface.Web.Push/X.cs"], scope, value));
+    [InlineData("all")]
+    [InlineData("packages")]
+    [InlineData("native")]
+    public async Task FullCoverage_RequiresTheCoverageLane(string scope) =>
+        await Assert.ThrowsAsync<ValidationUsageException>(() => PlanAsync(["Web/ForgeTrust.AppSurface.Web.Push/X.cs"], scope, fullCoverage: true));
 
     [Fact]
     public void ResolveScope_RejectsFullCoverageOutsideTheCoverageLane()
     {
         var policy = ReadPolicy();
 
-        Assert.Throws<ArgumentException>(() => RepositoryEvidenceWorkflow.ResolveScope(policy, [new("x.cs")], "packages", fullCoverage: true));
-        Assert.Throws<ArgumentException>(() => RepositoryEvidenceWorkflow.ResolveScope(policy, [new("x.cs")], "unknown"));
+        Assert.Throws<ValidationUsageException>(() => RepositoryEvidenceWorkflow.ResolveScope(policy, [new("x.cs")], "packages", fullCoverage: true));
+        Assert.Throws<ValidationUsageException>(() => RepositoryEvidenceWorkflow.ResolveScope(policy, [new("x.cs")], "unknown"));
     }
 
     [Fact]
@@ -170,32 +169,30 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         var scoped = ScopedCoverageProducer.Declaration("scoped-x", new(["a/A.Tests/A.Tests.csproj"], [new("a/A/**", "A")]));
 
         Assert.Equal(EvidenceDigest.CanonicalSha256(scoped),
-            EvidenceDigest.CanonicalSha256(RepositoryEvidenceWorkflow.ExpectedDeclaration(scoped)));
-        Assert.Equal(RepositoryEvidenceWorkflow.Declaration("package-checks"),
-            RepositoryEvidenceWorkflow.ExpectedDeclaration(RepositoryEvidenceWorkflow.Declaration("package-checks")), DeclarationComparer.Instance);
-        Assert.Throws<ArgumentException>(() => RepositoryEvidenceWorkflow.ExpectedDeclaration(scoped with { Id = "x", CoverageScope = null }));
+            EvidenceDigest.CanonicalSha256(EvidenceProducerCatalog.ExpectedDeclaration(scoped)));
+        Assert.Equal(EvidenceProducerCatalog.Declaration("package-checks"),
+            EvidenceProducerCatalog.ExpectedDeclaration(EvidenceProducerCatalog.Declaration("package-checks")), DeclarationComparer.Instance);
+        Assert.Throws<ArgumentException>(() => EvidenceProducerCatalog.ExpectedDeclaration(scoped with { Id = "x", CoverageScope = null }));
     }
 
     private EvidencePolicy ReadPolicy() =>
         EvidenceCanonicalJson.Deserialize<EvidencePolicy>(File.ReadAllBytes(TestPathUtils.PathUnder(_repository, PolicyPath)));
 
-    private async Task<(EvidencePlan Plan, JsonElement Selection)> PlanAsync(string[] paths, string? scope, string? fullCoverage = null,
+    private async Task<(EvidencePlan Plan, JsonElement Selection)> PlanAsync(string[] paths, string? scope, bool fullCoverage = false,
         string? policyPath = null)
     {
         var name = Guid.NewGuid().ToString("N");
         var pathsFile = TestPathUtils.PathUnder(_temporaryRoot, name + "-paths.json");
         await File.WriteAllBytesAsync(pathsFile, EvidenceCanonicalJson.Serialize(paths.Select(path => new NormalizedDiffPath(path)).ToArray()));
         var output = TestPathUtils.PathUnder(_temporaryRoot, name + "-plan");
-        var options = new Dictionary<string, string>(StringComparer.Ordinal)
+        var request = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Plan,
+            policyPath ?? TestPathUtils.PathUnder(_repository, PolicyPath), pathsFile)
         {
-            ["--operation"] = "plan",
-            ["--policy"] = policyPath ?? TestPathUtils.PathUnder(_repository, PolicyPath),
-            ["--changed-paths"] = pathsFile,
-            ["--output"] = output,
+            Scope = scope ?? "all",
+            FullCoverage = fullCoverage,
+            Output = output,
         };
-        if (scope is not null) options["--scope"] = scope;
-        if (fullCoverage is not null) options["--full-coverage"] = fullCoverage;
-        Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+        Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(request, CancellationToken.None));
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output, "evidence-plan.json")));
         using var selection = JsonDocument.Parse(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output, "selection.json")));
         return (plan, selection.RootElement.Clone());

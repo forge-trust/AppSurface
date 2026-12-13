@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the complete repository solution coverage workflow and closes its aggregate and optional patch gates.</summary>
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
-    private const string ProducerId = "solution-coverage";
+    private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
     private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];
@@ -510,7 +510,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         };
     }
 
-    private static bool IsRepositoryCommit(string? value) => value is { Length: 40 }
+    /// <summary>Checks the lowercase SHA-1 spelling that native capture contract 3 pins.</summary>
+    internal static bool IsRepositoryCommit(string? value) => value is { Length: 40 }
         && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     private static async Task WriteNewFileAsync(string path, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
