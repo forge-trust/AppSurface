@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -52,6 +53,18 @@ async function writeToolchainFixture(directory, toolchainHash) {
   await mkdir(cliDirectory, { recursive: true })
   await writeFile(path.join(cliDirectory, 'likec4.mjs'), '')
 }
+
+test('runs the CLI entry point when invoked through a directory alias', async t => {
+  if (process.platform === 'win32') return t.skip('The test runner may not have permission to create Windows symlinks.')
+
+  const root = await temporaryDirectory(t)
+  const assetsAlias = path.join(root, 'assets')
+  await symlink(new URL('../', import.meta.url), assetsAlias, 'dir')
+  const result = spawnSync(process.execPath, [path.join(assetsAlias, 'scripts', 'build.mjs')], { encoding: 'utf8' })
+
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /Expected --request <path>/)
+})
 
 test('reclaims a stale local build lock and allows the next owner to release it', async t => {
   const root = await temporaryDirectory(t)

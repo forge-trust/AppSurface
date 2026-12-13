@@ -830,7 +830,9 @@ async function main() {
   await generate(request, toolchain)
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Node loads the module through its physical path, while argv can retain a directory alias such as /var.
+const invokedFile = process.argv[1] && await realpath(process.argv[1]).catch(() => null)
+if (invokedFile && invokedFile === await realpath(fileURLToPath(import.meta.url))) {
   main().catch(error => {
     console.error(`ASLC4B003: ${error.message}`)
     process.exitCode = 1
