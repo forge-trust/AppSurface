@@ -460,38 +460,7 @@ internal static class CoverageFanInComposer
 
         var normalized = sourceRoot.Replace('\\', '/');
         var kind = GetRootKind(normalized);
-        if (kind == RootKind.Relative)
-        {
-            throw InvalidCoveragePath();
-        }
-
-        var rootLength = kind switch
-        {
-            RootKind.Posix => 1,
-            RootKind.Drive => 3,
-            RootKind.Unc => 2,
-            _ => throw InvalidCoveragePath(),
-        };
-        var remainder = normalized[rootLength..];
-
-        if (remainder.EndsWith('/'))
-        {
-            remainder = remainder[..^1];
-        }
-
-        var segments = ParseSegments(remainder);
-        if (kind == RootKind.Unc && segments.Length < 2)
-        {
-            throw InvalidCoveragePath();
-        }
-
-        var canonical = kind switch
-        {
-            RootKind.Posix => "/" + string.Join('/', segments),
-            RootKind.Drive => normalized[..3] + string.Join('/', segments),
-            RootKind.Unc => "//" + string.Join('/', segments),
-            _ => throw InvalidCoveragePath(),
-        };
+        var canonical = NormalizeAbsolutePath(normalized, kind, allowTrailingSeparator: true);
         var prefix = canonical.EndsWith('/') ? canonical : canonical + "/";
         return new PortableRoot(prefix, kind);
     }
@@ -548,7 +517,8 @@ internal static class CoverageFanInComposer
         return string.Join('/', segments);
     }
 
-    private static string NormalizeAbsolutePath(string path, RootKind kind)
+    /// <summary>Normalizes a slash-separated absolute path. Only repository roots may have one optional trailing separator.</summary>
+    private static string NormalizeAbsolutePath(string path, RootKind kind, bool allowTrailingSeparator = false)
     {
         var prefixLength = kind switch
         {
@@ -558,6 +528,11 @@ internal static class CoverageFanInComposer
             _ => throw InvalidCoveragePath(),
         };
         var remainder = path[prefixLength..];
+        if (allowTrailingSeparator && remainder.EndsWith('/'))
+        {
+            remainder = remainder[..^1];
+        }
+
         var segments = ParseSegments(remainder);
         if (kind == RootKind.Unc && segments.Length < 2)
         {

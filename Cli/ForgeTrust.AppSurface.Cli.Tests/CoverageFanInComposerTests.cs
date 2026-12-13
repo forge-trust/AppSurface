@@ -250,6 +250,7 @@ public sealed class CoverageFanInComposerTests
     [InlineData("C:relative/root")]
     [InlineData("//server")]
     [InlineData("/agent//work")]
+    [InlineData("/agent/work//")]
     [InlineData("/agent/../work")]
     [InlineData("C:/agent/../work")]
     [InlineData("/agent/\0work")]
@@ -414,6 +415,7 @@ public sealed class CoverageFanInComposerTests
     [InlineData("C:src/A.cs", @"C:\agent\work")]
     [InlineData("/agent/work/src/A.cs", @"C:\agent\work")]
     [InlineData("//server", "//server/share/work")]
+    [InlineData("/agent/work/src/A.cs/", "/agent/work/")]
     public void NormalizePaths_ShouldRejectAliasesAndEscapes(string filename, string sourceRoot)
     {
         var document = DocumentWithClassPath(filename);
