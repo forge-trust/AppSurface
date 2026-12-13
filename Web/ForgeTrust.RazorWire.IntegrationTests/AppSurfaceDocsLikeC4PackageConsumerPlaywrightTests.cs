@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Xml.Linq;
 using Microsoft.Playwright;
@@ -12,8 +13,7 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
 {
-    private const string ConsumerDirectoryVariable = "APPSURFACE_DOCS_LIKEC4_CONSUMER_DIRECTORY";
-    private const string ExportDirectoryVariable = "APPSURFACE_DOCS_LIKEC4_EXPORT_DIRECTORY";
+    private const string ProofDirectoryVariable = "APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY";
     private const string PayloadAttribute = "data-appsurfacedocs-fence-payload";
     private readonly RazorWireMvcPlaywrightFixture _fixture;
 
@@ -25,13 +25,13 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
     [SkippableFact]
     public async Task PackedConsumer_RendersLiveAndPrefixedStaticDiagramsWithoutExternalRequests()
     {
-        var consumerDirectory = Environment.GetEnvironmentVariable(ConsumerDirectoryVariable);
-        var exportDirectory = Environment.GetEnvironmentVariable(ExportDirectoryVariable);
-        Skip.If(
-            string.IsNullOrWhiteSpace(consumerDirectory) || string.IsNullOrWhiteSpace(exportDirectory),
-            $"Set {ConsumerDirectoryVariable} and {ExportDirectoryVariable} to the package proof outputs to run this browser check.");
+        var proofDirectory = Environment.GetEnvironmentVariable(ProofDirectoryVariable);
+        Skip.If(string.IsNullOrWhiteSpace(proofDirectory),
+            $"Set {ProofDirectoryVariable} to the package proof work directory to run this browser check.");
+        var consumerDirectory = TestPathUtils.PathUnder(proofDirectory!, "consumer");
+        var exportDirectory = TestPathUtils.PathUnder(proofDirectory!, "static-export");
 
-        await using var host = await PackagedConsumerHost.StartAsync(consumerDirectory!);
+        await using var host = await PackagedConsumerHost.StartAsync(consumerDirectory);
         var liveRequests = new ConcurrentQueue<string>();
         var liveErrors = new ConcurrentQueue<string>();
         await using (var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
@@ -69,32 +69,26 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
                 Exact = true
             });
             Assert.True(await sequenceVariant.IsCheckedAsync());
-            await sidebar.GetByText("Diagram", new LocatorGetByTextOptions { Exact = true }).ClickAsync();
+            await GetVariantLabel(sidebar, "Diagram").ClickAsync();
             Assert.True(await diagramVariant.IsCheckedAsync());
             await ExerciseDiagramControlsAsync(sidebar);
-            await OpenNodeDetailsAsync(sidebar, "Browser tab");
-            await GetInteractiveButton(sidebar, "show description").ClickAsync();
-            Assert.True(await sidebar.GetByText(
-                "The /Reactivity page contains a sidebar with a counter and a shared chat feed.",
-                new LocatorGetByTextOptions { Exact = true }).CountAsync() > 0);
-            await sidebar.GetByText("Sequence", new LocatorGetByTextOptions { Exact = true }).ClickAsync();
+            await GetVariantLabel(sidebar, "Sequence").ClickAsync();
             Assert.True(await sequenceVariant.IsCheckedAsync());
-
             await AssertSequenceInstancesAreIndependentAsync(sidebar, counter);
 
             Assert.Empty(liveRequests);
             Assert.Empty(liveErrors);
         }
 
-        var routeManifestPath = TestPathUtils.PathUnder(exportDirectory!, ".appsurface-docs-route-manifest.json");
+        var routeManifestPath = TestPathUtils.PathUnder(exportDirectory, ".appsurface-docs-route-manifest.json");
         var canonicalArtifactPath = ResolveCanonicalArtifactPath(routeManifestPath, "architecture.md");
-        var staticDocumentPath = TestPathUtils.PathUnder(exportDirectory!, canonicalArtifactPath.Split('/'));
+        var staticDocumentPath = TestPathUtils.PathUnder(exportDirectory, canonicalArtifactPath.Split('/'));
         Assert.True(File.Exists(staticDocumentPath), $"The canonical static page was not found at {staticDocumentPath}.");
-        var packageVersion = ReadPackageVersion(consumerDirectory!);
+        var packageVersion = ReadPackageVersion(consumerDirectory);
         var staticPrefix = $"/product/docs/releases/{packageVersion}";
         Assert.StartsWith(staticPrefix + "/docs/", "/" + canonicalArtifactPath.TrimStart('/'), StringComparison.Ordinal);
 
-        await using var staticHost = await AppSurfaceDocsVersionSwitchStaticHost.StartAsync(exportDirectory!);
+        await using var staticHost = await AppSurfaceDocsVersionSwitchStaticHost.StartAsync(exportDirectory);
         var staticRequests = new ConcurrentQueue<string>();
         var staticErrors = new ConcurrentQueue<string>();
         await using var staticContext = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
@@ -132,10 +126,10 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
             Exact = true
         });
         Assert.True(await staticSequenceVariant.IsCheckedAsync());
-        await staticSidebar.GetByText("Diagram", new LocatorGetByTextOptions { Exact = true }).ClickAsync();
+        await GetVariantLabel(staticSidebar, "Diagram").ClickAsync();
         Assert.True(await staticDiagramVariant.IsCheckedAsync());
         await ExerciseDiagramControlsAsync(staticSidebar);
-        await staticSidebar.GetByText("Sequence", new LocatorGetByTextOptions { Exact = true }).ClickAsync();
+        await GetVariantLabel(staticSidebar, "Sequence").ClickAsync();
         Assert.True(await staticSequenceVariant.IsCheckedAsync());
         await AssertSequenceInstancesAreIndependentAsync(staticSidebar, staticCounter);
 
@@ -149,10 +143,12 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         }
 
         await WaitForDiagramAsync(overview);
-        await overview.GetByText("ASP.NET Core MVC", new LocatorGetByTextOptions
+        var deploymentNode = overview.Locator(".likec4-element-node").Filter(new LocatorFilterOptions
         {
-            Exact = false
-        }).ClickAsync();
+            HasTextString = "ASP.NET Core MVC"
+        });
+        Assert.Equal(1, await deploymentNode.CountAsync());
+        await deploymentNode.ClickAsync();
         await overview.GetByText("Docs host", new LocatorGetByTextOptions
         {
             Exact = true
@@ -224,12 +220,38 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
 
         await firstBack.ClickAsync();
         Assert.True(await firstBack.IsDisabledAsync());
+        Assert.True(
+            await first.GetByText("On /Reactivity, the sidebar loads when it becomes visible.", new LocatorGetByTextOptions
+            {
+                Exact = false
+            }).CountAsync() > 0,
+            "The Sidebar view description should be visible after Start, Next, and Back.");
+
+        for (var transition = 0; transition < 5; transition++)
+        {
+            await firstNext.ClickAsync();
+        }
+
+        var noteStep = first.Locator(".likec4-edge-label__text").Filter(new LocatorFilterOptions
+        {
+            HasTextString = "Wrap _Sidebar with RazorWireBridge.Frame"
+        });
+        await noteStep.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Visible,
+            Timeout = 10_000
+        });
+        await OpenSequenceNoteAsync(first, noteStep);
+        Assert.True(await first.GetByText(
+            "The _Sidebar partial invokes the Counter view component",
+            new LocatorGetByTextOptions { Exact = false }).IsVisibleAsync());
+
         await secondNext.ClickAsync();
         Assert.False(await secondBack.IsDisabledAsync());
-        Assert.True(await firstBack.IsDisabledAsync());
+        Assert.False(await firstBack.IsDisabledAsync());
 
         await secondBack.ClickAsync();
-        Assert.True(await firstBack.IsDisabledAsync());
+        Assert.False(await firstBack.IsDisabledAsync());
         Assert.True(await secondBack.IsDisabledAsync());
     }
 
@@ -240,20 +262,25 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         await GetButton(mount, "Zoom Out").ClickAsync();
     }
 
-    private static async Task OpenNodeDetailsAsync(ILocator mount, string nodeName)
+    private static async Task OpenSequenceNoteAsync(ILocator mount, ILocator noteStep)
     {
-        var nodeTitle = mount.GetByText(nodeName, new LocatorGetByTextOptions { Exact = true });
-        await nodeTitle.Locator(
-            "xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' likec4-element-node ')]").HoverAsync();
-        var detailsButton = GetInteractiveButton(mount, "Open details");
-        await detailsButton.WaitForAsync(new LocatorWaitForOptions
+        var note = mount.GetByText("The _Sidebar partial invokes the Counter view component", new LocatorGetByTextOptions
         {
-            State = WaitForSelectorState.Visible,
-            Timeout = 10_000
+            Exact = false
         });
-        Assert.Equal(1, await detailsButton.CountAsync());
-        Assert.False(await detailsButton.IsDisabledAsync());
-        await detailsButton.ClickAsync();
+        if (await note.CountAsync() == 0 || !await note.First.IsVisibleAsync())
+        {
+            await noteStep.HoverAsync();
+            var detailsButton = GetInteractiveButton(mount, "Open details");
+            await detailsButton.WaitForAsync(new LocatorWaitForOptions
+            {
+                State = WaitForSelectorState.Visible,
+                Timeout = 10_000
+            });
+            Assert.Equal(1, await detailsButton.CountAsync());
+            Assert.False(await detailsButton.IsDisabledAsync());
+            await detailsButton.ClickAsync();
+        }
     }
 
     private static ILocator GetInteractiveButton(ILocator mount, string accessibleName) =>
@@ -261,6 +288,12 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
 
     private static ILocator GetButton(ILocator mount, string accessibleName) =>
         mount.GetByRole(AriaRole.Button, new LocatorGetByRoleOptions { Name = accessibleName, Exact = true });
+
+    private static ILocator GetVariantLabel(ILocator mount, string accessibleName) =>
+        mount.Locator("label").Filter(new LocatorFilterOptions
+        {
+            HasTextRegex = new Regex($"^{Regex.Escape(accessibleName)}$")
+        });
 
     private static async Task RestrictRequestsToLoopbackAsync(
         IBrowserContext context,
