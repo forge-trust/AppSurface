@@ -62,7 +62,7 @@ internal sealed class SupervisedKeycloakRunStager(
     /// <remarks>All bindings are resolved and validated before public inputs are screened and credential files are written.
     /// Every workload gets a payload directory, and each seed gets a private input file even when it declares no bindings.</remarks>
     /// <param name="bindings">The registered administrator, client, and provider parameter references.</param>
-    /// <param name="workloadDefinitions">The run's registered workloads and their validated layouts.</param>
+    /// <param name="workloadPlans">The run's normalized workload declarations and validated staging policies.</param>
     /// <param name="publicConfiguration">The generated fields and immutable consumer inputs already checked for name collisions.</param>
     /// <param name="historicalServerUser">Whether to stage the qualified historical server mount.</param>
     /// <param name="observePublicInputRejection">Optional test observation invoked only when public input screening rejects.</param>
@@ -71,7 +71,7 @@ internal sealed class SupervisedKeycloakRunStager(
     [SupportedOSPlatform("macos")]
     internal async Task<IReadOnlyList<string>> StageInputsAsync(
         AppSurfaceKeycloakCredentialSnapshot bindings,
-        IEnumerable<(AppSurfaceKeycloakSupervisedWorkload Workload, WorkloadLayout Layout)> workloadDefinitions,
+        IEnumerable<WorkloadPlan> workloadPlans,
         PublicConfiguration publicConfiguration, bool historicalServerUser,
         Func<CancellationToken, Task>? observePublicInputRejection, CancellationToken ct)
     {
@@ -108,16 +108,16 @@ internal sealed class SupervisedKeycloakRunStager(
             providers.Add(alias, await Value(binding, KeycloakWorkerInputRole.BrokerSecret));
 
         // Resolve seed-only parameters before screening public inputs for secrets.
-        var workloads = new List<(AppSurfaceKeycloakSupervisedWorkload Workload, WorkloadLayout Layout, Dictionary<string, string> PrivateInputs)>();
-        foreach (var (workload, layout) in workloadDefinitions)
+        var workloads = new List<(WorkloadPlan Plan, Dictionary<string, string> PrivateInputs)>();
+        foreach (var plan in workloadPlans)
         {
             var inputs = new Dictionary<string, string>();
-            if (layout.PrivateInput is not null)
+            if (plan.PrivateInput is not null)
             {
-                foreach (var (name, binding) in workload.PrivateInputs)
+                foreach (var (name, binding) in plan.Declaration.PrivateInputs)
                     inputs.Add(name, await Value(binding, KeycloakWorkerInputRole.WorkloadPrivateInput));
             }
-            workloads.Add((workload, layout, inputs));
+            workloads.Add((plan, inputs));
         }
         var secrets = values.Where(binding => binding.Key.Secret).Select(binding => binding.Value).ToArray();
         try
@@ -153,18 +153,19 @@ internal sealed class SupervisedKeycloakRunStager(
             PrepareHistoricalServerMount();
         WriteOwnerFile(WorkerBindings, workerBindingsBytes);
         WriteOwnerJson(PublicConfig, publicDocument);
-        foreach (var (workload, layout, inputs) in workloads)
+        foreach (var (plan, inputs) in workloads)
         {
-            var target = layout.Payload.HostPath(RunDirectory);
+            var declaration = plan.Declaration;
+            var target = plan.Payload.HostPath(RunDirectory);
             Directory.CreateDirectory(target);
-            CopyPayload(workload.PayloadDirectory, target);
-            if (!File.Exists(PayloadPathUnder(target, workload.AssemblyName))) throw StagingFailure();
+            CopyPayload(declaration.PayloadDirectory, target);
+            if (!File.Exists(PayloadPathUnder(target, declaration.AssemblyName))) throw StagingFailure();
             var pure = PathUtils.PathUnder(target, WorkerCoreAssembly.Name);
             if (File.Exists(pure) && !File.ReadAllBytes(pure).AsSpan().SequenceEqual(
                     File.ReadAllBytes(WorkerCoreAssembly.HostPath(RunDirectory))))
                 throw StagingFailure();
 
-            if (layout.PrivateInput is { } privateInput)
+            if (plan.PrivateInput is { } privateInput)
             {
                 Directory.CreateDirectory(privateInput.Mount.HostPath(RunDirectory),
                     QualifiedLeaseDirectory.PrivateDirectoryMode);

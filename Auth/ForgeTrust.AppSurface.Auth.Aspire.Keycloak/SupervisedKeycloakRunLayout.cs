@@ -58,22 +58,26 @@ internal static class SupervisedKeycloakRunLayout
     /// <summary>The receipt path supplied to the required seed.</summary>
     internal static readonly MountedFile SeedReceipt = new(State, "seed-result.json");
 
-    /// <summary>Defines the paths and mount permissions for one validated consumer workload.</summary>
-    /// <param name="name">The validated workload name used for its isolated staging directories.</param>
+    /// <summary>Binds one validated workload declaration to its staging paths and mount permissions.</summary>
+    /// <remarks>Staging and launch use the same plan so the workload name determines both its container and its mounts.</remarks>
+    /// <param name="declaration">The normalized workload snapshot captured before graph registration.</param>
     /// <param name="web">Whether to apply the single web workload's input and state policy.</param>
-    internal readonly struct WorkloadLayout(string name, bool web)
+    internal sealed class WorkloadPlan(AppSurfaceKeycloakSupervisedWorkload declaration, bool web)
     {
+        /// <summary>Gets the declaration used for both staging and launch.</summary>
+        internal AppSurfaceKeycloakSupervisedWorkload Declaration { get; } = declaration;
+
         /// <summary>Identifies the long-lived web workload that starts after the seeds complete.</summary>
         internal bool IsWeb { get; } = web;
 
         /// <summary>Gets the workload's isolated code mount.</summary>
-        internal MountDirectory Payload { get; } = new("payload-" + name, Worker.ContainerDirectory);
+        internal MountDirectory Payload { get; } = new("payload-" + declaration.Name, Worker.ContainerDirectory);
 
         /// <summary>Gets the seed's own private input file. Web has no private input mount.</summary>
         /// <remarks>The file's parent is one workload-specific child of the run's private cleanup directory.</remarks>
         internal MountedFile? PrivateInput { get; } = web
             ? null
-            : new MountedFile(new(PrivateDirectoryPrefix + "workloads/" + name, PrivateContainerDirectory), "input.json");
+            : new MountedFile(new(PrivateDirectoryPrefix + "workloads/" + declaration.Name, PrivateContainerDirectory), "input.json");
 
         /// <summary>Allows seeds to publish receipts while giving web read-only access to shared state.</summary>
         internal bool StateWritable => !IsWeb;

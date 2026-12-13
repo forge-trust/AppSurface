@@ -26,10 +26,11 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     public void WorkloadPrivateMountLivesInADedicatedDirectory(string name)
     {
         using var run = new TempDirectory();
-        var layout = new SupervisedKeycloakRunLayout.WorkloadLayout(name, web: false);
-        var input = Assert.IsType<SupervisedKeycloakRunLayout.MountedFile>(layout.PrivateInput);
+        var plan = new SupervisedKeycloakRunLayout.WorkloadPlan(Workload(run.Path, name), web: false);
+        var input = Assert.IsType<SupervisedKeycloakRunLayout.MountedFile>(plan.PrivateInput);
         var workloadPath = input.Mount.HostPath(run.Path);
 
+        Assert.Equal(TestPathUtils.PathUnder(run.Path, "payload-" + name), plan.Payload.HostPath(run.Path));
         Assert.Equal(TestPathUtils.PathUnder(run.Path, "private-workloads", name), workloadPath);
         Assert.Equal("/proof/private/input.json", input.ContainerPath);
         foreach (var reservedPath in new[]

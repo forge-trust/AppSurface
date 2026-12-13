@@ -32,7 +32,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     private readonly AppSurfaceKeycloakThemeRegistrationState? _theme;
     private readonly string _keycloakImage;
     private readonly string _transportOrigin;
-    private readonly List<(AppSurfaceKeycloakSupervisedWorkload Workload, WorkloadLayout Layout, IResourceBuilder<ExecutableResource> Handle)> _workloads = [];
+    private readonly List<RegisteredWorkload> _workloads = [];
     private readonly TaskCompletionSource<RunFailure> _failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _work = new();
     private readonly SupervisedDocker _docker;
@@ -264,24 +264,24 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         ArgumentNullException.ThrowIfNull(workload);
         ValidateWorkloadRegistration(web);
         ValidateWorkloadDefinition(workload);
-        var layout = new WorkloadLayout(workload.Name, web);
-        ValidateWorkloadInputs(workload, layout);
-        var copy = workload with
+        ValidateWorkloadInputs(workload, web);
+        var snapshot = workload with
         {
             PayloadDirectory = Path.GetFullPath(workload.PayloadDirectory),
             Arguments = workload.Arguments.ToImmutableArray(),
             Environment = workload.Environment.ToImmutableDictionary(),
             PrivateInputs = workload.PrivateInputs.ToImmutableDictionary()
         };
-        var handle = _builder.AddExecutable(workload.Name, "/usr/bin/false", AppContext.BaseDirectory).WithExplicitStart();
-        handle.WaitForCompletion(_workloads.LastOrDefault().Handle ?? RealmReady.Resource);
-        _workloads.Add((copy, layout, handle));
+        var plan = new WorkloadPlan(snapshot, web);
+        var handle = _builder.AddExecutable(plan.Declaration.Name, "/usr/bin/false", AppContext.BaseDirectory).WithExplicitStart();
+        handle.WaitForCompletion(_workloads.LastOrDefault()?.Handle ?? RealmReady.Resource);
+        _workloads.Add(new(plan, handle));
         return handle;
     }
 
     private void ValidateWorkloadRegistration(bool web)
     {
-        if (_sealed || _workloads.Count >= 8 || _workloads.Any(w => w.Layout.IsWeb) || web && !_workloads.Any())
+        if (_sealed || _workloads.Count >= 8 || _workloads.Any(w => w.Plan.IsWeb) || web && !_workloads.Any())
             throw InvalidRegistration("The supervised workload sequence is invalid or closed.",
                 "Register required seeds followed by one web workload before starting the AppHost, with at most eight workloads in total.");
     }
@@ -290,7 +290,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     {
         if (string.IsNullOrEmpty(workload.Name) || workload.Name.Length is < 3 or > 63
             || workload.Name.Any(c => c is not (>= 'a' and <= 'z' or >= '0' and <= '9' or '-'))
-            || IsReservedWorkloadName(workload.Name) || _workloads.Any(w => w.Workload.Name == workload.Name))
+            || IsReservedWorkloadName(workload.Name) || _workloads.Any(w => w.Plan.Declaration.Name == workload.Name))
             throw InvalidRegistration("The supervised workload Name is invalid or already in use.",
                 "Use a unique, nonreserved name of 3 to 63 lowercase ASCII letters, digits, or hyphens.");
 
@@ -306,12 +306,12 @@ public sealed class AppSurfaceKeycloakSupervisedRun
                 "Use an initialized list of at most 32 non-null arguments up to 4,096 characters each and omit control characters.");
     }
 
-    private void ValidateWorkloadInputs(AppSurfaceKeycloakSupervisedWorkload workload, WorkloadLayout layout)
+    private void ValidateWorkloadInputs(AppSurfaceKeycloakSupervisedWorkload workload, bool web)
     {
         if (workload.Environment is null || workload.Environment.Count > 32 || workload.Environment.Any(p => string.IsNullOrEmpty(p.Key) || p.Key.Length > 128
                 || p.Key.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_') || SupervisedKeycloakContainerProfile.IsReservedWorkloadEnvironmentKey(p.Key)
                 || p.Value is null || p.Value.Length > 4096 || p.Value.Any(char.IsControl))
-            || workload.PrivateInputs is null || layout.PrivateInput is null && workload.PrivateInputs.Count != 0 || workload.PrivateInputs.Count > 32
+            || workload.PrivateInputs is null || web && workload.PrivateInputs.Count != 0 || workload.PrivateInputs.Count > 32
             || workload.PrivateInputs.Any(p => string.IsNullOrWhiteSpace(p.Key) || p.Key.Length > 128 || p.Value is null
                 || !p.Value.Resource.Secret && !(p.Key == "AdminUsername" && ReferenceEquals(p.Value.Resource, _bindings.AdminUsername.Resource))
                 || !ReferenceEquals(p.Value.ApplicationBuilder, _builder)))
@@ -362,6 +362,9 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     }
 
     private sealed record RunFailure(string Code, FailurePhase Phase);
+
+    /// <summary>Pairs the staged workload plan with its Aspire completion handle.</summary>
+    private sealed record RegisteredWorkload(WorkloadPlan Plan, IResourceBuilder<ExecutableResource> Handle);
 
     private sealed record OwnerFenceLaunch(OwnedContainer Anchor, string AnchorId);
 
@@ -528,7 +531,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         foreach (var item in _workloads) allowed.Add(item.Handle.Resource);
         if (_builder.Resources.Any(r => (r is ContainerResource or ExecutableResource or ProjectResource) && !allowed.Contains(r)))
             throw ForSupervisedExecution(OwnershipUnavailable);
-        if (_workloads.Count == 0 || _workloads.All(w => w.Layout.IsWeb) || _workloads.Count(w => w.Layout.IsWeb) != 1)
+        if (_workloads.Count == 0 || _workloads.All(w => w.Plan.IsWeb) || _workloads.Count(w => w.Plan.IsWeb) != 1)
             throw ForSupervisedExecution(OwnershipUnavailable);
         var publicConfiguration = _stager.PreflightPublicConfiguration(_publicInputs);
         var daemon = await _docker.DaemonAsync(ct);
@@ -579,7 +582,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             if (created) await ownership.InitializeNewVolumeAsync(volume!, ct);
         }
         _privateValues = await _stager.StageInputsAsync(
-            _bindings, _workloads.Select(item => (item.Workload, item.Layout)), publicConfiguration, _useHistoricalServerUser,
+            _bindings, _workloads.Select(item => item.Plan), publicConfiguration, _useHistoricalServerUser,
             LifecycleObservation is { } observe ? token => observe("public-input-rejected", token) : null, ct);
         ownership.MarkStagingComplete();
         await ObserveLifecycleAsync("staged", ct);
@@ -608,7 +611,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         var runningContainers = new List<OwnedContainer> { fence.Anchor, server };
         foreach (var workload in _workloads)
         {
-            var phase = workload.Layout.IsWeb ? FailurePhase.WebStartup : FailurePhase.RequiredSeed;
+            var phase = workload.Plan.IsWeb ? FailurePhase.WebStartup : FailurePhase.RequiredSeed;
             if (!await RunPhaseAsync(phase, () => StartWorkloadAsync(ownership, fence.AnchorId, workload, runningContainers, ct)))
                 return;
         }
@@ -746,19 +749,20 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     private async Task StartWorkloadAsync(
         SupervisedKeycloakOwnership ownership,
         string anchorId,
-        (AppSurfaceKeycloakSupervisedWorkload Workload, WorkloadLayout Layout, IResourceBuilder<ExecutableResource> Handle) item,
+        RegisteredWorkload item,
         List<OwnedContainer> runningContainers,
         CancellationToken ct)
     {
-        var layout = item.Layout;
-        if (layout.IsWeb) await ObserveLifecycleAsync("seeds-completed", ct);
+        var plan = item.Plan;
+        var workload = plan.Declaration;
+        if (plan.IsWeb) await ObserveLifecycleAsync("seeds-completed", ct);
         var mounts = new List<OwnedMount>
-            { Mount(layout.Payload), Mount(Public), Mount(State, writable: layout.StateWritable), Mount(EmptyNuGet) };
-        if (layout.PrivateInput is { } privateInput) mounts.Add(Mount(privateInput.Mount));
-        var container = await ownership.StartMemberAsync(anchorId, item.Workload.Name, mounts,
-            [layout.Payload.ContainerFile(item.Workload.AssemblyName), .. item.Workload.Arguments],
-            _privateValues, ct, item.Workload.Environment);
-        if (layout.IsWeb)
+            { Mount(plan.Payload), Mount(Public), Mount(State, writable: plan.StateWritable), Mount(EmptyNuGet) };
+        if (plan.PrivateInput is { } privateInput) mounts.Add(Mount(privateInput.Mount));
+        var container = await ownership.StartMemberAsync(anchorId, workload.Name, mounts,
+            [plan.Payload.ContainerFile(workload.AssemblyName), .. workload.Arguments],
+            _privateValues, ct, workload.Environment);
+        if (plan.IsWeb)
         {
             runningContainers.Add(container);
             await Publish(item.Handle.Resource, true, null);
