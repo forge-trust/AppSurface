@@ -652,6 +652,77 @@ def main():
                                 realm_name=realm, client_id=client_id, seed=seed,
                                 legacy_users=legacy)
 
+    def observe_worker_checkpoint(host_run, registration, data, scenario, timing, first_identity):
+        """Qualify the worker and return the baseline, reconciliation duration, and first realm/client identity."""
+        inputs = host_run.inputs
+        envelope = json.loads((data / 'state/worker-result.json').read_text())
+        worker = envelope['result']
+        check('worker-ready-before-seed', worker['Ready'] is True
+              and not (host_run.case / 'lifecycle-required-seed-intent.json').exists())
+        baseline = read_state(inputs, data)
+        check('effective-identities', baseline['realm']['id'] == worker['RealmId']
+              and baseline['client']['id'] == worker['ClientInternalId'])
+        if not a.acceptance:
+            check('baseline-config', baseline['client']['publicClient'] is False
+                  and baseline['client']['redirectUris'] == ['http://localhost:' + str(inputs['WebPort']) + '/signin-oidc']
+                  and baseline['mappers']['managed-role']['config']['claim.value'] == 'viewer'
+                  and baseline['brokers']['google']['enabled'] is True)
+            return baseline, None, first_identity
+
+        assert_acceptance_declaration(baseline, inputs, scenario)
+        worker_seconds = qualified_worker_reconciliation_seconds(envelope)
+        timing['reconciliation'] = {
+            key: worker[key] for key in ('Writes', 'Readbacks', 'Retries', 'UnknownWrites')
+        }
+        check('worker-reconcile-under30', worker_seconds is not None)
+        cases_identity = (baseline['realm']['id'], baseline['client']['id'])
+        if first_identity is None:
+            first_identity = cases_identity
+        else:
+            check('same-volume-realm-client-identities', first_identity == cases_identity)
+        check('extracted-worker-only', all(item['location'].startswith(('/proof/code/', '/usr/share/dotnet/'))
+              for item in envelope['assemblies']) and has_aspire_free_references(envelope))
+        check('public-client-reference-absent' if neutral else 'confidential-client-reference-present',
+              (data / 'state/client-reference.json').is_file() != neutral
+              and (data / 'private-anchor/input.json').is_file() != neutral)
+        if bootstrap:
+            old = bootstrap['observedBeforeMigration']
+            check('legacy-imported-realm-client-and-scaffold-users-preserved',
+                  cases_identity == (old['realm']['id'], old['client']['id'])
+                  and baseline['legacyUsers'] == old['legacyUsers'])
+            if historical_uid:
+                server, _ = live_keycloak(registration, 'exact-live-migrated-keycloak')
+                check('exact-live-migrated-keycloak', True)
+                actual = module.observe_data_ownership(
+                    lambda *args: command(docker + list(args)).stdout.strip(), server)
+                check('uid1000-volume-and-database-identity-preserved', actual == bootstrap['ownership'])
+                check('private-host-run-ancestor', data.stat().st_mode & 0o077 == 0)
+                timing['preservedOwnership'] = actual
+        if scenario == 'skoolit-tunnel':
+            admin = json.loads((data / 'private-worker/bindings.json').read_text())['BaseAddress']
+            declaration = json.loads((data / 'public/desired.json').read_text())
+            check('public-issuer-with-owned-loopback-admin-transport',
+                  declaration['Authority'] == 'https://auth-dev.getskoolit.com/realms/skoolit'
+                  and admin == f"https://localhost:{inputs['KeycloakPort']}/")
+        return baseline, worker_seconds, first_identity
+
+    def observe_seed_checkpoint(host_run, data, baseline, scenario, *, drift, timing, launch_time):
+        """Save the receipt for browser and shutdown evidence, then verify and write the post-seed readback."""
+        check('web-withheld-before-readback', not (host_run.case / 'lifecycle-real-web-intent.json').exists())
+        seed_receipt = read_json_receipt(data / 'state/seed-result.json')
+        host_run.seed_receipt = seed_receipt
+        check('real-seed-completed',
+              seed_receipt.value['code'] == ('FixtureDriftWritten' if drift else 'Seeded'))
+        timing['seedCompleted'] = time.monotonic() - launch_time
+        observed = read_state(host_run.inputs, data, seed=bool(a.acceptance))
+        projection = json.dumps(verify_post_seed_readback(
+            baseline, observed, seed_receipt, scenario=scenario,
+            acceptance_realm=realm if a.acceptance else None, check=check,
+        ), indent=2)
+        check('secret-free-readback', not any(value in projection for value in fixture_secrets.values()))
+        name = scenario + '-managed-readback.json' if a.acceptance else 'managed-readback.json'
+        (a.evidence / name).write_text(projection + '\n')
+
     def theme_container(registration, inputs):
         native, item = live_keycloak(registration, 'theme-server-identity')
         check('theme-server-identity', item['Config'].get('Image') in (KEYCLOAK_IMAGE, KEYCLOAK_IMAGE_TAGGED))
@@ -750,70 +821,20 @@ def main():
                 if (case/'preclean.ready').exists():break
                 if needs_readback and registration:
                     data = Path(registration['RunDirectory'])
-                    if baseline is None and (case/'lifecycle-worker-completed.json').exists():
+                    if baseline is None and (case / 'lifecycle-worker-completed.json').exists():
                         timing['workerCompleted'] = time.monotonic() - launch_time
-                        envelope = json.loads((data/'state/worker-result.json').read_text())
-                        worker = envelope['result']
-                        check('worker-ready-before-seed', worker['Ready'] is True
-                              and not (case/'lifecycle-required-seed-intent.json').exists())
-                        baseline = read_state(inputs, data)
-                        check('effective-identities', baseline['realm']['id'] == worker['RealmId'] and baseline['client']['id'] == worker['ClientInternalId'])
-                        if a.acceptance:
-                            assert_acceptance_declaration(baseline, inputs, scenario)
-                            worker_seconds = qualified_worker_reconciliation_seconds(envelope)
-                            timing['reconciliation'] = {
-                                key:worker[key] for key in ('Writes', 'Readbacks', 'Retries', 'UnknownWrites')
-                            }
-                            check('worker-reconcile-under30', worker_seconds is not None)
-                            cases_identity = (baseline['realm']['id'], baseline['client']['id'])
-                            if first_identity is None: first_identity = cases_identity
-                            else: check('same-volume-realm-client-identities', first_identity == cases_identity)
-                            check('extracted-worker-only', all(item['location'].startswith(('/proof/code/', '/usr/share/dotnet/'))
-                                  for item in envelope['assemblies']) and has_aspire_free_references(envelope))
-                            check('public-client-reference-absent' if neutral else 'confidential-client-reference-present',
-                                  (data/'state/client-reference.json').is_file() != neutral
-                                  and (data/'private-anchor/input.json').is_file() != neutral)
-                            if bootstrap:
-                                old = bootstrap['observedBeforeMigration']
-                                check('legacy-imported-realm-client-and-scaffold-users-preserved', cases_identity ==
-                                      (old['realm']['id'], old['client']['id']) and baseline['legacyUsers'] == old['legacyUsers'])
-                                if historical_uid:
-                                    server, _ = live_keycloak(registration, 'exact-live-migrated-keycloak')
-                                    check('exact-live-migrated-keycloak', True)
-                                    actual = module.observe_data_ownership(
-                                        lambda *args: command(docker+list(args)).stdout.strip(), server)
-                                    check('uid1000-volume-and-database-identity-preserved', actual == bootstrap['ownership'])
-                                    check('private-host-run-ancestor', data.stat().st_mode & 0o077 == 0)
-                                    timing['preservedOwnership'] = actual
-                            if scenario == 'skoolit-tunnel':
-                                admin = json.loads((data/'private-worker/bindings.json').read_text())['BaseAddress']
-                                declaration = json.loads((data/'public/desired.json').read_text())
-                                check('public-issuer-with-owned-loopback-admin-transport',
-                                      declaration['Authority'] == 'https://auth-dev.getskoolit.com/realms/skoolit'
-                                      and admin == f"https://localhost:{inputs['KeycloakPort']}/")
-                        else: check('baseline-config', baseline['client']['publicClient'] is False
-                              and baseline['client']['redirectUris'] == ['http://localhost:' + str(inputs['WebPort']) + '/signin-oidc']
-                              and baseline['mappers']['managed-role']['config']['claim.value'] == 'viewer'
-                              and baseline['brokers']['google']['enabled'] is True)
-                        release(case/'worker-completed.release', 'unchanged')
-                    if not post_seed_verified and (case/'lifecycle-seeds-completed.json').exists():
-                        check('web-withheld-before-readback', not (case/'lifecycle-real-web-intent.json').exists())
-                        seed_receipt = read_json_receipt(data/'state/seed-result.json')
-                        host_run.seed_receipt = seed_receipt
-                        check('real-seed-completed',
-                              seed_receipt.value['code'] == ('FixtureDriftWritten' if drift else 'Seeded'))
-                        timing['seedCompleted'] = time.monotonic() - launch_time
-                        observed = read_state(inputs, data, seed=bool(a.acceptance))
-                        projection = json.dumps(verify_post_seed_readback(
-                            baseline, observed, seed_receipt, scenario=scenario,
-                            acceptance_realm=realm if a.acceptance else None, check=check,
-                        ), indent=2)
-                        check('secret-free-readback', not any(value in projection for value in fixture_secrets.values()))
-                        name = scenario+'-managed-readback.json' if a.acceptance else 'managed-readback.json'
-                        (a.evidence/name).write_text(projection + '\n')
+                        baseline, worker_seconds, first_identity = observe_worker_checkpoint(
+                            host_run, registration, data, scenario, timing, first_identity,
+                        )
+                        release(case / 'worker-completed.release', 'unchanged')
+                    if not post_seed_verified and (case / 'lifecycle-seeds-completed.json').exists():
+                        observe_seed_checkpoint(
+                            host_run, data, baseline, scenario,
+                            drift=drift, timing=timing, launch_time=launch_time,
+                        )
                         if drift:
                             rejection_started = time.monotonic()
-                        release(case/'seeds-completed.release', 'drift' if drift else 'unchanged')
+                        release(case / 'seeds-completed.release', 'drift' if drift else 'unchanged')
                         post_seed_verified = True
                 if expect_web and registration and (not needs_readback or post_seed_verified):
                     try:
