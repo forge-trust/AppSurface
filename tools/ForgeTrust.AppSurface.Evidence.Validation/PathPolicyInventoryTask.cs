@@ -20,7 +20,20 @@ internal sealed record ProjectEvaluationContext(string TargetFramework, string[]
 /// <param name="ProjectPath">Absolute project path.</param>
 /// <param name="CanBatch">Whether a plain SDK build can capture this project without overriding an existing import or selecting an inner build.</param>
 /// <param name="Contexts">Distinct inner builds in framework order.</param>
-internal sealed record ProjectInventory(string ProjectPath, bool CanBatch, IReadOnlyList<ProjectEvaluationContext> Contexts);
+internal sealed record ProjectInventory(string ProjectPath, bool CanBatch, IReadOnlyList<ProjectEvaluationContext> Contexts)
+{
+    /// <summary>Chooses the same inner builds for the shared inventory and SDK response-file queries.</summary>
+    /// <param name="target">The initial TargetFramework value, possibly empty.</param>
+    /// <param name="targets">The initial semicolon-delimited TargetFrameworks property, possibly empty.</param>
+    /// <returns>Ordered frameworks and whether MSBuild can drop the framework when building this project as a reference.</returns>
+    internal static (string[] Frameworks, bool SingleTarget) SelectFrameworks(string target, string targets)
+    {
+        var declared = targets.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        string[] frameworks = target.Length > 0 && declared.Length <= 1 ? [target] : declared;
+        return (frameworks, declared.Length == 0 && target.Length > 0);
+    }
+}
 
 /// <summary>Evaluates the repository's C# project inventory inside the selected SDK's MSBuild process.</summary>
 /// <remarks>
@@ -75,22 +88,19 @@ public sealed class PathPolicyInventoryTask : ITask
     {
         var settings = PathPolicyBuildSettings.ForCapture(project, relative, configuration);
         var initial = collection.LoadProject(project, settings.CaptureProperties(), toolsVersion: null);
-        var target = initial.GetPropertyValue("TargetFramework");
-        var targets = initial.GetPropertyValue("TargetFrameworks")
-            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(
+            initial.GetPropertyValue("TargetFramework"), initial.GetPropertyValue("TargetFrameworks"));
         // Early imports see TargetFramework when we capture an owner directly. MSBuild can
         // drop it when building the same project as a reference. Preserve both graphs.
-        var canBatch = targets.Length == 0 && target.Length > 0 && SupportsCaptureImport(initial);
+        var canBatch = singleTarget && SupportsCaptureImport(initial);
         var contexts = new List<ProjectEvaluationContext>();
-        string[] frameworks = target.Length > 0 && targets.Length <= 1 ? [target] : targets;
         foreach (var framework in frameworks)
         {
             var inner = settings with { TargetFramework = framework };
             var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
             canBatch = canBatch && SupportsCaptureImport(effective);
             var references = Paths(effective, "ProjectReference");
-            if (targets.Length == 0)
+            if (singleTarget)
                 references = references.Union(Paths(initial, "ProjectReference"), StringComparer.Ordinal);
             contexts.Add(new(framework, Paths(effective, "Compile").ToArray(), references.ToArray()));
         }

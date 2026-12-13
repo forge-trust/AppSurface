@@ -220,19 +220,24 @@ internal static partial class PathPolicyVerifier
         var owners = new HashSet<string>(StringComparer.Ordinal);
         var partialTypes = new HashSet<string>(StringComparer.Ordinal);
         var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
-            ? new[] { change.Path, previous } : new[] { change.Path }).Distinct(StringComparer.Ordinal);
+            ? new[] { change.Path, previous } : new[] { change.Path }).ToHashSet(StringComparer.Ordinal);
+        // An automatic response file can include another .rsp by @file, even outside its directory.
+        // Let the SDK resolve those includes. Revisit automatic inputs in HEAD as well as deleted/renamed paths.
+        if (changed.Any(path => path.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase)))
+            changed.UnionWith(headFiles.Keys.Where(path => IsAutomaticResponseFile(Path.GetFileName(path))));
         foreach (var path in changed)
         {
             var fileName = Path.GetFileName(path);
             var extension = Path.GetExtension(path);
             var directoryBuildInput = fileName is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props";
+            var responseFile = IsAutomaticResponseFile(fileName);
             if (extension == ".csproj") owners.Add(path);
             if (IsRepositoryWideCompilerInput(path, extension, directoryBuildInput))
             {
                 sources.UnionWith(headFiles.Keys.Where(IsSource));
                 continue;
             }
-            if (directoryBuildInput || fileName is "global.json" or ".editorconfig"
+            if (directoryBuildInput || responseFile || fileName is "global.json" or ".editorconfig"
                 || extension is ".csproj" or ".slnx" or ".sln"
                 || fileName.Equals("nuget.config", StringComparison.OrdinalIgnoreCase)
                 || fileName == "packages.lock.json")
@@ -240,15 +245,16 @@ internal static partial class PathPolicyVerifier
                 var separator = path.LastIndexOf('/');
                 var prefix = separator < 0 ? "" : path[..(separator + 1)];
                 var scopedFiles = headFiles.Keys.Where(candidate => candidate.StartsWith(prefix, StringComparison.Ordinal));
+                if (fileName.Equals(PathPolicyBuildSettings.ProjectResponseFile, StringComparison.OrdinalIgnoreCase))
+                    scopedFiles = scopedFiles.Where(candidate => !candidate.AsSpan(prefix.Length).Contains('/'));
                 sources.UnionWith(scopedFiles.Where(IsSource));
-                // Directory build inputs also affect linked sources and includes outside their owners' directories.
+                // Props and targets may be imported explicitly from outside the directory.
                 if (directoryBuildInput)
-                {
-                    // Projects can explicitly import these files from outside the convention's directory scope.
                     sources.UnionWith(headFiles.Keys.Where(IsSource));
+                // Expand affected owners to include linked files and file-based includes outside the directory.
+                if (directoryBuildInput || responseFile)
                     owners.UnionWith(scopedFiles.Where(candidate => IsSource(candidate)
                         || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
-                }
                 continue;
             }
 
@@ -271,6 +277,10 @@ internal static partial class PathPolicyVerifier
         }
         return (sources, owners, partialTypes);
     }
+
+    private static bool IsAutomaticResponseFile(string fileName) =>
+        fileName.Equals(PathPolicyBuildSettings.DirectoryResponseFile, StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals(PathPolicyBuildSettings.ProjectResponseFile, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsRepositoryWideCompilerInput(string path, string extension, bool directoryBuildInput) =>
         extension is ".proj" or ".projitems" or ".razor" or ".cshtml" or ".globalconfig"

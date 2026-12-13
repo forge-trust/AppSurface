@@ -656,6 +656,129 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(Directory.EnumerateFiles(logs, "path-policy-batch-*.log"));
     }
 
+    [Theory]
+    [InlineData("First/Directory.Build.rsp")]
+    [InlineData("First/MSBuild.rsp")]
+    public async Task LoadAsync_PreservesResponseFileSymbolsWhileOtherOwnersBatch(string responseFile)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string source = "First/Source.cs";
+        WriteFile(snapshot, responseFile, "-p:DefineConstants=FROM_RESPONSE");
+        foreach (var name in new[] { "First", "Second", "Third" })
+            WriteFile(snapshot, $"{name}/{name}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+        WriteFile(snapshot, source, """
+            public class First
+            {
+            #if FROM_RESPONSE
+                public string Build(string root) => System.IO.Path.Combine(root, "child");
+            #endif
+            }
+            """);
+        WriteFile(snapshot, "Second/Source.cs", """
+            #if FROM_RESPONSE
+            #error The response file belongs to the other project.
+            #endif
+            public class Second { }
+            """);
+        WriteFile(snapshot, "Third/Source.cs", "public class Third { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [source, "Second/Source.cs", "Third/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["First", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
+        var finding = Assert.Single(PathPolicyRules.Scan(contexts[0].Model, CancellationToken.None));
+        Assert.Equal("Path.Combine", finding.Rule);
+        var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
+        Assert.Single(Directory.EnumerateFiles(logs, "path-policy-batch-*.log"));
+        Assert.Single(Directory.EnumerateFiles(logs, "path-policy-compile-*.log"));
+    }
+
+    [Fact]
+    public async Task LoadAsync_DiscoversLinkedSourcesAndDependenciesFromAnAncestorResponseFile()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Packages/Directory.Build.rsp", "-p:IncludeLink=true");
+        WriteFile(snapshot, "Packages/Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup Condition="'$(IncludeLink)' == 'true'">
+                <Compile Include="../../Shared/Linked.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Packages/Library/Library.cs", "public class Library { }");
+        WriteFile(snapshot, "Shared/Linked.cs", "public class Linked { }");
+        foreach (var name in new[] { "Consumer", "Other" })
+        {
+            WriteFile(snapshot, $"{name}/{name}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../Packages/Library/Library.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} : Library {{ }}");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            ["Shared/Linked.cs", "Consumer/Source.cs", "Other/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["Consumer", "Other", "Linked"], contexts.Select(GetDeclaredTypeName));
+        var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
+        Assert.Empty(Directory.EnumerateFiles(logs, "path-policy-batch-*.log"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_DiscoversEveryFrameworkSelectedByAnAncestorResponseFile(bool aboveSnapshot)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        WriteFile(aboveSnapshot ? scratch.Root : snapshot, "Directory.Build.rsp", "-p:MultiTarget=true");
+        WriteFile(snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFrameworks Condition="'$(MultiTarget)' == 'true'">netstandard2.0;net10.0</TargetFrameworks>
+              </PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Source.cs", "public class Library { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["Library/Source.cs"],
+            TestDotnetHost.ResolveExisting(), TestPathUtils.PathUnder(scratch.Root, "compiler"), CancellationToken.None);
+
+        Assert.Equal(["net10.0", "netstandard2.0"], contexts.Select(context => context.Owner.TargetFramework));
+    }
+
+    [Fact]
+    public async Task LoadAsync_ReportsTheOwnerWhenAResponseFileIncludeIsMissing()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        WriteFile(snapshot, "Library/Directory.Build.rsp", "@missing.rsp");
+        WriteFile(snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Source.cs", "public class Library { }");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyCompilation.LoadAsync(snapshot, ["Library/Source.cs"], TestDotnetHost.ResolveExisting(),
+                TestPathUtils.PathUnder(scratch.Root, "compiler"), CancellationToken.None));
+
+        Assert.Contains("MSBuild item evaluation failed for 'Library/Library.csproj'", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task LoadAsync_KeepsDifferentFrameworksOutOfTheSameBatch()
     {

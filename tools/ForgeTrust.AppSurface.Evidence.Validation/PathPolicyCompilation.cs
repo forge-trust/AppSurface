@@ -193,11 +193,85 @@ internal static partial class PathPolicyCompilation
     private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(CompilerWorkspace workspace,
         IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
     {
-        if (projectPaths.Count == 0)
-            return new Dictionary<string, ProjectInventory>(PathComparer);
+        var shared = new List<string>();
+        var result = new Dictionary<string, ProjectInventory>(PathComparer);
+        var directoryResponses = new Dictionary<string, bool>(PathComparer);
+        foreach (var project in projectPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var directory = Path.GetDirectoryName(project)!;
+            if (HasDirectoryResponseFile(directory)
+                || File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile)))
+                result.Add(project, await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
+            else
+                shared.Add(project);
+        }
 
-        // Keep project paths out of the MSBuild command line and item syntax. The task evaluates
-        // every project with the snapshot's SDK, sharing imports but never running project targets.
+        if (shared.Count > 0)
+        {
+            var inventories = await EvaluateSharedProjectsAsync(workspace, shared, cancellationToken).ConfigureAwait(false);
+            foreach (var inventory in inventories)
+                result.Add(inventory.ProjectPath, inventory);
+        }
+        return result;
+
+        // The SDK searches beyond the snapshot. Probe each shared ancestor once per inventory.
+        bool HasDirectoryResponseFile(string? directory)
+        {
+            if (directory is null)
+                return false;
+            if (!directoryResponses.TryGetValue(directory, out var found))
+            {
+                found = File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile))
+                    || HasDirectoryResponseFile(Path.GetDirectoryName(directory));
+                directoryResponses.Add(directory, found);
+            }
+            return found;
+        }
+    }
+
+    // Automatic response files belong to the command-line entry project. Neither loading
+    // it in a ProjectCollection nor building it beneath a traversal driver reads those switches.
+    private static async Task<ProjectInventory> EvaluateResponseFileProjectAsync(CompilerWorkspace workspace,
+        string project, CancellationToken cancellationToken)
+    {
+        var relative = RelativePath(workspace.SnapshotRoot, project);
+        var settings = PathPolicyBuildSettings.ForCapture(project, relative, workspace.Configuration);
+        var (initial, targets) = await QueryAsync(settings).ConfigureAwait(false);
+        var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(initial.TargetFramework, targets);
+        var contexts = new List<ProjectEvaluationContext>();
+        foreach (var framework in frameworks)
+        {
+            var (effective, _) = await QueryAsync(settings with { TargetFramework = framework }).ConfigureAwait(false);
+            if (singleTarget)
+            {
+                effective = effective with
+                {
+                    ProjectReferences = effective.ProjectReferences.Union(initial.ProjectReferences, PathComparer).ToArray(),
+                };
+            }
+            contexts.Add(effective);
+        }
+        return new(project, CanBatch: false, contexts);
+
+        async Task<(ProjectEvaluationContext Context, string Targets)> QueryAsync(PathPolicyBuildSettings build)
+        {
+            var stage = new SdkStage(StageName("items", relative + "|" + build.TargetFramework),
+                EvaluationTimeout, "MSBuild item evaluation", relative);
+            var output = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".json");
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, build.InventoryArguments(project, output), workspace.SnapshotRoot);
+            await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false));
+            var properties = document.RootElement.GetProperty("Properties");
+            return (ReadEvaluationContext(document.RootElement), ReadProperty(properties, "TargetFrameworks"));
+        }
+    }
+
+    private static async Task<ProjectInventory[]> EvaluateSharedProjectsAsync(CompilerWorkspace workspace,
+        IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
+    {
+        // Keep project paths out of the MSBuild command line and item syntax. The task
+        // shares imports across ordinary projects without running their build targets.
         var stage = new SdkStage("path-policy-items", EvaluationTimeout, "MSBuild item evaluation", workspace.Configuration);
         var driver = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".proj");
         var inputs = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".json");
@@ -207,8 +281,8 @@ internal static partial class PathPolicyCompilation
               <UsingTask TaskName="ForgeTrust.AppSurface.Evidence.Validation.PathPolicyInventoryTask"
                          AssemblyFile="$(PathPolicyValidator)" />
               <Target Name="Inventory">
-                <PathPolicyInventoryTask Input="$(MSBuildThisFileDirectory)path-policy-items.json"
-                                         Output="$(MSBuildThisFileDirectory)path-policy-items.result.json" />
+                <PathPolicyInventoryTask Input="$(MSBuildThisFileDirectory)$(MSBuildThisFileName).json"
+                                         Output="$(MSBuildThisFileDirectory)$(MSBuildThisFileName).result.json" />
               </Target>
             </Project>
             """, cancellationToken);
@@ -223,7 +297,7 @@ internal static partial class PathPolicyCompilation
         if (!projectPaths.SequenceEqual(inventories.Select(item => item.ProjectPath), PathComparer))
             throw new InvalidOperationException("MSBuild returned an incomplete path-policy project inventory.");
 
-        return inventories.ToDictionary(project => project.ProjectPath, PathComparer);
+        return inventories;
     }
 
     private static async Task<LoadedProjectContext> LoadProjectContextAsync(CompilerWorkspace workspace, string projectPath,
@@ -306,8 +380,13 @@ internal static partial class PathPolicyCompilation
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
         var json = await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
-        var items = document.RootElement.GetProperty("Items");
-        return new(ReadProperty(document.RootElement.GetProperty("Properties"), "TargetFramework"),
+        return ReadEvaluationContext(document.RootElement);
+    }
+
+    private static ProjectEvaluationContext ReadEvaluationContext(JsonElement root)
+    {
+        var items = root.GetProperty("Items");
+        return new(ReadProperty(root.GetProperty("Properties"), "TargetFramework"),
             ReadItemPaths(items.GetProperty("Compile")), ReadItemPaths(items.GetProperty("ProjectReference")));
     }
 

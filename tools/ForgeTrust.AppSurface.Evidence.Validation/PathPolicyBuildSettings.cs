@@ -11,6 +11,12 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal readonly record struct PathPolicyBuildSettings(
     string Configuration, string? TargetFramework, bool Locked, bool StandaloneConsumer, bool FileBasedConsole)
 {
+    /// <summary>Name of the automatic MSBuild response file searched from a command-line project upwards.</summary>
+    internal const string DirectoryResponseFile = "Directory.Build.rsp";
+
+    /// <summary>Name of the automatic response file beside an MSBuild entry project.</summary>
+    internal const string ProjectResponseFile = "MSBuild.rsp";
+
     /// <summary>Applies the same repository import policy before discovery and before any build.</summary>
     /// <param name="entry">Normalized repository-relative project or file-based entry path.</param>
     /// <param name="configuration">Requested build configuration.</param>
@@ -67,6 +73,14 @@ internal readonly record struct PathPolicyBuildSettings(
     /// <returns>Mutable arguments for adding the caller's item or property queries.</returns>
     internal List<string> EvaluationArguments(string input) =>
         ["build", input, .. PropertyArguments(GlobalProperties())];
+
+    /// <summary>Queries a project as the SDK entry point so MSBuild applies its automatic response file.</summary>
+    /// <param name="project">Absolute project path in the snapshot.</param>
+    /// <param name="output">Fresh path for the complete JSON response, independent of the bounded process log.</param>
+    /// <returns>MSBuild arguments for reading the compiler's evaluated items before build targets run.</returns>
+    internal List<string> InventoryArguments(string project, string output) =>
+        ["msbuild", project, "-nologo", .. PropertyArguments(CaptureProperties()),
+            "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference", "-getResultOutputFile:" + output];
 
     /// <summary>Requests a normal Build with the compiler inputs needed for semantic analysis.</summary>
     /// <param name="input">Absolute SDK project, traversal driver or file-based entry path.</param>

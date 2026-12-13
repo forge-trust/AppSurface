@@ -998,6 +998,79 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Theory]
+    [InlineData("addition", "owner/Directory.Build.rsp")]
+    [InlineData("modification", "owner/Directory.Build.rsp")]
+    [InlineData("deletion", "owner/Directory.Build.rsp")]
+    [InlineData("rename", "owner/Directory.Build.rsp")]
+    [InlineData("addition", "owner/nested/MSBuild.rsp")]
+    [InlineData("include", "settings.rsp")]
+    public async Task Operation_ReportsExistingPathCombineWhenOnlyResponseFileChanges(string change, string responseFile)
+    {
+        const string sourcePath = "shared/ResponseFilePaths.cs";
+        const string ownerPath = "owner/nested/ResponseFileOwner.csproj";
+        const string flag = "PATH_POLICY_RESPONSE_FILE";
+        const string enabledResponse = "-p:DefineConstants=" + flag;
+        const string disabledResponse = "-p:DefineConstants=BASELINE_FLAG";
+        var condition = change is "deletion" or "rename" ? "!" + flag : flag;
+        var source = $$"""
+            using System.IO;
+
+            internal static class ResponseFilePaths
+            {
+            #if {{condition}}
+                internal static string Existing() => Path.Combine("fixtures", "active.txt");
+            #endif
+            }
+            """;
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Include="../../shared/ResponseFilePaths.cs" Link="ResponseFilePaths.cs" /></ItemGroup>
+            </Project>
+            """;
+        var baseFiles = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [sourcePath] = source,
+            [ownerPath] = project,
+        };
+        if (change != "addition")
+            baseFiles[responseFile] = change is "deletion" or "rename" ? enabledResponse : disabledResponse;
+        if (change == "include")
+            baseFiles["owner/Directory.Build.rsp"] = "@" + responseFile;
+
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: baseFiles);
+        var branch = "response-file-" + change;
+        switch (change)
+        {
+            case "addition":
+            case "modification":
+            case "include":
+                await repository.CreateBranchAsync(branch, new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    [responseFile] = enabledResponse,
+                });
+                break;
+            case "deletion":
+                await repository.DeleteFileBranchAsync(branch, responseFile);
+                break;
+            case "rename":
+                await repository.RenameFileBranchAsync(branch, responseFile, responseFile + ".disabled");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(change));
+        }
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        var diagnostic = Assert.Single(result.StandardError.Split('\n'),
+            line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+        Assert.Contains($"{sourcePath}:6:", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"Owner: {ownerPath}|", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(false, false, false)]
     [InlineData(true, false, false)]
     [InlineData(false, true, false)]
@@ -1815,6 +1888,14 @@ public sealed class RepositoryPathPolicyTests
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             await GitAsync("mv", oldPath, newPath);
+            await GitAsync("commit", "--quiet", "-m", branch);
+        }
+
+        /// <summary>Branches from the fixture baseline and commits only the deletion of a tracked file.</summary>
+        internal async Task DeleteFileBranchAsync(string branch, string path)
+        {
+            await GitAsync("checkout", "--quiet", "-B", branch, "main");
+            await GitAsync("rm", path);
             await GitAsync("commit", "--quiet", "-m", branch);
         }
 
