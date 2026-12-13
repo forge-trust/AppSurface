@@ -438,6 +438,18 @@ def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, logs: tu
     return OfflineBuildResult(tuple(outcomes))
 
 
+def publish_offline_fixture(dotnet: Path, project: Path, *, fixture_name: str) -> Path:
+    """Publish a staged fixture with private caches and report the failed SDK or verification stage with its logs."""
+    root = project.parent
+    published = root / 'publish'
+    logs = (root / 'restore.log', root / 'publish.log')
+    build = run_offline_build(dotnet, project, cache_root=root / 'cache', logs=logs, publish_to=published)
+    if (failed_stage := build.failed_stage) is not None:
+        diagnostics = '\n'.join(log.read_text() for log in logs if log.exists())
+        raise RuntimeError(f'{fixture_name} {failed_stage} failed:\n{diagnostics}')
+    return published
+
+
 def verify_empty_cache(packages: Path) -> None:
     if any(packages.iterdir()):
         raise ValueError('private NuGet cache is not empty')

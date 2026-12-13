@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from replay_environment import (render_msbuild_project, require_fixture_rejection, run_offline_build,
+from replay_environment import (publish_offline_fixture, render_msbuild_project, require_fixture_rejection,
                                 stage_and_verify_sdk_pin, stage_source_file)
 
 
@@ -20,12 +20,7 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
     template = fixtures / 'supervised-seed' / 'Fixture.csproj.template'
     project = root / 'SupervisedSeed.csproj'
     project.write_text(render_msbuild_project(template, references=''))
-    published = root / 'publish'
-    logs = (root / 'restore.log', root / 'publish.log')
-    build = run_offline_build(dotnet, project, cache_root=root / 'cache', logs=logs, publish_to=published)
-    if build.failed_stage is not None:
-        diagnostics = '\n'.join(log.read_text() for log in logs if log.exists())
-        raise RuntimeError(f'seed fixture {build.failed_stage} failed:\n{diagnostics}')
+    published = publish_offline_fixture(dotnet, project, fixture_name='seed fixture')
 
     config, private_input, worker = (root / name for name in ('config.json', 'private.json', 'worker.json'))
     authority = 'https://localhost:18443/realms/sample'

@@ -8,8 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from replay_environment import (is_successful_preparation, read_json_receipt, render_msbuild_project,
-                                render_msbuild_references, require_fixture_rejection, run_offline_build,
+from replay_environment import (is_successful_preparation, publish_offline_fixture, read_json_receipt,
+                                render_msbuild_project, render_msbuild_references, require_fixture_rejection,
                                 stage_and_verify_sdk_pin, stage_source_file)
 from worker_payload import composition_reference_hashes
 
@@ -43,12 +43,7 @@ def verify_reference_boundary(dotnet: Path, composition: dict, root: Path) -> No
     project.write_text(render_msbuild_project(template, references=references))
     sdk_pin_bytes = (fixtures.parents[1] / 'global.json').read_bytes()
     stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes)
-    published = root / 'publish'
-    logs = (root / 'restore.log', root / 'publish.log')
-    build = run_offline_build(dotnet, project, cache_root=root / 'cache', logs=logs, publish_to=published)
-    if build.failed_stage is not None:
-        diagnostics = '\n'.join(log.read_text() for log in logs if log.exists())
-        raise RuntimeError(f'web fixture {build.failed_stage} failed:\n{diagnostics}')
+    published = publish_offline_fixture(dotnet, project, fixture_name='web fixture')
 
     config, seed, reference = (root / name for name in ('config.json', 'seed.json', 'reference.json'))
     authority = 'https://localhost:18443/realms/sample'

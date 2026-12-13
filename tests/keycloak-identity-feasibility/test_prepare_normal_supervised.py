@@ -1159,7 +1159,7 @@ class ReplayEnvironmentTests(unittest.TestCase):
                     return CompletedProcess(command, 0, stdout="99.0.100\n")
 
                 with patch("replay_environment.subprocess.run", side_effect=select_unexpected_sdk) as run, \
-                        patch.object(verifier, "run_offline_build") as build:
+                        patch("replay_environment.run_offline_build") as build:
                     with self.assertRaisesRegex(ValueError, f"replay SDK must be {SDK_VERSION}"):
                         getattr(verifier, verify_name)(dotnet, *arguments, build_root)
                     run.assert_called_once()
