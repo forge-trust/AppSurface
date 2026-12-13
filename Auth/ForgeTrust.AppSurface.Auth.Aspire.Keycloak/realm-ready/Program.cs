@@ -270,11 +270,15 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (users.Length == 0 || users.Distinct(StringComparer.Ordinal).Count() != users.Length) throw new InvalidDataException();
         var theme = getEnvironmentVariable(RealmReadyEnvironment.LoginThemeName);
-        return new(authority.AbsoluteUri, Required(RealmReadyEnvironment.ClientId), parts[1],
-            Uris(RealmReadyEnvironment.RedirectUris, Required(RealmReadyEnvironment.CallbackPath)),
-            Uris(RealmReadyEnvironment.PostLogoutRedirectUris, Required(RealmReadyEnvironment.SignedOutCallbackPath)),
-            users.ToImmutableArray(), Required(RealmReadyEnvironment.RealmImportDirectory),
-            string.IsNullOrWhiteSpace(theme) ? null : theme);
+        return new(
+            Authority: authority.AbsoluteUri,
+            ClientId: Required(RealmReadyEnvironment.ClientId),
+            Realm: parts[1],
+            RedirectUris: Uris(RealmReadyEnvironment.RedirectUris, Required(RealmReadyEnvironment.CallbackPath)),
+            PostLogoutRedirectUris: Uris(RealmReadyEnvironment.PostLogoutRedirectUris, Required(RealmReadyEnvironment.SignedOutCallbackPath)),
+            SeededUserNames: users.ToImmutableArray(),
+            RealmImportDirectory: Required(RealmReadyEnvironment.RealmImportDirectory),
+            LoginThemeName: string.IsNullOrWhiteSpace(theme) ? null : theme);
     }
 
 }

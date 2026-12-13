@@ -78,14 +78,14 @@ public sealed class AppSurfaceKeycloakReadinessProbe
     {
         var projection = _registrationProjection ?? _options.CreateConfigurationProjection();
         var desired = new RealmBaselineDesired(
-            projection.Authority,
-            projection.ClientId,
-            _options.Realm,
-            _options.RedirectUris.Select(uri => uri.ToString()).ToImmutableArray(),
-            _options.PostLogoutRedirectUris.Select(uri => uri.ToString()).ToImmutableArray(),
-            _expectedSeededUserNames,
-            _options.RealmImportDirectory,
-            _expectedLoginThemeName);
+            Authority: projection.Authority,
+            ClientId: projection.ClientId,
+            Realm: _options.Realm,
+            RedirectUris: _options.RedirectUris.Select(uri => uri.ToString()).ToImmutableArray(),
+            PostLogoutRedirectUris: _options.PostLogoutRedirectUris.Select(uri => uri.ToString()).ToImmutableArray(),
+            SeededUserNames: _expectedSeededUserNames,
+            RealmImportDirectory: _options.RealmImportDirectory,
+            LoginThemeName: _expectedLoginThemeName);
 
         try
         {
