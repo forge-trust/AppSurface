@@ -28,6 +28,44 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Theory]
+    [InlineData("null")]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("""{"sdk":{"version":"SDK"},"test":{"runner":"VSTest"}}""")]
+    [InlineData("""{"sdk":{"version":"SDK","paths":["sdks"]}}""")]
+    [InlineData("""{"sdk":{"version":"99.0.100","rollForward":"disable"}}""")]
+    public async Task SdkSelection_KeepsTheFullScanWhenEquivalenceIsNotProven(string other)
+    {
+        var dotnet = TestDotnetHost.ResolveExisting();
+        var version = await Cli.Wrap(dotnet).WithArguments(["--version"])
+            .WithWorkingDirectory(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory)).ExecuteBufferedAsync();
+        var selected = version.StandardOutput.Trim();
+        var text = JsonSerializer.Serialize(new { sdk = new { version = selected, rollForward = "disable" } });
+        var configuration = Encoding.UTF8.GetBytes(text);
+        var rejected = Encoding.UTF8.GetBytes(other.Replace("SDK", selected, StringComparison.Ordinal));
+
+        Assert.True(await IsUnchangedAsync(configuration, Encoding.UTF8.GetBytes(
+            "// Comments are valid here.\n" + text.Replace("disable", "patch", StringComparison.Ordinal))));
+        Assert.False(await IsUnchangedAsync(configuration, Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes(text)).ToArray()));
+        Assert.False(await IsUnchangedAsync(configuration, configuration, TimeSpan.Zero));
+        Assert.False(await IsUnchangedAsync(configuration, rejected));
+        Assert.False(await IsUnchangedAsync(rejected, configuration));
+
+        Task<bool> IsUnchangedAsync(byte[] before, byte[] after, TimeSpan? timeout = null) =>
+            PathPolicySdkSelection.IsUnchangedAsync(before, after, dotnet, CancellationToken.None, timeout);
+    }
+
+    [Fact]
+    public async Task SdkSelection_TreatsANestedDuplicatePropertyAsUnproven()
+    {
+        var configuration = Encoding.UTF8.GetBytes(
+            """{"sdk":{"version":"10.0.402"},"test":{"runner":"first","runner":"second"}}""");
+
+        Assert.False(await PathPolicySdkSelection.IsUnchangedAsync(
+            configuration, configuration, TestDotnetHost.ResolveExisting(), CancellationToken.None));
+    }
+
+    [Theory]
     [InlineData("--unexpected", "value", "Unknown or duplicate validation option")]
     [InlineData("--event-name", "workflow_dispatch", "Choose --base")]
     [InlineData("--event-file", "unneeded.json", "Choose --base")]

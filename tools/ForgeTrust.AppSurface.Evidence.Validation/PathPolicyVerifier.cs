@@ -63,7 +63,7 @@ internal static partial class PathPolicyVerifier
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
         var (discoveredSources, changedOwners, partialTypes) = await ExpandAffectedSourcesAsync(
-            repository, range, headTree, baseTree, cancellationToken);
+            repository, range, headTree, baseTree, dotnet, cancellationToken);
         var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
 
@@ -194,7 +194,7 @@ internal static partial class PathPolicyVerifier
 
     private static async Task<(HashSet<string> Sources, HashSet<string> Owners, HashSet<string> PartialTypes)> ExpandAffectedSourcesAsync(
         string repository, RepositoryChangeSet range, RepositoryTreeSnapshot headTree, RepositoryTreeSnapshot baseTree,
-        CancellationToken cancellationToken)
+        string dotnet, CancellationToken cancellationToken)
     {
         var headFiles = headTree.Files;
         var sources = new HashSet<string>(StringComparer.Ordinal);
@@ -211,6 +211,16 @@ internal static partial class PathPolicyVerifier
             if (IsRepositoryWideCompilerInput(path, extension, directoryBuildInput))
             {
                 sources.UnionWith(headFiles.Keys.Where(IsSource));
+                continue;
+            }
+            if (fileName == "global.json" && baseTree.Files.ContainsKey(path) && headFiles.ContainsKey(path)
+                && await PathPolicySdkSelection.IsUnchangedAsync(
+                    await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, baseTree.Commit, path, cancellationToken),
+                    await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, headTree.Commit, path, cancellationToken),
+                    dotnet, cancellationToken))
+            {
+                // The same SDK compiles unchanged sources identically in both snapshots.
+                Console.WriteLine($"SDK selection is unchanged by {SafeText(path)}; unchanged sources were not rescanned for it.");
                 continue;
             }
             if (directoryBuildInput || fileName is "global.json" or ".editorconfig"
