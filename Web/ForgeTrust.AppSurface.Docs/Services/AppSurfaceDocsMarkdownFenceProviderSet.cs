@@ -409,7 +409,7 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
 
     private static string NormalizeDiagnosticCode(string providerId, string? code)
     {
-        const string prefix = "appsurfacedocs.markdown_fence.";
+        const string prefix = DocHarvestDiagnosticCodes.MarkdownFencePrefix;
         if (!string.IsNullOrWhiteSpace(code) && code.StartsWith(prefix, StringComparison.Ordinal))
         {
             return code;

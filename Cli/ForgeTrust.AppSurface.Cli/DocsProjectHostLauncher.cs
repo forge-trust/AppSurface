@@ -283,15 +283,19 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         };
         if (!string.IsNullOrWhiteSpace(handoffMode))
         {
-            overrides["AppSurfaceDocs__ProjectHandoff__Mode"] = handoffMode;
-            overrides["AppSurfaceDocs__ProjectHandoff__Path"] = handoffPath;
-            overrides["AppSurfaceDocs__ProjectHandoff__RunId"] = runId;
-            overrides["AppSurfaceDocs__ProjectHandoff__Instance"] = instanceName ?? "default";
-            overrides["AppSurfaceDocs__ProjectHandoff__Strict"] = strictHarvest.ToString(CultureInfo.InvariantCulture);
+            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.ModeConfigurationKey)] = handoffMode;
+            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.PathConfigurationKey)] = handoffPath;
+            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.RunIdConfigurationKey)] = runId;
+            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey)] = instanceName ?? "default";
+            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.StrictConfigurationKey)] = strictHarvest.ToString(CultureInfo.InvariantCulture);
         }
 
         return overrides;
     }
+
+    /// <summary>Converts a configuration key to its environment variable spelling for the consuming host.</summary>
+    private static string ToEnvironmentVariableName(string configurationKey) =>
+        configurationKey.Replace(":", "__", StringComparison.Ordinal);
 
     internal static void TryDeleteRunDirectory(string path, ILogger logger)
     {

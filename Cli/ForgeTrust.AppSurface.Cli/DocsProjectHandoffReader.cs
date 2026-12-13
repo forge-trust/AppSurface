@@ -155,14 +155,13 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
 
         if (strictHarvest && document.Diagnostics.Any(diagnostic =>
-                diagnostic.Code.StartsWith("appsurfacedocs.markdown_fence.", StringComparison.Ordinal)
-                && Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
-                && severity >= DocHarvestDiagnosticSeverity.Error))
+                Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
+                && DocHarvestDiagnosticCodes.IsBlockingMarkdownFence(diagnostic.Code, severity)))
         {
             throw new InvalidOperationException("The selected Docs snapshot contains strict Markdown fence diagnostics.");
         }
 
-        if (document.Assets.Count > 4096
+        if (document.Assets.Count > AppSurfaceDocsProjectHandoffService.MaxAssets
             || document.Assets.Any(asset =>
                 asset is null
                 || !DocFenceModule.MatchesRoute(
@@ -170,7 +169,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
                     document.DocsRootPath,
                     asset.ProviderId,
                     asset.AssetId)
-                || asset.Length is < 0 or > 32 * 1024 * 1024
+                || asset.Length is < 0 or > AppSurfaceDocsProjectHandoffService.MaxAssetBytes
                 || !IsSha256(asset.Sha256)
                 || string.IsNullOrWhiteSpace(asset.ContentType)))
         {

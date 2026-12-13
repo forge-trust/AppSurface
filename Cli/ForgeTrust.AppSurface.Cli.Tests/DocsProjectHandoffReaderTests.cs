@@ -163,6 +163,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     [InlineData("tampered generation digest")]
     [InlineData("duplicate viewer")]
     [InlineData("viewer length")]
+    [InlineData("viewer exceeds byte limit")]
     [InlineData("viewer path")]
     [InlineData("viewer hash")]
     [InlineData("null route record")]
@@ -193,6 +194,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
             "tampered generation digest" => document with { AssetGenerationId = new string('a', 64) },
             "duplicate viewer" => document with { Assets = [asset, asset] },
             "viewer length" => document with { Assets = [asset with { Length = -1 }] },
+            "viewer exceeds byte limit" => document with { Assets = [asset with { Length = 32 * 1024 * 1024 + 1 }] },
             "viewer path" => document with { Assets = [asset with { RoutePath = "//example.test/viewer.js" }] },
             "viewer hash" => document with { Assets = [asset with { Sha256 = "invalid" }] },
             "null route record" => document with { Routes = [null!] },
@@ -231,13 +233,15 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         Assert.Contains("strict", failure.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task PreservesOrdinaryHarvestWarningsDuringStrictExport()
+    [Theory]
+    [InlineData("appsurfacedocs.python.missing_include", "PythonDocHarvester")]
+    [InlineData("appsurfacedocs.markdown_fence.likec4.unknown_view", "MarkdownHarvester")]
+    public async Task PreservesHarvestWarningsDuringStrictExport(string code, string harvester)
     {
         var diagnostic = new AppSurfaceDocsProjectHandoffDiagnostic(
-            "appsurfacedocs.python.missing_include", "Warning", "PythonDocHarvester",
-            "No Python sources are configured.", "There are no included Python paths.",
-            "Configure Python include globs when publishing that language.");
+            code, "Warning", harvester,
+            "The harvester reported a warning.", "An expected source was missing.",
+            "Check the configured documentation sources.");
         await WriteAsync(CreateExport([diagnostic]));
 
         var receipt = await ReadAsync(strict: true);

@@ -2065,8 +2065,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         if (harvester is MarkdownHarvester && ParticipatesInStrictHealth(harvester))
         {
             return diagnostics.FirstOrDefault(static diagnostic =>
-                diagnostic.Code.StartsWith("appsurfacedocs.markdown_fence.", StringComparison.Ordinal)
-                && diagnostic.Severity >= DocHarvestDiagnosticSeverity.Error);
+                DocHarvestDiagnosticCodes.IsBlockingMarkdownFence(diagnostic.Code, diagnostic.Severity));
         }
 
         if (harvester is not PythonDocHarvester || !ParticipatesInStrictHealth(harvester))

@@ -49,8 +49,12 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
     internal const string ExportMode = "export";
     internal const int SchemaVersion = 1;
     internal const int MaxHandoffBytes = 8 * 1024 * 1024;
-    private const int MaxAssetBytes = 32 * 1024 * 1024;
-    private const int MaxAssets = 4096;
+
+    /// <summary>The inclusive byte limit for each module asset in the private project handoff.</summary>
+    internal const int MaxAssetBytes = 32 * 1024 * 1024;
+
+    /// <summary>The inclusive limit on distinct module assets in the private project handoff.</summary>
+    internal const int MaxAssets = 4096;
     private const int MaxStrictFailureDiagnosticCodes = 8;
     private const int MaxStrictFailureDiagnosticCodeLength = 80;
 
@@ -364,9 +368,8 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
 
     private static bool IsStrictFenceFailure(AppSurfaceDocsProjectHandoffDiagnostic diagnostic)
     {
-        return diagnostic.Code.StartsWith("appsurfacedocs.markdown_fence.", StringComparison.Ordinal)
-               && Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
-               && severity >= DocHarvestDiagnosticSeverity.Error;
+        return Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
+               && DocHarvestDiagnosticCodes.IsBlockingMarkdownFence(diagnostic.Code, severity);
     }
 
     private static string CreateStrictFailureRejection(
