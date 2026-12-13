@@ -12,8 +12,6 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal static partial class PathPolicyCompilation
 {
     private const string DefaultConfiguration = "Release";
-    private const string EvaluationProperties =
-        "-getProperty:TargetFramework,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot";
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromMinutes(5);
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
@@ -241,8 +239,10 @@ internal static partial class PathPolicyCompilation
         var fixtureFeed = PathPolicyFixtureFeed.GetPackageFamily(relativeProject) is { } family
             ? await workspace.GetFixtureFeedAsync(family, cancellationToken).ConfigureAwait(false)
             : null;
-        var arguments = CreateCompilerCaptureArguments(projectPath, relativeProject, workspace.Configuration,
-            targetFramework: targetFramework, fixtureFeed: fixtureFeed);
+        var settings = PathPolicyBuildSettings.ForCapture(projectPath, relativeProject, workspace.Configuration,
+            targetFramework, fixtureFeed);
+        var arguments = settings.CaptureArguments(projectPath);
+        fixtureFeed?.AddCompilerArguments(relativeProject, arguments);
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, ownerLabel,
             "SDK compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
@@ -256,7 +256,9 @@ internal static partial class PathPolicyCompilation
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script", scriptRelative);
-        var arguments = CreateCompilerCaptureArguments(scriptPath, scriptRelative, workspace.Configuration, artifactsPath: artifacts);
+        var settings = PathPolicyBuildSettings.ForCapture(scriptPath, scriptRelative, workspace.Configuration);
+        var arguments = settings.CaptureArguments(scriptPath);
+        arguments.AddRange(["--artifacts-path", artifacts]);
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, scriptRelative,
             "File-based compiler-context acquisition", arguments, cancellationToken).ConfigureAwait(false);
@@ -265,34 +267,12 @@ internal static partial class PathPolicyCompilation
             .ConfigureAwait(false);
     }
 
-    private static List<string> CreateCompilerCaptureArguments(string inputPath, string relativeInput, string configuration,
-        string? artifactsPath = null, string? targetFramework = null, PathPolicyFixtureFeed? fixtureFeed = null)
-    {
-        var arguments = new List<string> { "build", inputPath };
-        if (artifactsPath is not null)
-            arguments.AddRange(["--artifacts-path", artifactsPath]);
-
-        arguments.AddRange([
-            "--configuration", configuration,
-            "-t:Build",
-            "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
-            "-getItem:CscCommandLineArgs,Compile",
-            EvaluationProperties,
-        ]);
-        if (fixtureFeed is not null)
-            fixtureFeed.AddCompilerArguments(relativeInput, arguments);
-        else if (HasLockFile(inputPath))
-            arguments.Add("-p:RestoreLockedMode=true");
-        if (!string.IsNullOrEmpty(targetFramework))
-            arguments.Add("-p:TargetFramework=" + targetFramework);
-        UseFixtureBuildContext(relativeInput, arguments);
-        return arguments;
-    }
-
-    private static async Task<EvaluationOutput> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
+    private static async Task<CompilerCapture> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
         string stage, string owner, string operation, List<string> arguments,
         CancellationToken cancellationToken)
     {
+        arguments.AddRange(["-getItem:CscCommandLineArgs",
+            "-getProperty:TargetFramework,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot"]);
         var output = await BuildAsync(stage + ".log", operation).ConfigureAwait(false);
         if (output.CompilerArguments.Count > 0)
             return output;
@@ -303,34 +283,36 @@ internal static partial class PathPolicyCompilation
         arguments.Add("-p:NonExistentFile=" + forceOutput);
         return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
 
-        Task<EvaluationOutput> BuildAsync(string log, string operationName)
+        async Task<CompilerCapture> BuildAsync(string log, string operationName)
         {
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-            return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, log), CompilationTimeout,
-                operation: operationName, owner: owner, cancellationToken);
+            var json = await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, log), CompilationTimeout,
+                operationName, owner, cancellationToken).ConfigureAwait(false);
+            return ParseCompilerCapture(json);
         }
     }
 
-    private static Task<EvaluationOutput> EvaluateScriptAsync(CompilerWorkspace workspace, string scriptPath,
+    private static async Task<ProjectEvaluationContext> EvaluateScriptAsync(CompilerWorkspace workspace, string scriptPath,
         CancellationToken cancellationToken)
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
         var stage = StageName("script-items", scriptRelative);
-        var arguments = new List<string>
-        {
-            "build", scriptPath, "--artifacts-path", artifacts, "--configuration", workspace.Configuration,
-            "-getItem:Compile,ProjectReference", EvaluationProperties,
-        };
-        UseFixtureBuildContext(scriptRelative, arguments);
+        var settings = PathPolicyBuildSettings.ForEvaluation(scriptRelative, workspace.Configuration);
+        var arguments = settings.EvaluationArguments(scriptPath);
+        arguments.AddRange(["--artifacts-path", artifacts, "-getItem:Compile,ProjectReference", "-getProperty:TargetFramework"]);
 
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-        return RunSdkEvaluationAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
-            operation: "File-based SDK item evaluation", owner: scriptRelative, cancellationToken);
+        var json = await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"), EvaluationTimeout,
+            "File-based SDK item evaluation", scriptRelative, cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        var items = document.RootElement.GetProperty("Items");
+        return new(ReadProperty(document.RootElement.GetProperty("Properties"), "TargetFramework"),
+            ReadItemPaths(items.GetProperty("Compile")), ReadItemPaths(items.GetProperty("ProjectReference")));
     }
 
     private static async Task<LoadedProjectContext> CreateLoadedContextAsync(CompilerWorkspace workspace, PathPolicyOwner owner,
-        EvaluationOutput output, string projectPath, CancellationToken cancellationToken,
+        CompilerCapture output, string projectPath, CancellationToken cancellationToken,
         Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences = null)
     {
         var ownerLabel = owner.ToString();
@@ -711,7 +693,7 @@ internal static partial class PathPolicyCompilation
         return false;
     }
 
-    private static EvaluationOutput ParseEvaluation(string json)
+    private static CompilerCapture ParseCompilerCapture(string json)
     {
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
@@ -719,20 +701,16 @@ internal static partial class PathPolicyCompilation
         var items = root.GetProperty("Items");
         var targetFramework = ReadProperty(properties, "TargetFramework");
         var isTest = bool.TryParse(ReadProperty(properties, "IsTestProject"), out var testProject) && testProject;
-        var compilePaths = ReadItemPaths(items.GetProperty("Compile"));
-        var projectReferences = items.TryGetProperty("ProjectReference", out var references)
-            ? ReadItemPaths(references) : [];
         var compilerArguments = ReadItemIdentities(items, "CscCommandLineArgs");
         var generatedFilesPath = ReadProperty(properties, "CompilerGeneratedFilesOutputPath");
         var nugetPackageRoot = ReadProperty(properties, "NuGetPackageRoot");
-        return new(targetFramework, isTest, compilePaths, projectReferences,
-            compilerArguments, generatedFilesPath, nugetPackageRoot);
+        return new(targetFramework, isTest, compilerArguments, generatedFilesPath, nugetPackageRoot);
     }
 
     private static string ReadProperty(JsonElement properties, string name)
         => properties.GetProperty(name).GetString()!;
 
-    private static IReadOnlyList<string> ReadItemPaths(JsonElement values)
+    private static string[] ReadItemPaths(JsonElement values)
         => values.EnumerateArray().Select(item => Path.GetFullPath(item.GetProperty("FullPath").GetString()!))
             .Distinct(PathComparer).ToArray();
 
@@ -741,23 +719,6 @@ internal static partial class PathPolicyCompilation
         if (!items.TryGetProperty(name, out var values))
             return [];
         return values.EnumerateArray().Select(item => item.GetProperty("Identity").GetString() ?? string.Empty).ToArray();
-    }
-
-    private static bool HasLockFile(string projectOrScriptPath)
-    {
-        var directory = Path.GetDirectoryName(projectOrScriptPath)!;
-        return File.Exists(PathUtils.PathUnder(directory, "packages.lock.json"));
-    }
-
-    private static void UseFixtureBuildContext(string project, List<string> arguments)
-    {
-        // The evidence producer copies these authored consumers outside the repository template.
-        // Preserve their own package props and lockfile, without importing monorepo build defaults.
-        if (PathPolicyInventoryTask.IsStandaloneConsumer(project))
-            arguments.AddRange(["-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false"]);
-        else if (project == "examples/file-based-console/Program.cs")
-            // The published-package sample uses explicit SDK package directives outside the central package table.
-            arguments.Add("-p:ManagePackageVersionsCentrally=false");
     }
 
     private static bool IsContainedBy(string root, string path)
@@ -777,13 +738,6 @@ internal static partial class PathPolicyCompilation
 
     private static string Hash(string value)
         => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..16];
-
-    private static async Task<EvaluationOutput> RunSdkEvaluationAsync(string stage, System.Diagnostics.ProcessStartInfo start,
-        string logPath, TimeSpan timeout, string operation, string owner, CancellationToken cancellationToken)
-    {
-        var json = await RunSdkAsync(stage, start, logPath, timeout, operation, owner, cancellationToken).ConfigureAwait(false);
-        return ParseEvaluation(json);
-    }
 
     private static async Task<string> RunSdkAsync(string stage, System.Diagnostics.ProcessStartInfo start,
         string logPath, TimeSpan timeout, string operation, string owner, CancellationToken cancellationToken,
@@ -852,16 +806,14 @@ internal static partial class PathPolicyCompilation
     private sealed record NormalizedPath(string RelativePath, string FullPath);
     private sealed record ProjectSelection(string ProjectPath, string TargetFramework, PathPolicyOwner Owner, bool IsExpanded);
 
-    /// <summary>SDK evaluation data or the compiler response from a completed build.</summary>
+    /// <summary>Compiler response shared by individual SDK builds and the batch capture task.</summary>
     /// <param name="TargetFramework">Framework evaluated by the SDK.</param>
     /// <param name="IsTest">Whether the owner is an MSBuild test project.</param>
-    /// <param name="CompilePaths">Source items for discovery. Batch captures leave this empty.</param>
-    /// <param name="ProjectReferences">Project items for discovery. Batch captures leave this empty.</param>
     /// <param name="CompilerArguments">Ordered arguments from CoreCompile, empty when compilation was skipped.</param>
     /// <param name="CompilerGeneratedFilesOutputPath">Generated source directory as reported by the SDK.</param>
     /// <param name="NuGetPackageRoot">Package cache root used by this build, when available.</param>
-    internal sealed record EvaluationOutput(string TargetFramework, bool IsTest,
-        IReadOnlyList<string> CompilePaths, IReadOnlyList<string> ProjectReferences, IReadOnlyList<string> CompilerArguments,
+    internal sealed record CompilerCapture(string TargetFramework, bool IsTest,
+        IReadOnlyList<string> CompilerArguments,
         string CompilerGeneratedFilesOutputPath, string NuGetPackageRoot);
 
     private sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,

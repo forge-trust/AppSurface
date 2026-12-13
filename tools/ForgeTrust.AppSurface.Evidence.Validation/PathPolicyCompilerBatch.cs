@@ -23,8 +23,8 @@ internal static partial class PathPolicyCompilation
             .Select(item => item.ProjectPath).ToHashSet(PathComparer);
         ExpandReferencingProjects(inventories.Values, individual, cancellationToken);
         var groups = selections.Where(item => !individual.Contains(item.ProjectPath))
-            .GroupBy(item => (Locked: HasLockFile(item.ProjectPath),
-                Standalone: PathPolicyInventoryTask.IsStandaloneConsumer(item.Owner.EntryPath)));
+            .GroupBy(item => PathPolicyBuildSettings.ForCapture(item.ProjectPath, item.Owner.EntryPath,
+                workspace.Configuration, item.TargetFramework));
         foreach (var group in groups.Where(group => group.Count() > 1))
         {
             var stage = StageName("batch", group.First().Owner.ToString());
@@ -40,7 +40,7 @@ internal static partial class PathPolicyCompilation
                     new XElement("MSBuild", new XAttribute("Projects", "@(RestoreGraphProjectInputItems)"),
                         new XAttribute("Targets", "PathPolicyCapture"), new XAttribute("BuildInParallel", "true"))));
             await File.WriteAllTextAsync(driver, traversal.ToString(), cancellationToken);
-            await File.WriteAllTextAsync(targets, """
+            var captureTargets = XElement.Parse("""
                 <Project>
                   <UsingTask TaskName="ForgeTrust.AppSurface.Evidence.Validation.PathPolicyCaptureTask"
                              AssemblyFile="$(PathPolicyValidator)" />
@@ -50,17 +50,18 @@ internal static partial class PathPolicyCompilation
                         Generated="$(CompilerGeneratedFilesOutputPath)" Packages="$(NuGetPackageRoot)" />
                   </Target>
                 </Project>
-                """, cancellationToken);
+                """);
+            // MSBuild normally drops the global TargetFramework on single-target references.
+            // Keep it for owners in this batch so a shared dependency has just one build identity.
+            captureTargets.Add(new XElement("ItemGroup",
+                new XElement("ProjectReference",
+                    new XAttribute("Update", string.Join(';', group.Select(item => EscapeItem(item.ProjectPath)))),
+                    new XElement("SetTargetFramework", new XAttribute("Condition", "'%(ProjectReference.SetTargetFramework)' == ''"),
+                        "TargetFramework=" + group.Key.TargetFramework))));
+            await File.WriteAllTextAsync(targets, captureTargets.ToString(), cancellationToken);
 
-            var arguments = new List<string>
-            {
-                "build", driver, "-nologo", "-v:q", $"-m:{nodes}", "-t:Build", "--configuration", workspace.Configuration,
-                "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
-                "-p:CustomAfterMicrosoftCommonTargets=" + targets,
-            };
-            if (group.Key.Locked)
-                arguments.Add("-p:RestoreLockedMode=true");
-            UseFixtureBuildContext(group.First().Owner.EntryPath, arguments);
+            var arguments = group.Key.CaptureArguments(driver);
+            arguments.AddRange(["-nologo", "-v:q", $"-m:{nodes}", "-p:CustomAfterMicrosoftCommonTargets=" + targets]);
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
             start.Environment["PathPolicyValidator"] = typeof(PathPolicyCompilation).Assembly.Location;
             await RunSdkAsync(stage, start, PathUtils.PathUnder(workspace.LogDirectory, stage + ".log"),
@@ -74,7 +75,7 @@ internal static partial class PathPolicyCompilation
                 var file = CaptureFile(directory, selection.ProjectPath, selection.TargetFramework);
                 if (!File.Exists(file))
                     throw new InvalidOperationException($"SDK returned no compiler response for '{selection.Owner}'.");
-                var capture = JsonSerializer.Deserialize<EvaluationOutput>(await File.ReadAllTextAsync(file, cancellationToken))!;
+                var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
                 // An incremental build may not have run CoreCompile. Leave these projects to
                 // the ordinary per-owner capture, which can force a fresh compiler invocation.
                 if (capture.CompilerArguments.Count > 0)
@@ -132,8 +133,8 @@ public sealed class PathPolicyCaptureTask : ITask
     public bool Execute()
     {
         var file = PathPolicyCompilation.CaptureFile(Directory, ProjectPath, Framework);
-        var capture = new PathPolicyCompilation.EvaluationOutput(Framework, bool.TryParse(IsTest, out var test) && test,
-            [], [], Arguments.Select(item => item.ItemSpec).ToArray(), Generated, Packages);
+        var capture = new PathPolicyCompilation.CompilerCapture(Framework, bool.TryParse(IsTest, out var test) && test,
+            Arguments.Select(item => item.ItemSpec).ToArray(), Generated, Packages);
         File.WriteAllText(file, JsonSerializer.Serialize(capture));
         return true;
     }

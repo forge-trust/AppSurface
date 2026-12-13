@@ -558,6 +558,86 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal("LateCompilerInput", GetDeclaredTypeName(context));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_BatchAndIndividualBuildsExposeTheSameFrameworkToEarlyImports(bool batch)
+    {
+        using var scratch = new ScratchDirectory();
+        const string source = "First/Source.cs";
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Directory.Build.props", """
+            <Project>
+              <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
+                <DefineConstants>$(DefineConstants);FRAMEWORK_KNOWN</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        foreach (var name in new[] { "First", "Second" })
+            WriteFile(snapshot, $"{name}/Owner.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+        WriteFile(snapshot, source, """
+            public class First
+            {
+            #if FRAMEWORK_KNOWN
+                public string Build(string root) => System.IO.Path.Combine(root, "child");
+            #endif
+            }
+            """);
+        WriteFile(snapshot, "Second/Source.cs", "public class Second { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, batch ? [source, "Second/Source.cs"] : [source],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        var first = Assert.Single(contexts, context => context.Path == source);
+        var finding = Assert.Single(PathPolicyRules.Scan(first.Model, CancellationToken.None));
+        Assert.Equal("Path.Combine", finding.Rule);
+        var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
+        Assert.Single(Directory.EnumerateFiles(logs, batch ? "path-policy-batch-*.log" : "path-policy-compile-*.log"));
+    }
+
+    [Fact]
+    public async Task LoadAsync_KeepsDifferentFrameworksOutOfTheSameBatch()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Source.cs", """
+            #if !NETSTANDARD2_0
+            #error A referencing project's framework must not override the library's framework.
+            #endif
+            public class Library { }
+            """);
+        foreach (var name in new[] { "First", "Second" })
+        {
+            WriteFile(snapshot, $"{name}/Owner.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../Library/Library.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} : Library {{ }}");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            ["First/Source.cs", "Library/Source.cs", "Second/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["net10.0", "netstandard2.0", "net10.0"], contexts.Select(context => context.Owner.TargetFramework));
+        var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
+        Assert.Single(Directory.EnumerateFiles(logs, "path-policy-batch-*.log"));
+        Assert.NotEmpty(Directory.EnumerateFiles(logs, "path-policy-compile-*.log"));
+    }
+
     [Fact]
     public async Task LoadAsync_BatchesSharedDependenciesAndPreservesEachCompilerContext()
     {

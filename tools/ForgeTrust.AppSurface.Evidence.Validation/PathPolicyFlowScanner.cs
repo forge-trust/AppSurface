@@ -449,16 +449,17 @@ internal static partial class PathPolicyRules
                 values[argument] = Evaluate(argument.Value, state, report);
 
             var method = invocation.TargetMethod;
+            var flowUse = framework.ClassifyFlowUse(method);
             var fullPath = framework.IsPathMethod(method, "GetFullPath")
                 && method.ReturnType.SpecialType == SpecialType.System_String
                 ? values[FindArgument(invocation, 0)] : PathValue.Unknown;
-            if (report && IsTwoArgumentFullPath(method, framework) && fullPath.IsRelative)
+            if (report && flowUse == FrameworkSymbols.FlowUseKind.TwoArgumentGetFullPath && fullPath.IsRelative)
             {
                 var child = FindArgument(invocation, 0);
                 AddFinding(findings, CreateFullPathFinding(invocation, child));
             }
 
-            if (report && framework.IsFileSystemMethod(method))
+            if (report && flowUse == FrameworkSymbols.FlowUseKind.FileSystem)
             {
                 foreach (var argument in invocation.Arguments)
                 {

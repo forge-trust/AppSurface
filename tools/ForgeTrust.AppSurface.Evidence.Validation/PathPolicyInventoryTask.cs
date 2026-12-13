@@ -71,20 +71,10 @@ public sealed class PathPolicyInventoryTask : ITask
         return true;
     }
 
-    /// <summary>Identifies consumer templates that must opt out of repository build imports in both discovery and capture.</summary>
-    internal static bool IsStandaloneConsumer(string project) =>
-        project.StartsWith("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal);
-
     private static ProjectInventory Evaluate(ProjectCollection collection, string project, string relative, string configuration)
     {
-        var properties = new Dictionary<string, string> { ["Configuration"] = configuration };
-        if (IsStandaloneConsumer(relative))
-        {
-            properties["ImportDirectoryBuildProps"] = "false";
-            properties["ImportDirectoryBuildTargets"] = "false";
-        }
-
-        var initial = collection.LoadProject(project, properties, toolsVersion: null);
+        var settings = PathPolicyBuildSettings.ForEvaluation(relative, configuration);
+        var initial = collection.LoadProject(project, settings.GlobalProperties(), toolsVersion: null);
         var target = initial.GetPropertyValue("TargetFramework");
         var targets = initial.GetPropertyValue("TargetFrameworks")
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -94,8 +84,8 @@ public sealed class PathPolicyInventoryTask : ITask
         {
             foreach (var framework in targets)
             {
-                properties["TargetFramework"] = framework;
-                contexts.Add(ReadItems(collection.LoadProject(project, properties, toolsVersion: null), framework));
+                var inner = settings with { TargetFramework = framework };
+                contexts.Add(ReadItems(collection.LoadProject(project, inner.GlobalProperties(), toolsVersion: null), framework));
             }
         }
         else if (target.Length > 0)
