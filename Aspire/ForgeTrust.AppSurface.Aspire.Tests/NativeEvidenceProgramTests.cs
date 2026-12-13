@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json;
+using CliFx;
+using CliFx.Binding;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -73,9 +76,12 @@ public sealed class NativeEvidenceProgramTests
         var result = await InvokeAsync(["--help"]);
 
         Assert.Equal(0, result.ExitCode);
-        foreach (var command in new[] { "local", "local-plan", "path-policy", "collect", "plan", "run", "verify",
-            "collect-coverage", "capture-native", "package-recipe", "pack-candidate-feed", "reuse-package-proof" })
-            Assert.Matches($@"(?m)^\s+{command}\s{{2,}}\S", result.StandardOutput);
+        var commands = typeof(Program).Assembly.GetTypes()
+            .Where(type => !type.IsAbstract && typeof(ICommand).IsAssignableFrom(type))
+            .Select(type => type.GetCustomAttribute<CommandAttribute>()!.Name!)
+            .ToArray();
+        Assert.Contains("scoped-routes", commands);
+        Assert.All(commands, command => Assert.Matches($@"(?m)^\s+{command}\s{{2,}}\S", result.StandardOutput));
     }
 
     [Fact]

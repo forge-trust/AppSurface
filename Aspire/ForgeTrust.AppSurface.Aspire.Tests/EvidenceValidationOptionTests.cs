@@ -8,7 +8,10 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 /// <summary>Requires every validator option to reject bad input as a usage error before any work starts.</summary>
-/// <remarks>A new option fails <see cref="EveryOption_HasADeclaredInvalidValue"/> until it is added to <see cref="InvalidValues"/>.</remarks>
+/// <remarks>
+/// A new option fails <see cref="EveryOption_HasADeclaredInvalidValue"/> until it is added to <see cref="InvalidValues"/>.
+/// Put a rule that combines options, or a second invalid value, in <see cref="InvalidCommandLines_AreUsageErrorsWithTheirDiagnostic"/>.
+/// </remarks>
 [Collection("Native evidence program")]
 public sealed class EvidenceValidationOptionTests : IDisposable
 {
@@ -159,7 +162,33 @@ public sealed class EvidenceValidationOptionTests : IDisposable
     public async Task InvalidValue_IsAUsageErrorThatNamesTheOption(string command, string option, string value) =>
         await AssertUsageErrorAsync(command, option, value);
 
+    [Theory]
+    [InlineData("collect-coverage --repository {root} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("pack-candidate-feed --repository {root} --output {new} --version 1.0.0 --source-commit {commit} --dotnet {file} --mode extend-neutral --package {file}", "--package cannot")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root}", "--native-coverage-directory requires --diff-base")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-contract-version 2", "--native-coverage-contract-version requires")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --native-coverage-directory {root} --native-coverage-contract-version 3 --diff-base main", "--diff-base must be a full lowercase")]
+    [InlineData("run --policy {file} --changed-paths {file} --plan {file} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("package-recipe --package {file} --version 1.0.0 --source-commit {commit} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("pack-candidate-feed --repository {root} --output {new} --version 1.0.0 --source-commit {commit} --dotnet dotnet --mode neutral", "--dotnet must name")]
+    [InlineData("reuse-package-proof --feed {root} --version 1.0.0 --source-commit {commit} --output {new} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("local-plan --repository {root} --dotnet dotnet", "--dotnet must name")]
+    [InlineData("plan --policy {file} --changed-paths {file} --output {new} --full-coverage true", "--full-coverage requires --scope coverage")]
+    [InlineData("local --repository {root} --scope packages --full-coverage", "--full-coverage requires --scope coverage")]
+    public async Task InvalidCommandLines_AreUsageErrorsWithTheirDiagnostic(string commandLine, string diagnostic)
+    {
+        using var console = new FakeInMemoryConsole();
+
+        Assert.Equal(2, await Program.RunAsync(await ExpandAsync(commandLine.Split(' ')), console: console));
+
+        Assert.Contains("Invalid option: " + diagnostic, console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(NewOutput));
+    }
+
     public void Dispose() => Directory.Delete(_root, recursive: true);
+
+    /// <summary>Gets the path that <c>{new}</c> names; a usage error must never create it.</summary>
+    private string NewOutput => TestPathUtils.PathUnder(_root, "new-output");
 
     private static IEnumerable<(string, string)> DeclaredOptions() =>
         from type in typeof(Program).Assembly.GetTypes()
@@ -177,18 +206,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         var index = args.IndexOf(option);
         if (index >= 0) args.RemoveRange(index, 2);
         // The option under test goes last so that an absent value cannot consume the next option.
-        var output = TestPathUtils.PathUnder(_root, "new-output");
-        var file = TestPathUtils.PathUnder(_root, "file.json");
-        await File.WriteAllTextAsync(file, "{}");
-        var commandLine = args.Prepend(command).Append(option).Concat(value).Select(argument => argument switch
-        {
-            "{root}" => _root,
-            "{file}" => file,
-            "{new}" => output,
-            "{missing}" => TestPathUtils.PathUnder(_root, "missing-executable"),
-            "{commit}" => new string('a', 40),
-            _ => argument,
-        }).ToArray();
+        var commandLine = await ExpandAsync(args.Prepend(command).Append(option).Concat(value));
         using var console = new FakeInMemoryConsole();
 
         var exitCode = await Program.RunAsync(commandLine, console: console);
@@ -197,6 +215,22 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         Assert.True(exitCode == 2, $"{string.Join(' ', commandLine)} returned {exitCode}: {diagnostic}");
         // Parser errors print help afterwards, which lists every option, so only the first line identifies the fault.
         Assert.Contains(option, diagnostic.TrimStart().Split('\n')[0], StringComparison.Ordinal);
-        Assert.False(Directory.Exists(output));
+        Assert.False(Directory.Exists(NewOutput));
+    }
+
+    /// <summary>Replaces the placeholders used by the tables in this class and creates the file that <c>{file}</c> names.</summary>
+    private async Task<string[]> ExpandAsync(IEnumerable<string> arguments)
+    {
+        var file = TestPathUtils.PathUnder(_root, "file.json");
+        await File.WriteAllTextAsync(file, "{}");
+        return arguments.Select(argument => argument switch
+        {
+            "{root}" => _root,
+            "{file}" => file,
+            "{new}" => NewOutput,
+            "{missing}" => TestPathUtils.PathUnder(_root, "missing-executable"),
+            "{commit}" => new string('a', 40),
+            _ => argument,
+        }).ToArray();
     }
 }

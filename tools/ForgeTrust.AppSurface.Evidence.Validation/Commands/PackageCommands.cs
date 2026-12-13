@@ -117,18 +117,12 @@ internal sealed partial class PackCandidateFeedCommand(EvidenceValidationInvocat
             "extend-neutral" => PackedCandidateFeed.Mode.ExtendNeutral,
             _ => throw new ValidationUsageException("--mode must be neutral, reuse or extend-neutral."),
         };
-        if (mode == PackedCandidateFeed.Mode.ExtendNeutral && Package is not null)
-            throw new ValidationUsageException("--package cannot be used with --mode extend-neutral, which keeps the feed's CLI archive.");
-        var package = ValidationInputs.OptionalPath(Package, "--package");
-        var dotnet = DotnetHost.Resolve(Dotnet);
-        var output = mode == PackedCandidateFeed.Mode.ExtendNeutral ? Path.GetFullPath(Output) : ValidationInputs.FreshOutput(Output);
-        var version = ValidationInputs.CandidateVersion(PackageVersion);
-        var sourceCommit = ValidationInputs.CandidateCommit(SourceCommit);
+        var output = Path.GetFullPath(Output);
         try
         {
             await PackedCandidateFeed.PrepareAsync(new(
-                Path.GetFullPath(Repository), dotnet, output,
-                version, sourceCommit, mode, package, NoRestore: NoRestore), cancellationToken);
+                Path.GetFullPath(Repository), Dotnet, output, PackageVersion, SourceCommit, mode,
+                ValidationInputs.OptionalPath(Package, "--package"), NoRestore: NoRestore), cancellationToken);
         }
         catch (PackedCandidateFeed.PreparationException exception)
         {
