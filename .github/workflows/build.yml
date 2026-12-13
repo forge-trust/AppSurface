@@ -27,9 +27,9 @@ jobs:
     name: Pull request filesystem path policy
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    # The full Observation comparison took 43 minutes in run 49049398081.
-    # Shared compiler inputs require both configurations at the head and base.
-    timeout-minutes: 45
+    # Runs 49095265693 and 49131400389 reached 45 minutes in head Debug.
+    # Allow time for both base scans too when shared inputs select the whole solution.
+    timeout-minutes: 85
     permissions:
       contents: read
     steps:
