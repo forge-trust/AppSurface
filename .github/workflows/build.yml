@@ -27,8 +27,8 @@ jobs:
     name: Pull request filesystem path policy
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    # Large C# comparisons and changes to shared inputs can take over 30 minutes.
-    timeout-minutes: 45
+    # Large C# comparisons can take more than 45 minutes on hosted runners.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
