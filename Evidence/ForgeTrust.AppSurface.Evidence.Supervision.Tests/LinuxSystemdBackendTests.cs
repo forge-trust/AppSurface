@@ -216,9 +216,15 @@ public sealed class LinuxSystemdBackendTests
     {
         var events = new List<string>();
         var original = new IOException("private-start-canary");
+        void Capture(Exception failure)
+        {
+            Assert.Same(original, failure);
+            events.Add("capture");
+        }
+
         var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => SupervisionOperationJoin.CallAsync(
             () => start ? throw original : Task.FromException<int>(original), () => events.Add("close"),
-            onFailure: start ? e => { Assert.Same(original, e); events.Add("capture"); } : null));
+            onFailure: start ? Capture : null));
         Assert.Equal(start ? new[] { "capture", "close" } : new[] { "close" }, events);
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("canary", error.Message);
