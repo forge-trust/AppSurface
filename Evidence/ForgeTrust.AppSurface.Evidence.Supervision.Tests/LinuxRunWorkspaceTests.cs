@@ -12,6 +12,139 @@ public sealed class LinuxRunWorkspaceTests
     private static readonly Guid Id = Guid.Parse("4523b7bf-72a3-4fc7-a367-86857556e574");
     private static readonly LinuxRunAccountSnapshot Accounts = new(65010, 65011, 65012, 65013, 65014);
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void FailedAcquisitionQuarantinesExistingWorkspaceBeforeUnwinding(bool existing, bool cancelled)
+    {
+        var calls = new List<string>();
+        var cancellation = new OperationCanceledException();
+        void Acquire() => LinuxWorkspaceLifetime.Acquire<object>(
+            () => throw (cancelled ? cancellation : new IOException("private-name")),
+            () => calls.Add("close"), LinuxWorkspaceLayout.Invalid,
+            existing ? () => calls.Add("quarantine") : null);
+
+        if (cancelled) Assert.Same(cancellation, Assert.Throws<OperationCanceledException>(Acquire));
+        else Reject(Acquire);
+        Assert.Equal(existing ? new[] { "quarantine", "close" } : new[] { "close" }, calls);
+    }
+
+    [Fact]
+    public void AcquisitionReturnsTheOriginalOnlyAfterUnwindingAndPropagatesFatalFailures()
+    {
+        var retained = new object();
+        var closes = 0;
+        Assert.Same(retained, LinuxWorkspaceLifetime.Acquire(() => retained, () => closes++,
+            LinuxWorkspaceLayout.Invalid, () => Assert.Fail("Unexpected quarantine")));
+        Assert.Equal(1, closes);
+        Assert.Throws<OutOfMemoryException>(() => LinuxWorkspaceLifetime.Acquire<object>(
+            () => throw new OutOfMemoryException(), () => closes++, LinuxWorkspaceLayout.Invalid));
+        Assert.Equal(2, closes);
+    }
+
+    [Fact]
+    public void ExternalCloseWaitsForCustodyEvenAfterTheTransferClosedTheOriginals()
+    {
+        var state = new LinuxWorkspaceLifetime();
+        var transfer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closes = 0;
+        bool Close() { closes++; return true; }
+
+        Reject(() => state.CloseWorkspace(true, null, Close));
+        Reject(() => state.CloseWorkspace(true, transfer.Task, Close));
+        state.RequireOpen();
+        Assert.Equal(0, closes);
+        state.Close(null, Close);
+        Reject(state.RequireOpen);
+        Reject(() => state.CloseWorkspace(true, transfer.Task, Close));
+        transfer.SetCanceled();
+        state.CloseWorkspace(true, transfer.Task, Close);
+        Assert.Equal(1, closes);
+    }
+
+    [Fact]
+    public void FailedRootCloseQuarantinesTheParentAndCannotBeRetried()
+    {
+        var parent = new LinuxWorkspaceLifetime();
+        var root = new LinuxWorkspaceLifetime(parent.Quarantine);
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Reject(() => root.Close(pending.Task, () => throw new InvalidOperationException("premature close")));
+        Reject(() => root.Close(Task.CompletedTask, () => false));
+        Reject(root.RequireOpen);
+        Reject(parent.RequireOpen);
+        root.Close(pending.Task, () => throw new InvalidOperationException("close retried"));
+        pending.SetResult();
+        var closed = false;
+        parent.CloseWorkspace(false, null, () => closed = true);
+        Assert.True(closed);
+    }
+
+    [Fact]
+    public void OnlyOriginalWorkCancellationPreservesControlForTeardown()
+    {
+        using var source = new CancellationTokenSource();
+        source.Cancel();
+        var state = new LinuxWorkspaceLifetime();
+        var closed = 0;
+        var interrupted = new OperationCanceledException(source.Token);
+        void Inspect() => throw interrupted;
+
+        Assert.Same(interrupted, Assert.Throws<OperationCanceledException>(
+            () => state.Recheck(Inspect, source.Token, () => closed++)));
+        state.RequireOpen();
+        state.Recheck(() => { });
+        Reject(() => state.Recheck(Inspect));
+        Reject(state.RequireOpen);
+        var other = new LinuxWorkspaceLifetime();
+        Reject(() => other.Recheck(Inspect, default, () => closed++));
+        Reject(other.RequireOpen);
+        Assert.Equal(1, closed);
+    }
+
+    [Fact]
+    public void AbortedTransferQuarantinesBothOwnersBeforeClosingAndRetainsItsFirstFailure()
+    {
+        var parent = new LinuxWorkspaceLifetime();
+        var root = new LinuxWorkspaceLifetime(parent.Quarantine);
+        var transfer = new SupervisionCustodyTransfer();
+        transfer.Diagnostics.At(LinuxCustodyOperation.HashRead, LinuxCustodyNodeKind.Plan);
+        transfer.Diagnostics.CaptureCurrent(SupervisionCustodyFailure.PreflightFailed, new IOException("canary"));
+        var closed = false;
+
+        var error = root.AbortTransfer(transfer, new OperationCanceledException(), () =>
+        {
+            closed = !root.Available && !parent.Available;
+            throw new IOException("later close");
+        });
+
+        Assert.True(closed);
+        Assert.Equal("ASEVD402", error.Code);
+        Assert.Null(error.InnerException);
+        Assert.Equal(LinuxCustodyOperation.HashRead, transfer.Diagnostics.Reported!.Operation);
+    }
+
+    [Fact]
+    public void NestedCustodyReadKeepsTheOriginalFailureThroughOuterVerification()
+    {
+        var parent = new LinuxWorkspaceLifetime();
+        var root = new LinuxWorkspaceLifetime(parent.Quarantine);
+        var transfer = new SupervisionCustodyTransfer();
+        var data = new byte[] { 1, 2 };
+        Assert.Same(data, root.Inspect(transfer, () => data));
+        Assert.Null(transfer.Diagnostics.Reported);
+        Reject(() => root.Inspect(transfer, () =>
+        {
+            transfer.Diagnostics.At(LinuxCustodyOperation.FileRead, LinuxCustodyNodeKind.Summary);
+            return root.Inspect<byte[]>(transfer, () => throw new IOException("canary"));
+        }));
+        Reject(root.RequireOpen);
+        Reject(parent.RequireOpen);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, transfer.Diagnostics.Reported!.ErrorKind);
+        Assert.Equal(LinuxCustodyNodeKind.Summary, transfer.Diagnostics.Reported.NodeKind);
+    }
+
     [Fact]
     public void WorkspaceMutationsRequireAnExactFullWidthZero()
     {

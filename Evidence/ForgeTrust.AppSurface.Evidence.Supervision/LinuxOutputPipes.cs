@@ -48,21 +48,22 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
 {
     private readonly SafeFileHandle _stdoutWrite;
     private readonly SafeFileHandle _stderrWrite;
-    private readonly SupervisionOutputPipeOwnership _ownership;
+    /// <summary>Gets the original paired pumps for account settlement after the stop attempt.</summary>
+    internal SupervisionOutputPipeOwnership Ownership { get; }
 
     private LinuxOutputPipes(FileStream stdout, FileStream stderr,
         SafeFileHandle stdoutWrite, SafeFileHandle stderrWrite)
     {
         _stdoutWrite = stdoutWrite;
         _stderrWrite = stderrWrite;
-        _ownership = new(stdout, stderr, stdoutWrite, stderrWrite);
+        Ownership = new(stdout, stderr, stdoutWrite, stderrWrite);
     }
 
     /// <summary>Gets the borrowed stdout write handle for typed D-Bus WriteVariantHandle serialization.</summary>
     /// <remarks>Do not dispose, retarget or use after CloseWriteCopies; the actual start operation must join first.</remarks>
-    internal SafeFileHandle StandardOutput { get { _ownership.RequireWritesOpen(); return _stdoutWrite; } }
+    internal SafeFileHandle StandardOutput { get { Ownership.RequireWritesOpen(); return _stdoutWrite; } }
     /// <summary>Gets the borrowed stderr write handle under the same start/join ownership contract.</summary>
-    internal SafeFileHandle StandardError { get { _ownership.RequireWritesOpen(); return _stderrWrite; } }
+    internal SafeFileHandle StandardError { get { Ownership.RequireWritesOpen(); return _stderrWrite; } }
 
     /// <summary>Creates two actual CLOEXEC anonymous pipes; no account, process or unit is started.</summary>
     /// <remarks>Requires real/effective root Linux x64; partial acquisition closes every acquired handle.</remarks>
@@ -108,13 +109,21 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         }
         catch
         {
-            // Attempt all synchronous acquisition closes even when another close fails.
-            foreach (var item in new IDisposable?[] { stderr, stdout, stderrRead, stdoutRead, stderrWrite, stdoutWrite })
-            {
-                try { item?.Dispose(); }
-                catch (Exception closeError) when (Recoverable(closeError)) { }
-            }
+            CloseAcquiredResources(new IDisposable?[] { stderr, stdout, stderrRead, stdoutRead, stderrWrite, stdoutWrite });
             throw;
+        }
+    }
+
+    /// <summary>Attempts all acquired-resource closes while suppressing only recoverable cleanup errors.</summary>
+    /// <param name="resources">The partially acquired handles and streams in the established cleanup order.</param>
+    /// <remarks>A fatal cleanup error remains visible; this helper creates no pipe or protected descriptor authority.</remarks>
+    internal static void CloseAcquiredResources(IReadOnlyList<IDisposable?> resources)
+    {
+        ArgumentNullException.ThrowIfNull(resources);
+        foreach (var resource in resources)
+        {
+            try { resource?.Dispose(); }
+            catch (Exception closeError) when (Recoverable(closeError)) { }
         }
     }
 
@@ -140,26 +149,26 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     internal Task<SupervisionOutputReceipt> BeginCollectAsync(CancellationToken token,
         long receivedByteLimit = EvidenceRunBudgetLimits.MaximumProcessOutputBytes,
         int prefixByteLimit = EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream) =>
-        _ownership.BeginCollectAsync(token, receivedByteLimit, prefixByteLimit);
+        Ownership.BeginCollectAsync(token, receivedByteLimit, prefixByteLimit);
 
     /// <summary>Irreversibly closes both local write copies, only after the actual start task joined.</summary>
     /// <remarks>Attempts both closes and latches failure. This cannot close systemd's copies or stop a unit.</remarks>
-    internal void CloseWriteCopies() => _ownership.CloseWriteCopies();
+    internal void CloseWriteCopies() => Ownership.CloseWriteCopies();
 
     /// <summary>Returns the original collector task; caller cancellation cannot replace its actual join.</summary>
     /// <remarks>Stop the owned unit/descendants first when cancellation or a stalled writer prevents completion.</remarks>
-    internal Task<SupervisionOutputReceipt> JoinAsync() => _ownership.JoinAsync();
+    internal Task<SupervisionOutputReceipt> JoinAsync() => Ownership.JoinAsync();
 
     /// <summary>Joins and reports the original worker output before closing its read handles.</summary>
     internal Task<(bool Closed, bool Failed)> FinalizeWorkerOutputAsync(Action<SupervisionOutputReceipt> observeJoined) =>
-        _ownership.FinalizeWorkerOutputAsync(observeJoined);
+        Ownership.FinalizeWorkerOutputAsync(observeJoined);
 
     /// <summary>Closes local writes, joins the original collector, then closes both reads exactly once.</summary>
     /// <remarks>
     /// Join the actual start and stop externally owned writers first. This can block while inherited writers
     /// ignore cancellation. Concurrent calls share the same disposal task, including its sticky failure.
     /// </remarks>
-    public ValueTask DisposeAsync() => _ownership.DisposeAsync();
+    public ValueTask DisposeAsync() => Ownership.DisposeAsync();
 
     private static unsafe (SafeFileHandle Read, SafeFileHandle Write) CreatePair()
     {
@@ -190,13 +199,21 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         }
         catch
         {
-            try { read?.Dispose(); }
-            finally
-            {
-                try { write?.Dispose(); }
-                finally { CloseFd(descriptors[0]); CloseFd(descriptors[1]); }
-            }
+            ClosePartialPair(read, write, descriptors[0], descriptors[1]);
             throw;
+        }
+    }
+
+    /// <summary>Closes both sides of a partially wrapped pipe after an acquisition or validation failure.</summary>
+    /// <remarks>Each side is either an owned handle with raw value -1, or an untransferred native descriptor.
+    /// Even a close fault cannot skip the remaining handles and raw descriptors.</remarks>
+    internal static void ClosePartialPair(IDisposable? read, IDisposable? write, int rawRead, int rawWrite)
+    {
+        try { read?.Dispose(); }
+        finally
+        {
+            try { write?.Dispose(); }
+            finally { CloseFd(rawRead); CloseFd(rawWrite); }
         }
     }
 

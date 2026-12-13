@@ -54,6 +54,13 @@ public sealed class LinuxRunWorkspaceCustodyTests
         var observations = new List<string>();
         var failures = new List<Exception>();
         var checks = 0;
+        var gate = new object();
+        var parentQuarantined = false;
+        var state = new LinuxWorkspaceLifetime(() =>
+        {
+            Assert.False(Monitor.IsEntered(gate));
+            parentQuarantined = true;
+        });
         var cleanup = LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(() =>
         {
             observations.Add(++checks == 1 ? "initial check" : "final check");
@@ -62,7 +69,7 @@ public sealed class LinuxRunWorkspaceCustodyTests
         {
             observations.Add("account close");
             return closeAccounts.Task;
-        }, failures.Add);
+        }, failures.Add, gate, state);
 
         try
         {
@@ -73,12 +80,16 @@ public sealed class LinuxRunWorkspaceCustodyTests
             if (closeFails) closeAccounts.SetException(closeFailure);
             else closeAccounts.SetResult();
 
-            Assert.Equal(!closeFails && !recheckFails, await cleanup.WaitAsync(wait));
+            if (closeFails || recheckFails)
+                await Assert.ThrowsAsync<EvidenceAdmissionException>(() => cleanup.WaitAsync(wait));
+            else await cleanup.WaitAsync(wait);
+            Assert.Equal(closeFails || recheckFails, parentQuarantined);
+            Assert.Equal(!parentQuarantined, state.Available);
         }
         finally
         {
             closeAccounts.TrySetResult();
-            await cleanup.WaitAsync(wait);
+            if (!cleanup.IsCompleted) await cleanup.WaitAsync(wait);
         }
 
         Assert.Equal(["initial check", "account close", "final check"], observations);
@@ -94,12 +105,14 @@ public sealed class LinuxRunWorkspaceCustodyTests
         var checks = 0;
         var failures = new List<Exception>();
 
-        var closed = await LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(() =>
+        var state = new LinuxWorkspaceLifetime();
+        var close = LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(() =>
         {
             if (++checks == 1) throw custodyFailure;
-        }, () => throw new InvalidOperationException("account close must be skipped"), failures.Add);
+        }, () => throw new InvalidOperationException("account close must be skipped"), failures.Add, new(), state);
 
-        Assert.False(closed);
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => close);
+        Assert.False(state.Available);
         Assert.Equal(2, checks);
         Assert.Same(custodyFailure, Assert.Single(failures));
     }

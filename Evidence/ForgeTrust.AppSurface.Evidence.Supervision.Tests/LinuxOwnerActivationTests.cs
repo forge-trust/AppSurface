@@ -313,6 +313,29 @@ public sealed class LinuxOwnerActivationTests
     }
 
     [Fact]
+    public void OwnerCloseRejectsBothPathsOnceEvenWhenWorkWasAlreadyClosed()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+        guard.RequireOpenForWork();
+        guard.CloseWorkAdmission();
+        Assert.Throws<EvidenceAdmissionException>(guard.RequireOpenForWork);
+        guard.RequireOpenForCleanup();
+        Assert.True(guard.TryClose());
+        Assert.False(guard.TryClose());
+        Assert.Throws<EvidenceAdmissionException>(guard.RequireOpenForWork);
+        Assert.Throws<EvidenceAdmissionException>(guard.RequireOpenForCleanup);
+    }
+
+    [Fact]
+    public void FailedInspectionRejectsCleanupBeforeDisposal()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+        Assert.Throws<IOException>(() => guard.RunRecheck(default, false, () => throw new IOException()));
+        Assert.Throws<EvidenceAdmissionException>(guard.RequireOpenForCleanup);
+        Assert.True(guard.TryClose());
+    }
+
+    [Fact]
     public void ActiveRecheckCancellationClosesAdmissionButKeepsCleanupEligible()
     {
         var guard = new LinuxOwnerActivationFailureGuard();

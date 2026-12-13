@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -40,6 +41,92 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         Assert.False(output.Stderr.EndOfStream);
         Assert.False(LinuxWorkerProcess.HasSuccessfulTerminalAndOutput(
             Terminal(execMainCode: 1, execMainStatus: 0), output));
+    }
+
+    [Fact]
+    public async Task CustodyWaitsForTheOriginalMonitorPendingStartAndOutputEvenAfterStop()
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var state = new LinuxWorkerSettlement(lifetime, () => Assert.Fail("Unexpected quarantine"));
+        var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid()));
+        void RejectCustody() => Assert.Throws<EvidenceAdmissionException>(() => state.RequireCustodyJoins(pending.Snapshot));
+        state.RequireActive();
+        RejectCustody();
+        Assert.Throws<EvidenceAdmissionException>(() => { _ = state.RequireMonitor(); });
+        Assert.Throws<EvidenceAdmissionException>(() => state.JoinedOutput);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+
+        await lifetime.StartAsync(_ => Task.CompletedTask, default);
+        Assert.Throws<EvidenceAdmissionException>(() => { _ = state.RequireMonitor(); });
+        await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireActive);
+        Assert.Throws<EvidenceAdmissionException>(() => state.JoinedOutput);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+        RejectCustody();
+
+        state.FinishJoins(true);
+        RejectCustody();
+        await pending.StopAsync(_ => Task.CompletedTask, default);
+        RejectCustody();
+        var exit = new TaskCompletionSource<LinuxUnitProperties>(TaskCreationOptions.RunContinuationsAsynchronously);
+        state.Monitor = exit.Task;
+        Assert.Same(exit.Task, state.RequireMonitor());
+        RejectCustody();
+        exit.SetResult(Terminal(1, 0));
+        state.NaturalTerminal = await state.RequireMonitor();
+        RejectCustody();
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+
+        using var stdout = new MemoryStream([1]);
+        using var stderr = new MemoryStream();
+        var output = await new SupervisionOutputCollector().CollectAsync(stdout, stderr, default);
+        state.ObserveOutput(output);
+        Assert.Same(output, state.JoinedOutput);
+        state.RequireCustodyJoins(pending.Snapshot);
+        state.RequireSuccessfulExit();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResourceFailureQuarantinesBeforeDisposalCompletionAndPreventsSuccess(bool duringJoin)
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var quarantined = false;
+        var state = new LinuxWorkerSettlement(lifetime, () =>
+        {
+            Assert.False(completion.Task.IsCompleted);
+            quarantined = true;
+        });
+        if (duringJoin)
+        {
+            Assert.Throws<EvidenceAdmissionException>(() => state.FinishJoins(false));
+            Assert.Throws<EvidenceAdmissionException>(state.RequireActive);
+            state.CompleteDisposal(true, completion);
+            await completion.Task;
+        }
+        else
+        {
+            state.FinishJoins(true);
+            state.CompleteDisposal(false, completion);
+            await Assert.ThrowsAsync<EvidenceAdmissionException>(() => completion.Task);
+        }
+        Assert.True(quarantined);
+        Assert.Equal(!duringJoin, state.PhysicallySettled);
+        await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+    }
+
+    [Fact]
+    public async Task FailedContainmentRejectsSuccessfulExecutionEvenWhenFinalizationJoins()
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var state = new LinuxWorkerSettlement(lifetime, () => { });
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => lifetime.StopAsync(
+            () => throw new IOException(), () => { state.FinishJoins(true); return Task.CompletedTask; }));
+        Assert.True(state.PhysicallySettled);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
     }
 
     private static LinuxUnitProperties Terminal(int execMainCode, int execMainStatus) => new(

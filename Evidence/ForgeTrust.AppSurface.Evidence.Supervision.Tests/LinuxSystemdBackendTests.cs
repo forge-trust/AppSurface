@@ -192,6 +192,40 @@ public sealed class LinuxSystemdBackendTests
         Assert.Equal(0, abortCalls);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyAnUnauthenticatedConnectionClosesOnSpontaneousCancellation(bool connecting)
+    {
+        var token = new CancellationToken(true);
+        var closes = 0;
+        Exception? captured = null;
+        var error = await Assert.ThrowsAsync<TaskCanceledException>(() => SupervisionOperationJoin.CallAsync(
+            () => SupervisionOperationJoin.RunAsync(Task.FromCanceled<int>(token), () => closes++, default),
+            () => closes++, closeOnCancellation: connecting, onFailure: connecting ? null : e => captured = e));
+
+        Assert.Equal(token, error.CancellationToken);
+        Assert.Equal(connecting ? 1 : 0, closes);
+        Assert.Same(connecting ? null : error, captured);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartConstructionAndJoinedWireFaultsCloseBeforeReturningAFixedFailure(bool start)
+    {
+        var events = new List<string>();
+        var original = new IOException("private-start-canary");
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => SupervisionOperationJoin.CallAsync(
+            () => start ? throw original : Task.FromException<int>(original), () => events.Add("close"),
+            onFailure: start ? e => { Assert.Same(original, e); events.Add("capture"); } : null));
+        Assert.Equal(start ? new[] { "capture", "close" } : new[] { "close" }, events);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("canary", error.Message);
+        Assert.Equal(3, await SupervisionOperationJoin.CallAsync(() => Task.FromResult(3),
+            () => Assert.Fail("Unexpected close")));
+    }
+
     [Fact]
     public async Task CancellationAlsoJoinsTheAbortedOperationFault()
     {
@@ -307,5 +341,4 @@ public sealed class LinuxSystemdBackendTests
         Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, first.ErrorKind);
         Assert.Null(first.DBusCategory);
     }
-
 }

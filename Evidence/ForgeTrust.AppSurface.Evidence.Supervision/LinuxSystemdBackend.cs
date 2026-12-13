@@ -83,6 +83,31 @@ internal sealed record LinuxUnitProperties(
 /// </remarks>
 internal static class SupervisionOperationJoin
 {
+    /// <summary>Normalizes system-bus faults after joining the original operation.</summary>
+    /// <param name="operation">Starts and joins the call, including request construction that can fail synchronously.</param>
+    /// <param name="close">Closes the original connection on failure.</param>
+    /// <param name="closeOnCancellation">Close an unauthenticated connection even on cancellation.</param>
+    /// <param name="onFailure">Captures the first start diagnostic before closure or normalization.</param>
+    /// <remarks>Established connections already abort through RunAsync on caller cancellation.
+    /// An operation's own cancellation must propagate without an extra abort.</remarks>
+    internal static async Task<T> CallAsync<T>(Func<Task<T>> operation, Action close,
+        bool closeOnCancellation = false, Action<Exception>? onFailure = null)
+    {
+        try { return await operation().ConfigureAwait(false); }
+        catch (OperationCanceledException error)
+        {
+            onFailure?.Invoke(error);
+            if (closeOnCancellation) close();
+            throw;
+        }
+        catch (Exception error)
+        {
+            onFailure?.Invoke(error);
+            close();
+            throw LinuxSystemdBackend.InvalidControl();
+        }
+    }
+
     /// <summary>Aborts on caller cancellation and joins the original task before propagating it.</summary>
     internal static async Task<T> RunAsync<T>(Task<T> operation, Action abort, CancellationToken token)
     {
@@ -139,7 +164,10 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64 || GetEffectiveUid() != 0)
             throw new EvidenceAdmissionException("ASEVD402", "The C# supervisor requires root on supported Linux x64.");
         var connection = new DBusConnection(new DBusConnectionOptions(BusAddress) { AutoConnect = false });
-        try
+        return await SupervisionOperationJoin.CallAsync(AuthenticateAsync, connection.Dispose,
+            closeOnCancellation: true).ConfigureAwait(false);
+
+        async Task<LinuxSystemdBackend> AuthenticateAsync()
         {
             await SupervisionOperationJoin.RunAsync(Connect(connection), connection.Dispose, token).ConfigureAwait(false);
             var owner = await SupervisionOperationJoin.RunAsync(connection.CallMethodAsync(
@@ -157,8 +185,6 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
             }
             return new(connection, owner);
         }
-        catch (OperationCanceledException) { connection.Dispose(); throw; }
-        catch (Exception) { connection.Dispose(); throw InvalidControl(); }
     }
 
     /// <summary>Reads the exact generated unit without using a shell or reusing a collected cgroup path.</summary>
@@ -217,16 +243,12 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     private async Task<T> CallAsync<T>(MessageBuffer request, string signature, Func<Message, T> read, CancellationToken token)
     {
         if (Volatile.Read(ref _closed) != 0) throw InvalidControl();
-        try
-        {
-            return await SupervisionOperationJoin.RunAsync(_connection.CallMethodAsync(request, (message, _) =>
+        return await SupervisionOperationJoin.CallAsync(() =>
+            SupervisionOperationJoin.RunAsync(_connection.CallMethodAsync(request, (message, _) =>
             {
                 RequireReply(message, _manager, signature);
                 return read(message);
-            }), Dispose, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception) { Dispose(); throw InvalidControl(); }
+            }), Dispose, token), Dispose).ConfigureAwait(false);
     }
 
     private MessageBuffer ManagerRequest(string member, string signature, string? first = null,

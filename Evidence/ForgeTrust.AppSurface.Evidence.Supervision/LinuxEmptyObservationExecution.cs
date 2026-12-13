@@ -22,10 +22,8 @@ internal static partial class LinuxEmptyObservationExecution
         LinuxRunWorkspace? workspace = null;
         LinuxControlListener? listener = null;
         LinuxWorkerProcess? worker = null;
-        // Capture the original owners after server creation and before dispatch. Track the server task separately.
-        (EvidenceProtectedLaunchInput Input, LinuxOwnerActivation Owner, LinuxRunAccounts Accounts,
-            LinuxRunWorkspace Workspace, LinuxWorkerProcess Worker, LinuxEmptyObservationControlServer Server)?
-            controlOwners = null;
+        LinuxEmptyObservationControlServer? server = null;
+        Func<CancellationToken, Task<LinuxRunWorkspace.RootCustody>>? takeCustody = null;
         LinuxRunWorkspace.RootCustody? custody = null;
         CancellationTokenSource? job = null;
         CancellationTokenSource? serverLifetime = null;
@@ -33,18 +31,9 @@ internal static partial class LinuxEmptyObservationExecution
         EvidenceManifest? manifest = null;
         var failures = new EvidenceNativeObservationFailureLatch();
         var phase = EvidenceNativeObservationPhase.Unknown;
-        void Record(Exception error)
-        {
-            try
-            {
-                failures.Capture(phase, error,
-                    EvidenceNativeObservationFailure.UsesControl(phase) ? controlOwners?.Server.FirstFailure : null,
-                    EvidenceNativeObservationFailure.UsesCustody(phase) ? workspace?.FirstCustodyFailure : null);
-            }
-            catch (Exception) { } // Diagnostic capture cannot replace the actual execution/cleanup error.
-        }
+        void Record(Exception error) => failures.CaptureFromOwners(phase, error,
+            () => server?.FirstFailure, () => workspace?.FirstCustodyFailure);
         var failed = false;
-        var cleanupFailed = false;
         var resourceCloser = new ResourceCloser(currentPhase => phase = currentPhase, Record);
         var cleanupToken = CancellationToken.None;
         try
@@ -73,8 +62,11 @@ internal static partial class LinuxEmptyObservationExecution
             phase = EvidenceNativeObservationPhase.WorkerStart;
             await worker.StartAsync(job.Token).ConfigureAwait(false);
             phase = EvidenceNativeObservationPhase.ServerCreate;
-            var server = LinuxEmptyObservationControlServer.Create(input, owner, accounts, workspace, listener, worker, job.Token);
-            controlOwners = (input, owner, accounts, workspace, worker, server);
+            server = LinuxEmptyObservationControlServer.Create(input, owner, accounts, workspace, listener, worker, job.Token);
+            // Both paths join the same transfer with the original owners. Register before dispatch.
+            var run = (input, owner, accounts, workspace, worker, server);
+            takeCustody = ct => run.workspace.TakeRootCustodyAsync(
+                run.input, run.owner, run.accounts, run.worker, run.server, ct);
             phase = EvidenceNativeObservationPhase.ServerLifetime;
             serverLifetime = CancellationTokenSource.CreateLinkedTokenSource(job.Token);
             phase = EvidenceNativeObservationPhase.ServerRun;
@@ -92,7 +84,7 @@ internal static partial class LinuxEmptyObservationExecution
             owner.BeginRootTeardown();
             cleanupToken = owner.RootTeardownToken;
             phase = EvidenceNativeObservationPhase.Custody;
-            custody = await workspace.TakeRootCustodyAsync(input, owner, accounts, worker, server, cleanupToken).ConfigureAwait(false);
+            custody = await takeCustody(cleanupToken).ConfigureAwait(false);
             phase = EvidenceNativeObservationPhase.FileVerification;
             manifest = custody.VerifyObservationFiles(cleanupToken);
         }
@@ -110,19 +102,11 @@ internal static partial class LinuxEmptyObservationExecution
             // Interrupt actual I/O before joining original tasks. This code runs outside every handler.
             failed |= !await resourceCloser.DrainServerAndWorkerAsync(() => serverLifetime?.Cancel(), listener,
                 serverTask, worker is null ? null : worker.StopAndJoinAsync).ConfigureAwait(false);
-            cleanupFailed |= resourceCloser.Failed;
             if (failed && worker is not null && owner is not null)
                 await ReportWorkerFailureAsync(owner.RequireControlIdentity, () => worker.Output,
                     static (text, ct) => Console.Error.WriteLineAsync(text, ct), cleanupToken).ConfigureAwait(false);
-            if (custody is null && controlOwners is { } run)
-                try
-                {
-                    phase = EvidenceNativeObservationPhase.CleanupCustody;
-                    custody = await run.Workspace.TakeRootCustodyAsync(
-                        run.Input, run.Owner, run.Accounts, run.Worker, run.Server, cleanupToken)
-                        .ConfigureAwait(false);
-                }
-                catch (Exception error) when (Recoverable(error)) { Record(error); cleanupFailed = true; }
+            custody = await resourceCloser.JoinCleanupCustodyAsync(custody, takeCustody, cleanupToken)
+                .ConfigureAwait(false);
             await resourceCloser.CloseWorkspaceResourcesAsync(
                 custody is { } ownedCustody ? () => ownedCustody.CloseAccountsAsync(cleanupToken) : null,
                 accounts is { } ownedAccounts ? () => ownedAccounts.CloseAsync(cleanupToken) : null,
@@ -135,7 +119,7 @@ internal static partial class LinuxEmptyObservationExecution
                 return (clock.GetTimestamp(), owner.CleanupRemaining);
             }, serverLifetime, job, owner, input, backend);
         }
-        return RequireResult(manifest, failed, cleanupFailed || resourceCloser.Failed, failures, token);
+        return RequireResult(manifest, failed, resourceCloser.Failed, failures, token);
     }
 
     /// <summary>Returns the original detached data only after cleanup, caller cancellation and run failure checks.</summary>
@@ -220,6 +204,18 @@ internal static partial class LinuxEmptyObservationExecution
             if (stopWorker is not null)
                 await CloseAsync(EvidenceNativeObservationPhase.WorkerJoin, () => new ValueTask(stopWorker())).ConfigureAwait(false);
             return serverJoined;
+        }
+
+        /// <summary>Joins the registered transfer after a failed execution unless the holder is already retained.</summary>
+        /// <remarks>Setup can fail before registration. The owner supplies its original cleanup token and
+        /// one transfer operation. Failure is sticky and still permits the remaining resource closes.</remarks>
+        internal async ValueTask<T?> JoinCleanupCustodyAsync<T>(T? retained, Func<CancellationToken, Task<T>>? transfer,
+            CancellationToken token) where T : class
+        {
+            if (retained is not null || transfer is null) return retained;
+            _setPhase(EvidenceNativeObservationPhase.CleanupCustody);
+            try { return await transfer(token).ConfigureAwait(false); }
+            catch (Exception error) when (Recoverable(error)) { RecordFailure(error); return null; }
         }
 
         /// <summary>Closes accounts through their acquired custody, then the original worker and workspace owners.</summary>

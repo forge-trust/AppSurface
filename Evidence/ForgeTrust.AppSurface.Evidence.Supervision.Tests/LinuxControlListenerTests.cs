@@ -114,6 +114,7 @@ public sealed class LinuxControlListenerTests
     [InlineData(0, (int)LinuxControlFailureStage.ListenerAdmissionDrain)]
     [InlineData(1, (int)LinuxControlFailureStage.ListenerNamedSocketClose)]
     [InlineData(2, (int)LinuxControlFailureStage.ListenerParentClose)]
+    [InlineData(3, (int)LinuxControlFailureStage.ListenerState)]
     public async Task DisposeAttemptsBothOwnedHandlesAfterAnIndependentFailure(int failureIndex,
         int expectedStage)
     {
@@ -131,7 +132,7 @@ public sealed class LinuxControlListenerTests
         }
 
         var disposeWorker = LinuxControlListener.DrainAndCloseOwnedResourcesAsync(new ValueTask(Drain()), namedSocket, parent,
-            failures, static () => false, () => quarantineCalls++, completion);
+            failures, () => failureIndex == 3 ? throw new IOException() : false, () => quarantineCalls++, completion);
         await disposeWorker.WaitAsync(TimeSpan.FromSeconds(5));
         await RejectAsync(completion.Task);
         Assert.Equal(["drain", "named", "parent"], order);
@@ -203,6 +204,112 @@ public sealed class LinuxControlListenerTests
         Assert.Same(first, failures.First);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void BindCleanupClosesOnlyAcquiredHandlesInProductionOrder(bool hasSocket, bool hasNamed, bool hasParent)
+    {
+        var order = new List<string>();
+        IDisposable? socket = hasSocket ? new RecordingDisposable("socket", order, false) : null;
+        IDisposable? named = hasNamed ? new RecordingDisposable("named", order, false) : null;
+        IDisposable? parent = hasParent ? new RecordingDisposable("parent", order, false) : null;
+
+        LinuxControlListener.CloseUntransferredHandles(socket, named, parent);
+
+        var expected = new List<string>();
+        if (hasSocket) expected.Add("socket");
+        if (hasNamed) expected.Add("named");
+        if (hasParent) expected.Add("parent");
+        Assert.Equal(expected, order);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void BindCleanupStillAttemptsLaterHandleCloses(int failedIndex)
+    {
+        var order = new List<string>();
+        var socket = new RecordingDisposable("socket", order, failedIndex == 0);
+        var named = new RecordingDisposable("named", order, failedIndex == 1);
+        var parent = new RecordingDisposable("parent", order, failedIndex == 2);
+
+        var error = Assert.Throws<IOException>(() =>
+            LinuxControlListener.CloseUntransferredHandles(socket, named, parent));
+
+        Assert.Equal(new[] { "socket-private", "named-private", "parent-private" }[failedIndex], error.Message);
+        Assert.Equal(["socket", "named", "parent"], order);
+        Assert.True(socket.Disposed);
+        Assert.True(named.Disposed);
+        Assert.True(parent.Disposed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReleaseJoinsAndSharesTheOriginalAcceptedClose(bool fail)
+    {
+        var failures = new LinuxControlFailureLatch();
+        var originalClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closeCalls = 0;
+        var resource = new object();
+        var owner = new SupervisionAcceptOwnership<object>(_ => Task.FromResult(resource), static () => { }, _ =>
+        {
+            closeCalls++;
+            closeEntered.TrySetResult();
+            return LinuxControlListener.CloseAcceptedAndCaptureFailureAsync(
+                () => new(originalClose.Task), failures);
+        });
+        try
+        {
+            var accepted = await owner.AcceptAsync(default).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(resource, accepted);
+            var release = owner.ReleaseAsync(accepted);
+
+            await closeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(release, owner.ReleaseAsync(accepted));
+            Assert.Equal(1, closeCalls);
+            Assert.False(release.IsCompleted);
+            Assert.Null(failures.First);
+
+            if (fail)
+            {
+                originalClose.SetException(new IOException("accepted-close-private"));
+                var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(
+                    () => release.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal("ASEVD410", error.Code);
+                var first = Assert.IsType<LinuxControlFailure>(failures.First);
+                Assert.Equal(LinuxControlFailureStage.ListenerAcceptedClose, first.Stage);
+                Assert.DoesNotContain("accepted-close-private", first.ToJson());
+                var disposalError = await Assert.ThrowsAsync<EvidenceAdmissionException>(
+                    () => owner.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal("ASEVD410", disposalError.Code);
+            }
+            else
+            {
+                originalClose.SetResult();
+                await release.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Null(failures.First);
+                await owner.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+        finally
+        {
+            originalClose.TrySetResult();
+            try { await owner.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (EvidenceAdmissionException) when (fail) { }
+        }
+
+        Assert.Equal(1, closeCalls);
+    }
+
     [Fact]
     public async Task FatalDrainErrorStillClosesBothHandlesAndQuarantinesBeforeFaultingTheSharedTask()
     {
@@ -211,7 +318,8 @@ public sealed class LinuxControlListenerTests
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await LinuxControlListener.DrainAndCloseOwnedResourcesAsync(ValueTask.FromException(fatal),
             new RecordingDisposable("named", order, true), new RecordingDisposable("parent", order, false),
-            new(), static () => false, () => order.Add("quarantine"), completion).WaitAsync(TimeSpan.FromSeconds(5));
+            new(), static () => false, () => { order.Add("quarantine"); throw new StackOverflowException(); },
+            completion).WaitAsync(TimeSpan.FromSeconds(5));
         var error = await Assert.ThrowsAsync<OutOfMemoryException>(() => completion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Same(fatal, error);
         Assert.Equal(["named", "parent", "quarantine"], order);
@@ -270,6 +378,46 @@ public sealed class LinuxControlListenerTests
         Assert.Same(shutdown, observedShutdown);
         Assert.Null(shutdownFailures.First);
         Assert.Equal(1, quarantineCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task AdmissionCloseDefersQuarantineAndFailureChecksUntilDispatch(bool drainFails, bool earlierFailure)
+    {
+        var gate = new object();
+        var failures = new LinuxControlFailureLatch();
+        var dispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drain = drainFails ? Task.FromException(new IOException()) : Task.CompletedTask;
+        var quarantined = false;
+        var checkedUnderLock = false;
+        var close = LinuxControlListener.CloseAcceptAdmissionActualAsync(dispatched.Task, drain, gate, failures,
+            () => quarantined = Monitor.IsEntered(gate),
+            () => { checkedUnderLock = Monitor.IsEntered(gate); return earlierFailure; });
+        Assert.False(close.IsCompleted);
+        Assert.False(checkedUnderLock || quarantined);
+        dispatched.SetResult();
+        if (drainFails || earlierFailure) await RejectAsync(close);
+        else await close.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(drainFails, quarantined);
+        Assert.Equal(!drainFails, checkedUnderLock);
+        if (drainFails) Assert.Equal(LinuxControlFailureStage.ListenerAdmissionDrain, failures.First?.Stage);
+        else Assert.Null(failures.First);
+    }
+
+    [Fact]
+    public void FailedSocketCloseQuarantinesAndPreservesAnEarlierNonSocketAcceptFailure()
+    {
+        var failures = new LinuxControlFailureLatch();
+        var quarantined = 0;
+        LinuxControlListener.RecordAcceptFailure(failures, LinuxControlFailureStage.ListenerNativeAccept,
+            new ObjectDisposedException("listener"), () => quarantined++);
+        var socket = new RecordingDisposable("listener", [], true);
+        Reject(() => LinuxControlListener.CloseListeningSocket(socket, failures, () => quarantined++));
+        Assert.True(socket.Disposed);
+        Assert.Equal(2, quarantined);
+        Assert.Equal(LinuxControlFailureStage.ListenerNativeAccept, failures.First?.Stage);
     }
 
     [Fact]

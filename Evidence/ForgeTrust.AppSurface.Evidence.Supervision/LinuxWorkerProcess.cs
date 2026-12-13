@@ -36,14 +36,9 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     private CancellationTokenSource? _jobDeadline;
     private CancellationTokenSource? _outputDeadline;
     private CancellationTokenSource? _cleanupDeadline;
-    private Task<LinuxUnitProperties>? _exit;
+    private readonly LinuxWorkerSettlement _settlement;
     private TaskCompletionSource? _dispose;
-    private LinuxUnitProperties? _naturalTerminal;
-    private SupervisionOutputReceipt? _output;
-
     private int _dispatchAttempted;
-    private int _failed;
-    private int _physicallySettled;
 
     private LinuxWorkerProcess(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxControlListener listener,
@@ -51,6 +46,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     {
         _input = input; _owner = owner; _accounts = accounts; _workspace = workspace;
         _listener = listener; _accountData = accountData;
+        _settlement = new(_lifetime, workspace.Quarantine);
         _pending = new(LinuxUnitName.Create(LinuxUnitRole.Worker, owner.RunId));
     }
 
@@ -58,16 +54,9 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     internal LinuxUnitName Unit => _pending.Unit;
     /// <summary>Gets actual dispatch/group/monitor/pipe settlement, even if the run remains failed.</summary>
     /// <remarks>Accounts still require separate retained filesystem custody and strict cleanup.</remarks>
-    internal bool PhysicallySettled => Volatile.Read(ref _physicallySettled) != 0;
+    internal bool PhysicallySettled => _settlement.PhysicallySettled;
     /// <summary>Gets the original output observations only after actual native and pump joins.</summary>
-    internal SupervisionOutputReceipt? Output
-    {
-        get
-        {
-            if (!_lifetime.StopJoined || !PhysicallySettled) throw LinuxSystemdBackend.InvalidControl();
-            return _output;
-        }
-    }
+    internal SupervisionOutputReceipt? Output => _settlement.JoinedOutput;
 
     /// <summary>Claims a single holder using actual retained native owners, before startup or acquisition.</summary>
     internal static LinuxWorkerProcess Create(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
@@ -147,16 +136,13 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             throw LinuxSystemdBackend.InvalidControl();
         server.RequireCustodyOwner(input, owner, accounts, workspace, this, token);
         owner.RequireControlIdentity(token);
-        var pending = _pending.Snapshot;
-        LinuxCgroupSample? group = null;
-        if (!_lifetime.StopJoined || !PhysicallySettled || !pending.IsSettled || _exit?.IsCompleted != true
-            || _output is not { Successful: true }
-            || !LinuxAccountUtility.GroupEmpty(group = LinuxCgroupProbe.Read(Unit, token)))
-            throw LinuxSystemdBackend.InvalidControl();
+        _settlement.RequireCustodyJoins(_pending.Snapshot);
+        var group = LinuxCgroupProbe.Read(Unit, token);
+        if (!LinuxAccountUtility.GroupEmpty(group)) throw LinuxSystemdBackend.InvalidControl();
         owner.RequireControlIdentity(token);
         input.Recheck(token);
         owner.RequireControlIdentity(token);
-        return group!; // The unchanged short-circuit guard must have read and validated this sample.
+        return group;
     }
 
     /// <summary>Reserves the entire one-attempt startup before any native pipe, connection or unit start.</summary>
@@ -199,11 +185,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// </remarks>
     internal Task<LinuxUnitProperties> WaitForExitAsync()
     {
-        lock (_gate)
-        {
-            if (!_lifetime.StartJoined || _exit is null) throw LinuxSystemdBackend.InvalidControl();
-            return _exit;
-        }
+        lock (_gate) return _settlement.RequireMonitor();
     }
 
     /// <summary>Closes startup and shares pending containment, full startup join, group and pump finalization.</summary>
@@ -222,9 +204,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// <remarks>A force-stopped worker, nonzero exit, incomplete output or sticky earlier failure cannot pass this guard.</remarks>
     internal void RequireSuccessfulCompletion()
     {
-        if (!_lifetime.StopJoined || _lifetime.Failed || !PhysicallySettled || Volatile.Read(ref _failed) != 0
-            || !HasSuccessfulTerminalAndOutput(_naturalTerminal, _output))
-            throw LinuxSystemdBackend.InvalidControl();
+        _settlement.RequireSuccessfulExit();
         _owner.RequireCleanup(default);
     }
 
@@ -302,11 +282,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                 if (_lifetime.IsClosed) throw LinuxSystemdBackend.InvalidControl();
                 // The entire startup remains reserved until this original async task is retained.
                 // There is no separate result TCS that could publish before the monitor really joins.
-                _exit = MonitorExitAsync(dispatch.Task, _jobDeadline.Token);
+                _settlement.Monitor = MonitorExitAsync(dispatch.Task, _jobDeadline.Token);
             }
             dispatch.TrySetResult(); // Native monitor work dispatches only outside the ownership lock.
         }
-        catch { Fail(); throw; }
+        catch { _settlement.Fail(); throw; }
     }
 
     private async Task<LinuxUnitProperties> MonitorExitAsync(Task dispatch, CancellationToken token)
@@ -322,10 +302,10 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                 return _observations!.ReadUnitAsync(Unit, ct);
             }, token).ConfigureAwait(false);
             _owner.RequireControlIdentity(token);
-            _naturalTerminal = facts;
+            _settlement.NaturalTerminal = facts;
             return facts;
         }
-        catch { Fail(); throw LinuxSystemdBackend.InvalidControl(); }
+        catch { _settlement.Fail(); throw LinuxSystemdBackend.InvalidControl(); }
     }
 
     /// <summary>Waits for a matching running unit and rejects a terminal result before worker capture.</summary>
@@ -380,7 +360,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             return _owner.RootTeardownToken;
         });
         _cleanupDeadline = deadline;
-        if (!teardownStarted) Fail();
+        if (!teardownStarted) _settlement.Fail();
         await _pending.StopAsync(StopSelectedUnitAsync, deadline.Token).ConfigureAwait(false);
     }
 
@@ -418,26 +398,13 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         var settled = await FinalizeWorkerResourcesAsync(
             dispatched: Volatile.Read(ref _dispatchAttempted) != 0,
             waitForStoppedUnitAndGroup: WaitForStoppedUnitAndGroup,
-            monitor: _exit,
-            finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(ObserveFinalOutput) : null,
+            monitor: _settlement.Monitor,
+            finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(_settlement.ObserveOutput) : null,
             disposeObservations: () => _observations?.Dispose(),
             sampleFinalState: SampleFinalStateAsync,
             backend: _backend,
             checkAfterBackendClose: CheckAfterBackendClose).ConfigureAwait(false);
-        if (!settled)
-        {
-            Interlocked.Exchange(ref _physicallySettled, 0);
-            Fail();
-            throw LinuxSystemdBackend.InvalidControl();
-        }
-        // Publish only after every fallible final check and close. No concurrent reader may see a
-        // transient true projection that a later owner recheck or descriptor close could revoke.
-        Interlocked.Exchange(ref _physicallySettled, 1);
-
-        void ObserveFinalOutput(SupervisionOutputReceipt output)
-        {
-            _output = output;
-        }
+        _settlement.FinishJoins(settled);
 
         async Task WaitForStoppedUnitAndGroup()
         {
@@ -581,8 +548,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     {
         var closed = await CloseOwnedResourcesAsync(StopAndJoinAsync, _listener,
             () => _worker?.Dispose(), () => [_jobDeadline, _outputDeadline, _cleanupDeadline]).ConfigureAwait(false);
-        if (!closed) { Fail(); completion.TrySetException(LinuxSystemdBackend.InvalidControl()); }
-        else completion.TrySetResult();
+        _settlement.CompleteDisposal(closed, completion);
     }
 
     /// <summary>Joins the original stop and attempts every retained resource close in ownership order.</summary>
@@ -617,7 +583,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
 
     private void RequireActive(CancellationToken token)
     {
-        if (Volatile.Read(ref _failed) != 0 || _lifetime.IsClosed) throw LinuxSystemdBackend.InvalidControl();
+        _settlement.RequireActive();
         _owner.RequireLaunchInput(_input, token);
         _accounts.RequireOwnedBy(_owner, token);
         _workspace.RequireOwnedBy(_owner, _accounts, token);
@@ -636,6 +602,4 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         if (collected.IsCompleted && (!collected.IsCompletedSuccessfully || !collected.Result.Successful))
             throw LinuxSystemdBackend.InvalidControl();
     }
-
-    private void Fail() { Interlocked.Exchange(ref _failed, 1); _workspace.Quarantine(); }
 }

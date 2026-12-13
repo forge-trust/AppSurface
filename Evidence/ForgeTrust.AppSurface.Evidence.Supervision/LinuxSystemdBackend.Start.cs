@@ -103,20 +103,18 @@ internal sealed partial class LinuxSystemdBackend
     {
         token.ThrowIfCancellationRequested();
         if (Volatile.Read(ref _closed) != 0) throw InvalidControl();
-        try
-        {
-            return await SupervisionOperationJoin.RunAsync(_connection.CallMethodAsync(
+        return await SupervisionOperationJoin.CallAsync(() =>
+            SupervisionOperationJoin.RunAsync(_connection.CallMethodAsync(
                 OwnedStartRequest(unit, arguments, properties, stdout, stderr), (message, _) =>
             {
                 RequireReply(message, _manager, "o");
                 var path = message.GetBodyReader().ReadObjectPath().ToString();
                 ValidateManagerObjectPath(path, ManagerPath + "/job/");
                 return path;
-            }), Dispose, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException error) { LinuxSystemdStartFailure.Capture(ref _firstStartFailure, error); throw; }
-        catch (Exception error) { LinuxSystemdStartFailure.Capture(ref _firstStartFailure, error); Dispose(); throw InvalidControl(); }
+            }), Dispose, token), Dispose, onFailure: CaptureStartFailure).ConfigureAwait(false);
     }
+
+    private void CaptureStartFailure(Exception error) => LinuxSystemdStartFailure.Capture(ref _firstStartFailure, error);
 
     private MessageBuffer OwnedStartRequest(LinuxUnitName unit, IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, VariantValue> unitProperties, System.Runtime.InteropServices.SafeHandle stdout,

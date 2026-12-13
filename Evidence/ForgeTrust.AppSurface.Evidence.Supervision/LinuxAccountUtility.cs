@@ -56,17 +56,9 @@ internal sealed class LinuxAccountUtility
         LinuxOutputPipes? pipes = null;
         LinuxSystemdBackend? backend = null;
         var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.AccountUtility, Guid.NewGuid()));
-        var failure = false;
-        var cancelled = false;
+        var outcome = new AttemptOutcome(_failures, cleanup, command.Operation,
+            () => backend?.FirstStartFailure?.DBusCategory);
         var startAttempted = false;
-        var nativeJoined = false;
-        var pipesClosed = false;
-        var stage = LinuxAccountUtilityStage.OwnerCheck;
-        int? observedCode = null;
-        int? observedStatus = null;
-        void Capture(Exception error) => _failures.Capture(cleanup ? LinuxAccountPreparationStage.CleanupUtility
-            : LinuxAccountPreparationStage.UtilityExecute, stage, command.Operation, error,
-            observedCode, observedStatus, backend?.FirstStartFailure?.DBusCategory);
         try
         {
             // Even a pre-dispatch rejection passes through the ownership finalizer: no OS start
@@ -76,58 +68,45 @@ internal sealed class LinuxAccountUtility
             if (remaining <= stopping) throw LinuxSystemdBackend.InvalidControl();
             deadline.CancelAfter(TimeSpan.FromTicks(Math.Min(remaining.Ticks,
                 TimeSpan.FromSeconds(10).Ticks + stopping.Ticks)));
-            stage = LinuxAccountUtilityStage.Pipes;
+            outcome.Stage = LinuxAccountUtilityStage.Pipes;
             pipes = LinuxOutputPipes.Create();
             _ = pipes.BeginCollectAsync(deadline.Token, receivedByteLimit: 128 * 1024, prefixByteLimit: 4096);
-            stage = LinuxAccountUtilityStage.BackendConnect;
+            outcome.Stage = LinuxAccountUtilityStage.BackendConnect;
             backend = await LinuxSystemdBackend.ConnectAsync(deadline.Token).ConfigureAwait(false);
             RequireOwner(owner, cleanup, deadline.Token);
             // Connection/acquisition time consumes the original remainder before OS properties are selected.
-            stage = LinuxAccountUtilityStage.Recipe;
+            outcome.Stage = LinuxAccountUtilityStage.Recipe;
             var recipe = LinuxAccountUnit.Create(pending.Unit, owner.Unit, command,
                 cleanup ? owner.CleanupRemaining : owner.Remaining, stopping,
                 pipes.StandardOutput, pipes.StandardError);
-            stage = LinuxAccountUtilityStage.Start;
+            outcome.Stage = LinuxAccountUtilityStage.Start;
             startAttempted = true; // The pending coordinator reserves before it can invoke StartTransientUnit.
             await pending.StartAsync(ct => backend.StartAccountUtilityAsync(recipe, ct), deadline.Token).ConfigureAwait(false);
-            stage = LinuxAccountUtilityStage.CloseWrites;
+            outcome.Stage = LinuxAccountUtilityStage.CloseWrites;
             pipes.CloseWriteCopies(); // Actual start task, including FD transfer, has joined.
             while (true)
             {
-                stage = LinuxAccountUtilityStage.OwnerCheck;
+                outcome.Stage = LinuxAccountUtilityStage.OwnerCheck;
                 RequireOwner(owner, cleanup, deadline.Token);
-                stage = LinuxAccountUtilityStage.UnitRead;
+                outcome.Stage = LinuxAccountUtilityStage.UnitRead;
                 var observed = await backend.ReadUnitAsync(pending.Unit, deadline.Token).ConfigureAwait(false);
-                (observedCode, observedStatus) = ObserveTerminalData(observed, pending.Unit);
-                stage = LinuxAccountUtilityStage.TerminalCheck;
+                (outcome.ObservedCode, outcome.ObservedStatus) = ObserveTerminalData(observed, pending.Unit);
+                outcome.Stage = LinuxAccountUtilityStage.TerminalCheck;
                 if (recipe.HasFinished(observed)) break;
-                stage = LinuxAccountUtilityStage.ObservationDelay;
+                outcome.Stage = LinuxAccountUtilityStage.ObservationDelay;
                 await Task.Delay(TimeSpan.FromMilliseconds(25), deadline.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException error) { Capture(error); failure = true; cancelled = token.IsCancellationRequested; }
-        catch (Exception error) { Capture(error); failure = true; }
+        catch (Exception error) { outcome.Fail(error, token); }
         finally
         {
-            // Only failed/cancelled forward preparation begins whole-run rollback. Successful
-            // utility settlement remains a local stop and must leave future work admission open.
-            stage = LinuxAccountUtilityStage.BeginTeardown;
-            try
-            {
-                if (failure || token.IsCancellationRequested)
-                {
-                    CaptureCallerCancellationBeforeTeardown(_failures, cleanup, command.Operation, token,
-                        observedCode, observedStatus, backend?.FirstStartFailure?.DBusCategory);
-                    owner.BeginRootTeardown();
-                }
-            }
-            catch (Exception error) { Capture(error); failure = true; }
+            outcome.BeginRollback(token, owner.BeginRootTeardown);
             // This timer is bounded by the original run plus its protected cleanup reserve. It does not
             // reopen new work or replace either actual start/pump task with a timed-out wait wrapper.
             try
             {
-                stage = LinuxAccountUtilityStage.Stop;
-                using var stopDeadline = cleanup || failure || token.IsCancellationRequested
+                outcome.Stage = LinuxAccountUtilityStage.Stop;
+                using var stopDeadline = outcome.UsesRootTeardownToken(token)
                     ? CancellationTokenSource.CreateLinkedTokenSource(owner.RootTeardownToken)
                     : new CancellationTokenSource();
                 stopDeadline.CancelAfter(owner.CleanupAllowance);
@@ -141,55 +120,116 @@ internal sealed class LinuxAccountUtility
                         owner.RequireCleanup(ct);
                     }, stopDeadline.Token).ConfigureAwait(false);
                 }
-                stage = LinuxAccountUtilityStage.CloseWrites;
+                outcome.Stage = LinuxAccountUtilityStage.CloseWrites;
                 if (pipes is not null) pipes.CloseWriteCopies();
                 if (startAttempted)
                 {
-                    stage = LinuxAccountUtilityStage.GroupRead;
+                    outcome.Stage = LinuxAccountUtilityStage.GroupRead;
                     await WaitForEmptyGroupAsync(owner.RequireCleanup, ct => LinuxCgroupProbe.Read(pending.Unit, ct),
                         stopDeadline.Token).ConfigureAwait(false);
                 }
             }
-            catch (Exception error) { Capture(error); failure = true; }
+            catch (Exception error) { outcome.Fail(error); }
 
-            // A failed stop must not detach pumps or convert closing a reader into EOF. If an external
-            // writer survives, the independent owner deadline terminates this blocked physical join.
-            if (pipes is not null)
+            // Keep the real owner and the settlement publication here. Even a failed stop must
+            // drain the original pumps before the backend and the identity reservation can close.
+            var joined = await outcome.FinishAsync(pipes?.Ownership, startAttempted, pending,
+                () => LinuxCgroupProbe.Read(pending.Unit, default), owner.RequireCleanup, backend).ConfigureAwait(false);
+            if (joined)
             {
-                stage = LinuxAccountUtilityStage.CloseWrites;
-                try { pipes.CloseWriteCopies(); }
-                catch (Exception error) { Capture(error); failure = true; }
-                try
-                {
-                    stage = LinuxAccountUtilityStage.OutputJoin;
-                    var output = await pipes.JoinAsync().ConfigureAwait(false);
-                    if (!output.Successful) { Capture(LinuxSystemdBackend.InvalidControl()); failure = true; }
-                    stage = LinuxAccountUtilityStage.GroupRead;
-                    nativeJoined = StartStopTasksJoined(startAttempted, pending)
-                        && (!startAttempted || GroupEmpty(LinuxCgroupProbe.Read(pending.Unit, default)));
-                    if (!nativeJoined) { Capture(LinuxSystemdBackend.InvalidControl()); failure = true; }
-                    owner.RequireCleanup(default);
-                }
-                catch (Exception error) { Capture(error); failure = true; }
-                stage = LinuxAccountUtilityStage.PipeDispose;
-                try { await pipes.DisposeAsync().ConfigureAwait(false); pipesClosed = true; }
-                catch (Exception error) { Capture(error); failure = true; }
-            }
-            else if (!startAttempted) { nativeJoined = true; pipesClosed = true; }
-            stage = LinuxAccountUtilityStage.BackendDispose;
-            try { backend?.Dispose(); }
-            catch (Exception error) { Capture(error); failure = true; nativeJoined = false; }
-            // Publish only from this actual executor, after every real task/FD join. If custody is
-            // uncertain, the account owner must quarantine rather than delete or reuse identities.
-            if (nativeJoined && pipesClosed)
-            {
-                stage = LinuxAccountUtilityStage.PhysicalSettlement;
+                outcome.Stage = LinuxAccountUtilityStage.PhysicalSettlement;
                 try { owner.RequireCleanup(default); Interlocked.Exchange(ref _physicallySettled, 1); }
-                catch (Exception error) { Capture(error); failure = true; }
+                catch (Exception error) { outcome.Fail(error); }
             }
         }
-        stage = LinuxAccountUtilityStage.FinalOwnerCheck;
-        RequireFinalOwner(cancelled, failure, token, Capture, () => RequireOwner(owner, cleanup, token));
+        outcome.Stage = LinuxAccountUtilityStage.FinalOwnerCheck;
+        RequireFinalOwner(outcome.CallerCancelled, outcome.Failed, token, outcome.Capture,
+            () => RequireOwner(owner, cleanup, token));
+    }
+
+    /// <summary>Tracks a single utility's diagnostics and joins. Only the native executor can publish settlement.</summary>
+    /// <param name="failures">The original attempt's diagnostic latch.</param>
+    /// <param name="cleanup">Whether this is a cleanup utility.</param>
+    /// <param name="operation">Selected account operation.</param>
+    /// <param name="dbusCategory">Reads the closed category from the retained starting connection.</param>
+    internal sealed class AttemptOutcome(LinuxAccountFailureLatch failures, bool cleanup,
+        LinuxRunAccountOperation operation, Func<LinuxSystemdStartError?> dbusCategory)
+    {
+        /// <summary>Gets or sets the current diagnostic stage.</summary>
+        internal LinuxAccountUtilityStage Stage { get; set; } = LinuxAccountUtilityStage.OwnerCheck;
+        /// <summary>Gets or sets the last selected terminal code.</summary>
+        internal int? ObservedCode { get; set; }
+        /// <summary>Gets or sets the last selected terminal status.</summary>
+        internal int? ObservedStatus { get; set; }
+        /// <summary>Gets whether any execution or teardown step failed.</summary>
+        internal bool Failed { get; private set; }
+        /// <summary>Gets whether cancellation interrupted forward execution.</summary>
+        internal bool CallerCancelled { get; private set; }
+
+        /// <summary>Retains the first diagnostic without replacing it with a later cleanup error.</summary>
+        internal void Capture(Exception error) => failures.Capture(cleanup
+            ? LinuxAccountPreparationStage.CleanupUtility : LinuxAccountPreparationStage.UtilityExecute,
+            Stage, operation, error, ObservedCode, ObservedStatus, dbusCategory());
+
+        /// <summary>Records a failure. Only the execution catch supplies the caller's token.</summary>
+        internal void Fail(Exception error, CancellationToken caller = default)
+        {
+            Capture(error);
+            Failed = true;
+            if (error is OperationCanceledException && caller.IsCancellationRequested) CallerCancelled = true;
+        }
+
+        /// <summary>Starts whole-run rollback on failure or cancellation, preserving any earlier diagnostic.</summary>
+        internal void BeginRollback(CancellationToken token, Action begin)
+        {
+            Stage = LinuxAccountUtilityStage.BeginTeardown;
+            if (!Failed && !token.IsCancellationRequested) return;
+            try
+            {
+                CaptureCallerCancellationBeforeTeardown(failures, cleanup, operation, token,
+                    ObservedCode, ObservedStatus, dbusCategory());
+                begin();
+            }
+            catch (Exception error) { Fail(error); }
+        }
+
+        /// <summary>Selects the original teardown bound for cleanup, failure or cancellation.</summary>
+        internal bool UsesRootTeardownToken(CancellationToken token) => cleanup || Failed || token.IsCancellationRequested;
+
+        /// <summary>Joins the original output, rechecks the group, then closes pipes and backend in order.</summary>
+        /// <remarks>Unsuccessful output fails execution but does not prevent physical cleanup. A failed
+        /// physical join or close forbids settlement. No start means no unit or group to wait for.</remarks>
+        internal async Task<bool> FinishAsync(SupervisionOutputPipeOwnership? pipes, bool started,
+            SupervisionPendingStart pending, Func<LinuxCgroupSample> readGroup,
+            Action<CancellationToken> requireCleanup, IDisposable? backend)
+        {
+            var joined = false;
+            if (pipes is null) joined = !started;
+            else
+            {
+                Stage = LinuxAccountUtilityStage.CloseWrites;
+                try { pipes.CloseWriteCopies(); }
+                catch (Exception error) { Fail(error); }
+                Stage = LinuxAccountUtilityStage.OutputJoin;
+                try
+                {
+                    var output = await pipes.JoinAsync().ConfigureAwait(false);
+                    if (!output.Successful) Fail(LinuxSystemdBackend.InvalidControl());
+                    Stage = LinuxAccountUtilityStage.GroupRead;
+                    joined = StartStopTasksJoined(started, pending) && (!started || GroupEmpty(readGroup()));
+                    if (!joined) Fail(LinuxSystemdBackend.InvalidControl());
+                    requireCleanup(default);
+                }
+                catch (Exception error) { Fail(error); }
+                Stage = LinuxAccountUtilityStage.PipeDispose;
+                try { await pipes.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception error) { Fail(error); joined = false; }
+            }
+            Stage = LinuxAccountUtilityStage.BackendDispose;
+            try { backend?.Dispose(); }
+            catch (Exception error) { Fail(error); joined = false; }
+            return joined;
+        }
     }
 
     /// <summary>Rechecks the owner before every group sample, using the original stop token for each wait.</summary>

@@ -410,6 +410,19 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.Equal(TimeSpan.Zero, budget.CollectionRemaining);
     }
 
+    [Theory]
+    [InlineData(3, 5, 3)]
+    [InlineData(7, 5, 5)]
+    [InlineData(5, 5, 5)]
+    public void FinalStoppingAllowanceIsBoundedByTheOriginalJobAndStoppingLimit(
+        int jobRemainingSeconds, int stoppingLimitSeconds, int expectedSeconds)
+    {
+        var allowance = EvidenceObservationWorkerExecution.GetFinalStoppingAllowance(
+            TimeSpan.FromSeconds(jobRemainingSeconds), TimeSpan.FromSeconds(stoppingLimitSeconds));
+
+        Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), allowance);
+    }
+
     [Fact]
     public async Task WorkerCommand_RejectsMissingControlChannelBeforeExecution()
     {

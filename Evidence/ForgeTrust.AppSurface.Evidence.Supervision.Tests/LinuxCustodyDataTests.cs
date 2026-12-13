@@ -171,6 +171,7 @@ public sealed class LinuxCustodyDataTests
         LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Output, []);
         LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Output, ["evidence"]);
         Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Generation, ["worker", "output"]));
+        Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Generation, ["worker", "output", "raw"]));
         Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Control, ["broker"]));
         Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Broker, []));
         Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.RawResults, ["evidence"]));

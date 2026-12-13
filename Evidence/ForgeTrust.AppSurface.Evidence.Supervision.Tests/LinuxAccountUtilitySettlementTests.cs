@@ -124,6 +124,95 @@ public sealed class LinuxAccountUtilitySettlementTests
         Assert.Equal(1, checks);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void RollbackUsesOriginalDeadlineAndKeepsTheFirstFailure(bool failed, bool cancelled, bool cleanup)
+    {
+        var caller = new CancellationToken(cancelled);
+        var failures = new LinuxAccountFailureLatch();
+        var outcome = new LinuxAccountUtility.AttemptOutcome(failures, cleanup,
+            LinuxRunAccountOperation.CreateUser, () => null);
+        if (failed) outcome.Fail(new OperationCanceledException(caller), caller);
+        Assert.Equal(cleanup || failed || cancelled, outcome.UsesRootTeardownToken(caller));
+        var began = false;
+        outcome.BeginRollback(caller, () =>
+        {
+            began = true;
+            throw new IOException("rollback-canary");
+        });
+
+        Assert.Equal(failed || cancelled, began);
+        Assert.Equal(began, outcome.Failed);
+        Assert.Equal(failed && cancelled, outcome.CallerCancelled);
+        if (!began) { Assert.Null(failures.First); return; }
+        var first = Assert.IsType<LinuxAccountFailure>(failures.First);
+        Assert.Equal(failed ? LinuxAccountUtilityStage.OwnerCheck : LinuxAccountUtilityStage.BeginTeardown,
+            first.UtilityStage);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, first.ErrorKind);
+        Assert.DoesNotContain("rollback-canary", first.ToJson());
+    }
+
+    [Theory]
+    [InlineData("no pipes", true, false)]
+    [InlineData("no start", true, false)]
+    [InlineData("no collector", false, true)]
+    [InlineData("pending", false, true)]
+    [InlineData("populated", false, true)]
+    [InlineData("write close", false, true)]
+    [InlineData("backend close", false, true)]
+    [InlineData("output cancelled", true, true)]
+    [InlineData("joined", true, false)]
+    public async Task PhysicalCleanupIsIndependentOfOutputSuccess(string scenario, bool joined, bool failed)
+    {
+        var pending = Pending();
+        var started = scenario is not ("no pipes" or "no start");
+        if (started && scenario != "pending")
+        {
+            await pending.StartAsync(_ => Task.FromResult(Job), default);
+            await pending.StopAsync(_ => Task.CompletedTask, default);
+        }
+
+        var failures = new LinuxAccountFailureLatch();
+        var outcome = new LinuxAccountUtility.AttemptOutcome(failures, true,
+            LinuxRunAccountOperation.DeleteUser, () => null);
+        using var reader = new MemoryStream([1]);
+        var pipes = scenario == "no pipes" ? null : new SupervisionOutputPipeOwnership(
+            reader, new MemoryStream(), new Closer(scenario == "write close"), new MemoryStream());
+        if (pipes is not null && scenario != "no collector")
+            _ = pipes.BeginCollectAsync(new CancellationToken(scenario == "output cancelled"));
+
+        var backend = new Closer(scenario == "backend close");
+        var samples = 0;
+        var settled = await outcome.FinishAsync(pipes, started, pending, () =>
+        {
+            samples++;
+            return new(true, scenario == "populated", false, 1, 2, 3);
+        }, _ => { }, scenario == "no pipes" ? null : backend).WaitAsync(Guard);
+
+        Assert.Equal(joined, settled);
+        Assert.Equal(failed, outcome.Failed);
+        Assert.Equal(pipes is not null, backend.Closed);
+        Assert.Equal(pipes is null, reader.CanRead);
+        Assert.Equal(started && scenario is not ("pending" or "no collector") ? 1 : 0, samples);
+        if (failed) Assert.Equal(LinuxAccountPreparationStage.CleanupUtility, failures.First?.PreparationStage);
+        if (scenario == "write close") Assert.Equal(LinuxAccountUtilityStage.CloseWrites, failures.First?.UtilityStage);
+        if (scenario == "backend close") Assert.Equal(LinuxAccountUtilityStage.BackendDispose, failures.First?.UtilityStage);
+    }
+
+    private sealed class Closer(bool fail) : IDisposable
+    {
+        public bool Closed { get; private set; }
+        public void Dispose()
+        {
+            Closed = true;
+            if (fail) throw new IOException();
+        }
+    }
+
     [Fact]
     public void TerminalCheckDistinguishesCallerAndLateCancellationFromFailedCleanup()
     {

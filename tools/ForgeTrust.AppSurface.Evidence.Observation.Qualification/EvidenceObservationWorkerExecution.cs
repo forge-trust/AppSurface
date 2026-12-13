@@ -120,7 +120,7 @@ internal static partial class EvidenceObservationWorkerExecution
             workerPhase = LinuxObservationWorkerPhase.Exit;
             var finalAllowance = worker.JobRemaining;
             var stoppingLimit = TimeSpan.FromSeconds(descriptor.StoppingSeconds);
-            using var finalDeadline = new CancellationTokenSource(finalAllowance < stoppingLimit ? finalAllowance : stoppingLimit);
+            using var finalDeadline = new CancellationTokenSource(GetFinalStoppingAllowance(finalAllowance, stoppingLimit));
             await worker.CompleteWorkerAsync(finalDeadline.Token).ConfigureAwait(false);
             return collected;
         }
@@ -135,6 +135,13 @@ internal static partial class EvidenceObservationWorkerExecution
             await DisposeSettledWorkerOutputAsync(execution, root).ConfigureAwait(false);
         }
     }
+
+    /// <summary>Caps final worker completion to the remaining job and declared stopping allowances.</summary>
+    /// <param name="jobRemaining">The time remaining in the original worker job.</param>
+    /// <param name="stoppingLimit">The maximum time reserved for worker completion.</param>
+    /// <returns>The smaller allowance that bounds the final completion wait.</returns>
+    internal static TimeSpan GetFinalStoppingAllowance(TimeSpan jobRemaining, TimeSpan stoppingLimit) =>
+        jobRemaining < stoppingLimit ? jobRemaining : stoppingLimit;
 
     /// <summary>Re-resolves the launcher's bound inputs in the worker's original owned stage.</summary>
     /// <param name="execution">The original worker lifecycle that owns the input-resolution callback.</param>

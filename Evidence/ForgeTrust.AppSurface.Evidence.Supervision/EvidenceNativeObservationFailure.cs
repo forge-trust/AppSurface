@@ -833,6 +833,20 @@ internal sealed class EvidenceNativeObservationFailureLatch
     internal void Capture(EvidenceNativeObservationPhase phase, Exception error, LinuxControlFailure? control = null,
         LinuxCustodyFailure? custody = null) =>
         Interlocked.CompareExchange(ref _first, EvidenceNativeObservationFailure.Capture(phase, error, control, custody), null);
+
+    /// <summary>Samples the original server or workspace diagnostic only at its owning phase.</summary>
+    /// <remarks>These reads return detached data only. Diagnostic faults must not replace the operation failure.</remarks>
+    internal void CaptureFromOwners(EvidenceNativeObservationPhase phase, Exception error,
+        Func<LinuxControlFailure?> control, Func<LinuxCustodyFailure?> custody)
+    {
+        try
+        {
+            Capture(phase, error, EvidenceNativeObservationFailure.UsesControl(phase) ? control() : null,
+                EvidenceNativeObservationFailure.UsesCustody(phase) ? custody() : null);
+        }
+        catch (Exception) { /* Diagnostics never supersede the original fault. */ }
+    }
+
     /// <summary>Builds a negative-only exception, with a closed missing-result fallback if no exception was caught.</summary>
     internal EvidenceNativeObservationException Rejected() => new(First
         ?? EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.ResultCheck, null));

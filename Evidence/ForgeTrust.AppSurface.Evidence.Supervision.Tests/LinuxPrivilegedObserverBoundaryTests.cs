@@ -25,6 +25,11 @@ public sealed class LinuxPrivilegedObserverBoundaryTests
             Assert.Null(ownerFailure.InnerException);
 
             var unit = LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid());
+            var processFailure = Assert.Throws<EvidenceAdmissionException>(() =>
+                LinuxProcessIdentity.CaptureWorker((uint)Environment.ProcessId, 65010, 65011, unit, default));
+            Assert.Equal("ASEVD402", processFailure.Code);
+            Assert.Null(processFailure.InnerException);
+
             var cgroupFailure = Assert.Throws<EvidenceAdmissionException>(() =>
                 LinuxCgroupProbe.Read(unit, CancellationToken.None));
             Assert.Equal("ASEVD410", cgroupFailure.Code);

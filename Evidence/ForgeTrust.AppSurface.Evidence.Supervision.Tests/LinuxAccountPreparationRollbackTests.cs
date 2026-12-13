@@ -14,16 +14,18 @@ public sealed class LinuxAccountPreparationRollbackTests
         _ = reservations.ReserveNext();
         var obligations = reservations.ReverseCleanup();
         var failures = new LinuxAccountFailureLatch();
-        var rollback = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken? rollbackToken = null;
+        var rollback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var caller = new CancellationTokenSource();
         if (cancelBeforeRollback) caller.Cancel();
 
         var outcome = LinuxRunAccounts.RollBackFailedPreparationAsync(reservations, failures,
             LinuxAccountPreparationStage.UtilityExecute, new IOException("first private detail"),
-            () => rollback.Task, caller.Token);
+            token => { rollbackToken = token; return rollback.Task; }, () => Assert.Fail("unexpected quarantine"), caller.Token);
 
         try
         {
+            Assert.Equal(CancellationToken.None, rollbackToken);
             Assert.True(reservations.Failed);
             Assert.Equal(obligations.ToArray(), reservations.ReverseCleanup().ToArray());
             Assert.Throws<LinuxRunAccountException>(() => reservations.ReserveNext());
@@ -33,7 +35,7 @@ public sealed class LinuxAccountPreparationRollbackTests
             Assert.Equal(LinuxAccountPreparationStage.UtilityExecute, first.PreparationStage);
             failures.Capture(LinuxAccountPreparationStage.FinalNamesAbsent, LinuxAccountUtilityStage.Unknown,
                 null, new IOException("later private detail"));
-            rollback.SetResult(false);
+            rollback.SetResult();
 
             var error = Assert.IsType<LinuxRunAccountCancelledException>(await outcome.WaitAsync(Guard));
             Assert.Equal(caller.Token, error.CancellationToken);
@@ -42,7 +44,7 @@ public sealed class LinuxAccountPreparationRollbackTests
         }
         finally
         {
-            rollback.TrySetResult(false);
+            rollback.TrySetResult();
             await outcome.WaitAsync(Guard);
         }
     }
@@ -57,10 +59,14 @@ public sealed class LinuxAccountPreparationRollbackTests
         var failures = new LinuxAccountFailureLatch();
         using var caller = new CancellationTokenSource();
         if (cancelled) caller.Cancel();
+        var quarantineCalls = 0;
 
         var outcome = await LinuxRunAccounts.RollBackFailedPreparationAsync(reservations, failures,
             LinuxAccountPreparationStage.IdentityRead, new IOException("first private detail"),
-            () => Task.FromResult(quarantined), caller.Token).WaitAsync(Guard);
+            _ => quarantined ? Task.FromException(new IOException("close failure")) : Task.CompletedTask,
+            () => quarantineCalls++, caller.Token).WaitAsync(Guard);
+
+        Assert.Equal(quarantined ? 1 : 0, quarantineCalls);
 
         var error = Assert.IsType<LinuxRunAccountException>(outcome);
         Assert.Equal((LinuxRunAccountFailure)expected, error.Failure);

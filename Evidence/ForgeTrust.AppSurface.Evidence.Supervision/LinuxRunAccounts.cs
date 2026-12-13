@@ -167,6 +167,16 @@ internal sealed class LinuxRunAccountReservations
     /// <summary>Gets the sticky failure state; successful later data operations cannot clear it.</summary>
     internal bool Failed => _failed;
 
+    /// <summary>Requires live copied identities while the owner still holds the account lock.</summary>
+    /// <remarks>The first close attempt permanently prevents use, even after successful cleanup.
+    /// This check cannot replace native owner authentication before or after access.</remarks>
+    internal LinuxRunAccountSnapshot RequireAvailable(LinuxRunAccountSnapshot? identities, Task? close, bool quarantined)
+    {
+        if (identities is null || close is not null || quarantined || Failed)
+            throw new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed);
+        return identities;
+    }
+
     /// <summary>Reserves user and implicit private group before either useradd can run, then results group.</summary>
     /// <returns>The next fixed create command; reservations are retained even if dispatch fails.</returns>
     internal LinuxRunAccountCommand ReserveNext()
@@ -288,15 +298,12 @@ internal sealed class LinuxRunAccounts
     internal uint SubjectGid => Identities.SubjectGid;
     /// <summary>Gets the actual created results GID; this adds no membership or writable paths.</summary>
     internal uint ResultsGid => Identities.ResultsGid;
-    /// <summary>Gets whether unsafe/incomplete cleanup retained identities for root quarantine.</summary>
-    internal bool IsQuarantined { get { lock (_gate) return _quarantined; } }
 
     /// <summary>Requires reference-equal actual owner and successful live-created, not closed account ownership.</summary>
     internal void RequireOwnedBy(LinuxOwnerActivation owner, CancellationToken token)
     {
         if (!ReferenceEquals(_owner, owner)) throw Failed();
-        lock (_gate)
-            if (_identities is null || _closeTask is not null || _quarantined || _reservations.Failed) throw Failed();
+        lock (_gate) _reservations.RequireAvailable(_identities, _closeTask, _quarantined);
         owner.RequireActive(token);
         lock (_gate)
             if (_closeTask is not null || _quarantined) throw Failed();
@@ -308,14 +315,13 @@ internal sealed class LinuxRunAccounts
     {
         token.ThrowIfCancellationRequested();
         if (!ReferenceEquals(_owner, owner)) throw Failed();
-        lock (_gate)
-            if (_identities is null || _closeTask is not null || _quarantined || _reservations.Failed) throw Failed();
+        lock (_gate) _reservations.RequireAvailable(_identities, _closeTask, _quarantined);
         owner.RequireControlIdentity(token);
         lock (_gate)
         {
-            if (_identities is null || _closeTask is not null || _quarantined || _reservations.Failed) throw Failed();
+            var identities = _reservations.RequireAvailable(_identities, _closeTask, _quarantined);
             token.ThrowIfCancellationRequested();
-            return _identities;
+            return identities;
         }
     }
 
@@ -331,8 +337,8 @@ internal sealed class LinuxRunAccounts
         workspace.RequireAccountOwner(this, owner);
         lock (_gate)
         {
-            if (!ReferenceEquals(owner, _owner) || _workspaceCustodyPending is not null
-                || _identities is null || _closeTask is not null || _quarantined || _reservations.Failed) throw Failed();
+            if (!ReferenceEquals(owner, _owner) || _workspaceCustodyPending is not null) throw Failed();
+            _reservations.RequireAvailable(_identities, _closeTask, _quarantined);
             _workspaceCustodyPending = workspace;
         }
     }
@@ -357,8 +363,8 @@ internal sealed class LinuxRunAccounts
         worker.RequireAccountOwner(this, owner);
         lock (_gate)
         {
-            if (!ReferenceEquals(owner, _owner) || _workerCustodyPending is not null || _identities is null
-                || _closeTask is not null || _quarantined || _reservations.Failed) throw Failed();
+            if (!ReferenceEquals(owner, _owner) || _workerCustodyPending is not null) throw Failed();
+            _reservations.RequireAvailable(_identities, _closeTask, _quarantined);
             _workerCustodyPending = worker;
         }
     }
@@ -394,34 +400,34 @@ internal sealed class LinuxRunAccounts
         catch (Exception error)
         {
             throw await RollBackFailedPreparationAsync(_reservations, _failures, stage, error,
-                CloseFailedPreparationAsync, token).ConfigureAwait(false);
+                CloseAsync, Quarantine, token).ConfigureAwait(false);
         }
     }
 
-    private async Task<bool> CloseFailedPreparationAsync()
-    {
-        try { await CloseAsync(CancellationToken.None).ConfigureAwait(false); }
-        catch (Exception) { lock (_gate) _quarantined = true; }
-        return IsQuarantined;
-    }
+    private void Quarantine() { lock (_gate) _quarantined = true; }
 
     /// <summary>Latches the preparation failure, joins the original rollback and selects the terminal error.</summary>
     /// <param name="reservations">The preparation ledger retaining every previously reserved account.</param>
     /// <param name="failures">The account owner's first-failure latch.</param>
     /// <param name="stage">The preparation stage where the original failure occurred.</param>
     /// <param name="error">The original failure, reduced to fixed diagnostic data.</param>
-    /// <param name="closeAndCheckQuarantine">The owned rollback, returning whether cleanup retained quarantine.</param>
+    /// <param name="close">The original retained close, independent of caller cancellation.</param>
+    /// <param name="quarantine">Permanently blocks reuse if cleanup cannot be confirmed.</param>
     /// <param name="token">The original caller token, sampled after cleanup to preserve terminal precedence.</param>
     /// <returns>The fixed cleanup failure, caller cancellation or preparation failure.</returns>
     /// <remarks>The production caller supplies the original close operation and its independent cleanup allowance.</remarks>
     internal static async Task<Exception> RollBackFailedPreparationAsync(LinuxRunAccountReservations reservations,
         LinuxAccountFailureLatch failures, LinuxAccountPreparationStage stage, Exception error,
-        Func<Task<bool>> closeAndCheckQuarantine, CancellationToken token)
+        Func<CancellationToken, Task> close, Action quarantine, CancellationToken token)
     {
         failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error);
         reservations.MarkFailed();
-        if (await closeAndCheckQuarantine().ConfigureAwait(false))
+        try { await close(CancellationToken.None).ConfigureAwait(false); }
+        catch (Exception)
+        {
+            quarantine();
             return new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, failures.First);
+        }
         if (token.IsCancellationRequested) return new LinuxRunAccountCancelledException(token, failures.First);
         return new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, failures.First);
     }
@@ -456,16 +462,17 @@ internal sealed class LinuxRunAccounts
     private async Task CloseCoreAsync(Task dispatch, CancellationToken token, LinuxRunWorkspace.RootCustody? custody)
     {
         await dispatch.ConfigureAwait(false);
-        var failed = false;
         var stage = LinuxAccountPreparationStage.CleanupCheck;
-        try
+        await CompleteCleanupAsync(CleanupAsync, () => stage, _failures, Quarantine).ConfigureAwait(false);
+
+        async Task<bool> CleanupAsync()
         {
             _owner.BeginRootTeardown();
             _owner.RequireCleanup(token);
             RequireCustody(custody, token);
             RequireUtilitiesSettled();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _owner.RootTeardownToken);
-            failed = !await CloseReservedAccountsAsync(_reservations.ReverseCleanup(), command =>
+            var succeeded = await CloseReservedAccountsAsync(_reservations.ReverseCleanup(), command =>
             {
                 stage = LinuxAccountPreparationStage.CleanupNameCheck;
                 _owner.RequireCleanup(deadline.Token);
@@ -480,14 +487,25 @@ internal sealed class LinuxRunAccounts
             stage = LinuxAccountPreparationStage.FinalOwnershipCheck;
             RequireCustody(custody, deadline.Token);
             _owner.RequireCleanup(deadline.Token);
+            return succeeded;
+        }
+    }
+
+    /// <summary>Quarantines before publishing any failed cleanup, including a late owner or NSS fault.</summary>
+    /// <remarks>The original close task owns all native work. Its first diagnostic survives a subsequent failure.</remarks>
+    internal static async Task CompleteCleanupAsync(Func<Task<bool>> cleanup, Func<LinuxAccountPreparationStage> stage,
+        LinuxAccountFailureLatch failures, Action quarantine)
+    {
+        try
+        {
+            if (await cleanup().ConfigureAwait(false)) return;
         }
         catch (Exception error)
-        { _failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error); failed = true; }
-        if (failed)
         {
-            lock (_gate) _quarantined = true;
-            throw new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, _failures.First);
+            failures.Capture(stage(), LinuxAccountUtilityStage.Unknown, null, error);
         }
+        quarantine();
+        throw new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, failures.First);
     }
 
     /// <summary>Joins each owned deletion in reverse reservation order before advancing to the next name.</summary>

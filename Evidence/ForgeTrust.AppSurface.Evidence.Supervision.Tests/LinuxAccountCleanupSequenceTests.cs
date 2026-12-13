@@ -36,6 +36,45 @@ public sealed class LinuxAccountCleanupSequenceTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task FinalCleanupQuarantinesBeforeRejectingAndPreservesTheOriginalDiagnostic(bool succeeded, bool lateFault)
+    {
+        var failures = new LinuxAccountFailureLatch();
+        var end = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var quarantined = false;
+        var stage = LinuxAccountPreparationStage.CleanupCheck;
+        var cleanup = LinuxRunAccounts.CompleteCleanupAsync(() => end.Task, () => stage, failures,
+            () => quarantined = true);
+        Assert.False(cleanup.IsCompleted);
+        Assert.False(quarantined);
+
+        stage = LinuxAccountPreparationStage.FinalOwnershipCheck;
+        if (lateFault) end.SetException(new IOException("private-owner"));
+        else
+        {
+            if (!succeeded) failures.Capture(LinuxAccountPreparationStage.CleanupNameCheck,
+                LinuxAccountUtilityStage.Unknown, null, new IOException("private-name"));
+            end.SetResult(succeeded);
+        }
+        if (succeeded)
+        {
+            await cleanup.WaitAsync(Guard);
+            Assert.False(quarantined);
+            Assert.Null(failures.First);
+            return;
+        }
+        var error = await Assert.ThrowsAsync<LinuxRunAccountException>(() => cleanup.WaitAsync(Guard));
+        Assert.True(quarantined);
+        Assert.Equal(LinuxRunAccountFailure.CleanupFailed, error.Failure);
+        Assert.Same(failures.First, error.FirstFailure);
+        Assert.Equal(lateFault ? stage : LinuxAccountPreparationStage.CleanupNameCheck,
+            error.FirstFailure!.PreparationStage);
+        Assert.DoesNotContain("private", error.FirstFailure.ToJson());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task CleanupJoinsTheCurrentDeletionBeforeCheckingTheNextReservation(bool failFirstDelete)

@@ -16,6 +16,50 @@ public sealed class LinuxProcessIdentityTests
     private static readonly LinuxUnitName Owner = LinuxUnitName.Create(LinuxUnitRole.Owner, RunId);
 
     [Fact]
+    public void CancelledInspectionAllowsARecheckWhileNativeFailureIsPermanent()
+    {
+        var state = new LinuxProcessIdentity.InspectionLifetime();
+        using var caller = new CancellationTokenSource();
+        var interrupted = Assert.Throws<OperationCanceledException>(() => state.Recheck(caller.Token,
+            (ref LinuxControlFailureStage _) => caller.Cancel()));
+        Assert.Equal(caller.Token, interrupted.CancellationToken);
+        Assert.Null(state.FirstFailure);
+
+        var checks = 0;
+        void Inspect(ref LinuxControlFailureStage stage)
+        {
+            checks++;
+            stage = LinuxControlFailureStage.ProcessInitialContinuity;
+            if (checks > 1) throw new IOException("private-canary");
+        }
+        state.Recheck(default, Inspect);
+        Reject(() => state.Recheck(default, Inspect));
+        Reject(() => state.Recheck(default, Inspect));
+        Assert.Equal(2, checks);
+        Assert.Equal(LinuxControlFailureStage.ProcessInitialContinuity, state.FirstFailure?.Stage);
+        using var retained = new MemoryStream();
+        state.Close([retained]);
+        Assert.False(retained.CanRead);
+    }
+
+    [Fact]
+    public void CloseFailureStillClosesRemainingDescriptorsAndRejectsFurtherInspection()
+    {
+        var state = new LinuxProcessIdentity.InspectionLifetime();
+        using var retained = new MemoryStream();
+        Reject(() => state.Close([retained, new FaultingCloser()]));
+        Assert.False(retained.CanRead);
+        state.Close([new FaultingCloser()]);
+        Reject(() => state.Recheck(default, (ref LinuxControlFailureStage _) => Assert.Fail("Already closed")));
+        Assert.Equal(LinuxControlFailureStage.ProcessState, state.FirstFailure?.Stage);
+    }
+
+    private sealed class FaultingCloser : IDisposable
+    {
+        public void Dispose() => throw new IOException();
+    }
+
+    [Fact]
     public void CompleteStatusRetainsAllFourIdsAndDetachesInput()
     {
         var bytes = Status();

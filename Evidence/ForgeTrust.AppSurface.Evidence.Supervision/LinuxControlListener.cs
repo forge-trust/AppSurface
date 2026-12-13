@@ -215,7 +215,10 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         SafeFileHandle? parent = null;
         SafeFileHandle? named = null;
         Socket? socket = null;
-        try
+        return LinuxWorkspaceLifetime.Acquire(BindListener, () => CloseUntransferredHandles(socket, named, parent),
+            LinuxControlListenerPolicy.Invalid, workspace.Quarantine);
+
+        LinuxControlListener BindListener()
         {
             LinuxProtectedDeployment.RequirePlatform();
             parent = workspace.ClaimListenerParent(owner, accounts, token);
@@ -248,14 +251,18 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             socket = null; parent = null; named = null;
             return result;
         }
-        catch (OperationCanceledException) { workspace.Quarantine(); throw; }
-        catch (Exception error) when (Recoverable(error))
-        { workspace.Quarantine(); throw LinuxControlListenerPolicy.Invalid(); }
-        finally
-        {
-            try { socket?.Dispose(); }
-            finally { try { named?.Dispose(); } finally { parent?.Dispose(); } }
-        }
+    }
+
+    /// <summary>Closes only handles still owned by a failed bind, preserving the original cleanup order.</summary>
+    /// <param name="socket">The original listener socket, if it has not transferred to a constructed listener.</param>
+    /// <param name="named">The retained named-socket descriptor, if acquired and not transferred.</param>
+    /// <param name="parent">The retained parent descriptor, if acquired and not transferred.</param>
+    /// <remarks>Socket, named descriptor and parent are each attempted in that order. Nested finally blocks preserve
+    /// later cleanup after a close fault; if several closes throw, the last exception follows normal finally semantics.</remarks>
+    internal static void CloseUntransferredHandles(IDisposable? socket, IDisposable? named, IDisposable? parent)
+    {
+        try { socket?.Dispose(); }
+        finally { try { named?.Dispose(); } finally { parent?.Dispose(); } }
     }
 
     /// <summary>Atomically checks the worker and reserves its accept, without dispatching under caller locks.</summary>
@@ -304,7 +311,8 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             registered = _accepts.RegisterAdmissionClose(); // Reject callback self-join even when already shared.
             if (_admissionClose is not null) return _admissionClose;
             _admissionClosing = true;
-            close = CloseAcceptAdmissionActualAsync(dispatch.Task, registered.Task);
+            close = CloseAcceptAdmissionActualAsync(dispatch.Task, registered.Task, _gate, _failures,
+                Fail, () => _failed || _accepts.Failed);
             _admissionClose = close;
         }
         dispatch.SetResult();
@@ -312,16 +320,19 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         return close;
     }
 
-    private async Task CloseAcceptAdmissionActualAsync(Task dispatch, Task drain)
+    /// <summary>Joins the single registered drain after dispatch and publishes any failure under the listener lock.</summary>
+    /// <remarks>A failed drain quarantines the workspace. A completed drain must still check prior failures.</remarks>
+    internal static async Task CloseAcceptAdmissionActualAsync(Task dispatch, Task drain, object gate,
+        LinuxControlFailureLatch failures, Action fail, Func<bool> hasEarlierFailure)
     {
         await dispatch.ConfigureAwait(false);
         try { await drain.ConfigureAwait(false); }
         catch (Exception error) when (Recoverable(error))
         {
-            lock (_gate) { _failures.Capture(LinuxControlFailureStage.ListenerAdmissionDrain, null, error); Fail(); }
+            lock (gate) RecordAcceptFailure(failures, LinuxControlFailureStage.ListenerAdmissionDrain, error, fail);
             throw LinuxControlListenerPolicy.Invalid();
         }
-        lock (_gate) if (_failed || _accepts.Failed) throw LinuxControlListenerPolicy.Invalid();
+        lock (gate) if (hasEarlierFailure()) throw LinuxControlListenerPolicy.Invalid();
     }
 
     /// <summary>Joins one retained connection close; the handler must still join its original read/write tasks.</summary>
@@ -535,27 +546,43 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         // Endpoint checks already hold this same gate. Close cannot dispose the socket
         // between their closed-state sample and endpoint read. No callback runs under
         // the accept ownership gate; cancellation dispatch remains outside that gate.
-        SupervisionAcceptedResource.CloseUnderGate(_gate, ref _socketClosed, () =>
+        SupervisionAcceptedResource.CloseUnderGate(_gate, ref _socketClosed,
+            () => CloseListeningSocket(_socket, _failures, Fail));
+    }
+
+    /// <summary>Closes the listener under its gate, latching a recoverable fault before rejection.</summary>
+    internal static void CloseListeningSocket(IDisposable socket, LinuxControlFailureLatch failures, Action fail)
+    {
+        try { socket.Dispose(); }
+        catch (Exception error) when (Recoverable(error))
         {
-            try { _socket.Dispose(); }
-            catch (Exception error) when (Recoverable(error))
-            {
-                _failures.Capture(LinuxControlFailureStage.ListenerSocketClose, null, error); Fail();
-                throw LinuxControlListenerPolicy.Invalid();
-            }
-        });
+            RecordAcceptFailure(failures, LinuxControlFailureStage.ListenerSocketClose, error, fail);
+            throw LinuxControlListenerPolicy.Invalid();
+        }
     }
 
     /// <summary>Joins the original accepted-connection close and records its first failure before rethrowing.</summary>
     /// <param name="connection">Actual connection already retained by the accept owner.</param>
     /// <returns>The original close's joined outcome, without an extra dispatch or cancellation token.</returns>
     /// <remarks>The portable owner still registers this callback before invocation and owns sticky close failure.</remarks>
-    private async ValueTask CloseAcceptedAsync(LinuxControlConnection connection)
+    private ValueTask CloseAcceptedAsync(LinuxControlConnection connection) =>
+        CloseAcceptedAndCaptureFailureAsync(connection.DisposeAsync, _failures);
+
+    /// <summary>Joins one original accepted-connection close and latches a recoverable close failure before rethrowing it.</summary>
+    /// <param name="close">The accepted connection's original disposal operation.</param>
+    /// <param name="failures">The listener's sticky failure latch.</param>
+    /// <returns>A join of the original close operation.</returns>
+    /// <exception cref="Exception">The original recoverable close exception, after its closed diagnostic is latched.</exception>
+    /// <remarks>Successful closes add no failure; an earlier latch entry remains first.</remarks>
+    internal static async ValueTask CloseAcceptedAndCaptureFailureAsync(Func<ValueTask> close,
+        LinuxControlFailureLatch failures)
     {
-        try { await connection.DisposeAsync().ConfigureAwait(false); }
+        ArgumentNullException.ThrowIfNull(close);
+        ArgumentNullException.ThrowIfNull(failures);
+        try { await close().ConfigureAwait(false); }
         catch (Exception error) when (Recoverable(error))
         {
-            _failures.Capture(LinuxControlFailureStage.ListenerAcceptedClose, null, error);
+            failures.Capture(LinuxControlFailureStage.ListenerAcceptedClose, null, error);
             throw;
         }
     }

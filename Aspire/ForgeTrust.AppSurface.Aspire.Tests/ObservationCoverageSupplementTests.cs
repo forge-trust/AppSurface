@@ -953,6 +953,30 @@ public sealed class ObservationCoverageSupplementTests
         await fixture.AssertInputRejectedAsync("authenticated worker execution");
     }
 
+    [Fact]
+    public async Task ComposeAsync_AcceptsTheQualificationExecutionTypeAlongsideItsAuthenticatedStateMachine()
+    {
+        using var fixture = new Fixture();
+        var report = XDocument.Load(fixture.InputReport);
+        var qualification = report.Descendants("package").Single(package =>
+            (string?)package.Attribute("name") == "ForgeTrust.AppSurface.Evidence.Observation.Qualification");
+        var stateMachine = qualification.Descendants("class").Single();
+        qualification.Element("classes")!.Add(new XElement("class",
+            new XAttribute("name", Fixture.QualificationExecutionClass),
+            new XAttribute("filename", (string)stateMachine.Attribute("filename")!),
+            new XElement("methods"),
+            new XElement("lines")));
+        await fixture.WriteBoundReportAsync(report);
+
+        await fixture.ComposeAsync(fixture.MergeCallback(fixture.ReportGeneratorOutput()));
+
+        var retained = XDocument.Load(fixture.RetainedFile(ObservationCoverageSupplement.ReportFileName));
+        Assert.Contains(retained.Descendants("package").Single(package =>
+            (string?)package.Attribute("name") == "ForgeTrust.AppSurface.Evidence.Observation.Qualification")
+            .Descendants("class"), coverageClass =>
+            coverageClass.Attribute("name")?.Value == Fixture.QualificationExecutionClass);
+    }
+
     [Theory]
     [InlineData("missing qualification", "exact module package inventory")]
     [InlineData("duplicate package", "exact module package inventory")]
@@ -960,6 +984,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("mismatched qualification source", "exact Qualification candidate source file")]
     [InlineData("Supervision source outside module", "existing Supervision candidate source file")]
     [InlineData("foreign qualification class", "outside its native replay module scope")]
+    [InlineData("missing qualification class name", "outside its native replay module scope")]
     public async Task ComposeAsync_EnforcesSelectorPackageAndSourceScope(
         string defect, string diagnostic)
     {
@@ -995,6 +1020,9 @@ public sealed class ObservationCoverageSupplementTests
             case "foreign qualification class":
                 qualification!.Descendants("class").Single()
                     .SetAttributeValue("name", "ForgeTrust.AppSurface.Evidence.Observation.Qualification.EvidenceObservationWorkerInputs");
+                break;
+            case "missing qualification class name":
+                qualification!.Descendants("class").Single().SetAttributeValue("name", null);
                 break;
         }
 
@@ -1058,6 +1086,17 @@ public sealed class ObservationCoverageSupplementTests
 
         await fixture.WriteBoundReportAsync(report);
         await fixture.AssertInputRejectedAsync(diagnostic);
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsSourceRootExactlyOneDirectoryAboveTheCheckout()
+    {
+        using var fixture = new Fixture(syntheticRepositoryRoot: true);
+        var report = XDocument.Load(fixture.InputReport);
+        report.Descendants("source").Single().Value = Path.GetDirectoryName(fixture.RepositoryRoot)!;
+        await fixture.WriteBoundReportAsync(report);
+
+        await fixture.AssertInputRejectedAsync("source roots must remain in the current checkout");
     }
 
     [Fact]

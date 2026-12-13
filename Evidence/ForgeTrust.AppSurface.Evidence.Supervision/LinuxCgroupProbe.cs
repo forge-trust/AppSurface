@@ -86,18 +86,27 @@ internal static class LinuxCgroupProbe
         }
         catch (OperationCanceledException error) { failure = error; }
         catch (Exception) { failure = Rejected(); }
-        finally
-        {
-            for (var i = handles.Count - 1; i >= 0; i--)
-            {
-                try { handles[i].Dispose(); }
-                catch (Exception) { failure ??= Rejected(); }
-            }
-        }
+        finally { failure = DisposeRetainedHandles(handles, failure); }
         if (failure is OperationCanceledException) throw new OperationCanceledException(token);
         if (failure is not null || result is null) throw Rejected();
         token.ThrowIfCancellationRequested();
         return result;
+    }
+
+    /// <summary>Closes every retained descriptor in reverse acquisition order and preserves the first failure.</summary>
+    /// <param name="resources">The handles retained by one sampling attempt, in acquisition order.</param>
+    /// <param name="failure">An earlier sampling or cancellation failure, if one already occurred.</param>
+    /// <returns>The earlier failure, or a fixed rejection if any retained descriptor failed to close.</returns>
+    /// <remarks>This cleanup policy returns no node or authority; all descriptors are attempted before Read rejects.</remarks>
+    internal static Exception? DisposeRetainedHandles(IReadOnlyList<IDisposable> resources, Exception? failure)
+    {
+        ArgumentNullException.ThrowIfNull(resources);
+        for (var i = resources.Count - 1; i >= 0; i--)
+        {
+            try { resources[i].Dispose(); }
+            catch (Exception) { failure ??= Rejected(); }
+        }
+        return failure;
     }
 
     /// <summary>Reads the selected leaf's bounded events and rechecks every retained node before reporting it.</summary>
@@ -207,6 +216,13 @@ internal static class LinuxCgroupProbe
         if (parent is not null) RequireNode(parent, token);
         var handle = OpenAt2(parent is null ? -100 : Fd(parent.Handle), name,
             directory ? DirectoryFlags : ReadFlags, 0, parent is null ? MountResolution : DescendantResolution);
+        return RetainNode(handle, parent, name, directory, handles, token);
+    }
+
+    // Ownership must be recorded before cancellation, metadata inspection or a named recheck can fail.
+    private static KernelNode RetainNode(SafeFileHandle handle, KernelNode? parent, string name, bool directory,
+        List<SafeFileHandle> handles, CancellationToken token)
+    {
         handles.Add(handle);
         token.ThrowIfCancellationRequested();
         var metadata = Inspect(handle, directory, token);
@@ -224,14 +240,7 @@ internal static class LinuxCgroupProbe
         KernelNode? leaf = null;
         var acquired = AcquireThenValidateLeaf(
             () => handle = OpenAt2(Fd(parent.Handle), name, DirectoryFlags, 0, DescendantResolution),
-            () =>
-            {
-                handles.Add(handle!); // Registered before cancellation, inspection, or named recheck can fail.
-                token.ThrowIfCancellationRequested();
-                var metadata = Inspect(handle!, true, token);
-                leaf = new KernelNode(handle!, parent, name, true, metadata);
-                RequireNode(leaf, token);
-            });
+            () => leaf = RetainNode(handle!, parent, name, true, handles, token));
         return acquired ? leaf ?? throw Rejected() : null;
     }
 

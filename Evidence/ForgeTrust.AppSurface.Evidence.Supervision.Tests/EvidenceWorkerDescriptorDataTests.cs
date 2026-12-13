@@ -538,6 +538,17 @@ public sealed class EvidenceWorkerDescriptorDataTests
         Assert.Equal(int.MaxValue, document.RootElement.GetProperty("broker_pid").GetInt32());
     }
 
+    [Fact]
+    public void DescriptorRoundTripsNumericAndLowercaseHexDigestBoundaries()
+    {
+        var hash = string.Concat(Enumerable.Repeat("0123456789abcdef", 4));
+        using var document = JsonDocument.Parse(Make(entry: hash, policy: hash).DescriptorBytes);
+        var descriptor = EvidenceLinuxWorkerSupervisor.ParseWorkerDescriptor(document.RootElement);
+        Assert.Equal(hash, descriptor.EntrySha256);
+        Assert.Equal(hash, descriptor.PolicySha256);
+        Reject(() => Make(entry: "/" + hash[1..]));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("private-canary")]

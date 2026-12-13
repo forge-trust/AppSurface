@@ -75,6 +75,23 @@ public sealed class LinuxRunAccountsTests
     }
 
     [Fact]
+    public void CopiedIdentitiesBecomeUnavailableAtCloseRegistrationOrReservationFailure()
+    {
+        var data = Data();
+        var reservations = new LinuxRunAccountReservations(data.Names);
+        var identities = Parse(data);
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.Same(identities, reservations.RequireAvailable(identities, null, false));
+        AssertClosed(() => reservations.RequireAvailable(null, null, false));
+        AssertClosed(() => reservations.RequireAvailable(identities, closing.Task, false));
+        closing.SetResult();
+        AssertClosed(() => reservations.RequireAvailable(identities, closing.Task, false));
+        AssertClosed(() => reservations.RequireAvailable(identities, null, true));
+        reservations.MarkFailed();
+        AssertClosed(() => reservations.RequireAvailable(identities, null, false));
+    }
+
+    [Fact]
     public void FirstReservationContainsUserAndImplicitGroupBeforeAnyDispatchCanOccur()
     {
         var names = LinuxRunAccountNames.Create(Run);

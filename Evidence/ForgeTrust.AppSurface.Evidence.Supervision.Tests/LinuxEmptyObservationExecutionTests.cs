@@ -31,6 +31,48 @@ public sealed class LinuxEmptyObservationExecutionTests
         Assert.Equal(EvidenceNativeObservationPhase.ResultCheck, missing.Failure.Phase);
     }
 
+    [Theory]
+    [InlineData((int)EvidenceNativeObservationPhase.WorkerExit, false, false)]
+    [InlineData((int)EvidenceNativeObservationPhase.ServerRun, true, false)]
+    [InlineData((int)EvidenceNativeObservationPhase.ServerCompletion, true, false)]
+    [InlineData((int)EvidenceNativeObservationPhase.Custody, false, true)]
+    [InlineData((int)EvidenceNativeObservationPhase.CleanupCustody, false, true)]
+    [InlineData((int)EvidenceNativeObservationPhase.FileVerification, false, true)]
+    [InlineData((int)EvidenceNativeObservationPhase.AccountsClose, false, true)]
+    public void FailureRecordingSamplesOnlyDiagnosticsOwnedByTheCurrentPhase(
+        int phaseValue, bool expectsControl, bool expectsCustody)
+    {
+        var phase = (EvidenceNativeObservationPhase)phaseValue;
+        var control = LinuxControlFailure.Capture(LinuxControlFailureStage.RequestRead, null, new IOException());
+        var custody = LinuxCustodyFailure.Capture(SupervisionCustodyFailure.MutationFailed, null,
+            LinuxCustodyOperation.FileVerification, new IOException());
+        var controlReads = 0;
+        var custodyReads = 0;
+        var failures = new EvidenceNativeObservationFailureLatch();
+        failures.CaptureFromOwners(phase, new IOException("operation failed"),
+            () => { controlReads++; return control; }, () => { custodyReads++; return custody; });
+
+        var first = Assert.IsType<EvidenceNativeObservationFailure>(failures.First);
+        Assert.Equal(phase, first.Phase);
+        Assert.Equal(expectsControl ? 1 : 0, controlReads);
+        Assert.Equal(expectsCustody ? 1 : 0, custodyReads);
+        Assert.Same(expectsControl ? control : null, first.ControlFailure);
+        Assert.Same(expectsCustody ? custody : null, first.CustodyFailure);
+    }
+
+    [Fact]
+    public void DiagnosticReadFailureIsSwallowedAndCannotReplaceAnEarlierProjection()
+    {
+        var failures = new EvidenceNativeObservationFailureLatch();
+        var original = new IOException("original operation");
+        failures.Capture(EvidenceNativeObservationPhase.WorkerExit, original);
+        failures.CaptureFromOwners(EvidenceNativeObservationPhase.ServerRun, new IOException("later operation"),
+            () => throw new IOException("diagnostic read failed"), () => null);
+
+        Assert.Equal(EvidenceNativeObservationPhase.WorkerExit, failures.First?.Phase);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, failures.First?.ErrorKind);
+    }
+
     [Fact]
     public void DeliberateDeadlineDisposalDoesNotMakeCapturedFinalClosesExpired()
     {
@@ -89,6 +131,41 @@ public sealed class LinuxEmptyObservationExecutionTests
     public void FinalCloseAcceptsTheMaximumPositiveAllowance()
     {
         LinuxEmptyObservationExecution.RequireFinalClose(new Clock(), 0, TimeSpan.FromSeconds(660));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CleanupJoinsOnlyTheRegisteredTransferAndRetainsAnyRejection(bool fails)
+    {
+        using var cleanup = new CancellationTokenSource();
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, errors.Add);
+        var original = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holder = new object();
+        var calls = 0;
+        Task<object> Transfer(CancellationToken token)
+        {
+            Assert.Equal(cleanup.Token, token);
+            calls++;
+            return original.Task;
+        }
+
+        Assert.Null(await closer.JoinCleanupCustodyAsync<object>(null, null, cleanup.Token));
+        Assert.Same(holder, await closer.JoinCleanupCustodyAsync(holder, Transfer, cleanup.Token));
+        Assert.Empty(phases);
+        var joined = closer.JoinCleanupCustodyAsync<object>(null, Transfer, cleanup.Token);
+        Assert.False(joined.IsCompleted);
+        Assert.Equal(EvidenceNativeObservationPhase.CleanupCustody, Assert.Single(phases));
+        var failure = new IOException();
+        if (fails) original.SetException(failure);
+        else original.SetResult(holder);
+        Assert.Same(fails ? null : holder, await joined);
+        Assert.Equal(1, calls);
+        Assert.Equal(fails, closer.Failed);
+        if (fails) Assert.Same(failure, Assert.Single(errors));
+        else Assert.Empty(errors);
     }
 
     [Fact]

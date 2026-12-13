@@ -54,7 +54,7 @@ internal sealed partial class LinuxRunWorkspace
                     || !ReferenceEquals(server, _custodyServer)) throw LinuxWorkspaceLayout.Invalid();
                 return _custodyExecution;
             }
-            if (_closed || _quarantined) throw LinuxWorkspaceLayout.Invalid();
+            _lifetime.RequireOpen();
             _custodyStarted = true;
             _custodyInput = input; _custodyWorker = worker; _custodyServer = server;
             execution = RootCustody.TakeActualAsync(this, input, owner, accounts, worker, server, token, dispatch.Task);
@@ -83,8 +83,7 @@ internal sealed partial class LinuxRunWorkspace
         private readonly object _sync = new();
         private readonly SupervisionCustodyTransfer _transfer = new();
         private int _issued;
-        private bool _closed;
-        private bool _failed;
+        private readonly LinuxWorkspaceLifetime _lifetime;
         private Task? _accountClose;
 
         /// <summary>Gets immutable original transfer-fault data only, never the privately issued holder.</summary>
@@ -94,7 +93,11 @@ internal sealed partial class LinuxRunWorkspace
         private RootCustody(LinuxRunWorkspace workspace, EvidenceProtectedLaunchInput input,
             LinuxOwnerActivation owner, LinuxRunAccounts accounts, LinuxWorkerProcess worker,
             LinuxEmptyObservationControlServer server)
-        { _workspace = workspace; _input = input; _owner = owner; _accounts = accounts; _worker = worker; _server = server; }
+        {
+            _workspace = workspace; _input = input; _owner = owner;
+            _accounts = accounts; _worker = worker; _server = server;
+            _lifetime = new(workspace.Quarantine);
+        }
 
         internal static async Task<RootCustody> TakeActualAsync(LinuxRunWorkspace workspace, EvidenceProtectedLaunchInput input,
             LinuxOwnerActivation owner, LinuxRunAccounts accounts, LinuxWorkerProcess worker,
@@ -118,12 +121,7 @@ internal sealed partial class LinuxRunWorkspace
             }
             catch (Exception error) when (Recoverable(error))
             {
-                custody._transfer.Diagnostics.Report(custody._transfer.FirstFailure, error);
-                custody._failed = true;
-                workspace.Quarantine();
-                try { custody.Dispose(); }
-                catch (Exception closeError) when (Recoverable(closeError)) { /* Every retained handle was attempted. */ }
-                throw LinuxWorkspaceLayout.Invalid();
+                throw custody._lifetime.AbortTransfer(custody._transfer, error, custody.Dispose);
             }
         }
 
@@ -291,15 +289,14 @@ internal sealed partial class LinuxRunWorkspace
                 if (!ReferenceEquals(accounts, _accounts) || !ReferenceEquals(owner, _owner)
                     || !ReferenceEquals(worker, _worker) || Volatile.Read(ref _issued) == 0
                     || !_transfer.SuccessfulCompleted) throw LinuxWorkspaceLayout.Invalid();
-                try
+                _lifetime.Inspect(_transfer, () =>
                 {
                     _accounts.RequireWorkspaceCustody(_workspace);
                     _worker.RequireCustodyOwner(_input, _owner, _accounts, _workspace, _server, token);
                     RecheckTree(terminal: true, token);
                     Check(token);
-                }
-                catch (Exception error) when (Recoverable(error))
-                { throw QuarantineAfterFailure(error); }
+                    return true;
+                });
             }
         }
 
@@ -319,13 +316,8 @@ internal sealed partial class LinuxRunWorkspace
         private async Task CloseAccountsCoreAsync(Task dispatch, CancellationToken token)
         {
             await dispatch.ConfigureAwait(false);
-            if (!await CloseAndRecheckAccountsAsync(() => RequireAccountRelease(_accounts, _owner, _worker, token),
-                CloseOriginalAccountsAsync, RecordFailure).ConfigureAwait(false))
-            {
-                lock (_sync) _failed = true;
-                _workspace.Quarantine();
-                throw LinuxWorkspaceLayout.Invalid();
-            }
+            await CloseAndRecheckAccountsAsync(() => RequireAccountRelease(_accounts, _owner, _worker, token),
+                CloseOriginalAccountsAsync, RecordFailure, _sync, _lifetime).ConfigureAwait(false);
 
             async Task CloseOriginalAccountsAsync()
             {
@@ -345,10 +337,11 @@ internal sealed partial class LinuxRunWorkspace
         /// <param name="requireRelease">The original owner, tree, and account checks for this release.</param>
         /// <param name="closeAccounts">The original custody-owned account close operation.</param>
         /// <param name="recordFailure">Retains each recoverable failure without replacing the first diagnostic.</param>
-        /// <returns>Whether all three operations succeeded.</returns>
+        /// <param name="gate">The holder lock, released before notifying the parent workspace.</param>
+        /// <param name="lifetime">The original holder's irreversible quarantine state.</param>
         /// <remarks>A failed initial check skips account closure. A recoverable error still allows the original final recheck.</remarks>
-        internal static async Task<bool> CloseAndRecheckAccountsAsync(Action requireRelease, Func<Task> closeAccounts,
-            Action<Exception> recordFailure)
+        internal static async Task CloseAndRecheckAccountsAsync(Action requireRelease, Func<Task> closeAccounts,
+            Action<Exception> recordFailure, object gate, LinuxWorkspaceLifetime lifetime)
         {
             var failed = false;
             try
@@ -361,7 +354,9 @@ internal sealed partial class LinuxRunWorkspace
             try { requireRelease(); }
             catch (Exception error) when (Recoverable(error))
             { recordFailure(error); failed = true; }
-            return !failed;
+            if (!failed) return;
+            lifetime.QuarantineAfterAccountClose(gate);
+            throw LinuxWorkspaceLayout.Invalid();
         }
 
         /// <summary>Requires the private native account-close procedure's retained dispatch, not possession of metadata.</summary>
@@ -381,7 +376,7 @@ internal sealed partial class LinuxRunWorkspace
             {
                 var maximum = EvidenceFileLimit(kind);
                 if (Volatile.Read(ref _issued) == 0) throw LinuxWorkspaceLayout.Invalid();
-                try
+                return _lifetime.Inspect(_transfer, () =>
                 {
                     RecheckTree(terminal: true, token);
                     At(LinuxCustodyOperation.NodeSelection, kind);
@@ -391,9 +386,7 @@ internal sealed partial class LinuxRunWorkspace
                         () => Check(token), operation => At(operation, kind));
                     RecheckTree(terminal: true, token);
                     return bytes;
-                }
-                catch (Exception error) when (Recoverable(error))
-                { throw QuarantineAfterFailure(error); }
+                });
             }
         }
 
@@ -438,7 +431,7 @@ internal sealed partial class LinuxRunWorkspace
         {
             lock (_sync)
             {
-                try
+                return _lifetime.Inspect(_transfer, () =>
                 {
                     if (Volatile.Read(ref _issued) == 0 || !_transfer.SuccessfulCompleted) throw LinuxWorkspaceLayout.Invalid();
                     _server.RequireSuccessfulCompletion(token);
@@ -453,9 +446,7 @@ internal sealed partial class LinuxRunWorkspace
                     RecheckTree(terminal: true, token);
                     Check(token);
                     return manifest;
-                }
-                catch (Exception error) when (Recoverable(error))
-                { throw QuarantineAfterFailure(error); }
+                });
             }
         }
 
@@ -532,7 +523,7 @@ internal sealed partial class LinuxRunWorkspace
             At(LinuxCustodyOperation.Cancellation, _transfer.Diagnostics.CurrentNode);
             token.ThrowIfCancellationRequested();
             At(LinuxCustodyOperation.HolderState, _transfer.Diagnostics.CurrentNode);
-            if (_closed || _failed) throw LinuxWorkspaceLayout.Invalid();
+            _lifetime.RequireOpen();
             At(LinuxCustodyOperation.OwnerIdentity, _transfer.Diagnostics.CurrentNode);
             _owner.RequireControlIdentity(token);
         }
@@ -554,13 +545,7 @@ internal sealed partial class LinuxRunWorkspace
         public void Dispose()
         {
             lock (_sync)
-            {
-                if (_closed) return;
-                if (_accountClose is { IsCompleted: false }) throw LinuxWorkspaceLayout.Invalid();
-                _closed = true;
-                if (!CloseInReverse(_nodes.Select(static node => node.Handle)))
-                { _failed = true; _workspace.Quarantine(); throw LinuxWorkspaceLayout.Invalid(); }
-            }
+                _lifetime.Close(_accountClose, () => CloseInReverse(_nodes.Select(static node => node.Handle)));
         }
 
         // These fixed native adapters add context only: arguments, return values and call counts stay identical.
@@ -577,14 +562,6 @@ internal sealed partial class LinuxRunWorkspace
 
         private void At(LinuxCustodyOperation operation, LinuxCustodyNodeKind? node) =>
             _transfer.Diagnostics.At(operation, node);
-
-        private EvidenceAdmissionException QuarantineAfterFailure(Exception error)
-        {
-            _transfer.Diagnostics.ReportAfterTransfer(_transfer.FirstFailure, error);
-            _failed = true;
-            _workspace.Quarantine();
-            return LinuxWorkspaceLayout.Invalid();
-        }
 
         private sealed class CustodyNode(SafeFileHandle handle, CustodyNode? parent, string name, LinuxCustodyNodeKind? kind)
         {

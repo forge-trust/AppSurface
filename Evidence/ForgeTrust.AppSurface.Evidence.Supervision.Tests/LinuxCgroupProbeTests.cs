@@ -299,6 +299,43 @@ public sealed class LinuxCgroupProbeTests
         Assert.Equal(0, validations);
     }
 
+    [Fact]
+    public void RetainedHandleCleanupRunsInReverseOrderAndReportsAnyCloseFailure()
+    {
+        var closed = new List<int>();
+        var resources = new IDisposable[]
+        {
+            new DisposeProbe(() => closed.Add(0)),
+            new DisposeProbe(() => { closed.Add(1); throw new IOException("private-cgroup-canary"); }),
+            new DisposeProbe(() => closed.Add(2))
+        };
+
+        var failure = LinuxCgroupProbe.DisposeRetainedHandles(resources, null);
+
+        Assert.Equal(new[] { 2, 1, 0 }, closed);
+        var rejected = Assert.IsType<EvidenceAdmissionException>(failure);
+        Assert.Equal("ASEVD410", rejected.Code);
+        Assert.Null(rejected.InnerException);
+        Assert.DoesNotContain("private-cgroup-canary", rejected.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RetainedHandleCleanupPreservesEarlierCancellationAndStillClosesAllHandles()
+    {
+        var closeCount = 0;
+        var cancellation = new OperationCanceledException("private-cgroup-canary");
+        var resources = new IDisposable[]
+        {
+            new DisposeProbe(() => { closeCount++; throw new IOException("private-close-canary"); }),
+            new DisposeProbe(() => closeCount++)
+        };
+
+        var failure = LinuxCgroupProbe.DisposeRetainedHandles(resources, cancellation);
+
+        Assert.Same(cancellation, failure);
+        Assert.Equal(2, closeCount);
+    }
+
     private static LinuxProtectedMetadata Directory() => new(0, 29, 123, 0, 0, 0x41ed, 2, 0, 1, 0, 1, 0);
     private static LinuxProtectedMetadata File() => new(0, 29, 456, 0, 0, 0x8124, 1, 0, 1, 0, 1, 0);
     private static void AssertClosed(Action action)
@@ -307,5 +344,10 @@ public sealed class LinuxCgroupProbeTests
         Assert.Equal("ASEVD410", error.Code);
         Assert.Null(error.InnerException);
         Assert.DoesNotContain("private-cgroup-canary", error.ToString(), StringComparison.Ordinal);
+    }
+
+    private sealed class DisposeProbe(Action dispose) : IDisposable
+    {
+        public void Dispose() => dispose();
     }
 }

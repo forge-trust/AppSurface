@@ -294,9 +294,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
     private readonly SafeFileHandle[] _handles;
     private readonly LinuxProcessSample _initial;
     private readonly ProcNodeMetadata[] _metadata;
-    private bool _closed;
-    private bool _rejected;
-    private readonly LinuxControlFailureLatch _failures = new();
+    private readonly InspectionLifetime _lifetime = new();
 
     private LinuxProcessIdentity(SafeFileHandle[] handles, ProcNodeMetadata[] metadata, LinuxProcessSample initial,
         uint uid, uint gid, LinuxUnitName unit, LinuxProcessSamplingRole role)
@@ -317,7 +315,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
     internal LinuxProcessSamplingRole Role { get; }
     /// <summary>Gets first closed recheck-fault data; null establishes no successful inspection.</summary>
     /// <remarks>Caller cancellation remains unlatched; no exception or sampled kernel tuple is retained.</remarks>
-    internal LinuxControlFailure? FirstFailure => _failures.First;
+    internal LinuxControlFailure? FirstFailure => _lifetime.FirstFailure;
 
     /// <summary>Captures a generated worker and requires its exact nonroot UID and GID.</summary>
     internal static LinuxProcessIdentity CaptureWorker(uint pid, uint uid, uint gid, LinuxUnitName unit,
@@ -369,39 +367,69 @@ internal sealed class LinuxProcessIdentity : IDisposable
     /// </remarks>
     internal void Recheck(CancellationToken token)
     {
-        lock (_sync)
+        lock (_sync) _lifetime.Recheck(token, InspectBindings);
+
+        void InspectBindings(ref LinuxControlFailureStage stage)
         {
-            var stage = LinuxControlFailureStage.ProcessState;
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                if (_closed || _rejected) throw Rejected();
-                CheckBindings(token, ref stage);
-                var before = ReadRound(_handles, token, ref stage);
-                LinuxProcessData.RequireExpected(before, Pid, Uid, Gid, Unit, Role, ref stage);
-                stage = LinuxControlFailureStage.ProcessInitialContinuity;
-                LinuxProcessData.RequireSameIdentity(_initial, before);
-                var after = ReadRound(_handles, token, ref stage);
-                LinuxProcessData.RequireExpected(after, Pid, Uid, Gid, Unit, Role, ref stage);
-                stage = LinuxControlFailureStage.ProcessRepeatedContinuity;
-                LinuxProcessData.RequireSameIdentity(before, after);
-                CheckBindings(token, ref stage);
-                token.ThrowIfCancellationRequested();
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) when (Recoverable(error))
-            { _failures.Capture(stage, null, error); _rejected = true; throw Rejected(); }
+            CheckBindings(token, ref stage);
+            var before = ReadRound(_handles, token, ref stage);
+            LinuxProcessData.RequireExpected(before, Pid, Uid, Gid, Unit, Role, ref stage);
+            stage = LinuxControlFailureStage.ProcessInitialContinuity;
+            LinuxProcessData.RequireSameIdentity(_initial, before);
+            var after = ReadRound(_handles, token, ref stage);
+            LinuxProcessData.RequireExpected(after, Pid, Uid, Gid, Unit, Role, ref stage);
+            stage = LinuxControlFailureStage.ProcessRepeatedContinuity;
+            LinuxProcessData.RequireSameIdentity(before, after);
+            CheckBindings(token, ref stage);
         }
     }
 
     /// <summary>Closes every retained descriptor under the reader lock, attempting all closes after failure.</summary>
     public void Dispose()
     {
-        lock (_sync)
+        lock (_sync) _lifetime.Close(_handles);
+    }
+
+    /// <summary>Records irreversible inspection failure and disposal under the process owner's lock.</summary>
+    /// <remarks>This state holds no PID or native capability. The owner repeats all live checks on each use.</remarks>
+    internal sealed class InspectionLifetime
+    {
+        private readonly LinuxControlFailureLatch _failures = new();
+        private bool _closed;
+        private bool _rejected;
+
+        /// <summary>A retained inspection updates the current diagnostic stage as each operation begins.</summary>
+        internal delegate void Inspection(ref LinuxControlFailureStage stage);
+
+        /// <summary>Gets the original closed diagnostic after a failed inspection.</summary>
+        internal LinuxControlFailure? FirstFailure => _failures.First;
+
+        /// <summary>Preserves caller cancellation but permanently rejects a failed native inspection.</summary>
+        internal void Recheck(CancellationToken token, Inspection inspect)
+        {
+            var stage = LinuxControlFailureStage.ProcessState;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                if (_closed || _rejected) throw Rejected();
+                inspect(ref stage);
+                token.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error) when (Recoverable(error))
+            {
+                _failures.Capture(stage, null, error);
+                _rejected = true;
+                throw Rejected();
+            }
+        }
+
+        /// <summary>Closes retained descriptors once, even when an earlier inspection failed.</summary>
+        internal void Close(IEnumerable<IDisposable> handles)
         {
             if (_closed) return;
             _closed = true;
-            if (!CloseInReverse(_handles)) throw Rejected();
+            if (!CloseInReverse(handles)) throw Rejected();
         }
     }
 

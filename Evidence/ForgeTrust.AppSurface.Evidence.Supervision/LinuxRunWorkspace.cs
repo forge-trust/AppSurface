@@ -224,8 +224,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     private LinuxProtectedMetadata _descriptorMetadata;
     private string? _descriptorHash;
     private bool _descriptorAttempted;
-    private bool _quarantined;
-    private bool _closed;
+    private readonly LinuxWorkspaceLifetime _lifetime = new();
 
     private LinuxRunWorkspace(LinuxOwnerActivation owner, LinuxRunAccounts accounts,
         LinuxWorkspaceLayout layout, List<DirectoryNode> nodes)
@@ -249,7 +248,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         }
     }
     /// <summary>Gets whether a single descriptor attempt completed all sealing and byte rechecks.</summary>
-    internal bool DescriptorWritten { get { lock (_gate) return !_closed && !_quarantined && _descriptor is not null; } }
+    internal bool DescriptorWritten { get { lock (_gate) return _lifetime.Available && _descriptor is not null; } }
     /// <summary>Gets the actual sealed byte digest as data, or null before successful publication.</summary>
     internal string? DescriptorSha256 { get { lock (_gate) return _descriptorHash; } }
 
@@ -261,7 +260,10 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(accounts);
         var nodes = new List<DirectoryNode>();
-        try
+        return LinuxWorkspaceLifetime.Acquire(CreateWorkspace,
+            () => CloseInReverse(nodes.Select(static node => node.Handle)), LinuxWorkspaceLayout.Invalid);
+
+        LinuxRunWorkspace CreateWorkspace()
         {
             LinuxProtectedDeployment.RequirePlatform();
             owner.RequireActive(token);
@@ -284,9 +286,6 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
             nodes = []; // Ownership transfers only after all fixed policies and names recheck.
             return result;
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception error) when (Recoverable(error)) { throw LinuxWorkspaceLayout.Invalid(); }
-        finally { CloseInReverse(nodes.Select(static node => node.Handle)); }
     }
 
     /// <summary>Checks only the private original references before accounts reserve this pending workspace.</summary>
@@ -322,7 +321,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 var result = handle; handle = null;
                 return result;
             }
-            catch { _quarantined = true; throw; }
+            catch { _lifetime.Quarantine(); throw; }
             finally { handle?.Dispose(); }
         }
     }
@@ -351,9 +350,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         lock (_gate)
         {
             RequireAccountOwner(accounts, owner);
-            try { RecheckCore(default, InspectionPurpose.Control); }
-            catch (Exception error) when (Recoverable(error))
-            { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
+            _lifetime.Recheck(() => RecheckCore(default, InspectionPurpose.Control));
         }
         token.ThrowIfCancellationRequested();
     }
@@ -366,7 +363,10 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         {
             SafeFileHandle? writer = null;
             SafeFileHandle? reader = null;
-            try
+            _descriptorHash = LinuxWorkspaceLifetime.Acquire(Seal, CloseRemaining, LinuxWorkspaceLayout.Invalid,
+                _lifetime.Quarantine);
+
+            string Seal()
             {
                 Check(token);
                 var snapshot = LinuxWorkspaceLayout.CopyDescriptor(bytes);
@@ -398,15 +398,16 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 RecheckDirectories(token);
                 RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.DescriptorName, sealedMetadata);
                 Check(token);
-                _descriptorMetadata = sealedMetadata; _descriptorHash = hash; _descriptor = reader; reader = null;
+                _descriptorMetadata = sealedMetadata;
+                _descriptor = reader;
+                reader = null;
+                return hash;
             }
-            catch (OperationCanceledException) { _quarantined = true; throw; }
-            catch (Exception error) when (Recoverable(error))
-            { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
-            finally
+
+            void CloseRemaining()
             {
                 var closed = CloseInReverse(new[] { writer, reader }.OfType<SafeFileHandle>());
-                if (!closed) _quarantined = true;
+                if (!closed) _lifetime.Quarantine();
             }
         }
     }
@@ -415,19 +416,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     internal void Recheck(CancellationToken token)
     {
         lock (_gate)
-        {
-            try
-            {
-                RecheckCore(token, InspectionPurpose.Work);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                _owner.CloseWorkAdmission();
-                throw;
-            }
-            catch (Exception error) when (Recoverable(error))
-            { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
-        }
+            _lifetime.Recheck(() => RecheckCore(token, InspectionPurpose.Work), token, _owner.CloseWorkAdmission);
     }
 
     private void RecheckCore(CancellationToken token, InspectionPurpose purpose)
@@ -448,17 +437,12 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     }
 
     /// <summary>Irreversibly closes workspace use without deleting any directory, descriptor or artifact.</summary>
-    internal void Quarantine() { lock (_gate) _quarantined = true; }
+    internal void Quarantine() { lock (_gate) _lifetime.Quarantine(); }
 
     /// <summary>Closes all retained FDs after users join; keeps paths and artifacts for root custody.</summary>
     public void Dispose()
     {
-        lock (_gate)
-        {
-            if (_custodyStarted && _custodyExecution?.IsCompleted != true)
-                throw LinuxWorkspaceLayout.Invalid();
-            CloseOriginalHandles();
-        }
+        lock (_gate) _lifetime.CloseWorkspace(_custodyStarted, _custodyExecution, CloseOriginalHandles);
     }
 
     private void CloseOriginalForCustody(RootCustody custody)
@@ -466,20 +450,13 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         lock (_gate)
         {
             if (!ReferenceEquals(custody, _activeCustody)) throw LinuxWorkspaceLayout.Invalid();
-            CloseOriginalHandles();
+            // Only the active root holder may close the originals during its own pending transfer.
+            _lifetime.Close(null, CloseOriginalHandles);
         }
     }
 
-    // Caller owns the workspace bookkeeping lock. The native transfer alone may close these
-    // original handles while its independently retained tree remains pending.
-    private void CloseOriginalHandles()
-    {
-        if (_closed) return;
-        _closed = true;
-        var handles = _nodes.Select(static node => node.Handle).ToList();
-        if (!CloseRetainedWorkspaceHandles(handles, _descriptor))
-        { _quarantined = true; throw LinuxWorkspaceLayout.Invalid(); }
-    }
+    private bool CloseOriginalHandles() =>
+        CloseRetainedWorkspaceHandles(_nodes.Select(static node => node.Handle).ToList(), _descriptor);
 
     /// <summary>Closes the original sealed descriptor and retained directories.</summary>
     /// <param name="directories">The caller's ordered directory handle snapshot. Appends the descriptor when present.</param>
@@ -615,7 +592,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
 
     private void Check(CancellationToken token, InspectionPurpose purpose = InspectionPurpose.Work)
     {
-        if (_closed || _quarantined || _custodyStarted) throw LinuxWorkspaceLayout.Invalid();
+        if (!_lifetime.Available || _custodyStarted) throw LinuxWorkspaceLayout.Invalid();
         token.ThrowIfCancellationRequested();
         if (purpose == InspectionPurpose.Work)
         {

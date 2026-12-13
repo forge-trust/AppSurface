@@ -131,6 +131,79 @@ public sealed class LinuxOutputPipesTests
     }
 
     [Fact]
+    public void PartialPairClosesBothWrappedHandlesEvenWhenTheFirstCloseFails()
+    {
+        var failure = new IOException();
+        var read = new CountedWriteCloser(error: failure);
+        var write = new CountedWriteCloser();
+        Assert.Same(failure, Assert.Throws<IOException>(() => LinuxOutputPipes.ClosePartialPair(read, write, -1, -1)));
+        Assert.Equal(1, read.CloseCount);
+        Assert.Equal(1, write.CloseCount);
+        LinuxOutputPipes.ClosePartialPair(null, null, -1, -1);
+    }
+
+    [Fact]
+    public void FailedSecondReadWrappingClosesTheFirstReaderAndEveryAcquiredHandle()
+    {
+        var output = PortablePipe();
+        using var outputReader = output.Read;
+        using var outputWriter = output.Write;
+        using var stdoutRead = TakeOwnedHandle(outputReader);
+        using var stdoutWrite = TakeOwnedHandle(outputWriter);
+
+        var error = PortablePipe();
+        using var errorReader = error.Read;
+        using var errorWriter = error.Write;
+        using var stderrWrite = TakeOwnedHandle(errorWriter);
+        using var invalidRead = new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+        var openCount = 0;
+
+        Assert.ThrowsAny<Exception>(() => LinuxOutputPipes.AcquireOwnedHandles<object>(
+            () => ++openCount == 1 ? (stdoutRead, stdoutWrite) : (invalidRead, stderrWrite),
+            (_, _, _, _) => new object()));
+
+        Assert.Equal(2, openCount);
+        Assert.True(stdoutRead.IsClosed);
+        Assert.True(stdoutWrite.IsClosed);
+        Assert.True(invalidRead.IsClosed);
+        Assert.True(stderrWrite.IsClosed);
+        Assert.False(errorReader.SafePipeHandle.IsClosed);
+    }
+
+    [Fact]
+    public void AcquisitionCleanupAttemptsEveryRecoverableCloseAndSkipsAbsentResources()
+    {
+        var closed = new List<int>();
+        var resources = new IDisposable?[]
+        {
+            new DisposeProbe(() => closed.Add(0)),
+            null,
+            new DisposeProbe(() => { closed.Add(2); throw new IOException("private-close-canary"); }),
+            new DisposeProbe(() => closed.Add(3))
+        };
+
+        LinuxOutputPipes.CloseAcquiredResources(resources);
+
+        Assert.Equal(new[] { 0, 2, 3 }, closed);
+    }
+
+    [Fact]
+    public void AcquisitionCleanupDoesNotSwallowFatalCloseFailures()
+    {
+        var fatal = new OutOfMemoryException("private-close-canary");
+        var laterCloseCount = 0;
+        var resources = new IDisposable?[]
+        {
+            new DisposeProbe(() => throw fatal),
+            new DisposeProbe(() => laterCloseCount++)
+        };
+
+        Assert.Same(fatal, Assert.Throws<OutOfMemoryException>(() =>
+            LinuxOutputPipes.CloseAcquiredResources(resources)));
+        Assert.Equal(0, laterCloseCount);
+    }
+
+    [Fact]
     public async Task RealAnonymousPipesObserveBothEofsOnlyAfterLocalWritersClose()
     {
         var stdout = PortablePipe();
@@ -806,6 +879,11 @@ public sealed class LinuxOutputPipesTests
             if (error is not null) throw error;
             if (fail) throw new IOException("private-canary");
         }
+    }
+
+    private sealed class DisposeProbe(Action dispose) : IDisposable
+    {
+        public void Dispose() => dispose();
     }
 
     private sealed class WriteBarrierCloser : IDisposable

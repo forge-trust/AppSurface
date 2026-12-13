@@ -9,6 +9,10 @@ public sealed class LinuxControlConnectionTests
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
     private static readonly byte[] Ready = Encoding.UTF8.GetBytes("{\"op\":\"ready\"}\n");
 
+    [Fact]
+    public void FramingRequiresAnOwnedStream() =>
+        Assert.Throws<ArgumentNullException>("stream", () => new SupervisionControlLineFraming(null!));
+
     [Theory]
     [InlineData("readAsync")]
     [InlineData("writeAsync")]

@@ -413,6 +413,10 @@ public sealed class EvidenceLinuxArtifactRootTests
 
         Assert.Equal(badFileDescriptor, Assert.IsType<Win32Exception>(statFailure.InnerException).NativeErrorCode);
         Assert.Equal(notADirectory, Assert.IsType<Win32Exception>(enumerationFailure.InnerException).NativeErrorCode);
+        // Unknown resolution flags must reject without falling back to an unguarded open.
+        var unsupported = Assert.Throws<PlatformNotSupportedException>(() =>
+            EvidenceLinuxFileSystem.OpenAt2(-100, path, 0, 0, 1UL << 63));
+        Assert.Equal(22, Assert.IsType<Win32Exception>(unsupported.InnerException).NativeErrorCode);
         Assert.Equal(1UL, EvidenceLinuxFileSystem.StatFd(descriptor).Size);
     }
 

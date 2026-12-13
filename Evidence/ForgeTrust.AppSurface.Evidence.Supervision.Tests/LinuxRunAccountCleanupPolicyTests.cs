@@ -20,6 +20,18 @@ public sealed class LinuxRunAccountCleanupPolicyTests
     }
 
     [Fact]
+    public void DetachedCleanupPolicyRejectsNonDeletionOperationBeforeLookup()
+    {
+        var data = CreateData();
+        var lookups = new LinuxRunAccountNss.NssLookups((_, _) => throw new InvalidOperationException(),
+            (_, _) => throw new InvalidOperationException());
+
+        AssertMismatch(() => LinuxRunAccountNss.IsCleanupNameAbsent(data.Names,
+            (LinuxRunAccountOperation)999, data.Names.Worker, data.Snapshot, lookups,
+            _ => throw new InvalidOperationException()));
+    }
+
+    [Fact]
     public void NameAbsenceChecksAllForwardLookupsAndStopsAtFirstPresentRecord()
     {
         var data = CreateData();
@@ -40,6 +52,14 @@ public sealed class LinuxRunAccountCleanupPolicyTests
         AssertMismatch(() => LinuxRunAccountNss.RequireNamesAbsent(data.Names, lookups, () => checks++));
         Assert.Equal(1, checks);
         Assert.Equal(new[] { $"user:{data.Names.Worker}" }, calls);
+
+        calls.Clear();
+        checks = 0;
+        lookups = new((name, _) => { calls.Add($"user:{name}"); return null; },
+            (name, _) => { calls.Add($"group:{name}"); return data.WorkerGroup; });
+        AssertMismatch(() => LinuxRunAccountNss.RequireNamesAbsent(data.Names, lookups, () => checks++));
+        Assert.Equal(2, checks);
+        Assert.Equal(new[] { $"user:{data.Names.Worker}", $"group:{data.Names.Worker}" }, calls);
     }
 
     [Fact]
@@ -58,13 +78,33 @@ public sealed class LinuxRunAccountCleanupPolicyTests
             $"group:{data.Names.Worker}:{data.WorkerGroup.Gid}", $"group:{data.Names.Subject}:{data.SubjectGroup.Gid}",
             $"group:{data.Names.Results}:{data.ResultsGroup.Gid}" }, calls);
 
-        foreach (var badLookups in new[]
+        foreach (var missingUser in new[] { data.Names.Worker, data.Names.Subject })
         {
-            CreationLookups(data, calls = [], missingForward: data.Names.Subject),
-            CreationLookups(data, calls = [], reverseUser: data.Worker with { Uid = data.Worker.Uid + 1 }),
-            CreationLookups(data, calls = [], reverseGroup: data.WorkerGroup with { Members = [data.Names.Subject] }),
-        })
-            AssertMismatch(() => LinuxRunAccountNss.ReadCopiedRecords(data.Names, badLookups, _ => { }, () => { }));
+            calls = [];
+            AssertMismatch(() => LinuxRunAccountNss.ReadCopiedRecords(data.Names,
+                CreationLookups(data, calls, missingUser: missingUser), _ => { }, () => { }));
+            Assert.Equal($"user:{missingUser}:name", calls[^1]);
+        }
+
+        foreach (var missingGroup in new[] { data.Names.Worker, data.Names.Subject, data.Names.Results })
+        {
+            calls = [];
+            AssertMismatch(() => LinuxRunAccountNss.ReadCopiedRecords(data.Names,
+                CreationLookups(data, calls, missingGroup: missingGroup), _ => { }, () => { }));
+            Assert.Equal($"group:{missingGroup}:name", calls[^1]);
+        }
+
+        calls = [];
+        AssertMismatch(() => LinuxRunAccountNss.ReadCopiedRecords(data.Names,
+            CreationLookups(data, calls, reverseUser: data.Worker with { Uid = data.Worker.Uid + 1 }),
+            _ => { }, () => { }));
+        Assert.Equal($"user:{data.Names.Worker}:{data.Worker.Uid}", calls[^1]);
+
+        calls = [];
+        AssertMismatch(() => LinuxRunAccountNss.ReadCopiedRecords(data.Names,
+            CreationLookups(data, calls, reverseGroup: data.WorkerGroup with { Members = [data.Names.Subject] }),
+            _ => { }, () => { }));
+        Assert.Equal($"group:{data.Names.Worker}:{data.WorkerGroup.Gid}", calls[^1]);
 
         calls = [];
         checks = 0;
@@ -203,19 +243,19 @@ public sealed class LinuxRunAccountCleanupPolicyTests
             }), _ => throw new InvalidOperationException("Unexpected primary-group lookup"));
 
     private static LinuxRunAccountNss.NssLookups CreationLookups(IdentityData data, List<string> calls,
-        string? missingForward = null, LinuxRunAccountUser? reverseUser = null,
+        string? missingUser = null, string? missingGroup = null, LinuxRunAccountUser? reverseUser = null,
         LinuxRunAccountGroup? reverseGroup = null) => new((name, uid) =>
         {
             calls.Add($"user:{name}:{uid?.ToString() ?? "name"}");
             if (uid.HasValue) return reverseUser ?? (name == data.Names.Worker ? data.Worker : data.Subject);
-            if (name == missingForward) return null;
+            if (name == missingUser) return null;
             return name == data.Names.Worker ? data.Worker : data.Subject;
         }, (name, gid) =>
         {
             calls.Add($"group:{name}:{gid?.ToString() ?? "name"}");
             if (gid.HasValue) return reverseGroup ?? (name == data.Names.Worker ? data.WorkerGroup
                 : name == data.Names.Subject ? data.SubjectGroup : data.ResultsGroup);
-            if (name == missingForward) return null;
+            if (name == missingGroup) return null;
             return name == data.Names.Worker ? data.WorkerGroup
                 : name == data.Names.Subject ? data.SubjectGroup : data.ResultsGroup;
         });
