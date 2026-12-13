@@ -327,7 +327,7 @@ internal static class EvidenceReusePackageProof
         IReadOnlyDictionary<string, string> assemblyHashes, CancellationToken token)
     {
         var results = new List<AssemblyProof>(assemblyHashes.Count);
-        foreach (var id in EvidenceReusePackageAdmission.BundledToolPackageIds)
+        foreach (var id in assemblyHashes.Keys.Where(id => id != ToolId).Prepend(ToolId))
         {
             var actual = PathUtils.PathUnder(root, id + ".dll");
             var expected = assemblyHashes[id];

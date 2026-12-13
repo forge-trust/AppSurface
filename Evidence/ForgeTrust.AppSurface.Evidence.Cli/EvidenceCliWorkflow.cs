@@ -1,6 +1,7 @@
 using System.Security;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -535,7 +536,7 @@ internal sealed class EvidenceCliWorkflow
         Directory.CreateDirectory(outputDirectory);
         await File.WriteAllBytesAsync(canonicalPath, canonicalJson, cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(
-            Path.Join(outputDirectory, "evidence-summary.json"),
+            PathUtils.PathUnder(outputDirectory, "evidence-summary.json"),
             formatSummary(),
             new UTF8Encoding(false),
             cancellationToken).ConfigureAwait(false);
