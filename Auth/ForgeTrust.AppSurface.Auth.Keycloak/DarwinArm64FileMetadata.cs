@@ -43,11 +43,17 @@ internal static class DarwinArm64FileInterop
 {
     // Darwin fcntl.h.
     internal const int OpenReadOnly = 0x0000;
-    internal const int OpenNonBlocking = 0x00000004;
-    internal const int OpenNoFollow = 0x00000100;
+    private const int OpenNonBlocking = 0x00000004;
+    private const int OpenNoFollow = 0x00000100;
     internal const int OpenDirectoryOnly = 0x00100000;
-    internal const int OpenCloseOnExec = 0x01000000;
-    internal const int OpenNoFollowAny = 0x20000000;
+    private const int OpenCloseOnExec = 0x01000000;
+    private const int OpenNoFollowAny = 0x20000000;
+
+    /// <summary>Opens without blocking, descriptor inheritance across exec, or following a final symlink.</summary>
+    internal const int OpenNoFollowLeafFlags = OpenNonBlocking | OpenCloseOnExec | OpenNoFollow;
+
+    /// <summary>Opens without blocking, descriptor inheritance across exec, or following any symlink in the path.</summary>
+    internal const int OpenNoFollowAnyFlags = OpenNonBlocking | OpenCloseOnExec | OpenNoFollowAny;
 
     /// <summary>Opens a UTF-8 path using the caller's Darwin flags.</summary>
     /// <returns>A nonnegative descriptor on success. The native error is available on failure.</returns>

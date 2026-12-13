@@ -33,7 +33,7 @@ internal static class RealmClientCapture
         var normalizedAuthority = authority is null ? null : KeycloakClientCredentialReference.NormalizeAuthority(authority);
         if (clientId is not null) KeycloakClientCredentialReference.ValidateClientId(clientId);
         if (!IsSupportedPlatform()) throw UnsupportedPlatform();
-        using var rootHandle = Open(root, OpenNoFollowAny | OpenDirectoryOnly);
+        using var rootHandle = Open(root, OpenNoFollowAnyFlags | OpenDirectoryOnly);
         ValidateDirectory(Inspect(rootHandle));
         var directory = CustodyPath(root);
         if (Path.Exists(directory) || new DirectoryInfo(directory).LinkTarget is not null) throw new IOException("Capture directory exists.");
@@ -53,7 +53,7 @@ internal static class RealmClientCapture
             file.Flush(true);
         }
         File.SetUnixFileMode(path, UnixFileMode.UserRead);
-        using var handle = Open(path, OpenNoFollowAny);
+        using var handle = Open(path, OpenNoFollowAnyFlags);
         if (fchflags(handle, Immutable) != 0) throw new IOException("Capture sealing failed.");
         var stat = Inspect(handle);
         ValidateFile(stat);
@@ -87,7 +87,7 @@ internal static class RealmClientCapture
     {
         if (!IsSupportedPlatform()) throw UnsupportedPlatform();
         if (!KeycloakClientCredentialReference.IsValidRunId(runId)) throw new InvalidDataException("Invalid capture run.");
-        using var caseHandle = Open(root, OpenNoFollowAny | OpenDirectoryOnly);
+        using var caseHandle = Open(root, OpenNoFollowAnyFlags | OpenDirectoryOnly);
         ValidateDirectory(Inspect(caseHandle));
         using var directory = OpenRelative(caseHandle, "client-custody", OpenDirectoryOnly);
         ValidateDirectory(Inspect(directory));
@@ -137,7 +137,7 @@ internal static class RealmClientCapture
         var path = CustodyPath(root, "client.secret");
         if (new FileInfo(path).LinkTarget is not null) return; // Delete the owned link, never unseal its target.
         if (!File.Exists(path)) return;
-        using var file = Open(path, OpenNoFollowAny);
+        using var file = Open(path, OpenNoFollowAnyFlags);
         var stat = Inspect(file);
         if (stat.Owner != getuid() || !stat.IsRegularFile) throw new InvalidDataException();
         if (fchflags(file, stat.Flags & ~Immutable) != 0) throw new IOException("Owned unseal failed.");
@@ -172,14 +172,14 @@ internal static class RealmClientCapture
 
     private static SafeFileHandle Open(string path, int flags)
     {
-        var fd = OpenNative(path, flags | OpenCloseOnExec | OpenNonBlocking);
+        var fd = OpenNative(path, flags);
         if (fd < 0) throw new IOException("Capture open rejected.");
         return new SafeFileHandle((IntPtr)fd, true);
     }
 
     private static SafeFileHandle OpenRelative(SafeFileHandle parent, string name, int flags)
     {
-        var fd = OpenAtNative(parent, name, flags | OpenNoFollow | OpenCloseOnExec | OpenNonBlocking);
+        var fd = OpenAtNative(parent, name, flags | OpenNoFollowLeafFlags);
         if (fd < 0) throw new IOException("Capture component rejected.");
         return new SafeFileHandle((IntPtr)fd, true);
     }

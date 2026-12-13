@@ -77,7 +77,7 @@ internal static class RealmReconciler
             || !Values(desired.RedirectUris, 32, Endpoint) || !Values(desired.PostLogoutRedirectUris, 32, Endpoint)
             || desired.RedirectUris.Concat(desired.PostLogoutRedirectUris).Any(value => Uri.TryCreate(value, UriKind.Absolute, out var callback)
                 && callback.Scheme == "https" && !callback.IsLoopback && !IsApprovedOrigin(callback, approvedOrigins))
-            || !Values(desired.WebOrigins, 32, Origin)
+            || !Values(desired.WebOrigins, 32, static value => TryOrigin(value, out _))
             || desired.WebOrigins.Any(value => Uri.TryCreate(value, UriKind.Absolute, out var webOrigin)
                 && !webOrigin.IsLoopback && !IsApprovedOrigin(webOrigin, approvedOrigins))
             || desired.RedirectUris.IsEmpty || desired.PostLogoutRedirectUris.IsEmpty
@@ -123,7 +123,14 @@ internal static class RealmReconciler
     private static bool Id(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
     private static bool MapperName(string? value) => value is { Length: > 0 and <= 128 } && value == value.Trim() && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ' ');
     private static bool ClientIdentifier(string? value) => value is { Length: > 0 and <= 512 } && !string.IsNullOrWhiteSpace(value) && value.All(c => !char.IsControl(c));
-    private static bool TryOrigin(string value, out Uri origin) => Uri.TryCreate(value, UriKind.Absolute, out origin!) && !value.Contains('*') && ValidOrigin(origin, false);
+    private static bool TryOrigin(string value, out Uri origin) =>
+        Uri.TryCreate(value, UriKind.Absolute, out origin!) && IsWebOrigin(origin);
+
+    /// <summary>Checks the supplied URI for the supported web-origin shape before any authority projection.</summary>
+    /// <remarks>Callers separately check external origin approval and transport restrictions.</remarks>
+    internal static bool IsWebOrigin(Uri? uri) => uri is { IsAbsoluteUri: true }
+        && !uri.OriginalString.Contains('*') && ValidOrigin(uri, transport: false);
+
     private static bool ValidOrigin(Uri uri, bool transport) => (uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
         && HasOriginShape(uri)
         && (!transport || uri.Scheme == "https" && uri.IsLoopback);
@@ -165,7 +172,6 @@ internal static class RealmReconciler
         && (uri.IsLoopback || IsApprovedOrigin(uri, approvedOrigins));
     private static bool Endpoint(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.UserInfo.Length == 0
         && uri.Fragment.Length == 0 && uri.Query.Length == 0 && !value.Contains('*') && (uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback);
-    private static bool Origin(string value) => Endpoint(value) && new Uri(value).AbsolutePath == "/";
 
     internal static async Task<RealmReconcileResult> ReconcileAsync(HttpClient http, RealmReconcileDesired desired,
         RealmReconcileCredentials credentials, CancellationToken cancellationToken)

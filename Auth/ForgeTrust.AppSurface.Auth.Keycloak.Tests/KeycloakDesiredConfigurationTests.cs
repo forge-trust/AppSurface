@@ -108,6 +108,21 @@ public sealed class KeycloakDesiredConfigurationTests
         Assert.Equal("http://localhost:5000", Assert.Single(desired.WebOrigins));
     }
 
+    [Theory]
+    [InlineData("/course")]
+    [InlineData("?section=overview")]
+    [InlineData("#overview")]
+    public void WebOriginsRejectNonOriginComponentsBeforeProjection(string suffix)
+    {
+        var origin = new Uri($"http://localhost:5000{suffix}");
+        var configuration = Valid() with { WebOrigins = [origin] };
+
+        var failure = Assert.Throws<ArgumentException>(configuration.Validate);
+
+        Assert.Equal("configuration", failure.ParamName);
+        Assert.DoesNotContain(origin.OriginalString, failure.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void PublicDowngradeOptInProjectsOnlyWhenExplicitlyEnabled()
     {

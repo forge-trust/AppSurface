@@ -58,8 +58,7 @@ internal static class AppSurfaceKeycloakWorkerInputs
         var fullPath = Path.GetFullPath(path);
         var isMacOS = OperatingSystem.IsMacOS();
         var descriptor = isMacOS
-            ? DarwinArm64FileInterop.OpenNative(fullPath, DarwinArm64FileInterop.OpenReadOnly | DarwinArm64FileInterop.OpenNoFollow
-                | DarwinArm64FileInterop.OpenNonBlocking | DarwinArm64FileInterop.OpenCloseOnExec)
+            ? DarwinArm64FileInterop.OpenNative(fullPath, DarwinArm64FileInterop.OpenReadOnly | DarwinArm64FileInterop.OpenNoFollowLeafFlags)
             : OpenLinux(fullPath);
         if (descriptor < 0) throw new InvalidDataException();
 

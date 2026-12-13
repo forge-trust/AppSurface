@@ -39,7 +39,6 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
 
     // Darwin fcntl.h, errno.h, stat.h, and stdio.h values for this ARM64 lease boundary.
     private const int OpenReadWrite = 0x0002;
-    private const int OpenAtFlags = OpenNoFollow | OpenCloseOnExec | OpenNonBlocking;
     private const int LockExclusive = 0x02;
     private const int LockNonBlocking = 0x04;
     private const int LockUnlock = 0x08;
@@ -135,7 +134,7 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     }
     internal bool Exists(string name)
     {
-        var fd = OpenAtNative(_directory, name, OpenAtFlags);
+        var fd = OpenAtNative(_directory, name, OpenNoFollowLeafFlags);
         if (fd >= 0)
         {
             using var file = new SafeFileHandle((IntPtr)fd, true);
@@ -236,12 +235,12 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
     }
     private static SafeFileHandle OpenDirectory(string path)
     {
-        var fd = OpenNative(path, OpenNoFollowAny | OpenDirectoryOnly | OpenCloseOnExec | OpenNonBlocking);
+        var fd = OpenNative(path, OpenNoFollowAnyFlags | OpenDirectoryOnly);
         if (fd < 0) throw new QualifiedOwnershipFailure("UnsafeLeasePath"); return new((IntPtr)fd, true);
     }
     private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, int flags)
     {
-        var fd = OpenAtNative(parent, name, flags | OpenAtFlags);
+        var fd = OpenAtNative(parent, name, flags | OpenNoFollowLeafFlags);
         if (fd < 0) throw new QualifiedOwnershipFailure("UnsafeRecord"); return new((IntPtr)fd, true);
     }
     private static DarwinArm64FileMetadata Inspect(SafeFileHandle fd)

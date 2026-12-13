@@ -62,7 +62,9 @@ public sealed record KeycloakIdentityProviderConfiguration(
 /// <param name="ClientMode">The required public or confidential client mode.</param>
 /// <param name="RedirectUris">Unique authorization callback URIs; at least one is required and at most 32 are accepted.</param>
 /// <param name="PostLogoutRedirectUris">Unique post-logout callback URIs; at least one is required and at most 32 are accepted.</param>
-/// <param name="WebOrigins">Unique exact browser origins; at most 32 are accepted. Wildcard origins are rejected.</param>
+/// <param name="WebOrigins">
+/// Up to 32 unique, exact browser origins. Supply absolute URIs without wildcards, credentials, query, fragment, or a path beyond the root.
+/// </param>
 /// <param name="Mappers">Unique managed claim mappers; at most 128 are accepted.</param>
 /// <param name="IdentityProviders">Unique Google identity providers; at most 16 are accepted.</param>
 /// <param name="RemovedMapperNames">Explicit unique mapper-name removals, at most 128, disjoint from <paramref name="Mappers"/>.</param>
@@ -70,7 +72,7 @@ public sealed record KeycloakIdentityProviderConfiguration(
 /// <remarks>
 /// This value is a desired-state contract, not an administrator API or production controller. Its immutable arrays,
 /// immutable URI values, and init-only properties make each instance a stable snapshot; use a record copy to describe a
-/// later run. URI values retain their original strings during projection. The complete declaration is limited to 1 MiB
+/// later run. Web origins are checked before projection to scheme, host, and port. The complete declaration is limited to 1 MiB
 /// when serialized by the reconciliation validator.
 /// </remarks>
 public sealed record KeycloakDesiredConfiguration(
@@ -141,7 +143,7 @@ public sealed record KeycloakDesiredConfiguration(
             || Authority is not { IsAbsoluteUri: true }
             || !HasOnlyAbsoluteUris(RedirectUris)
             || !HasOnlyAbsoluteUris(PostLogoutRedirectUris)
-            || !HasOnlyAbsoluteUris(WebOrigins)
+            || WebOrigins.IsDefault || !WebOrigins.All(RealmReconciler.IsWebOrigin)
             || !HasNoNullElements(Mappers)
             || !HasNoNullElements(IdentityProviders)
             || !HasNoNullElements(ApprovedHttpsOrigins)

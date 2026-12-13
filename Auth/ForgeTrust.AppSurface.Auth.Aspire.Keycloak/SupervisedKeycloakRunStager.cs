@@ -328,7 +328,7 @@ internal sealed class SupervisedKeycloakRunStager(
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
             throw new PlatformNotSupportedException();
-        var descriptor = OpenNative(source, OpenReadOnly | OpenNonBlocking | OpenNoFollow | OpenCloseOnExec);
+        var descriptor = OpenNative(source, OpenReadOnly | OpenNoFollowLeafFlags);
         if (descriptor < 0) throw new IOException();
         using var handle = new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
         if (DarwinArm64FileMetadata.ReadNative(handle, out var metadata) != 0 || !metadata.IsRegularFile)
