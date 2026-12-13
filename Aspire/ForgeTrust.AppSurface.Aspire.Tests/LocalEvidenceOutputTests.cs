@@ -8,6 +8,7 @@ using RunOutcome = ForgeTrust.AppSurface.Evidence.Validation.LocalEvidenceOutput
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Collection("Native evidence program")]
 public sealed class LocalEvidenceOutputTests : IDisposable
 {
     private readonly string _repository = Directory.CreateTempSubdirectory("local-evidence-output-tests-").FullName;

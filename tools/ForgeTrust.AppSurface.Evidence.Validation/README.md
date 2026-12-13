@@ -455,7 +455,14 @@ without a byte-order mark and LF or CRLF line endings. Each nonblank line contai
 basename that must match exactly one discovered solution test project. Invalid files and project selections
 fail with `ASCOV101` before test suites launch. Repeated `--exclusive-test-project` options remain supported
 for external callers.
-Exclusive suites run first in stable solution input order. The CLI test project runs exclusively so
+Exclusive suites run first in stable solution input order. Within the
+[Aspire test assembly](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AssemblyInfo.cs), xUnit can run two
+independent test collections at a time. Tests that change the process environment, current directory,
+exit code, or console streams use non-parallel collections. The
+[application builder collection](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AppSurfaceDeploymentBuilderExtensionsTests.cs)
+restores its synthetic Aspire paths at collection teardown. Tests that build or read the same candidate
+package outputs share a [collection](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeEvidenceValidationTests.cs)
+so they run one at a time alongside independent tests. The CLI test project runs exclusively so
 its [isolated Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
 has the runner to itself while it prepares and installs a candidate. Optional
 `--coverage-schedule-timings <timings.json>` forwards duration hints to `coverage run --schedule-timings`;
