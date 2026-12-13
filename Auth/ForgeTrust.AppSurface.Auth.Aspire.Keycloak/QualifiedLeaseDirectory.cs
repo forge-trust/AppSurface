@@ -145,7 +145,11 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
         if (Marshal.GetLastPInvokeError() == NoSuchFile) return false;
         throw new QualifiedOwnershipFailure("UnsafeMarker");
     }
-    internal byte[] Read(string name)
+    /// <summary>Reads a bounded private record and returns its bytes with the opened file identity.</summary>
+    /// <param name="name">The record name relative to the held directory.</param>
+    /// <returns>The exact bytes read and the identity of the qualified handle used to read them.</returns>
+    /// <exception cref="QualifiedOwnershipFailure">The record is unsafe, outside the supported size, or changes while being read.</exception>
+    internal (byte[] Bytes, FileId Id) Read(string name)
     {
         using var handle = OpenAt(_directory, name, OpenReadOnly);
         var stat = InspectPrivateFile(handle);
@@ -153,8 +157,9 @@ internal sealed class QualifiedLeaseDirectory : IDisposable
         using var file = new FileStream(handle, FileAccess.Read);
         var bytes = new byte[(int)stat.Size];
         file.ReadExactly(bytes);
-        if (file.ReadByte() != -1 || Id(handle) != ToId(stat)) throw new QualifiedOwnershipFailure("MarkerChanged");
-        return bytes;
+        var id = ToId(stat);
+        if (file.ReadByte() != -1 || Id(handle) != id) throw new QualifiedOwnershipFailure("MarkerChanged");
+        return (bytes, id);
     }
 
     /// <summary>Rejects marker lengths outside the supported range before write or read allocation.</summary>

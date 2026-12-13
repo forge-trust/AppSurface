@@ -34,16 +34,31 @@ public sealed class QualifiedLeaseDirectoryTests
             Assert.Equal("Contention", failure.Kind);
             Assert.False(first.Exists("active.json"));
             first.WriteNew("active.json", "{\"state\":1}"u8.ToArray());
-            Assert.Equal("{\"state\":1}", System.Text.Encoding.UTF8.GetString(first.Read("active.json")));
+            Assert.Equal("{\"state\":1}", System.Text.Encoding.UTF8.GetString(first.Read("active.json").Bytes));
             first.Replace("active.json", "{\"state\":2}"u8.ToArray());
             first.VerifyAnchor();
-            Assert.Equal("{\"state\":2}", System.Text.Encoding.UTF8.GetString(first.Read("active.json")));
+            Assert.Equal("{\"state\":2}", System.Text.Encoding.UTF8.GetString(first.Read("active.json").Bytes));
             first.Delete("active.json");
             Assert.False(first.Exists("active.json"));
         }
 
         using var next = new QualifiedLeaseDirectory(root, "key");
         Assert.Equal(lockId, next.Identity("owner.lock"));
+    }
+
+    [Fact]
+    public void NativeLeaseReadReturnsRecordBytesAndOpenedFileIdentity()
+    {
+        if (!Supported()) return;
+        using var folder = new PrivateFolder();
+        using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
+        var expectedBytes = "{\"state\":1}"u8.ToArray();
+        lease.WriteNew("active.json", expectedBytes);
+
+        var read = lease.Read("active.json");
+
+        Assert.Equal(expectedBytes, read.Bytes);
+        Assert.Equal(lease.Identity("active.json"), read.Id);
     }
 
     [Theory]
@@ -78,7 +93,7 @@ public sealed class QualifiedLeaseDirectoryTests
             lease.WriteNew("active.json", "{\"state\":\"replacement\"}"u8.ToArray()));
 
         Assert.Equal("QualifiedActiveOwner", failure.Kind);
-        Assert.Equal(original, lease.Read("active.json"));
+        Assert.Equal(original, lease.Read("active.json").Bytes);
         Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
     }
 

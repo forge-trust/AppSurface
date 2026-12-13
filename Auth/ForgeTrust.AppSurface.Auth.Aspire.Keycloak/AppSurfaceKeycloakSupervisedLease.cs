@@ -217,10 +217,10 @@ internal sealed class SupervisedVolumeLease : IDisposable
     private MarkerSnapshot ReadActiveSnapshot()
     {
         var initialId = _directory.Identity(ActiveMarkerName);
-        var bytes = _directory.Read(ActiveMarkerName);
+        var read = _directory.Read(ActiveMarkerName);
         var finalId = _directory.Identity(ActiveMarkerName);
-        if (initialId != finalId) throw new QualifiedOwnershipFailure("MarkerChanged");
-        return new(finalId, bytes);
+        if (initialId != read.Id || finalId != read.Id) throw new QualifiedOwnershipFailure("MarkerChanged");
+        return new(read.Id, read.Bytes);
     }
 
     private void ThrowIfDisposed()

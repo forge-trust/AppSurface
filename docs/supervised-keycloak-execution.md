@@ -282,10 +282,11 @@ Recovery performs metadata-only Docker inventory and may launch a short-lived pa
 
 Recovery journals the observer's launch under the held lease. The observer's successful wait must agree with a final
 inspect that shows an exited container with zero PID and exit code zero. After removing that exact observer,
-recovery restores the original active record bytes before deciding whether to clear. If observer completion is
-uncertain, its intent remains in the record. A missing or replaced volume blocks clear. The lease rechecks both the
-active file identity and its bytes before clear, so an edit during verification or an identical-byte file replacement
-can invalidate the verified record. Keep the active marker and the volume in place after a refusal.
+recovery restores the original active record bytes before comparing the observed volume identity and checking its
+attachments. If observer completion is uncertain, its intent remains in the record. A missing or replaced volume
+blocks clear. The lease reads the marker identity and contents from the same opened file and checks that the marker
+name still refers to that file. An edit during verification or an identical-byte file replacement can invalidate
+the verified record. Keep the active marker and the volume in place after a refusal.
 
 The marker must explicitly record whether launch was uncertain. Recovery rejects missing required fields and duplicate JSON properties before observing the volume.
 

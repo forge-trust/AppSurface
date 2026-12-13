@@ -224,7 +224,7 @@ internal sealed class SupervisedKeycloakOwnership(
     internal Task VerifyStoppedAsync(CancellationToken ct)
     {
         if (Volatile.Read(ref _pendingAnchor) is not null) throw UnverifiedInventory();
-        return VerifyStoppedCoreAsync(ct);
+        return VerifyStoppedCoreAsync(ObserveVolumeIdentityAsync, ct);
     }
 
     /// <summary>Verifies stopped ownership for guarded recovery, restoring the exact original marker after observer removal.</summary>
@@ -234,10 +234,23 @@ internal sealed class SupervisedKeycloakOwnership(
     internal Task VerifyStoppedForRecoveryAsync(byte[] originalMarker, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(originalMarker);
-        return VerifyStoppedCoreAsync(ct, originalMarker);
+        return VerifyStoppedCoreAsync(ObserveAndRestoreMarkerAsync, ct);
+
+        async Task<VolumeIdentity> ObserveAndRestoreMarkerAsync(SupervisedVolume volume, CancellationToken stop)
+        {
+            var original = Active;
+            var (identity, _, _) = await ReadVolumeIncarnationAsync(volume, stop);
+            lease.ReplaceActive(originalMarker);
+            Active = original;
+            return identity;
+        }
     }
 
-    private async Task VerifyStoppedCoreAsync(CancellationToken ct, byte[]? recoveryMarker = null)
+    /// <summary>Checks stopped workloads, then verifies the volume identity and attachment census.</summary>
+    /// <param name="observeIdentity">Observes the volume and completes the caller's marker update after verified removal.</param>
+    /// <param name="ct">Cancellation token for the original verification deadline.</param>
+    private async Task VerifyStoppedCoreAsync(
+        Func<SupervisedVolume, CancellationToken, Task<VolumeIdentity>> observeIdentity, CancellationToken ct)
     {
         var owner = Active;
         foreach (var container in owner.Containers)
@@ -253,7 +266,7 @@ internal sealed class SupervisedKeycloakOwnership(
         if (owner.VolumeName is not null)
         {
             var current = await docker.VolumeAsync(owner.VolumeName, ct) ?? throw new QualifiedOwnershipFailure("VolumeMissing");
-            if (owner.Volume is null || await ObserveVolumeIdentityAsync(current, ct, recoveryMarker) != owner.Volume)
+            if (owner.Volume is null || await observeIdentity(current, ct) != owner.Volume)
                 throw new QualifiedOwnershipFailure("VolumeChanged");
             var allowed = owner.Containers.Where(c => SupervisedKeycloakContainerProfile.GetRoleSettings(c.Role).Server)
                 .Select(c => c.Id).ToHashSet();
@@ -286,26 +299,37 @@ internal sealed class SupervisedKeycloakOwnership(
         return true;
     }
 
-    /// <summary>Reads the physical volume identity with a read-only observer.</summary>
+    /// <summary>Reads the physical volume identity and retires the verified read-only observer.</summary>
     /// <param name="volume">The qualified Docker volume to observe.</param>
     /// <param name="ct">Cancellation token for the observation and helper removal.</param>
-    /// <param name="recoveryMarker">The exact pre-observer bytes to restore in guarded recovery, or null for a normal run.</param>
-    internal async Task<VolumeIdentity> ObserveVolumeIdentityAsync(
-        SupervisedVolume volume, CancellationToken ct, byte[]? recoveryMarker = null) =>
-        (await RunVolumeObserverAsync<KeycloakVolumeIncarnation>(
-            volume, KeycloakWorkerProtocol.VolumeIncarnation, static incarnation => incarnation, ct, recoveryMarker)).Identity;
+    internal async Task<VolumeIdentity> ObserveVolumeIdentityAsync(SupervisedVolume volume, CancellationToken ct)
+    {
+        var (identity, _, observer) = await ReadVolumeIncarnationAsync(volume, ct);
+        RetireVolumeHelper(observer, ct);
+        return identity;
+    }
+
+    private Task<(VolumeIdentity Identity, KeycloakVolumeIncarnation Observation, OwnedContainer RemovedObserver)>
+        ReadVolumeIncarnationAsync(SupervisedVolume volume, CancellationToken ct) =>
+        ReadVolumeAndRemoveObserverAsync<KeycloakVolumeIncarnation>(
+            volume, KeycloakWorkerProtocol.VolumeIncarnation, static incarnation => incarnation, ct);
 
     /// <summary>Reads the physical volume identity and root and pinned H2 database owners with a read-only observer.</summary>
-    internal Task<(VolumeIdentity Identity, KeycloakWorkerVolumeOwnership Owner)> ObserveVolumeOwnershipAsync(
-        SupervisedVolume volume, CancellationToken ct) =>
-        RunVolumeObserverAsync<KeycloakWorkerVolumeOwnership>(
-            volume, KeycloakWorkerProtocol.VolumeOwnership, static ownership => ownership.Incarnation, ct);
-
-    private async Task<(VolumeIdentity Identity, T Observation)> RunVolumeObserverAsync<T>(
-        SupervisedVolume volume, string command, Func<T, KeycloakVolumeIncarnation?> getIncarnation,
-        CancellationToken ct, byte[]? recoveryMarker = null) where T : class
+    internal async Task<(VolumeIdentity Identity, KeycloakWorkerVolumeOwnership Owner)> ObserveVolumeOwnershipAsync(
+        SupervisedVolume volume, CancellationToken ct)
     {
-        var original = Active;
+        var (identity, owner, observer) = await ReadVolumeAndRemoveObserverAsync<KeycloakWorkerVolumeOwnership>(
+            volume, KeycloakWorkerProtocol.VolumeOwnership, static ownership => ownership.Incarnation, ct);
+        RetireVolumeHelper(observer, ct);
+        return (identity, owner);
+    }
+
+    /// <summary>Reads volume metadata and removes the observer only after verifying its successful exit.</summary>
+    /// <remarks>The caller updates the active marker after removal is acknowledged.</remarks>
+    private async Task<(VolumeIdentity Identity, T Observation, OwnedContainer RemovedObserver)> ReadVolumeAndRemoveObserverAsync<T>(
+        SupervisedVolume volume, string command, Func<T, KeycloakVolumeIncarnation?> getIncarnation,
+        CancellationToken ct) where T : class
+    {
         var observer = await StartIsolatedVolumeHelperAsync(VolumeObservationRole,
             new(volume.Mountpoint, KeycloakVolumeIncarnation.VolumeRoot, false, false), [command], ct);
         var id = observer.Id!;
@@ -317,14 +341,7 @@ internal sealed class SupervisedKeycloakOwnership(
         if (!await RemoveVerifiedStoppedContainerAsync(Active, observer, ct, requireSuccessfulExit: true))
             throw UnverifiedInventory();
 
-        if (recoveryMarker is null)
-            RetireVolumeHelper(observer, ct);
-        else
-        {
-            lease.ReplaceActive(recoveryMarker);
-            Active = original;
-        }
-        return (new(volume.Name, volume.CreatedAt, volume.Mountpoint, stamp), observation);
+        return (new(volume.Name, volume.CreatedAt, volume.Mountpoint, stamp), observation, observer);
     }
 
     /// <summary>Removes exactly one acknowledged volume helper from the durable cleanup inventory.</summary>

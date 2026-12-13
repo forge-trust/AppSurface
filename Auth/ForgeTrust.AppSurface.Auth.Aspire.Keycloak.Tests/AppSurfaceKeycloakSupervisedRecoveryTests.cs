@@ -310,9 +310,14 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             string? observedName = null;
             var observedStatus = "created";
             var inspectVolumeCount = 0;
-            string ListContainers(string filter) => filter.StartsWith("name=", StringComparison.Ordinal)
-                ? observedName is null ? string.Empty : containerId
-                : variant == "foreign-attachment" ? new string('b', 64) : string.Empty;
+            string ListContainers(string filter)
+            {
+                if (filter.StartsWith("name=", StringComparison.Ordinal))
+                    return observedName is null ? string.Empty : containerId;
+                if (filter == "volume=" + volume)
+                    Assert.Equal(original, File.ReadAllBytes(activeMarkerPath));
+                return variant == "foreign-attachment" ? new string('b', 64) : string.Empty;
+            }
             string Inspect()
             {
                 var state = new Dictionary<string, object?>
