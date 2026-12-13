@@ -6,7 +6,7 @@ EvidenceHost is AppSurface's contract-first approach to CI evidence. Its purpose
 
 It is not a replacement for a test framework, coverage collector, GitHub Actions, Aspire AppHost, Docker, or a hosted coverage dashboard. It starts no infrastructure by default and has no outbound telemetry.
 
-For AppSurface repository validation, keep the two workflows distinct. The direct `--package` recipe in the [validation reference](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#run-the-direct-package-journeys) runs fixed package journeys outside EvidenceHost and writes `native-validation-receipt.json`; its receipt carries no claim or gate authority. The policy-backed `--operation local`, `plan`, and `run` workflows select changed-path evidence; execution writes the EvidenceHost manifest consumed by the repository gate. CI's `collect` operation snapshots event changes for that policy workflow. A direct receipt is useful package validation, but it does not substitute for a policy-selected manifest.
+For AppSurface repository validation, keep the two workflows distinct. The direct `package-recipe` command in the [validation reference](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#run-the-direct-package-journeys) runs fixed package journeys outside EvidenceHost and writes `native-validation-receipt.json`; its receipt carries no claim or gate authority. The policy-backed `local`, `plan`, and `run` workflows select changed-path evidence; execution writes the EvidenceHost manifest consumed by the repository gate. CI's `collect` command snapshots event changes for that policy workflow. A direct receipt is useful package validation, but it does not substitute for a policy-selected manifest.
 
 ## The first five minutes
 

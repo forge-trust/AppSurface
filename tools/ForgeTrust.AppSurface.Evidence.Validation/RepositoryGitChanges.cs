@@ -37,7 +37,7 @@ internal sealed class RepositoryGitChanges
     /// </summary>
     internal async Task<RepositoryChangeSet> CollectLocalAsync(string repository, string baseRevision, CancellationToken ct)
     {
-        ValidateBaseRevision(baseRevision);
+        ValidationInputs.Revision(baseRevision, "--base");
         var root = Path.GetFullPath(repository);
         // These flags can make diff/status omit tracked bytes that a local build still reads.
         var indexEntries = ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z"));
@@ -112,7 +112,7 @@ internal sealed class RepositoryGitChanges
     /// <summary>Collects the same committed comparison used by PR path policy against a local target ref.</summary>
     internal async Task<RepositoryChangeSet> CollectCommittedPathPolicyAsync(string repository, string targetRevision, CancellationToken ct)
     {
-        ValidateBaseRevision(targetRevision);
+        ValidationInputs.Revision(targetRevision, "--base");
         var root = Path.GetFullPath(repository);
         var head = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"));
         var target = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
@@ -463,6 +463,13 @@ internal sealed class RepositoryGitChanges
         await File.WriteAllBytesAsync(output, bytes.ToArray(), cancellationToken);
     }
 
+    /// <summary>Lists tracked files matching one Git pathspec, as validated repository-relative paths in index order.</summary>
+    /// <param name="repository">The checkout to read.</param>
+    /// <param name="pathspec">A Git pathspec such as <c>*.csproj</c>; untracked files are never listed.</param>
+    /// <param name="cancellationToken">Stops the bounded Git process.</param>
+    internal static async Task<IReadOnlyList<string>> ListTrackedFilesAsync(string repository, string pathspec, CancellationToken cancellationToken) =>
+        ParsePathList(await GitBytes(Path.GetFullPath(repository), cancellationToken, "ls-files", "-z", "--", pathspec));
+
     /// <summary>Reads a bounded scalar identity from Git without a shell.</summary>
     internal static Task<string> ReadIdentityAsync(string repository, CancellationToken cancellationToken, params string[] arguments) =>
         GitText(Path.GetFullPath(repository), cancellationToken, arguments);
@@ -570,11 +577,6 @@ internal sealed class RepositoryGitChanges
         : throw new FormatException("Event commit SHA must contain exactly 40 or 64 hexadecimal characters.");
     private static bool IsZero(string sha) => sha.All(c => c == '0');
     private static string ResolveFallbackHead(string head, string? workflowSha) => IsZero(head) ? Commit(workflowSha) : head;
-    private static void ValidateBaseRevision(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.StartsWith("-", StringComparison.Ordinal) || value.Any(char.IsControl))
-            throw new ArgumentException("Base revision is invalid.", nameof(value));
-    }
     private static Task<string> EmptyTree(string root, CancellationToken ct) => GitText(root, ct, "hash-object", "-t", "tree", "--stdin");
     private static string ValidatePath(string path)
     {

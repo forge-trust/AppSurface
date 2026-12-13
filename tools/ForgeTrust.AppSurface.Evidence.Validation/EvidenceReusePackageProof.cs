@@ -115,7 +115,7 @@ internal static class EvidenceReusePackageProof
                 limitations = "Cooperative local workload proof on the current OS; no containment or unregistered-child settlement claim."
             }, JsonOptions), cancellationToken).ConfigureAwait(false);
             progress?.Record("proof-write", "completed");
-            Console.WriteLine("Packed Evidence CLI and prepared Kestrel host reuse proof passed.");
+            ValidationConsole.Out.WriteLine("Packed Evidence CLI and prepared Kestrel host reuse proof passed.");
             return 0;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -139,7 +139,7 @@ internal static class EvidenceReusePackageProof
             }
             catch (Exception reportException) when (reportException is IOException or UnauthorizedAccessException)
             {
-                Console.Error.WriteLine("ASEVD917 Could not write the packed reuse failure report 'proof.json'.");
+                ValidationConsole.Error.WriteLine("ASEVD917 Could not write the packed reuse failure report 'proof.json'.");
             }
             return RejectedProofExitCode;
         }
@@ -199,7 +199,7 @@ internal static class EvidenceReusePackageProof
             ? exception.Message : null;
 
     private static void WriteFailure(string stage, string reason)
-        => Console.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
+        => ValidationConsole.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
 
     // The embedded pin keeps copied validators independent of the checkout they are run from. The checkout lets local
     // builds roll forward; the proof disables that so a host holding newer SDKs still runs the exact recorded version.
@@ -730,7 +730,7 @@ internal static class EvidenceReusePackageProof
     private static string FindRepository()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-            if (File.Exists(Path.Join(directory.FullName, "ForgeTrust.AppSurface.slnx"))) return directory.FullName;
+            if (File.Exists(RepositorySolution.PathIn(directory.FullName))) return directory.FullName;
         // A copied validator can still carry the closed fixture. Its current directory is recorded, never referenced by the consumer.
         return Directory.GetCurrentDirectory();
     }

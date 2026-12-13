@@ -14,6 +14,10 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class AppSurfaceDocsHarvestProgressReporterTests
 {
+    // A bound lifetime queues publication to the shared thread pool, and neighbouring tests can occupy every worker for
+    // several seconds. This bound only stops a hang; the published messages prove the outcome.
+    private static readonly TimeSpan SettlementBound = TimeSpan.FromSeconds(30);
+
     [Fact]
     public void ProgressSnapshot_ShouldSerializeAdditiveRateAndPhaseContract()
     {
@@ -829,13 +833,13 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         var complete = Task.Run(() => reporter.CompleteRunAsync(runId, CreateHealth()).AsTask());
         try
         {
-            await hub.CompletionPublishStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await hub.CompletionPublishStarted.Task.WaitAsync(SettlementBound);
             Assert.Equal(runId, reporter.SuppressCompletionVisitForCurrentOrNextRun());
         }
         finally
         {
             hub.ReleaseCompletionPublish.TrySetResult();
-            await complete.WaitAsync(TimeSpan.FromSeconds(3));
+            await complete.WaitAsync(SettlementBound);
         }
 
         Assert.Contains(
@@ -858,13 +862,15 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             provider,
             NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
         reporter.BindLifetime(lifetime);
+        var workJoin = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lifetime.ObserveNextWorkJoin(workJoin);
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         Task? stop = null;
         try
         {
             await reporter.CompleteRunAsync(runId, CreateHealth());
-            await hub.CompletionPublishStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await hub.CompletionPublishStarted.Task.WaitAsync(SettlementBound);
             stop = lifetime.StopAsync(CancellationToken.None);
             Assert.False(stop.IsCompleted);
         }
@@ -873,7 +879,10 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             hub.ReleaseCompletionPublish.TrySetResult();
             if (stop is not null)
             {
-                await stop.WaitAsync(TimeSpan.FromSeconds(3));
+                // StopAsync also returns when its own shutdown budget expires, so join the publication itself.
+                var publication = await workJoin.Task.WaitAsync(SettlementBound);
+                await publication.WaitAsync(SettlementBound);
+                await stop.WaitAsync(SettlementBound);
             }
         }
 
@@ -1186,7 +1195,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             if (message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal))
             {
                 CompletionPublishStarted.TrySetResult();
-                ReleaseCompletionPublish.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                ReleaseCompletionPublish.Task.WaitAsync(SettlementBound * 2).GetAwaiter().GetResult();
             }
 
             return ValueTask.CompletedTask;

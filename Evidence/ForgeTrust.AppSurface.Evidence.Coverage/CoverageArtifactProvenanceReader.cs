@@ -5,21 +5,34 @@ using System.Text;
 namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
 /// <summary>Reads bounded, informational Git fingerprints for a coverage artifact run.</summary>
-/// <remarks>Only hashes and the clean/dirty/unknown label leave this reader; Git output is never retained.</remarks>
+/// <remarks>
+/// Only hashes and the clean/dirty/unknown label leave this reader; Git output is never retained. Both probes share
+/// one 500 ms deadline owned by this reader. Command runners must not add a timeout of their own: timers with the
+/// same limit can fire in either order on a busy host, which would report deadline expiry as a runner cancellation.
+/// </remarks>
 internal sealed class CoverageArtifactProvenanceReader
 {
     private static readonly TimeSpan TotalLimit = TimeSpan.FromMilliseconds(500);
     private const int OutputLimit = 16 * 1024;
-    private readonly Func<string, string[], TimeSpan, CancellationToken, Task<string?>> _run;
+    private readonly Func<string, string[], CancellationToken, Task<string?>> _run;
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>Creates a reader using the local Git executable.</summary>
     internal CoverageArtifactProvenanceReader() : this(RunGitAsync) { }
 
     /// <summary>Creates a reader with a bounded command seam used for cancellation and fault verification.</summary>
-    /// <param name="run">A command runner that observes the supplied total deadline token and returns bounded output.</param>
-    internal CoverageArtifactProvenanceReader(Func<string, string[], TimeSpan, CancellationToken, Task<string?>> run)
+    /// <param name="run">
+    /// A command runner that receives the repository, the Git arguments and the shared deadline token, and returns bounded
+    /// output. The token is its only time limit. A cancellation it raises before that token is canceled is reported as
+    /// the runner's own, not as deadline expiry.
+    /// </param>
+    /// <param name="timeProvider">Clock that schedules the shared deadline; defaults to <see cref="TimeProvider.System"/>.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="run"/> is <see langword="null"/>.</exception>
+    internal CoverageArtifactProvenanceReader(
+        Func<string, string[], CancellationToken, Task<string?>> run, TimeProvider? timeProvider = null)
     {
         _run = run ?? throw new ArgumentNullException(nameof(run));
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>Combines caller policy metadata with repository HEAD and working-tree state fingerprints.</summary>
@@ -34,19 +47,20 @@ internal sealed class CoverageArtifactProvenanceReader
     /// <param name="policy">Caller-provided provenance whose configuration fingerprint is preserved.</param>
     /// <param name="token">Cancellation token for the bounded probes.</param>
     /// <returns>Fingerprints and a non-sensitive state describing whether the status probe completed.</returns>
+    /// <exception cref="OperationCanceledException">A probe was canceled after <paramref name="token"/> was canceled.</exception>
     internal async Task<CoverageArtifactProvenanceReadResult> ReadWithOutcomeAsync(
         string repository, CoverageArtifactProvenance policy, CancellationToken token = default)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TotalLimit);
+        using var deadline = new CancellationTokenSource(TotalLimit, _timeProvider);
+        using var probe = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
         try
         {
-            var head = (await _run(repository, ["rev-parse", "--verify", "HEAD"], TotalLimit, deadline.Token).ConfigureAwait(false))?.Trim();
+            var head = (await _run(repository, ["rev-parse", "--verify", "HEAD"], probe.Token).ConfigureAwait(false))?.Trim();
             if (!IsRevision(head))
                 return new(new(null, "unknown", policy.ConfigurationFingerprint), CoverageArtifactGitStateProbeOutcome.NotAttempted);
             var revision = Fingerprint(head!);
             string? status;
-            try { status = await _run(repository, ["status", "--porcelain=v1", "--untracked-files=normal"], TotalLimit, deadline.Token).ConfigureAwait(false); }
+            try { status = await _run(repository, ["status", "--porcelain=v1", "--untracked-files=normal"], probe.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested && !token.IsCancellationRequested)
             {
                 return new(new(revision, "unknown", policy.ConfigurationFingerprint), CoverageArtifactGitStateProbeOutcome.DeadlineExceeded);
@@ -89,7 +103,16 @@ internal sealed class CoverageArtifactProvenanceReader
     private static bool IsRevision(string? value) => value is { Length: 40 or 64 } && value.All(Uri.IsHexDigit);
     private static string Fingerprint(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value.Trim()))).ToLowerInvariant();
 
-    private static async Task<string?> RunGitAsync(string repository, string[] arguments, TimeSpan timeout, CancellationToken token)
+    /// <summary>Runs one read-only Git command with bounded output, killing its process tree on cancellation or failure.</summary>
+    /// <param name="repository">Repository root used as the working directory.</param>
+    /// <param name="arguments">Git arguments, passed without shell interpretation.</param>
+    /// <param name="token">
+    /// The only time limit on the command. This method adds no timeout, so callers must supply a token that expires.
+    /// </param>
+    /// <returns>Standard output, or <see langword="null"/> when Git could not start or returned a failing exit code.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="token"/> was canceled before the command completed.</exception>
+    /// <exception cref="InvalidDataException">Either output stream exceeded its bound.</exception>
+    internal static async Task<string?> RunGitAsync(string repository, string[] arguments, CancellationToken token)
     {
         using var process = new Process
         {
@@ -110,7 +133,6 @@ internal sealed class CoverageArtifactProvenanceReader
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         if (!process.Start()) return null;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
-        linked.CancelAfter(timeout);
         var output = ReadBoundedAsync(process.StandardOutput, OutputLimit, linked.Token);
         var error = ReadBoundedAsync(process.StandardError, OutputLimit, linked.Token);
         try
