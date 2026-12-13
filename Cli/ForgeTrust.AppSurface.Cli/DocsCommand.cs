@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
@@ -1540,23 +1539,16 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
         var launcher = _projectHostLauncher
                        ?? throw new InvalidOperationException("Project-backed preview publishing is not configured.");
         var environmentName = args.EnvironmentName ?? Environments.Development;
-        var startupClock = Stopwatch.StartNew();
-        await using var project = await launcher.StartAsync(
-            args,
-            environmentName,
-            cancellationToken,
-            skipHttpReadinessProbe: true,
-            handoffMode: AppSurfaceDocsProjectHandoffService.PreviewMode,
-            instanceName: args.ProjectLaunch.InstanceName);
-        var handoff = await AppSurfaceDocsProjectHandoffReader.ReadAsync(
-            project,
-            AppSurfaceDocsProjectHandoffService.PreviewMode,
-            args.ProjectLaunch.InstanceName,
-            strictHarvest: false,
-            args.StartupTimeout,
-            cancellationToken,
-            startupClock);
-        var docsUrl = AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl(project.BaseUrl, handoff.DocsRootPath);
+        await using var project = await launcher.StartAndReadHandoffAsync(
+            new AppSurfaceDocsProjectHandoffRequest(
+                args,
+                environmentName,
+                AppSurfaceDocsProjectHandoffService.PreviewMode,
+                StrictHarvest: false),
+            cancellationToken);
+        var docsUrl = AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl(
+            project.Process.BaseUrl,
+            project.Handoff.DocsRootPath);
 
         _logger.LogInformation("AppSurface Docs project preview is ready at {DocsUrl}.", docsUrl);
         var browserLaunch = await _browserLauncher.TryOpenAsync(docsUrl, cancellationToken);
@@ -1565,7 +1557,7 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
             _logger.LogWarning("AppSurface Docs project preview is ready, but the browser could not be opened automatically: {Reason}", browserLaunch.FailureReason);
         }
 
-        await project.WaitForExitAsync(cancellationToken);
+        await project.Process.WaitForExitAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         throw new InvalidOperationException("The consuming project exited and the Docs preview is no longer available.");
     }
@@ -2262,9 +2254,9 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (args.HostArgs.ProjectLaunch is { } launch)
+        if (args.HostArgs.ProjectLaunch is not null)
         {
-            await ExportProjectAsync(args, launch, cancellationToken);
+            await ExportProjectAsync(args, cancellationToken);
             return;
         }
 
@@ -2303,30 +2295,20 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
 
     private async Task ExportProjectAsync(
         AppSurfaceDocsExportArgs args,
-        AppSurfaceDocsProjectLaunch launch,
         CancellationToken cancellationToken)
     {
         var launcher = _projectHostLauncher
                        ?? throw new InvalidOperationException("Project-backed export publishing is not configured.");
         var environmentName = args.HostArgs.EnvironmentName ?? Environments.Production;
         var strictHarvest = IsStrictHarvestRequested(args.HostArgs.Args);
-        var startupClock = Stopwatch.StartNew();
-        await using var project = await launcher.StartAsync(
-            args.HostArgs,
-            environmentName,
-            cancellationToken,
-            skipHttpReadinessProbe: true,
-            handoffMode: AppSurfaceDocsProjectHandoffService.ExportMode,
-            instanceName: launch.InstanceName,
-            strictHarvest: strictHarvest);
-        var handoff = await AppSurfaceDocsProjectHandoffReader.ReadAsync(
-            project,
-            AppSurfaceDocsProjectHandoffService.ExportMode,
-            launch.InstanceName,
-            strictHarvest,
-            args.HostArgs.StartupTimeout,
-            cancellationToken,
-            startupClock);
+        await using var project = await launcher.StartAndReadHandoffAsync(
+            new AppSurfaceDocsProjectHandoffRequest(
+                args.HostArgs,
+                environmentName,
+                AppSurfaceDocsProjectHandoffService.ExportMode,
+                strictHarvest),
+            cancellationToken);
+        var handoff = project.Handoff;
 
         var initialSeedRoutes = args.SeedRoutesPath is null
             ? new[] { handoff.DocsRootPath }
@@ -2335,7 +2317,7 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
             args.OutputPath,
             args.SeedRoutesPath,
             initialSeedRoutes,
-            project.BaseUrl,
+            project.Process.BaseUrl,
             args.Mode,
             args.RedirectStrategy,
             args.HybridOptions);
@@ -2344,7 +2326,7 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         context.RegisterReleaseArchiveArtifactFinalizer(
             (export, token) => AppSurfaceDocsProjectExportAssetVerifier.VerifyAsync(export, handoff.Assets!, token));
 
-        _logger.LogInformation("AppSurface Docs project export host started at {BaseUrl}.", project.BaseUrl);
+        _logger.LogInformation("AppSurface Docs project export host started at {BaseUrl}.", project.Process.BaseUrl);
         await _exporter.ExportAsync(context, cancellationToken);
         if (context.ReleaseArchiveManifest is null)
         {

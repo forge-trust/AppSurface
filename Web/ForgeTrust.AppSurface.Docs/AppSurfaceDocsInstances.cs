@@ -3,6 +3,7 @@ using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.AppSurface.Intelligence;
+using ForgeTrust.AppSurface.ReleaseContracts;
 using ForgeTrust.AppSurface.Theming;
 using ForgeTrust.AppSurface.Web.Theming;
 using ForgeTrust.RazorWire.Streams;
@@ -257,8 +258,8 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         string assetId,
         CancellationToken cancellationToken)
     {
-        if (!AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(providerId)
-            || !AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(assetId, maximumLength: 128)
+        if (!DocFenceModule.IsProviderId(providerId)
+            || !DocFenceModule.IsAssetId(assetId)
             || !MarkdownFenceProviders.ProvidersById.TryGetValue(providerId, out var provider))
         {
             return null;

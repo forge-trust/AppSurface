@@ -1,13 +1,14 @@
 using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.ReleaseContracts;
 using ForgeTrust.RazorWire.Cli;
 
 namespace ForgeTrust.AppSurface.Cli;
 
 internal static class AppSurfaceDocsProjectExportAssetVerifier
 {
-    private const string ViewerRouteSegment = "/_fence-assets/";
+    private const string ViewerRouteSegment = "/" + DocFenceModule.RouteSegment + "/";
 
     internal static async Task VerifyAsync(
         ExportContext context,

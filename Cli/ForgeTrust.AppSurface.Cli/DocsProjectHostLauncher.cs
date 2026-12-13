@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs;
@@ -29,6 +30,118 @@ internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
     bool HasExited => false;
 
     Task WaitForExitAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Describes a consuming-project launch whose private Docs handoff must be read before the caller proceeds.
+/// </summary>
+/// <remarks>
+/// Use this request for project-backed preview or export so the startup budget covers both launching the project and
+/// validating its handoff. Set <see cref="HandoffMode"/> to the preview or export mode understood by the consuming host.
+/// Preview requests leave <see cref="StrictHarvest"/> false. Export requests preserve the caller's strict-harvest
+/// setting. The selected instance is derived from <see cref="HostArgs"/> so launch configuration and receipt validation
+/// use the same value. A missing instance is interpreted as <c>default</c> by the reader.
+/// </remarks>
+/// <param name="HostArgs">The selected project and CLI arguments, including the total startup timeout.</param>
+/// <param name="EnvironmentName">The ASP.NET Core and .NET environment passed to the consuming project.</param>
+/// <param name="HandoffMode">The handoff mode requested from the consuming project.</param>
+/// <param name="StrictHarvest">Whether strict export harvest validation is enabled.</param>
+internal sealed record AppSurfaceDocsProjectHandoffRequest(
+    AppSurfaceDocsHostArgs HostArgs,
+    string EnvironmentName,
+    string HandoffMode,
+    bool StrictHarvest);
+
+/// <summary>
+/// Holds a consuming project and its validated Docs handoff for the lifetime of a preview or export operation.
+/// </summary>
+/// <remarks>
+/// The successful start-and-read operation transfers ownership of the child process to this session. Callers must
+/// dispose the session after browser preview or static export completes so the child and its private run directory are
+/// cleaned up. Failed or canceled handoff reads dispose the process before propagating the original failure.
+/// </remarks>
+internal sealed class AppSurfaceDocsProjectHostSession : IAsyncDisposable
+{
+    /// <summary>
+    /// Initializes a session that owns a started consuming project and its validated handoff.
+    /// </summary>
+    /// <param name="process">The child process whose lifetime is owned by this session.</param>
+    /// <param name="handoff">The validated receipt produced by the child process.</param>
+    internal AppSurfaceDocsProjectHostSession(
+        IAppSurfaceDocsProjectHostProcess process,
+        AppSurfaceDocsProjectHandoffDocument handoff)
+    {
+        Process = process ?? throw new ArgumentNullException(nameof(process));
+        Handoff = handoff ?? throw new ArgumentNullException(nameof(handoff));
+    }
+
+    /// <summary>Gets the child process and its base URL and exit-wait operation.</summary>
+    internal IAppSurfaceDocsProjectHostProcess Process { get; }
+
+    /// <summary>Gets the handoff document after mode, run identity, instance, and mode-specific validation.</summary>
+    internal AppSurfaceDocsProjectHandoffDocument Handoff { get; }
+
+    /// <summary>Stops and disposes the child process and removes its private run directory.</summary>
+    public ValueTask DisposeAsync() => Process.DisposeAsync();
+}
+
+/// <summary>Combines consuming-project startup with readiness through a validated private Docs handoff.</summary>
+internal static class AppSurfaceDocsProjectHostLauncherExtensions
+{
+    /// <summary>
+    /// Starts a consuming project and returns only after its private handoff has been validated.
+    /// </summary>
+    /// <remarks>
+    /// Use this operation for project-backed preview and export. It skips the HTTP readiness probe because the private
+    /// handoff is the readiness signal, and it measures <see cref="AppSurfaceDocsHostArgs.StartupTimeout"/> from before
+    /// launch through receipt validation. On success, the returned session owns the process and must be disposed by the
+    /// caller. On an invalid receipt, timeout, or cancellation, this operation disposes the child before rethrowing so a
+    /// process cannot outlive a failed handoff. Export strictness is supplied in the request and passed unchanged to the
+    /// receipt reader.
+    /// </remarks>
+    /// <param name="launcher">The existing project-launch seam used to publish and start the selected project.</param>
+    /// <param name="request">The launch environment, handoff mode, host arguments, and strictness settings.</param>
+    /// <param name="cancellationToken">Cancellation requested by the preview or export caller.</param>
+    /// <returns>A disposable session containing the process and its validated handoff.</returns>
+    internal static async Task<AppSurfaceDocsProjectHostSession> StartAndReadHandoffAsync(
+        this IAppSurfaceDocsProjectHostLauncher launcher,
+        AppSurfaceDocsProjectHandoffRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(launcher);
+        ArgumentNullException.ThrowIfNull(request);
+
+        var projectLaunch = request.HostArgs.ProjectLaunch;
+        ArgumentNullException.ThrowIfNull(projectLaunch);
+        var instanceName = projectLaunch.InstanceName;
+        var startupClock = Stopwatch.StartNew();
+        var process = await launcher.StartAsync(
+            request.HostArgs,
+            request.EnvironmentName,
+            cancellationToken,
+            skipHttpReadinessProbe: true,
+            handoffMode: request.HandoffMode,
+            instanceName: instanceName,
+            strictHarvest: request.StrictHarvest);
+
+        try
+        {
+            var handoff = await AppSurfaceDocsProjectHandoffReader.ReadAsync(
+                process,
+                request.HandoffMode,
+                instanceName,
+                request.StrictHarvest,
+                request.HostArgs.StartupTimeout,
+                cancellationToken,
+                startupClock);
+            return new AppSurfaceDocsProjectHostSession(process, handoff);
+        }
+        catch
+        {
+            await process.DisposeAsync();
+            throw;
+        }
+    }
 }
 
 internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProjectHostLauncher

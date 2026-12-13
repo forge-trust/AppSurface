@@ -4336,16 +4336,20 @@ public class AppSurfaceDocsViewsTests
         Assert.Equal("View source", sourceLink.GetAttribute("aria-label"));
     }
 
-    [Fact]
-    public async Task DetailsView_ShouldPreservePathBase_ForTrustedFenceModuleScripts()
+    [Theory]
+    [InlineData("/docs/_fence-assets/testviz/module-v1.js", "/tenant/docs/_fence-assets/testviz/module-v1.js")]
+    [InlineData("/docs/_fence-assets/testviz/different.js", "/docs/_fence-assets/testviz/different.js")]
+    [InlineData("/other/_fence-assets/testviz/module-v1.js", "/other/_fence-assets/testviz/module-v1.js")]
+    [InlineData("//cdn.example.com/docs/_fence-assets/testviz/module-v1.js", "//cdn.example.com/docs/_fence-assets/testviz/module-v1.js")]
+    public async Task DetailsView_ShouldPrefixOnlyMatchingFenceModuleScripts(string source, string expected)
     {
         using var services = CreateServiceProvider(CreateDocs());
         var doc = new DocNode(
             "LikeC4 guide",
             "guides/likec4.md",
-            """
+            $$"""
             <div data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1" data-appsurfacedocs-fence-payload="{}"></div>
-            <script type="module" src="/docs/_fence-assets/testviz/module-v1.js" data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1"></script>
+            <script data-appsurfacedocs-fence-asset="module-v1" src="{{source}}" data-appsurfacedocs-fence-provider="testviz" type="module"></script>
             """);
 
         var html = await RenderViewAsync(
@@ -4357,7 +4361,7 @@ public class AppSurfaceDocsViewsTests
 
         var module = document.QuerySelector("script[type='module'][data-appsurfacedocs-fence-provider='testviz']");
         Assert.NotNull(module);
-        Assert.Equal("/tenant/docs/_fence-assets/testviz/module-v1.js", module!.GetAttribute("src"));
+        Assert.Equal(expected, module!.GetAttribute("src"));
     }
 
     [Fact]

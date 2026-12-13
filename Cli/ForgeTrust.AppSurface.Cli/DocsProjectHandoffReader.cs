@@ -3,6 +3,7 @@ using System.Text.Json;
 using ForgeTrust.AppSurface.Docs;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
+using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Cli;
 
@@ -164,11 +165,11 @@ internal static class AppSurfaceDocsProjectHandoffReader
         if (document.Assets.Count > 4096
             || document.Assets.Any(asset =>
                 asset is null
-                || string.IsNullOrWhiteSpace(asset.ProviderId)
-                || string.IsNullOrWhiteSpace(asset.AssetId)
-                || !IsRouteSafeIdentifier(asset.ProviderId, 64)
-                || !IsRouteSafeIdentifier(asset.AssetId, 128)
-                || !IsExpectedAssetRoute(document.DocsRootPath, asset)
+                || !DocFenceModule.MatchesRoute(
+                    asset.RoutePath,
+                    document.DocsRootPath,
+                    asset.ProviderId,
+                    asset.AssetId)
                 || asset.Length is < 0 or > 32 * 1024 * 1024
                 || !IsSha256(asset.Sha256)
                 || string.IsNullOrWhiteSpace(asset.ContentType)))
@@ -266,18 +267,6 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
 
         return new AppSurfaceDocsRouteAlias(alias.RoutePath, alias.LiveUrl, kind);
-    }
-
-    private static bool IsExpectedAssetRoute(string docsRootPath, AppSurfaceDocsProjectHandoffAsset asset)
-    {
-        var expectedPath = $"{docsRootPath.TrimEnd('/')}/_fence-assets/{asset.ProviderId}/{asset.AssetId}.js";
-        return string.Equals(asset.RoutePath, expectedPath, StringComparison.Ordinal);
-    }
-
-    private static bool IsRouteSafeIdentifier(string value, int maximumLength)
-    {
-        return value.Length is > 0 && value.Length <= maximumLength
-               && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
     }
 
     private static bool IsAppRelativeRoot(string? value)

@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using ForgeTrust.AppSurface.ReleaseContracts;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -22,8 +23,8 @@ internal static class AppSurfaceDocsMarkdownFenceAssetEndpoint
 
         context.Response.Headers.CacheControl = "private, no-store";
         context.Response.Headers.XContentTypeOptions = "nosniff";
-        var providerId = GetRouteValue(context, "providerId");
-        var assetId = GetRouteValue(context, "assetId");
+        var providerId = context.Request.RouteValues[DocFenceModule.ProviderParameter] as string;
+        var assetId = context.Request.RouteValues[DocFenceModule.AssetParameter] as string;
         if (providerId is null || assetId is null)
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
@@ -48,15 +49,6 @@ internal static class AppSurfaceDocsMarkdownFenceAssetEndpoint
         }
 
         await Results.Stream(asset.Content, asset.ContentType).ExecuteAsync(context).ConfigureAwait(false);
-    }
-
-    private static string? GetRouteValue(HttpContext context, string key)
-    {
-        return context.Request.RouteValues.TryGetValue(key, out var value)
-               && value is string text
-               && AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(text, key == "assetId" ? 128 : 64)
-            ? text
-            : null;
     }
 
     private static bool IsJavaScriptMediaType(string? contentType)

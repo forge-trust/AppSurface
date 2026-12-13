@@ -12,17 +12,11 @@ import {
   ownerIsStale,
   removeIncompleteToolchain,
   resolveNpmInvocation,
+  verifyToolchainVersions,
 } from '../scripts/build.mjs'
 
 const deadProcessId = 2_000_000_000
-const expectedVersions = {
-  '@fontsource-variable/ibm-plex-sans': '5.3.1',
-  esbuild: '0.28.1',
-  likec4: '1.61.1',
-  motion: '14.14.0',
-  react: '19.3.1',
-  'react-dom': '19.3.1',
-}
+const { dependencies: directDependencies } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'appsurface-likec4-test-'))
@@ -42,12 +36,13 @@ async function writeLockOwner(lockDirectory, { host = os.hostname(), pid = deadP
   return token
 }
 
-async function writeToolchainFixture(directory, toolchainHash) {
+async function writeToolchainFixture(directory, toolchainHash, versionOverrides = {}) {
   await mkdir(directory, { recursive: true })
   await writeFile(path.join(directory, '.appsurface-likec4-ready.json'), JSON.stringify({ toolchainHash }))
-  for (const [name, version] of Object.entries(expectedVersions)) {
+  for (const [name, declaredVersion] of Object.entries(directDependencies)) {
     const packageDirectory = path.join(directory, 'node_modules', name)
     await mkdir(packageDirectory, { recursive: true })
+    const version = Object.hasOwn(versionOverrides, name) ? versionOverrides[name] : declaredVersion
     await writeFile(path.join(packageDirectory, 'package.json'), JSON.stringify({ version }))
   }
   const cliDirectory = path.join(directory, 'node_modules', 'likec4', 'bin')
@@ -185,7 +180,7 @@ test('propagates toolchain readiness I/O errors instead of displacing an active 
   await rm(packageManifest)
   await mkdir(packageManifest)
 
-  await assert.rejects(isToolchainReady(toolchainDirectory, toolchainHash), { code: 'EISDIR' })
+  await assert.rejects(isToolchainReady(toolchainDirectory, toolchainHash, directDependencies), { code: 'EISDIR' })
 })
 
 test('preserves a matching immutable toolchain generation when validation fails', async t => {
@@ -197,6 +192,58 @@ test('preserves a matching immutable toolchain generation when validation fails'
 
   await assert.rejects(removeIncompleteToolchain(toolchainDirectory, toolchainHash), /left in place/)
   assert.equal(await readFile(path.join(toolchainDirectory, '.appsurface-likec4-ready.json'), 'utf8').then(Boolean), true)
+})
+
+test('accepts a toolchain that matches the package manifest and contains the LikeC4 entry', async t => {
+  const root = await temporaryDirectory(t)
+  const toolchainHash = 'c'.repeat(64)
+  const toolchainDirectory = path.join(root, 'toolchain')
+  await writeToolchainFixture(toolchainDirectory, toolchainHash)
+
+  assert.equal(await isToolchainReady(toolchainDirectory, toolchainHash, directDependencies), true)
+  assert.equal(await verifyToolchainVersions(toolchainDirectory, directDependencies), true)
+})
+
+test('reports exact installed dependency mismatches while rejecting a warm toolchain', async t => {
+  const root = await temporaryDirectory(t)
+  const toolchainHash = 'd'.repeat(64)
+  const toolchainDirectory = path.join(root, 'toolchain')
+  await writeToolchainFixture(toolchainDirectory, toolchainHash, { esbuild: '0.0.0' })
+
+  assert.equal(await isToolchainReady(toolchainDirectory, toolchainHash, directDependencies), false)
+
+  const diagnostics = []
+  const originalConsoleError = console.error
+  console.error = message => diagnostics.push(message)
+  try {
+    assert.equal(await verifyToolchainVersions(toolchainDirectory, directDependencies), false)
+  } finally {
+    console.error = originalConsoleError
+  }
+
+  assert.deepEqual(diagnostics, [`Expected esbuild@${directDependencies.esbuild}, found 0.0.0.`])
+})
+
+test('reports a missing LikeC4 CLI entry while rejecting a warm toolchain', async t => {
+  const root = await temporaryDirectory(t)
+  const toolchainHash = 'e'.repeat(64)
+  const toolchainDirectory = path.join(root, 'toolchain')
+  await writeToolchainFixture(toolchainDirectory, toolchainHash)
+  const cliEntryPath = path.join(toolchainDirectory, 'node_modules', 'likec4', 'bin', 'likec4.mjs')
+  await rm(cliEntryPath)
+
+  assert.equal(await isToolchainReady(toolchainDirectory, toolchainHash, directDependencies), false)
+
+  const diagnostics = []
+  const originalConsoleError = console.error
+  console.error = message => diagnostics.push(message)
+  try {
+    assert.equal(await verifyToolchainVersions(toolchainDirectory, directDependencies), false)
+  } finally {
+    console.error = originalConsoleError
+  }
+
+  assert.deepEqual(diagnostics, [`LikeC4 CLI entry is missing at '${cliEntryPath}'.`])
 })
 
 test('hashes files reached through symlinked directories and files, including additions and removals', async t => {

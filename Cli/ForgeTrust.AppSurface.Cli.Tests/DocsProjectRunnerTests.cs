@@ -92,6 +92,52 @@ public sealed class DocsProjectRunnerTests : IDisposable
     }
 
     [Fact]
+    public async Task ReceiptFromAnotherLaunchDisposesTheConsumingProcessBeforeExport()
+    {
+        await WriteHandoffAsync(EligibleHandoff() with { RunId = "unrelated-run" });
+        var launcher = new ProjectLauncher(HandoffPath);
+        var exporter = new Exporter(writeArchive: true);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateRunner(exporter, launcher).ExportAsync(Args([]), CancellationToken.None));
+
+        Assert.Contains("run identity", failure.Message, StringComparison.Ordinal);
+        Assert.Null(exporter.Context);
+        Assert.True(launcher.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task CancellationWhileReadingTheReceiptDisposesTheConsumingProcess()
+    {
+        using var cancellation = new CancellationTokenSource();
+        await WriteHandoffAsync(EligibleHandoff());
+        var launcher = new ProjectLauncher(HandoffPath, cancellation.Cancel);
+        var exporter = new Exporter(writeArchive: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CreateRunner(exporter, launcher).ExportAsync(Args([]), cancellation.Token));
+
+        Assert.Null(exporter.Context);
+        Assert.True(launcher.Process.Disposed);
+    }
+
+    [Fact]
+    public async Task StartupDeadlineIncludesTheConsumingProjectLaunch()
+    {
+        await WriteHandoffAsync(EligibleHandoff());
+        var launcher = new ProjectLauncher(HandoffPath, () => Thread.Sleep(TimeSpan.FromMilliseconds(25)));
+        var exporter = new Exporter(writeArchive: true);
+
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            CreateRunner(exporter, launcher).ExportAsync(
+                Args([], startupTimeout: TimeSpan.FromMilliseconds(1)),
+                CancellationToken.None));
+
+        Assert.Null(exporter.Context);
+        Assert.True(launcher.Process.Disposed);
+    }
+
+    [Fact]
     public async Task ExportThatOmitsTheReleaseManifestFailsAndDisposesTheConsumingProcess()
     {
         await WriteHandoffAsync(EligibleHandoff());
@@ -174,9 +220,17 @@ public sealed class DocsProjectRunnerTests : IDisposable
             NoOpAppSurfaceDocsExportContextConfigurator.Instance,
             launcher);
 
-    private AppSurfaceDocsExportArgs Args(string[] arguments, bool explicitSeeds = false, string? environment = null)
+    private AppSurfaceDocsExportArgs Args(
+        string[] arguments,
+        bool explicitSeeds = false,
+        string? environment = null,
+        TimeSpan? startupTimeout = null)
     {
-        var host = new AppSurfaceDocsHostArgs(_root.FullName, arguments, TimeSpan.FromSeconds(10), environment)
+        var host = new AppSurfaceDocsHostArgs(
+            _root.FullName,
+            arguments,
+            startupTimeout ?? TimeSpan.FromSeconds(10),
+            environment)
         {
             ProjectLaunch = new AppSurfaceDocsProjectLaunch(
                 TestPathUtils.PathUnder(_root.FullName, "consumer.csproj"), "net10.0", Instance)
@@ -240,7 +294,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
             throw new InvalidOperationException("The project exporter unexpectedly selected a standalone host.");
     }
 
-    private sealed class ProjectLauncher(string handoffPath) : IAppSurfaceDocsProjectHostLauncher
+    private sealed class ProjectLauncher(string handoffPath, Action? onStart = null) : IAppSurfaceDocsProjectHostLauncher
     {
         internal ProjectProcess Process { get; } = new(handoffPath);
         internal string? EnvironmentName { get; private set; }
@@ -258,6 +312,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
             Mode = handoffMode;
             InstanceName = instanceName;
             StrictHarvest = strictHarvest;
+            onStart?.Invoke();
             return Task.FromResult<IAppSurfaceDocsProjectHostProcess>(Process);
         }
     }

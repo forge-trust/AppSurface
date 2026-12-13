@@ -23,14 +23,6 @@ const packageManifestPath = path.join(assetsDirectory, 'package.json')
 const packageLockPath = path.join(assetsDirectory, 'package-lock.json')
 const viewerEntryPath = path.join(assetsDirectory, 'src', 'viewer-entry.mjs')
 const generatedManifestName = 'manifest.json'
-const expectedVersions = {
-  '@fontsource-variable/ibm-plex-sans': '5.3.1',
-  esbuild: '0.28.1',
-  likec4: '1.61.1',
-  motion: '14.14.0',
-  react: '19.3.1',
-  'react-dom': '19.3.1',
-}
 const excludedModelDirectories = new Set(['.git', 'bin', 'node_modules', 'obj'])
 const lockWaitMilliseconds = 30 * 60 * 1000
 const lockPollMilliseconds = 500
@@ -404,15 +396,33 @@ async function readCacheJson(filePath) {
   }
 }
 
-async function isToolchainReady(toolchainDirectory, toolchainHash) {
+async function findToolchainValidationIssue(toolchainDirectory, directDependencies, readPackageInfo) {
+  for (const [packageName, expectedVersion] of Object.entries(directDependencies)) {
+    const packagePath = path.join(toolchainDirectory, 'node_modules', packageName, 'package.json')
+    const packageInfo = await readPackageInfo(packagePath)
+    if (packageInfo?.version !== expectedVersion) {
+      return {
+        kind: 'package-version',
+        packageName,
+        expectedVersion,
+        actualVersion: packageInfo?.version,
+      }
+    }
+  }
+
+  const likeC4EntryPath = path.join(toolchainDirectory, 'node_modules', 'likec4', 'bin', 'likec4.mjs')
+  if (!await fileExists(likeC4EntryPath)) {
+    return { kind: 'likec4-entry', entryPath: likeC4EntryPath }
+  }
+
+  return null
+}
+
+async function isToolchainReady(toolchainDirectory, toolchainHash, directDependencies) {
   const marker = await readCacheJson(path.join(toolchainDirectory, '.appsurface-likec4-ready.json'))
   if (marker?.toolchainHash !== toolchainHash) return false
-  for (const [packageName, expectedVersion] of Object.entries(expectedVersions)) {
-    const packagePath = path.join(toolchainDirectory, 'node_modules', packageName, 'package.json')
-    const packageInfo = await readCacheJson(packagePath)
-    if (packageInfo?.version !== expectedVersion) return false
-  }
-  return fileExists(path.join(toolchainDirectory, 'node_modules', 'likec4', 'bin', 'likec4.mjs'))
+  const issue = await findToolchainValidationIssue(toolchainDirectory, directDependencies, readCacheJson)
+  return issue === null
 }
 
 async function removeIncompleteToolchain(toolchainDirectory, toolchainHash) {
@@ -433,6 +443,10 @@ async function acquireToolchain(request) {
   const npmVersion = npmVersionResult.standardOutput.trim()
   const lockBytes = await readFile(packageLockPath)
   const packageBytes = await readFile(packageManifestPath)
+  const directDependencies = JSON.parse(packageBytes.toString('utf8')).dependencies
+  if (typeof directDependencies?.likec4 !== 'string') {
+    fail(`The LikeC4 assets package manifest must declare a direct LikeC4 dependency at '${packageManifestPath}'.`)
+  }
   const platformIdentity = [
     process.platform,
     process.arch,
@@ -448,7 +462,7 @@ async function acquireToolchain(request) {
   const toolchainDirectory = path.join(request.cacheRoot, 'toolchains', toolchainHash)
 
   return withDirectoryLock(path.join(request.cacheRoot, 'locks', `toolchain-${toolchainHash}`), async () => {
-    if (await isToolchainReady(toolchainDirectory, toolchainHash)) {
+    if (await isToolchainReady(toolchainDirectory, toolchainHash, directDependencies)) {
       console.log(`Using prewarmed LikeC4 toolchain ${toolchainHash}.`)
       return { toolchainDirectory, toolchainHash }
     }
@@ -464,10 +478,10 @@ async function acquireToolchain(request) {
     try {
       await writeFile(path.join(stagingDirectory, 'package.json'), packageBytes)
       await writeFile(path.join(stagingDirectory, 'package-lock.json'), lockBytes)
-      console.log(`Restoring pinned LikeC4 toolchain ${expectedVersions.likec4}.`)
+      console.log(`Restoring pinned LikeC4 toolchain ${directDependencies.likec4}.`)
       await runProcess(npm.executable, [...npm.prefix, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stagingDirectory })
 
-      if (!await verifyToolchainVersions(stagingDirectory)) {
+      if (!await verifyToolchainVersions(stagingDirectory, directDependencies)) {
         fail('npm ci completed, but the installed LikeC4 toolchain does not match its pinned package versions.')
       }
 
@@ -486,16 +500,17 @@ async function acquireToolchain(request) {
   })
 }
 
-async function verifyToolchainVersions(toolchainDirectory) {
-  for (const [packageName, expectedVersion] of Object.entries(expectedVersions)) {
-    const packagePath = path.join(toolchainDirectory, 'node_modules', packageName, 'package.json')
-    const packageInfo = JSON.parse(await readFile(packagePath, 'utf8'))
-    if (packageInfo.version !== expectedVersion) {
-      console.error(`Expected ${packageName}@${expectedVersion}, found ${packageInfo.version}.`)
-      return false
-    }
+async function verifyToolchainVersions(toolchainDirectory, directDependencies) {
+  const issue = await findToolchainValidationIssue(toolchainDirectory, directDependencies, async packagePath =>
+    JSON.parse(await readFile(packagePath, 'utf8')))
+  if (!issue) return true
+
+  if (issue.kind === 'package-version') {
+    console.error(`Expected ${issue.packageName}@${issue.expectedVersion}, found ${issue.actualVersion ?? 'missing version'}.`)
+  } else {
+    console.error(`LikeC4 CLI entry is missing at '${issue.entryPath}'.`)
   }
-  return fileExists(path.join(toolchainDirectory, 'node_modules', 'likec4', 'bin', 'likec4.mjs'))
+  return false
 }
 
 async function listWorkspaceFiles(workspaceRoot) {
@@ -864,4 +879,5 @@ export {
   ownerIsStale,
   removeIncompleteToolchain,
   resolveNpmInvocation,
+  verifyToolchainVersions,
 }

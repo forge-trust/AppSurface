@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Docs.Services;
 
@@ -32,7 +33,7 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 throw new InvalidOperationException("An AppSurface Docs Markdown fence provider registration resolved to null.");
             }
 
-            if (!AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(provider.Id))
+            if (!DocFenceModule.IsProviderId(provider.Id))
             {
                 throw new InvalidOperationException(
                     $"Markdown fence provider IDs must be 1-64 route-safe ASCII characters. Provider type '{provider.GetType().FullName}' has an invalid ID.");
@@ -120,8 +121,8 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
             {
                 if (frames.Count < MaximumDirectiveNestingDepth)
                 {
-                    _providersByDirective.TryGetValue(directive, out var provider);
-                    frames.Add(new FenceFrame(lineIndex, directive, arguments, provider));
+                    _providersByDirective.TryGetValue(directive, out var openingProvider);
+                    frames.Add(new FenceFrame(lineIndex, directive, arguments, openingProvider));
                 }
 
                 continue;
@@ -134,97 +135,33 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
 
             var frame = frames[^1];
             frames.RemoveAt(frames.Count - 1);
-            if (frame.Provider is null)
+            if (frame.Provider is not { } provider)
             {
                 continue;
             }
 
+            var context = new AppSurfaceDocsMarkdownFenceContext(
+                frame.Directive,
+                frame.Arguments,
+                sourcePath,
+                sourceLineOffset + frame.OpeningLineIndex + 1,
+                Instance);
+            var (mount, fenceDiagnostics) = RenderClosedFence(provider, context);
+            diagnostics.AddRange(fenceDiagnostics);
             clearOpeningLines.Add(frame.OpeningLineIndex);
-            var sourceLine = sourceLineOffset + frame.OpeningLineIndex + 1;
-            AppSurfaceDocsMarkdownFenceRenderResult? renderResult;
-            try
+            if (mount is null)
             {
-                renderResult = frame.Provider.Render(
-                    new AppSurfaceDocsMarkdownFenceContext(
-                        frame.Directive,
-                        frame.Arguments,
-                        sourcePath,
-                        sourceLine,
-                        Instance));
-            }
-            catch (Exception exception)
-            {
-                diagnostics.Add(CreateProviderFailureDiagnostic(frame.Provider, sourcePath, sourceLine, exception));
                 closingPlaceholders[lineIndex] = string.Empty;
-                continue;
             }
-
-            if (renderResult is null)
+            else
             {
-                diagnostics.Add(CreateProtocolDiagnostic(
-                    frame.Provider,
-                    sourcePath,
-                    sourceLine,
-                    "provider_returned_null",
-                    "The Markdown fence provider returned no render result.",
-                    "The provider did not return the required result object.",
-                    "Return a render result with either a valid payload and module asset or a source diagnostic."));
-                closingPlaceholders[lineIndex] = string.Empty;
-                continue;
+                mounts.Add(mount);
+                closingPlaceholders[lineIndex] = BuildPlaceholder(mount.PlaceholderToken);
             }
-
-            foreach (var diagnostic in renderResult.Diagnostics ?? [])
-            {
-                diagnostics.Add(ToHarvestDiagnostic(frame.Provider, sourcePath, sourceLine, diagnostic));
-            }
-
-            if (renderResult.Payload is null || renderResult.ModuleAsset is null)
-            {
-                if (renderResult.Payload is not null || renderResult.ModuleAsset is not null)
-                {
-                    diagnostics.Add(CreateProtocolDiagnostic(
-                        frame.Provider,
-                        sourcePath,
-                        sourceLine,
-                        "incomplete_render_result",
-                        "The Markdown fence provider returned only part of a viewer mount.",
-                        "A trusted mount requires both an opaque payload and a module asset reference.",
-                        "Return both values for a mount or return neither value when the fence should remain a caption."));
-                }
-
-                closingPlaceholders[lineIndex] = string.Empty;
-                continue;
-            }
-
-            if (renderResult.Payload.Length > MaximumPayloadLength
-                || !AppSurfaceDocsMarkdownFenceProtocol.IsRouteSafeIdentifier(renderResult.ModuleAsset.AssetId, maximumLength: 128))
-            {
-                diagnostics.Add(CreateProtocolDiagnostic(
-                    frame.Provider,
-                    sourcePath,
-                    sourceLine,
-                    "invalid_mount_data",
-                    "The Markdown fence provider returned mount data that cannot be safely published.",
-                    "The payload exceeded its size bound or the asset identifier was not route-safe.",
-                    "Return a payload of at most 1 MiB and an asset ID containing only ASCII letters, digits, hyphens, or underscores."));
-                closingPlaceholders[lineIndex] = string.Empty;
-                continue;
-            }
-
-            var placeholderToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
-            var assetPath = _docsUrlBuilder.BuildMarkdownFenceAssetUrl(frame.Provider.Id, renderResult.ModuleAsset.AssetId);
-            mounts.Add(new AppSurfaceDocsMarkdownFenceMount(
-                placeholderToken,
-                frame.Provider.Id,
-                renderResult.ModuleAsset.AssetId,
-                assetPath,
-                renderResult.Payload));
-            closingPlaceholders[lineIndex] = BuildPlaceholder(placeholderToken);
         }
 
         foreach (var frame in frames.Where(frame => frame.Provider is not null))
         {
-            clearOpeningLines.Remove(frame.OpeningLineIndex);
             diagnostics.Add(CreateProtocolDiagnostic(
                 frame.Provider!,
                 sourcePath,
@@ -266,6 +203,80 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
             transformed.ToString(),
             mounts,
             diagnostics);
+    }
+
+    /// <summary>Invokes one matched provider and validates its mount independently of Markdown line edits.</summary>
+    private (AppSurfaceDocsMarkdownFenceMount? Mount, IReadOnlyList<DocHarvestDiagnostic> Diagnostics) RenderClosedFence(
+        IAppSurfaceDocsMarkdownFenceProvider provider,
+        AppSurfaceDocsMarkdownFenceContext context)
+    {
+        AppSurfaceDocsMarkdownFenceRenderResult? renderResult;
+        try
+        {
+            renderResult = provider.Render(context);
+        }
+        catch (Exception exception)
+        {
+            return (null, [CreateProviderFailureDiagnostic(provider, context.SourcePath, context.SourceLine, exception)]);
+        }
+
+        if (renderResult is null)
+        {
+            return (null, [CreateProtocolDiagnostic(
+                provider,
+                context.SourcePath,
+                context.SourceLine,
+                "provider_returned_null",
+                "The Markdown fence provider returned no render result.",
+                "The provider did not return the required result object.",
+                "Return a render result with either a valid payload and module asset or a source diagnostic.")]);
+        }
+
+        var diagnostics = new List<DocHarvestDiagnostic>();
+        foreach (var diagnostic in renderResult.Diagnostics ?? [])
+        {
+            diagnostics.Add(ToHarvestDiagnostic(provider, context.SourcePath, context.SourceLine, diagnostic));
+        }
+
+        if (renderResult.Payload is null || renderResult.ModuleAsset is null)
+        {
+            if (renderResult.Payload is not null || renderResult.ModuleAsset is not null)
+            {
+                diagnostics.Add(CreateProtocolDiagnostic(
+                    provider,
+                    context.SourcePath,
+                    context.SourceLine,
+                    "incomplete_render_result",
+                    "The Markdown fence provider returned only part of a viewer mount.",
+                    "A trusted mount requires both an opaque payload and a module asset reference.",
+                    "Return both values for a mount or return neither value when the fence should remain a caption."));
+            }
+
+            return (null, diagnostics);
+        }
+
+        if (renderResult.Payload.Length > MaximumPayloadLength
+            || !DocFenceModule.IsAssetId(renderResult.ModuleAsset.AssetId))
+        {
+            diagnostics.Add(CreateProtocolDiagnostic(
+                provider,
+                context.SourcePath,
+                context.SourceLine,
+                "invalid_mount_data",
+                "The Markdown fence provider returned mount data that cannot be safely published.",
+                "The payload exceeded its size bound or the asset identifier was not route-safe.",
+                "Return a payload of at most 1 MiB and an asset ID containing only ASCII letters, digits, hyphens, or underscores."));
+            return (null, diagnostics);
+        }
+
+        var assetId = renderResult.ModuleAsset.AssetId;
+        var mount = new AppSurfaceDocsMarkdownFenceMount(
+            Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant(),
+            provider.Id,
+            assetId,
+            _docsUrlBuilder.BuildMarkdownFenceAssetUrl(provider.Id, assetId),
+            renderResult.Payload);
+        return (mount, diagnostics);
     }
 
     internal static AppSurfaceDocsMarkdownFenceMaterializedContent MaterializeAfterSanitization(

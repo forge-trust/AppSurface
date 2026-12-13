@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs.Services;
+using ForgeTrust.AppSurface.ReleaseContracts;
 using ForgeTrust.AppSurface.Web;
 using ForgeTrust.RazorWire;
 using Microsoft.AspNetCore.Authorization;
@@ -563,7 +564,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         var currentMarkdownDownloadPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(docsUrlBuilder.CurrentDocsRootPath, "_markdown/{*path}"));
         var currentMarkdownFenceAssetPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(
             docsUrlBuilder.CurrentDocsRootPath,
-            "_fence-assets/{providerId}/{assetId}.js"));
+            DocFenceModule.RoutePattern));
         var currentDetailsPattern = TrimLeadingSlash(DocsUrlBuilder.JoinPath(docsUrlBuilder.CurrentDocsRootPath, "{*path}"));
 
         if (ShouldMapRootDocsRedirect(context, docsUrlBuilder))
@@ -888,7 +889,7 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
         var markdown = TrimLeadingSlash(DocsUrlBuilder.JoinPath(urls.CurrentDocsRootPath, "_markdown/{*path}"));
         var markdownFenceAsset = TrimLeadingSlash(DocsUrlBuilder.JoinPath(
             urls.CurrentDocsRootPath,
-            "_fence-assets/{providerId}/{assetId}.js"));
+            DocFenceModule.RoutePattern));
         var details = TrimLeadingSlash(DocsUrlBuilder.JoinPath(urls.CurrentDocsRootPath, "{*path}"));
 
         MapNamedControllerRoute(

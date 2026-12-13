@@ -57,7 +57,9 @@
         ?? [];
     var isTypedCSharpNamespace = Model.CSharpRenderKind == ForgeTrust.AppSurface.Docs.Models.CSharpRenderKind.TypedNamespace
                                  && Model.Document.CSharpNamespaceDocument is not null;
-    var documentContent = isTypedCSharpNamespace ? string.Empty : ResolveGeneratedContentHrefs(Model.Document.Content);
+    var documentContent = isTypedCSharpNamespace
+        ? string.Empty
+        : ResolveGeneratedContentHrefs(Model.Document.Content, docsUrlBuilder.CurrentDocsRootPath);
     var visibleDocumentContent = ForgeTrust.AppSurface.Docs.Services.AppSurfaceDocsHeadingSuppressor.SuppressLeadingMarkdownH1(
         documentContent,
         shellOwnsH1: true);
@@ -80,12 +82,7 @@
         System.Text.RegularExpressions.RegexOptions.IgnoreCase
         | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
 
-    private static readonly System.Text.RegularExpressions.Regex TrustedFenceModuleScriptRegex = new(
-        """<script type="module" src="(?<href>/[^"]*?/_fence-assets/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.js)" data-appsurfacedocs-fence-provider="[A-Za-z0-9_-]+" data-appsurfacedocs-fence-asset="[A-Za-z0-9_-]+"></script>""",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase
-        | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
-
-    private string ResolveGeneratedContentHrefs(string content)
+    private string ResolveGeneratedContentHrefs(string content, string docsRootPath)
     {
         if (string.IsNullOrEmpty(content) || !Context.Request.PathBase.HasValue)
         {
@@ -114,21 +111,8 @@
                 });
         }
 
-        if (resolvedContent.IndexOf("data-appsurfacedocs-fence-provider", StringComparison.Ordinal) < 0
-            || !TrustedFenceModuleScriptRegex.IsMatch(resolvedContent))
-        {
-            return resolvedContent;
-        }
-
-        return TrustedFenceModuleScriptRegex.Replace(
-            resolvedContent,
-            match =>
-            {
-                var encodedHref = match.Groups["href"].Value;
-                var href = System.Net.WebUtility.HtmlDecode(encodedHref);
-                var resolvedHref = Url.PathBaseAware(href);
-                return match.Value.Replace(encodedHref, System.Net.WebUtility.HtmlEncode(resolvedHref), StringComparison.Ordinal);
-            });
+        return ForgeTrust.AppSurface.Docs.Services.DocContentLinkRewriter.PrefixPathBaseForFenceModules(
+            resolvedContent, docsRootPath, href => Url.PathBaseAware(href));
     }
 }
 

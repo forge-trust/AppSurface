@@ -4,13 +4,13 @@ namespace ForgeTrust.AppSurface.ReleaseContracts;
 public static class DocFenceArchiveModule
 {
     /// <summary>The selector for a build-owned Docs fence module script.</summary>
-    public const string Selector = "script[type=module][data-appsurfacedocs-fence-provider][data-appsurfacedocs-fence-asset]";
+    public const string Selector = DocFenceModule.Selector;
 
     /// <summary>The script attribute containing the compiled fence provider identifier.</summary>
-    public const string ProviderAttribute = "data-appsurfacedocs-fence-provider";
+    public const string ProviderAttribute = DocFenceModule.ProviderAttribute;
 
     /// <summary>The script attribute containing the compiled module asset identifier.</summary>
-    public const string AssetAttribute = "data-appsurfacedocs-fence-asset";
+    public const string AssetAttribute = DocFenceModule.AssetAttribute;
 
     /// <summary>Identifies the reserved archive path shape for a compiled Docs fence module.</summary>
     /// <param name="member">An archive-root-relative path using slash separators.</param>
@@ -19,10 +19,10 @@ public static class DocFenceArchiveModule
     {
         var segments = member.Split('/');
         return segments.Length >= 3
-               && string.Equals(segments[^3], "_fence-assets", StringComparison.Ordinal)
-               && IsIdentifier(segments[^2], 64)
-               && segments[^1].EndsWith(".js", StringComparison.Ordinal)
-               && IsIdentifier(segments[^1][..^3], 128);
+               && string.Equals(segments[^3], DocFenceModule.RouteSegment, StringComparison.Ordinal)
+               && DocFenceModule.IsProviderId(segments[^2])
+               && segments[^1].EndsWith(DocFenceModule.FileExtension, StringComparison.Ordinal)
+               && DocFenceModule.IsAssetId(segments[^1][..^DocFenceModule.FileExtension.Length]);
     }
 
     /// <summary>Returns the browser SHA-256 integrity value for a manifest-covered module in the same mount.</summary>
@@ -42,14 +42,14 @@ public static class DocFenceArchiveModule
         var prefix = mount.TrimEnd('/') + "/";
         if (source is null
             || !source.StartsWith(prefix, StringComparison.Ordinal)
-            || !IsIdentifier(providerId, 64)
-            || !IsIdentifier(assetId, 128))
+            || !DocFenceModule.IsProviderId(providerId)
+            || !DocFenceModule.IsAssetId(assetId))
         {
             return null;
         }
 
         var member = source[prefix.Length..];
-        var modulePath = $"_fence-assets/{providerId}/{assetId}.js";
+        var modulePath = DocFenceModule.RelativePath(providerId, assetId);
         if ((!string.Equals(member, modulePath, StringComparison.Ordinal)
              && !member.EndsWith("/" + modulePath, StringComparison.Ordinal))
             || member.IndexOfAny(['\\', '%', '?', '#']) >= 0
@@ -63,9 +63,4 @@ public static class DocFenceArchiveModule
             ? "sha256-" + Convert.ToBase64String(Convert.FromHexString(digest))
             : null;
     }
-
-    private static bool IsIdentifier(string? value, int maximumLength) =>
-        !string.IsNullOrEmpty(value)
-        && value.Length <= maximumLength
-        && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
 }

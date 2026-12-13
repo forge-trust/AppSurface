@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.ReleaseContracts;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -47,23 +48,16 @@ public interface IAppSurfaceDocsMarkdownFenceProvider
 public static class AppSurfaceDocsMarkdownFenceProtocol
 {
     /// <summary>The data attribute that carries a stable provider identifier on mounts and module scripts.</summary>
-    public const string ProviderAttribute = "data-appsurfacedocs-fence-provider";
+    public const string ProviderAttribute = DocFenceModule.ProviderAttribute;
 
     /// <summary>The data attribute that carries a stable asset identifier on mounts and module scripts.</summary>
-    public const string AssetAttribute = "data-appsurfacedocs-fence-asset";
+    public const string AssetAttribute = DocFenceModule.AssetAttribute;
 
     /// <summary>The data attribute that carries an opaque provider payload on trusted mounts.</summary>
     public const string PayloadAttribute = "data-appsurfacedocs-fence-payload";
 
     /// <summary>The inert attribute used only to locate server-issued placeholders after sanitization.</summary>
     internal const string PlaceholderAttribute = "data-appsurfacedocs-fence-placeholder";
-
-    internal static bool IsRouteSafeIdentifier(string? value, int maximumLength = 64)
-    {
-        return !string.IsNullOrEmpty(value)
-               && value.Length <= maximumLength
-               && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
-    }
 }
 
 /// <summary>Describes the source location and selected Docs instance for one authored fence.</summary>
