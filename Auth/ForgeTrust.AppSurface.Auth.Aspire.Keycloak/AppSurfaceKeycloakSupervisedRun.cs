@@ -691,7 +691,8 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         SupervisedKeycloakOwnership ownership, string anchorId, CancellationToken ct)
     {
         var serverMounts = new List<OwnedMount> { Mount(ServerPrivate), Mount(Public) };
-        if (ownership.Active.VolumeName is { } volume) serverMounts.Add(new(volume, ServerDataDirectory, true, true));
+        if (ownership.Active.VolumeName is { } volume)
+            serverMounts.Add(new(volume, ServerDataDirectory, Writable: true, Volume: true));
         var transport = _transportOrigin;
         var frontend = _options.Authority?.GetLeftPart(UriPartial.Authority) ?? transport;
         var serverCertificate = _useHistoricalServerUser ? HistoricalCertificate : PublicCertificate;
@@ -705,7 +706,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         if (frontend != transport) serverArgs.Add("--hostname-admin=" + transport);
         if (_theme is not null)
         {
-            serverMounts.Add(new(_theme.SourceDirectory, _theme.ContainerDirectory, false, false));
+            serverMounts.Add(new(_theme.SourceDirectory, _theme.ContainerDirectory, Writable: false, Volume: false));
             serverArgs.AddRange(["--spi-theme--static-max-age=-1", "--spi-theme--cache-themes=false", "--spi-theme--cache-templates=false"]);
         }
         var server = await ownership.StartServerAsync(anchorId, _keycloakImage, serverMounts, serverArgs,
@@ -808,7 +809,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     { State = new ResourceStateSnapshot(running ? KnownResourceStates.Running : KnownResourceStates.Exited, null), ExitCode = exit });
 
     private OwnedMount Mount(MountDirectory directory, bool writable = false) =>
-        new(directory.HostPath(RunDirectory), directory.ContainerDirectory, writable, false);
+        new(directory.HostPath(RunDirectory), directory.ContainerDirectory, Writable: writable, Volume: false);
     private Task ObserveLifecycleAsync(string phase, CancellationToken ct) => LifecycleObservation?.Invoke(phase, ct) ?? Task.CompletedTask;
 
     private HttpClient Http() => _httpClient is not null

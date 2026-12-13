@@ -197,7 +197,7 @@ internal sealed class SupervisedKeycloakOwnership(
     internal async Task InitializeNewVolumeAsync(string volume, CancellationToken ct)
     {
         var container = await StartIsolatedVolumeHelperAsync(VolumeInitializationRole,
-            new(volume, KeycloakVolumeIncarnation.VolumeRoot, true, true),
+            new(volume, KeycloakVolumeIncarnation.VolumeRoot, Writable: true, Volume: true),
             [KeycloakWorkerProtocol.InitializeVolume, SupervisedKeycloakContainerProfile.UserId()], ct);
         var id = container.Id!;
         if (await docker.RunAsync(ct, "wait", id) != "0") throw UnverifiedInventory();
@@ -331,7 +331,7 @@ internal sealed class SupervisedKeycloakOwnership(
         CancellationToken ct) where T : class
     {
         var observer = await StartIsolatedVolumeHelperAsync(VolumeObservationRole,
-            new(volume.Mountpoint, KeycloakVolumeIncarnation.VolumeRoot, false, false), [command], ct);
+            new(volume.Mountpoint, KeycloakVolumeIncarnation.VolumeRoot, Writable: false, Volume: false), [command], ct);
         var id = observer.Id!;
         if (await docker.RunAsync(ct, "wait", id) != "0") throw UnverifiedInventory();
         var text = await docker.RunAsync(ct, "logs", id);
@@ -355,7 +355,8 @@ internal sealed class SupervisedKeycloakOwnership(
         });
     }
 
-    private OwnedMount WorkerMount() => new(Worker.HostPath(Active.RunRoot), Worker.ContainerDirectory, false, false);
+    private OwnedMount WorkerMount() =>
+        new(Worker.HostPath(Active.RunRoot), Worker.ContainerDirectory, Writable: false, Volume: false);
 
     private static QualifiedOwnershipFailure UnverifiedInventory() => new("StoppedInventoryUnverified");
 
