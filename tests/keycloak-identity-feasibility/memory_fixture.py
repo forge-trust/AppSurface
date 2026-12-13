@@ -19,6 +19,9 @@ from replay_environment import (commit_active_marker_clear, docker_endpoint, is_
 LABEL = "issue888-supervised"
 STOP_LIMIT = 30.0
 MEMORY_FIXTURE_ROOT_PARENT = Path("/private/tmp")
+# The runtime, stopped observer, and cleanup share these receipt names.
+MEMORY_FIXTURE_RUN_PREFIX = "i888-memory-run-"
+MEMORY_FIXTURE_CONTAINER_PREFIX = "appsurface-issue888-memory-"
 MEMORY_READER_ASSEMBLY = "ForgeTrust.AppSurface.Auth.Keycloak.Tests"
 INJECTED_STOP_OBSERVER_EXIT_CODE = 75
 INJECTED_STOP_OBSERVER_OUTPUT = {
@@ -256,7 +259,7 @@ def observe_stop(path: Path, deadline: float) -> int:
     observation = json.loads(path.read_text())
     config = observation["config"]
     root = Path(config["root"])
-    if (root.parent != MEMORY_FIXTURE_ROOT_PARENT or not root.name.startswith("i888-memory-run-")
+    if (root.parent != MEMORY_FIXTURE_ROOT_PARENT or not root.name.startswith(MEMORY_FIXTURE_RUN_PREFIX)
             or root.stat().st_uid != os.getuid()):
         raise ValueError("unqualified observation root")
     with open_existing_owner_lock(root) as contender:

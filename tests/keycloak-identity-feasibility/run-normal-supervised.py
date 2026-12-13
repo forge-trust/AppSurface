@@ -19,7 +19,8 @@ from typing import Callable, Optional, TextIO, Union
 import urllib.request
 import uuid
 
-from replay_environment import (NORMAL_REPLAY_APPHOST_DLL, NORMAL_REPLAY_CLOSURE_DIRECTORIES, JsonReceiptSnapshot,
+from replay_environment import (NORMAL_REPLAY_APPHOST_DLL, NORMAL_REPLAY_CLOSURE_DIRECTORIES,
+                                NORMAL_REPLAY_RUN_PREFIX, NORMAL_REPLAY_VOLUME_PREFIX, JsonReceiptSnapshot,
                                 docker_endpoint, dotnet_host,
                                 is_full_container_id, is_stopped_container_state, is_stopped_process_census,
                                 is_successful_preparation,
@@ -372,10 +373,10 @@ def main():
     client_id = 'appsurface-web' if neutral else 'skoolit-web' if a.acceptance else 'sample-web'
     callback = '/signin-appsurface-oidc' if neutral else '/signin-oidc'
     signed_out_callback = '/signout-callback-appsurface-oidc' if neutral else '/signout-callback-oidc'
-    root=Path(tempfile.mkdtemp(prefix='i888-normal-run-',dir='/private/tmp'))
+    root = Path(tempfile.mkdtemp(prefix=NORMAL_REPLAY_RUN_PREFIX, dir='/private/tmp'))
     leases=root/'leases';leases.mkdir()
     nuget=root/'nuget';nuget.mkdir()
-    volume='appsurface-issue888-normal-'+uuid.uuid4().hex
+    volume = NORMAL_REPLAY_VOLUME_PREFIX + uuid.uuid4().hex
     docker=['docker','--host',endpoint]
     fixture_secrets = {name: secrets.token_urlsafe(32) for name in ('admin', 'client', 'user', 'broker')}
     cases=[];checks=[];fault=None

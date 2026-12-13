@@ -34,7 +34,7 @@ def main():
         raise ValueError("not the expected failed observer fixture")
     root = Path(failed["runtimeRoot"])
     if (root.is_symlink() or root.resolve() != root or root.parent != boundary.MEMORY_FIXTURE_ROOT_PARENT
-            or not root.name.startswith("i888-memory-run-") or root.stat().st_uid != os.getuid()):
+            or not root.name.startswith(boundary.MEMORY_FIXTURE_RUN_PREFIX) or root.stat().st_uid != os.getuid()):
         raise ValueError("unqualified private fixture root")
     observation = json.loads((root / "stopped-observation.json").read_text())
     expected_lock = failed.get("ownerLockIdentity")
@@ -44,7 +44,7 @@ def main():
     resources = observation["resources"]
     if (not observation["injectObserverFailure"] or config["root"] != str(root)
             or config["privateInput"] != str(root / "private-input.json")
-            or config["name"] != "appsurface-issue888-memory-" + config["runId"]
+            or config["name"] != boundary.MEMORY_FIXTURE_CONTAINER_PREFIX + config["runId"]
             or config["daemonId"] != failed["daemonId"] or len(resources) != 4):
         raise ValueError("fixture identity changed")
     names = {config["name"] + suffix for suffix in ("", "-worker", "-web", "-foreign")}

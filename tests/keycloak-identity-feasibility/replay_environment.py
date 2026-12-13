@@ -19,6 +19,9 @@ SDK_VERSION = '10.0.402'  # Qualified SDK for the retained replay fixtures.
 NORMAL_REPLAY_APPHOST_ASSEMBLY = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests'
 NORMAL_REPLAY_APPHOST_DLL = f'{NORMAL_REPLAY_APPHOST_ASSEMBLY}.dll'
 NORMAL_REPLAY_CLOSURE_DIRECTORIES = ('host', 'payload', 'browser', 'dcp', 'dashboard')
+# The stopped-fixture cleanup recognizes these names in normal replay receipts.
+NORMAL_REPLAY_RUN_PREFIX = 'i888-normal-run-'
+NORMAL_REPLAY_VOLUME_PREFIX = 'appsurface-issue888-normal-'
 FIXTURE_SDK_IMAGE = 'mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b'
 KEYCLOAK_FIXTURE_REPOSITORY = 'quay.io/keycloak/keycloak'
 KEYCLOAK_FIXTURE_RELEASE = '26.7.2'

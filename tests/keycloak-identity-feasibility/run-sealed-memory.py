@@ -125,14 +125,16 @@ def main():
     probe_source_path = source_folder + "/Program.cs"
     expected_probe_source = (Path(__file__).parent / probe_source_path).read_bytes()
     expected_probe_source_sha256 = hashlib.sha256(expected_probe_source).hexdigest()
-    root = Path(tempfile.mkdtemp(prefix="i888-memory-run-", dir=boundary.MEMORY_FIXTURE_ROOT_PARENT)).resolve()
+    root = Path(tempfile.mkdtemp(
+        prefix=boundary.MEMORY_FIXTURE_RUN_PREFIX, dir=boundary.MEMORY_FIXTURE_ROOT_PARENT,
+    )).resolve()
     shutil.copytree(prepared / "code", root / "code")
     for name in ("state", "empty-nuget"):
         (root / name).mkdir(mode=0o700)
     args.evidence.mkdir(parents=True, exist_ok=False)
     docker = boundary.Docker()
     run_id = uuid.uuid4().hex
-    config = {"root": str(root), "runId": run_id, "name": "appsurface-issue888-memory-" + run_id,
+    config = {"root": str(root), "runId": run_id, "name": boundary.MEMORY_FIXTURE_CONTAINER_PREFIX + run_id,
               "scenario": "memory", "daemonId": docker.daemon(), "imageId": docker.inspect(boundary.SDK)["Id"]}
     checks = []
     identifier = None

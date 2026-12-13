@@ -11,7 +11,8 @@ import subprocess
 import sys
 import time
 
-from replay_environment import (CleanupProgress, docker_endpoint, is_full_container_id, is_stopped_container_state,
+from replay_environment import (NORMAL_REPLAY_RUN_PREFIX, NORMAL_REPLAY_VOLUME_PREFIX, CleanupProgress,
+                                docker_endpoint, is_full_container_id, is_stopped_container_state,
                                 parse_owned_container_inspect, parse_single_inspect, read_json_receipt,
                                 supervised_lease_directory)
 
@@ -175,7 +176,8 @@ def main():
     r = receipt.value
     root = Path(r['root'])
     volume = r['volume']
-    if root.parent!=FIXTURE_ROOT_PARENT or root.resolve()!=root or root.is_symlink() or not root.name.startswith('i888-normal-run-') or root.stat().st_uid!=os.getuid():
+    if (root.parent != FIXTURE_ROOT_PARENT or root.resolve() != root or root.is_symlink()
+            or not root.name.startswith(NORMAL_REPLAY_RUN_PREFIX) or root.stat().st_uid != os.getuid()):
         raise ValueError('unqualified fixture root')
     legacy = r.get('legacyBootstrap')
     if legacy:
@@ -184,7 +186,8 @@ def main():
                            for field in ('createdAt', 'label'))
                 or not legacy['activeCleared'] or (root/'legacy-bootstrap/active.json').exists()):
             raise ValueError('unqualified generated proof volume')
-    elif not volume.startswith('appsurface-issue888-normal-') or len(volume.removeprefix('appsurface-issue888-normal-'))!=32:
+    elif (not volume.startswith(NORMAL_REPLAY_VOLUME_PREFIX)
+          or len(volume.removeprefix(NORMAL_REPLAY_VOLUME_PREFIX)) != 32):
         raise ValueError('unqualified fixture volume')
     a.evidence.mkdir(parents=True,exist_ok=False)
     started=time.monotonic();deadline=started+30
