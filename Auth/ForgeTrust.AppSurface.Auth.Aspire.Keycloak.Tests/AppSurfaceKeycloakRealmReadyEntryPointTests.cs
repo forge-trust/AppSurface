@@ -1055,6 +1055,23 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     }
 
     [Fact]
+    public void ProtectedInputStreamKeepsTheQualifiedFileWhenItsNameChanges()
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux()) return;
+
+        using var files = new TestFiles();
+        var path = files.Write("input.json", "original fixture");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead);
+        using var stream = AppSurfaceKeycloakWorkerInputs.OpenProtectedInput(path, UnixFileMode.UserWrite);
+
+        File.Move(path, files.FilePath("original.json"));
+        files.Write("input.json", "replacement fixture");
+
+        using var reader = new StreamReader(stream);
+        Assert.Equal("original fixture", reader.ReadToEnd());
+    }
+
+    [Fact]
     public async Task ConfiguredModeRejectsUnsafeBindingPermissionsBeforeReconciliation()
     {
         if (OperatingSystem.IsWindows()) return;

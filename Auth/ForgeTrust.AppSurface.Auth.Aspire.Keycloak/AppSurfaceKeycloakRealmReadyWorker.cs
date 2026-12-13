@@ -117,9 +117,9 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
 
         return new AppSurfaceKeycloakRealmReadyWorkerPayload(
             directory,
-            PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.dll"),
-            PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.runtimeconfig.json"),
-            PathUtils.PathUnder(directory, $"{WorkerAssemblyName}.deps.json"));
+            PathUtils.PathUnder(directory, WorkerAssemblyFileName),
+            PathUtils.PathUnder(directory, WorkerRuntimeConfigFileName),
+            PathUtils.PathUnder(directory, WorkerDependencyManifestFileName));
     }
 }
 

@@ -140,8 +140,9 @@ complete publish directory under `tools/net10.0/any/realm-ready/`, including dep
 resources and runtime-specific subdirectories. The worker host must provide a compatible `Microsoft.NETCore.App` 10 runtime; see [.NET framework-dependent deployment](https://learn.microsoft.com/en-us/dotnet/core/deploying/).
 The `any` directory describes the portable payload layout, and does not establish support on every platform.
 The [shipped build properties](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props) define the worker assembly
-name, the package-relative payload path, the consumer output directory, and the required entry-point suffixes.
-The package build, shipped targets, and runtime resolver use these layout values.
+name, the package-relative payload path, the consumer output directory, and the suffix for each required entry-point role.
+The package build and shipped targets validate those files. The runtime resolver and supervised launcher use filenames
+generated from the same declarations.
 
 The [build-transitive target](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets) copies that tree
 to `$(OutDir)appsurface-keycloak-realm-ready/`, preserving relative paths. It runs after `CopyFilesToOutputDirectory`

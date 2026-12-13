@@ -34,11 +34,21 @@
       Text="The realm-ready worker layout does not specify required entry-point files." />
     <PropertyGroup>
       <_RealmReadyWorkerLayoutSource>$(IntermediateOutputPath)RealmReadyWorkerLayout.g.cs</_RealmReadyWorkerLayoutSource>
-      <_RealmReadyWorkerRequiredFiles>@(AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix->'&quot;$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)%(Identity)&quot;', ', ')</_RealmReadyWorkerRequiredFiles>
+      <_RealmReadyWorkerRequiredFiles>@(AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix->'Worker%(Role)FileName', ', ')</_RealmReadyWorkerRequiredFiles>
     </PropertyGroup>
+    <ItemGroup>
+      <_RealmReadyWorkerLayoutLine Include="namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak%3B" />
+      <_RealmReadyWorkerLayoutLine Include="internal static partial class AppSurfaceKeycloakRealmReadyWorker {" />
+      <_RealmReadyWorkerLayoutLine Include="internal const string WorkerAssemblyName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)&quot;%3B" />
+      <_RealmReadyWorkerLayoutLine Include="private const string ConsumerOutputWorkerDirectoryName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerOutputDirectory)&quot;%3B" />
+      <_RealmReadyWorkerLayoutLine Include="private const string WorkerPackageDirectory = &quot;$(AppSurfaceKeycloakRealmReadyWorkerPackageDirectory)&quot;%3B" />
+      <_RealmReadyWorkerLayoutLine Include="@(AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix->'internal const string Worker%(Role)FileName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)%(Identity)&quot;%3B')" />
+      <_RealmReadyWorkerLayoutLine Include="private static readonly string[] RequiredWorkerFiles = [$(_RealmReadyWorkerRequiredFiles)]%3B" />
+      <_RealmReadyWorkerLayoutLine Include="}" />
+    </ItemGroup>
     <WriteLinesToFile
       File="$(_RealmReadyWorkerLayoutSource)"
-      Lines="namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak { internal static partial class AppSurfaceKeycloakRealmReadyWorker { internal const string WorkerAssemblyName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerAssemblyName)&quot;%3B private const string ConsumerOutputWorkerDirectoryName = &quot;$(AppSurfaceKeycloakRealmReadyWorkerOutputDirectory)&quot;%3B private const string WorkerPackageDirectory = &quot;$(AppSurfaceKeycloakRealmReadyWorkerPackageDirectory)&quot;%3B private static readonly string[] RequiredWorkerFiles = [$(_RealmReadyWorkerRequiredFiles)]%3B } }"
+      Lines="@(_RealmReadyWorkerLayoutLine)"
       Overwrite="true"
       WriteOnlyWhenDifferent="true" />
     <ItemGroup>

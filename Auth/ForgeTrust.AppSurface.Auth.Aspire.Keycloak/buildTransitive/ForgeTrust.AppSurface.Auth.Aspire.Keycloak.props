@@ -6,8 +6,8 @@
   </PropertyGroup>
   <!-- Pack validation, installed targets, and the runtime resolver use these required suffixes. -->
   <ItemGroup>
-    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".dll" />
-    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".deps.json" />
-    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".runtimeconfig.json" />
+    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".dll" Role="Assembly" />
+    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".deps.json" Role="DependencyManifest" />
+    <AppSurfaceKeycloakRealmReadyWorkerRequiredSuffix Include=".runtimeconfig.json" Role="RuntimeConfig" />
   </ItemGroup>
 </Project>

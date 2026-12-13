@@ -30,7 +30,7 @@ internal static class SupervisedKeycloakRunLayout
     internal static readonly MountDirectory WorkerPrivate = new(PrivateDirectoryPrefix + "worker", PrivateContainerDirectory);
 
     /// <summary>The worker executable, also used to enter the owner anchor.</summary>
-    internal static readonly MountedFile WorkerAssembly = new(Worker, AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName + ".dll");
+    internal static readonly MountedFile WorkerAssembly = new(Worker, AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyFileName);
     /// <summary>The Aspire-free assembly shared by the worker closure and compatible consumer payloads.</summary>
     internal static readonly MountedFile WorkerCoreAssembly = new(Worker, "ForgeTrust.AppSurface.Auth.Keycloak.dll");
     /// <summary>The public desired realm declaration consumed by the generic worker.</summary>

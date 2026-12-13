@@ -133,6 +133,9 @@ input qualification and credential resolution. Each receipt keeps `elapsedSecond
 duration. The acceptance replay applies its 30-second reconciliation limit to `reconciliationSeconds` and reads
 `elapsedSeconds` from older result receipts.
 
+The worker opens protected inputs without following a final symlink. It checks the opened file and reads the
+bounded JSON from that same handle, so replacing a pathname cannot redirect the read after qualification.
+
 Each [`AppSurfaceKeycloakSupervisedWorkload`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedOptions.cs) uses an absolute payload directory and a simple `.dll` assembly filename. Payload files are copied after ownership acquisition; symlinks/reparse points are rejected and the copy is bounded to 4,096 entries. Arguments are nonsecret, bounded to 32 entries, and each must be at most 4,096 characters. Nonsecret environment has bounded names and values. Workload names must be unique lowercase Docker-style names from 3 to 63 characters. `PrivateInputs` are typed parameters from the same AppHost; secret parameters must be secret, except the same registered admin username may be bound under `AdminUsername`. The admin username is limited to 256 UTF-16 code units. Passwords and secret values retain the 4,096-code-unit limit, including workload private inputs.
 
 `WithSeed` and `WithWeb` reject the reserved names `anchor`, `keycloak`, `worker`, `observation`, `initialization`, `initialize`, and `observe-` followed by a 32-digit hexadecimal GUID. These names belong to package-owned containers or their recorded roles. Use a workload-specific name such as `required-seed` or `app-web`.
