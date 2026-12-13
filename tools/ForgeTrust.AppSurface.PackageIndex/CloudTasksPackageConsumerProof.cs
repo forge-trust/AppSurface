@@ -325,7 +325,7 @@ internal sealed class CloudTasksPackageConsumerProof
     {
         var result = await _runner.RunAsync(new CommandRunRequest(
             "git", ["rev-parse", "HEAD"], repositoryRoot, "Cloud Tasks candidate source revision", "repository", "read", "resolving the candidate source revision", 30_000,
-            new Dictionary<string, string?> { ["GIT_TERMINAL_PROMPT"] = "0" }), token);
+            RepositoryGitProofEnvironment("GIT_TERMINAL_PROMPT")), token);
         var revision = result.StandardOutput.Trim();
         if (revision.Length != 40 || revision.Any(static character => !Uri.IsHexDigit(character)))
             throw new PackageIndexException("Could not resolve a canonical 40-character candidate Git revision for the Cloud Tasks package proof.");
@@ -336,7 +336,7 @@ internal sealed class CloudTasksPackageConsumerProof
     {
         var status = await _runner.RunAsync(new CommandRunRequest("git", RepositoryPackageProjectPaths.GitIgnoredBuildDirectoriesArguments(),
             repositoryRoot, "Cloud Tasks ignored build directories", "repository", "read", "listing Git-ignored build directories", 30_000,
-            new Dictionary<string, string?> { ["GIT_OPTIONAL_LOCKS"] = "0" }), token);
+            RepositoryGitProofEnvironment("GIT_OPTIONAL_LOCKS")), token);
         return RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(status.StandardOutput);
     }
 
@@ -355,7 +355,7 @@ internal sealed class CloudTasksPackageConsumerProof
             result = await _runner.RunAsync(new CommandRunRequest(
                 "git", ["merge-base", "--all", baselineRef, candidateCommit], repositoryRoot,
                 "Cloud Tasks baseline merge-base", baselineRef, "resolve", "resolving the historical baseline", 30_000,
-                new Dictionary<string, string?> { ["GIT_TERMINAL_PROMPT"] = "0" }), token);
+                RepositoryGitProofEnvironment("GIT_TERMINAL_PROMPT")), token);
         }
         catch (PackageIndexException exception)
         {
@@ -374,6 +374,13 @@ internal sealed class CloudTasksPackageConsumerProof
         if (string.Equals(baselineCommit, candidateCommit, StringComparison.Ordinal))
             throw new PackageIndexException("Cloud Tasks historical acceptance requires an earlier reviewed baseline; omit the option for ordinary candidate-source verification.");
         return baselineCommit;
+    }
+
+    private static IReadOnlyDictionary<string, string?> RepositoryGitProofEnvironment(string disabledSetting)
+    {
+        var environment = RepositoryGitEnvironment.RepositoryOverrides.ToDictionary(name => name, _ => (string?)null);
+        environment.Add(disabledSetting, "0");
+        return environment;
     }
 
     private static string RequireCommit(string commit, string context)
@@ -406,7 +413,7 @@ internal sealed class CloudTasksPackageConsumerProof
             await runner.RunAsync(new CommandRunRequest(
                 "git", ["archive", commit, "--format=tar", "--output", archivePath], repositoryRoot,
                 "Cloud Tasks baseline archive", commit, "archive", "archiving the selected baseline", 30_000,
-                new Dictionary<string, string?> { ["GIT_TERMINAL_PROMPT"] = "0" }), token);
+                RepositoryGitProofEnvironment("GIT_TERMINAL_PROMPT")), token);
             await runner.RunAsync(new CommandRunRequest(
                 "tar", ["-xf", archivePath, "-C", target], target,
                 "Cloud Tasks baseline extraction", commit, "extract", "extracting the selected baseline", 60_000), token);

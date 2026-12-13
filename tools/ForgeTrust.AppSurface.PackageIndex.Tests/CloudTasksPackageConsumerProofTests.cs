@@ -555,6 +555,9 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
             Assert.Equal(new[] { "merge-base", "--all", "origin/main", CandidateCommit }, mergeBase.Arguments);
             Assert.Equal(30_000, mergeBase.TimeoutMilliseconds);
             Assert.Equal("0", mergeBase.Environment!["GIT_TERMINAL_PROMPT"]);
+            Assert.Null(mergeBase.Environment["GIT_DIR"]);
+            Assert.Null(mergeBase.Environment["GIT_WORK_TREE"]);
+            Assert.Null(mergeBase.Environment["GIT_INDEX_FILE"]);
         }
 
         // protects=ordinary candidate verification can include later neutral source edits without historical-baseline freeze; fails_when=unchanged historical files are required for candidate-source mode; no_claim=does not permit provider dependencies or graph/contract drift.

@@ -18,6 +18,13 @@ The tests exercise both internal explicit-input overloads with temporary files a
 environment values. Keep these helpers limited to test subprocess host selection. Production
 command validation follows its own rules. [Resolver tests](../ForgeTrust.AppSurface.Testing.Tests/TestDotnetHostTests.cs)
 
+## Run Git in repository fixtures
+
+[The shared Git runner](TestGitCommandRunner.cs) removes inherited `GIT_*` variables, runs Git with
+explicit command and cleanup deadlines, and returns the exit code and untrimmed streams. Enable
+system and global configuration isolation for fixtures that must ignore machine or user Git settings.
+The fixture owns its repository-local configuration and decides whether to trim command output.
+
 ## Use `PathUnder` for full fixture paths
 
 Use `TestPathUtils.PathUnder(basePath, segments)` whenever a test builds a full path under a repository root, temp workspace, project directory, output directory, or other trusted base.

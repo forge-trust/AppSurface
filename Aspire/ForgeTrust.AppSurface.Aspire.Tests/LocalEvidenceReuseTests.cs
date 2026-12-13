@@ -93,6 +93,39 @@ public sealed class LocalEvidenceReuseTests
     }
 
     [Fact]
+    public async Task BeginAsync_PropagatesSourceReadFailureAfterHashingTheArchive()
+    {
+        using var fixture = await ReuseFixture.CreateAsync();
+        await fixture.RecordCurrentPassAsync();
+        var sourceFailure = new IOException("Simulated source read failure.");
+        var reuse = new LocalEvidenceReuse(fixture.Control, fixture.Archive);
+
+        var exception = await Assert.ThrowsAsync<IOException>(() =>
+            reuse.BeginAsync(fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(),
+                _ => Task.FromException(sourceFailure), CancellationToken.None));
+
+        Assert.Same(sourceFailure, exception);
+        Assert.True(File.Exists(fixture.Receipt));
+    }
+
+    [Fact]
+    public async Task BeginAsync_ReturnsRecheckedInputsWhenTheComparisonChanges()
+    {
+        using var fixture = await ReuseFixture.CreateAsync();
+        await fixture.RecordCurrentPassAsync();
+        var reuse = new LocalEvidenceReuse(fixture.Control, fixture.Archive);
+
+        var result = await reuse.BeginAsync(fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(),
+            _ => RunGitAsync(fixture.Root, "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "move comparison"),
+            CancellationToken.None);
+
+        Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged, result.Inputs.Reason);
+        Assert.Null(result.Inputs.Digest);
+        Assert.False(File.Exists(fixture.Receipt));
+    }
+
+    [Fact]
     public async Task BeginAsync_MapsUnavailableInputsAndRecordSuccessPreservesRevocationOnWriteFailure()
     {
         using var fixture = await ReuseFixture.CreateAsync();
@@ -195,12 +228,6 @@ public sealed class LocalEvidenceReuseTests
         public void Dispose() => NativeEvidenceTestDirectory.Delete(Root);
     }
 
-    private static async Task<string> RunGitAsync(string workingDirectory, params string[] arguments)
-    {
-        var result = await new EvidenceCommandRunner().RunAsync(
-            new EvidenceCommandRequest("git", arguments, workingDirectory, TimeSpan.FromSeconds(30)));
-        Assert.True(result.ExitCode == 0 && !result.OutputTruncated,
-            "Git fixture setup failed. " + result.StandardError);
-        return result.StandardOutput.Trim();
-    }
+    private static Task<string> RunGitAsync(string workingDirectory, params string[] arguments) =>
+        LocalEvidenceGitTestCommands.RunAsync(workingDirectory, arguments);
 }

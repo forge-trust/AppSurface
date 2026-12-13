@@ -23,6 +23,9 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
         "the selected .NET SDK could not be fingerprinted.")]
     [InlineData((int)LocalEvidenceReuse.Decision.InputsUnavailable, (int)LocalEvidenceInputFingerprint.UnavailableReason.InputsUnavailable,
         ".gstack/link", "validation inputs could not be fingerprinted. Could not read worktree input '.gstack/link'.")]
+    [InlineData((int)LocalEvidenceReuse.Decision.InputsUnavailable,
+        (int)LocalEvidenceInputFingerprint.UnavailableReason.NuGetConfigurationUnavailable, null,
+        "the effective NuGet configuration could not be fingerprinted.")]
     public async Task ExplainWhyEvidenceWillRunFresh(int decision, int reason, string? path, string message)
     {
         var snapshot = new LocalEvidenceInputFingerprint.Snapshot(null, PackageProjectSnapshot.NotSelected,

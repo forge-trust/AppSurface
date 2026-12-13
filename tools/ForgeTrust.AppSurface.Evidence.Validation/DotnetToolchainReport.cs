@@ -25,15 +25,18 @@ internal static class DotnetToolchainReport
             return null;
 
         var sdk = ReadSection(sdkSection).ToArray();
-        var version = ReadValue(sdk, "Version:");
-        var workloadVersion = ReadValue(sdk, "Workload version:");
-        var basePath = ReadValue(ReadSection(runtimeEnvironmentSection), "Base Path:");
-        if (string.IsNullOrWhiteSpace(version) || basePath is null || !Path.IsPathFullyQualified(basePath))
+        if (!TryReadValue(sdk, "Version:", out var version) ||
+            !TryReadValue(sdk, "Workload version:", out var workloadVersion) ||
+            !TryReadValue(ReadSection(runtimeEnvironmentSection), "Base Path:", out var basePath) ||
+            string.IsNullOrWhiteSpace(version) || !IsValidDotnetVersion(version) ||
+            basePath is null || !Path.IsPathFullyQualified(basePath))
             return null;
 
         var host = ReadSection(hostSection).ToArray();
-        var hostVersion = ReadValue(host, "Version:");
-        if (hostVersion is null || !IsRuntimeVersion(hostVersion))
+        if (!TryReadValue(host, "Version:", out var hostVersion) ||
+            !TryReadValue(host, "Architecture:", out var hostArchitecture) ||
+            !TryReadValue(host, "Commit:", out var hostCommit) ||
+            hostVersion is null || !IsValidDotnetVersion(hostVersion))
             return null;
 
         var runtimes = ReadRuntimeIdentities(ReadSection(runtimesSection));
@@ -43,14 +46,29 @@ internal static class DotnetToolchainReport
         var installedWorkloads = sections.TryGetValue(WorkloadsHeading, out var workloadsSection)
             ? ReadSection(workloadsSection).Where(IsWorkloadIdentityLine).ToArray()
             : [];
-        var hostIdentity = new DotnetHostIdentity(hostVersion, ReadValue(host, "Architecture:"), ReadValue(host, "Commit:"));
+        var hostIdentity = new DotnetHostIdentity(hostVersion, hostArchitecture, hostCommit);
         return new(version, Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath)), workloadVersion, installedWorkloads,
             hostIdentity, runtimes);
 
         IEnumerable<string> ReadSection(Range section) => lines[section].Where(line => line.Length > 0);
 
-        static string? ReadValue(IEnumerable<string> section, string label) =>
-            section.FirstOrDefault(line => line.StartsWith(label, StringComparison.Ordinal))?[label.Length..].Trim();
+        static bool TryReadValue(IEnumerable<string> section, string label, out string? value)
+        {
+            value = null;
+            foreach (var line in section)
+            {
+                if (!line.StartsWith(label, StringComparison.Ordinal))
+                    continue;
+
+                var currentValue = line[label.Length..].Trim();
+                if (value is not null && !string.Equals(value, currentValue, StringComparison.Ordinal))
+                    return false;
+
+                value = currentValue;
+            }
+
+            return true;
+        }
 
         static bool IsWorkloadIdentityLine(string line) =>
             (line.StartsWith('[') && line.EndsWith(']'))
@@ -95,7 +113,7 @@ internal static class DotnetToolchainReport
         {
             // Split only the two leading fields so spaces within an installation path are preserved.
             var fields = row.Split([' ', '\t'], 3, StringSplitOptions.RemoveEmptyEntries);
-            if (fields is not [var name, var version, var location] || !IsRuntimeVersion(version) ||
+            if (fields is not [var name, var version, var location] || !IsValidDotnetVersion(version) ||
                 location is not ['[', .., ']'])
                 return null;
 
@@ -115,7 +133,7 @@ internal static class DotnetToolchainReport
             .ToArray();
     }
 
-    private static bool IsRuntimeVersion(string value)
+    private static bool IsValidDotnetVersion(string value)
     {
         var metadata = value.Split('+', 2);
         var release = metadata[0].Split('-', 2);

@@ -69,6 +69,86 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         }
     }
 
+    [Fact]
+    public void EnumerateProjects_PreservesGitVisibleProjectsUnderLowercaseBuildDirectories()
+    {
+        var root = Directory.CreateTempSubdirectory("package-visible-build-paths-");
+        try
+        {
+            var binProject = TestPathUtils.PathUnder(root.FullName, "bin", "Tracked.csproj");
+            var objProject = TestPathUtils.PathUnder(root.FullName, "obj", "Visible.csproj");
+            Directory.CreateDirectory(Path.GetDirectoryName(binProject)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(objProject)!);
+            File.WriteAllText(binProject, "<Project />");
+            File.WriteAllText(objProject, "<Project />");
+
+            var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(
+                " M bin/Tracked.csproj\0?? obj/Visible.csproj\0");
+            var projects = RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, ignored)
+                .Select(project => project.LogicalPath)
+                .Order(StringComparer.Ordinal);
+
+            Assert.Empty(ignored);
+            Assert.Equal(new[] { binProject, objProject }.Order(StringComparer.Ordinal), projects);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EnumerateProjects_PrunesGitIgnoredAndManagedScratchAliasesAndRetainsOrdinaryLinks()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require privileges on Windows.
+
+        var root = Directory.CreateTempSubdirectory("package-generated-aliases-");
+        try
+        {
+            var binProject = TestPathUtils.PathUnder(root.FullName, "packages", "bin", "nested", "Bin.csproj");
+            var objProject = TestPathUtils.PathUnder(root.FullName, "packages", "obj", "nested", "Obj.csproj");
+            var scratchProject = TestPathUtils.PathUnder(root.FullName, "TestResults", "repository-evidence", "local", ".scratch", "Scratch.csproj");
+            var visibleProject = TestPathUtils.PathUnder(root.FullName, "src", "Visible.csproj");
+            foreach (var project in new[] { binProject, objProject, scratchProject, visibleProject })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(project)!);
+                File.WriteAllText(project, "<Project />");
+            }
+
+            var binDirectoryAlias = TestPathUtils.PathUnder(root.FullName, "bin-alias");
+            var scratchDirectoryAlias = TestPathUtils.PathUnder(root.FullName, "scratch-directory-alias");
+            var visibleDirectoryAlias = TestPathUtils.PathUnder(root.FullName, "source-alias");
+            Directory.CreateSymbolicLink(binDirectoryAlias, Path.GetDirectoryName(binProject)!);
+            Directory.CreateSymbolicLink(scratchDirectoryAlias, Path.GetDirectoryName(scratchProject)!);
+            Directory.CreateSymbolicLink(visibleDirectoryAlias, Path.GetDirectoryName(visibleProject)!);
+
+            var binFileAlias = TestPathUtils.PathUnder(root.FullName, "BinAlias.csproj");
+            var objFileAlias = TestPathUtils.PathUnder(root.FullName, "ObjAlias.csproj");
+            var scratchFileAlias = TestPathUtils.PathUnder(root.FullName, "ScratchAlias.csproj");
+            var visibleFileAlias = TestPathUtils.PathUnder(root.FullName, "VisibleAlias.csproj");
+            File.CreateSymbolicLink(binFileAlias, binProject);
+            File.CreateSymbolicLink(objFileAlias, objProject);
+            File.CreateSymbolicLink(scratchFileAlias, scratchProject);
+            File.CreateSymbolicLink(visibleFileAlias, visibleProject);
+
+            var ignored = RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories("!! packages/bin/\0!! packages/obj/\0");
+            var projects = RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, ignored).ToArray();
+            var expected = new[]
+            {
+                new RepositoryPackageProjectPaths.Project(visibleProject, visibleProject),
+                new RepositoryPackageProjectPaths.Project(visibleFileAlias, visibleProject),
+                new RepositoryPackageProjectPaths.Project(TestPathUtils.PathUnder(visibleDirectoryAlias, "Visible.csproj"), visibleProject),
+            }.OrderBy(project => project.LogicalPath, StringComparer.Ordinal);
+
+            Assert.Equal(expected, projects.OrderBy(project => project.LogicalPath, StringComparer.Ordinal));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("src", "SRC", "bIn")]
     [InlineData("caf\u00e9", "cafe\u0301", "Bin")]
@@ -283,6 +363,99 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         }
     }
 
+    [Fact]
+    public void ResolveWorktreeLink_RejectsDanglingTargetsAndPreservesValidChains()
+    {
+        var root = Directory.CreateTempSubdirectory("package-link-dangling-");
+        try
+        {
+            var project = TestPathUtils.PathUnder(root.FullName, "Project.csproj");
+            File.WriteAllText(project, "<Project />");
+            FileSystemInfo validAlias;
+            FileSystemInfo danglingAlias;
+            try
+            {
+                File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "Second.csproj"), "Project.csproj");
+                validAlias = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "Alias.csproj"), "Second.csproj");
+                danglingAlias = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "Dangling.csproj"), "Missing.csproj");
+            }
+            catch (Exception exception) when (OperatingSystem.IsWindows()
+                && exception is (IOException or UnauthorizedAccessException))
+            {
+                return; // The Windows test host does not permit symbolic-link creation.
+            }
+
+            Assert.Equal(project, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, validAlias));
+            Assert.Null(RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, danglingAlias));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ResolveWorktreeLink_AcceptsCanonicalEquivalentRepositoryRootSpellingWhenConfirmed()
+    {
+        var sandbox = Directory.CreateTempSubdirectory("package-unicode-root-link-");
+        try
+        {
+            var repository = Directory.CreateDirectory(TestPathUtils.PathUnder(sandbox.FullName, "caf\u00e9")).FullName;
+            var alternateRepository = TestPathUtils.PathUnder(sandbox.FullName, "cafe\u0301");
+            if (!Directory.Exists(alternateRepository))
+                return; // This filesystem does not resolve the canonical-equivalent spelling to the same directory.
+
+            var project = TestPathUtils.PathUnder(repository, "Project.csproj");
+            File.WriteAllText(project, "<Project />");
+            FileSystemInfo alias;
+            try
+            {
+                alias = File.CreateSymbolicLink(TestPathUtils.PathUnder(repository, "Alias.csproj"),
+                    TestPathUtils.PathUnder(alternateRepository, "Project.csproj"));
+            }
+            catch (Exception exception) when (OperatingSystem.IsWindows()
+                && exception is (IOException or UnauthorizedAccessException))
+            {
+                return; // The Windows test host does not permit symbolic-link creation.
+            }
+
+            Assert.Equal(project, RepositoryPackageProjectPaths.ResolveWorktreeLink(repository, alias));
+        }
+        finally
+        {
+            sandbox.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ResolveWorktreeLink_RejectsSiblingPathsThatShareTheWorktreePrefix()
+    {
+        var sandbox = Directory.CreateTempSubdirectory("package-root-boundary-link-");
+        try
+        {
+            var repository = Directory.CreateDirectory(TestPathUtils.PathUnder(sandbox.FullName, "Checkout")).FullName;
+            var sibling = Directory.CreateDirectory(TestPathUtils.PathUnder(sandbox.FullName, "Checkout-sibling")).FullName;
+            var siblingProject = TestPathUtils.PathUnder(sibling, "Project.csproj");
+            File.WriteAllText(siblingProject, "<Project />");
+            FileSystemInfo alias;
+            try
+            {
+                alias = File.CreateSymbolicLink(TestPathUtils.PathUnder(repository, "Alias.csproj"), siblingProject);
+            }
+            catch (Exception exception) when (OperatingSystem.IsWindows()
+                && exception is (IOException or UnauthorizedAccessException))
+            {
+                return; // The Windows test host does not permit symbolic-link creation.
+            }
+
+            Assert.Null(RepositoryPackageProjectPaths.ResolveWorktreeLink(repository, alias));
+        }
+        finally
+        {
+            sandbox.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -303,6 +476,62 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
 
             Assert.Equal(target, RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, link));
             Assert.Contains(new RepositoryPackageProjectPaths.Project(link.FullName, target),
+                RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EnumerateProofProjects_ResolvesAnIntermediateLinkBeforeAnAbsoluteParentSegment()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var root = Directory.CreateTempSubdirectory("package-link-absolute-parent-");
+        try
+        {
+            var child = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "source", "child")).FullName;
+            var actualProject = TestPathUtils.PathUnder(root.FullName, "source", "Project.csproj");
+            File.WriteAllText(actualProject, "<Project />");
+            File.WriteAllText(TestPathUtils.PathUnder(root.FullName, "Project.csproj"), "<Project />");
+            var hop = TestPathUtils.PathUnder(root.FullName, "hop");
+            Directory.CreateSymbolicLink(hop, child);
+            // Preserve the parent component so it is applied to the resolved directory.
+            var link = File.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "alias.csproj"),
+                Path.Join(hop, "..", "Project.csproj"));
+
+            Assert.Contains(new RepositoryPackageProjectPaths.Project(link.FullName, actualProject),
+                RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null));
+            Assert.Null(RepositoryPackageProjectPaths.ResolveWorktreeLink(root.FullName, link));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EnumerateProofProjects_DiscoversDirectoryLinkWithMultipleTrailingSeparators()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Exercises Unix absolute-link target spelling.
+
+        var root = Directory.CreateTempSubdirectory("package-directory-link-trailing-separators-");
+        try
+        {
+            var targetDirectory = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "source")).FullName;
+            var targetProject = TestPathUtils.PathUnder(targetDirectory, "Project.csproj");
+            File.WriteAllText(targetProject, "<Project />");
+
+            var rawTarget = targetDirectory + new string(Path.DirectorySeparatorChar, 2);
+            var alias = Directory.CreateSymbolicLink(TestPathUtils.PathUnder(root.FullName, "source-alias"), rawTarget);
+
+            Assert.Equal(rawTarget, alias.LinkTarget);
+            Assert.Contains(new RepositoryPackageProjectPaths.Project(
+                TestPathUtils.PathUnder(alias.FullName, "Project.csproj"), targetProject),
                 RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null));
         }
         finally
@@ -448,51 +677,40 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         if (OperatingSystem.IsWindows())
             return; // Exercises Unix directory permissions.
 
-        var root = Directory.CreateTempSubdirectory("package-ancestor-permissions-");
+        var parent = Directory.CreateTempSubdirectory("package-ancestor-permissions-");
         try
         {
-            // The walker skips bin directly. The project remains reachable through the in-worktree link.
-            var searchOnly = Directory.CreateDirectory(TestPathUtils.PathUnder(root.FullName, "bin")).FullName;
-            var source = Directory.CreateDirectory(TestPathUtils.PathUnder(searchOnly, "Source")).FullName;
-            var alternate = TestPathUtils.PathUnder(searchOnly, "SOURCE");
+            var repository = Directory.CreateDirectory(TestPathUtils.PathUnder(parent.FullName, "Checkout")).FullName;
+            var alternate = TestPathUtils.PathUnder(parent.FullName, "CHECKOUT");
             if (!Directory.Exists(alternate))
                 return; // Requires case-insensitive lookup so ancestor identity needs verification.
 
-            var nested = Directory.CreateDirectory(TestPathUtils.PathUnder(source, "nested")).FullName;
-            var sourceProject = TestPathUtils.PathUnder(source, "Project.csproj");
-            var controlProject = TestPathUtils.PathUnder(root.FullName, "Control.csproj");
-            File.WriteAllText(sourceProject, "<Project />");
+            var controlProject = TestPathUtils.PathUnder(repository, "Control.csproj");
             File.WriteAllText(controlProject, "<Project />");
-            var sourceLink = TestPathUtils.PathUnder(root.FullName, "source-link");
-            Directory.CreateSymbolicLink(sourceLink, source);
-            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(nested, "back-to-source"), alternate);
+            File.CreateSymbolicLink(TestPathUtils.PathUnder(repository, "Linked.csproj"),
+                TestPathUtils.PathUnder(alternate, "Control.csproj"));
 
-            var originalMode = File.GetUnixFileMode(searchOnly);
-            File.SetUnixFileMode(searchOnly, UnixFileMode.UserExecute);
+            var originalMode = File.GetUnixFileMode(parent.FullName);
+            File.SetUnixFileMode(parent.FullName, UnixFileMode.UserExecute);
             try
             {
-                var listingError = Record.Exception(() => Directory.GetDirectories(searchOnly));
+                var listingError = Record.Exception(() => Directory.GetDirectories(parent.FullName));
                 if (listingError is null)
                     return; // A privileged test host can bypass the directory's mode.
                 Assert.IsType<UnauthorizedAccessException>(listingError);
 
-                Assert.Equal(
-                    new[]
-                    {
-                        new RepositoryPackageProjectPaths.Project(controlProject, controlProject),
-                        new RepositoryPackageProjectPaths.Project(TestPathUtils.PathUnder(sourceLink, "Project.csproj"), sourceProject),
-                    },
-                    RepositoryPackageProjectPaths.EnumerateProofProjects(root.FullName, null)
-                        .OrderBy(project => project.LogicalPath, StringComparer.Ordinal));
+                var project = Assert.Single(RepositoryPackageProjectPaths.EnumerateProofProjects(repository, null));
+                Assert.Equal(new RepositoryPackageProjectPaths.Project(controlProject, controlProject), project);
             }
             finally
             {
-                File.SetUnixFileMode(searchOnly, originalMode);
+                File.SetUnixFileMode(parent.FullName, originalMode);
             }
         }
         finally
         {
-            root.Delete(recursive: true);
+            parent.Delete(recursive: true);
         }
     }
+
 }

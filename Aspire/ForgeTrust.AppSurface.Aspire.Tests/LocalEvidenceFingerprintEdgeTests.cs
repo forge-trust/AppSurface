@@ -109,7 +109,9 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             directory = Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "d")).FullName;
         var project = TestPathUtils.PathUnder(directory, "Project.csproj");
         await File.WriteAllTextAsync(project, "<Project />");
-        Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "obj"));
+        var ignoredOutput = Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "obj")).FullName;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(ignoredOutput, "Generated.csproj"), "<Project />");
+        await repository.IgnoreDirectoryAsync(Path.GetRelativePath(repository.Root, ignoredOutput).Replace(Path.DirectorySeparatorChar, '/'));
 
         var boundary = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository.Root, CancellationToken.None);
         Assert.True(boundary.IsCaptured);
@@ -220,6 +222,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         var fileLink = TestPathUtils.PathUnder(repository.Root, "file-link.bin");
         File.CreateSymbolicLink(fileLink, regularFile);
         Assert.Throws<IOException>(() => LocalEvidenceInputFile.Open(fileLink, out _));
+        File.Delete(fileLink);
 
         await repository.IgnoreDirectoryAsync(".gstack");
         var ignoredDirectory = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, ".gstack")).FullName;
@@ -229,8 +232,151 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         var snapshot = await CaptureAsync(repository, TestPathUtils.PathUnder(repository.Root, "unused-dotnet"));
 
         Assert.Null(snapshot.Digest);
-        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputsUnavailable, snapshot.Reason);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable, snapshot.Reason);
         Assert.Equal(".gstack/unresolved-input.bin", snapshot.DiagnosticPath);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CaptureAsync_DeclinesVisibleSourceLinksThatCanReadOutsideTheWorktree(bool tracked)
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var source = TestPathUtils.PathUnder(repository.Root, "src", "Shared.cs");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        var outside = TestPathUtils.PathUnder(Path.GetDirectoryName(repository.Root)!, "external.cs");
+        await File.WriteAllTextAsync(outside, "external source");
+        File.CreateSymbolicLink(source, outside);
+        if (tracked)
+            await repository.StageAsync("src/Shared.cs");
+
+        var snapshot = await CaptureAsync(repository, TestPathUtils.PathUnder(repository.Root, "unused-dotnet"));
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable, snapshot.Reason);
+        Assert.Equal("src/Shared.cs", snapshot.DiagnosticPath);
+    }
+
+    [Fact]
+    public async Task CaptureAsync_DeclinesASymbolicWorktreeRoot()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var alias = TestPathUtils.PathUnder(Path.GetDirectoryName(repository.Root)!, "checkout-link");
+        Directory.CreateSymbolicLink(alias, repository.Root);
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(alias, repository.BaseCommit, repository.BaseCommit,
+            "plan-digest", "policy-digest", "coverage", TestPathUtils.PathUnder(alias, "unused-dotnet"), IncludesPackageChecks: false);
+
+        var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable, snapshot.Reason);
+        Assert.Equal(".", snapshot.DiagnosticPath);
+    }
+
+    [Fact]
+    public async Task CaptureAsync_DeclinesTrackedSourceWhenItsParentIsReplacedByALink()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var source = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "src")).FullName;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(source, "Shared.cs"), "tracked source");
+        await repository.StageAsync("src/Shared.cs");
+        var outside = TestPathUtils.PathUnder(Path.GetDirectoryName(repository.Root)!, "outside");
+        Directory.Move(source, outside);
+        Directory.CreateSymbolicLink(source, outside);
+
+        var snapshot = await CaptureAsync(repository, TestPathUtils.PathUnder(repository.Root, "unused-dotnet"));
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.LinkUnavailable, snapshot.Reason);
+        Assert.Equal("src", snapshot.DiagnosticPath);
+    }
+
+    [Fact]
+    public async Task CaptureAsync_BindsGeneratedAliasesWithoutReadingTheirContents()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        await repository.IgnoreDirectoryAsync(".gstack");
+        await repository.IgnoreDirectoryAsync("Cli/bin");
+        await repository.IgnoreDirectoryAsync("TestResults");
+        var ignored = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, ".gstack")).FullName;
+        var build = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "Cli", "bin")).FullName;
+        var scratch = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root,
+            RepositoryEvidenceOutputLayout.LocalManagedDirectory, RepositoryPackageProjectPaths.LocalEvidenceScratchName)).FullName;
+        var generated = TestPathUtils.PathUnder(build, "Generated.csproj");
+        var replacement = TestPathUtils.PathUnder(build, "Replacement.csproj");
+        var scratchFile = TestPathUtils.PathUnder(scratch, "Generated.csproj");
+        await File.WriteAllTextAsync(generated, "build output");
+        await File.WriteAllTextAsync(replacement, "build output");
+        await File.WriteAllTextAsync(scratchFile, "scratch output");
+        var fileAlias = TestPathUtils.PathUnder(ignored, "linked.csproj");
+        File.CreateSymbolicLink(fileAlias, generated);
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(ignored, "scratch-copy"), scratch);
+        var dotnet = await WriteStableDotnetAsync(repository);
+
+        var original = await CaptureAsync(repository, dotnet);
+        Assert.NotNull(original.Digest);
+
+        await File.WriteAllTextAsync(generated, "new build output");
+        await File.WriteAllTextAsync(scratchFile, "new scratch output");
+        Assert.Equal(original.Digest, (await CaptureAsync(repository, dotnet)).Digest);
+
+        File.Delete(fileAlias);
+        File.CreateSymbolicLink(fileAlias, replacement);
+        var retargeted = await CaptureAsync(repository, dotnet);
+        Assert.NotNull(retargeted.Digest);
+        Assert.NotEqual(original.Digest, retargeted.Digest);
+    }
+
+    [Fact]
+    public async Task BeginAsync_DeclinesReuseWhenReportedNuGetConfigChangesDuringArchiveHashing()
+    {
+        if (!SupportsUnixInputInspection)
+            return;
+
+        using var repository = await RepositoryFixture.CreateAsync();
+        var git = TestPathUtils.PathUnder(repository.Root, ".git");
+        var config = TestPathUtils.PathUnder(git, "additional-restore.config");
+        await File.WriteAllTextAsync(config, "<configuration />");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(git, "nuget-config-paths"), config + "\n");
+        var dotnet = await WriteStableDotnetAsync(repository);
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
+            "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false);
+        var before = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
+        Assert.NotNull(before.Digest);
+        var control = Directory.CreateDirectory(TestPathUtils.PathUnder(git, "appsurface-local-evidence")).FullName;
+        var archive = TestPathUtils.PathUnder(control, "latest.zip");
+        await File.WriteAllTextAsync(archive, "retained evidence");
+        var reuse = new LocalEvidenceReuse(control, archive, async (stream, token) =>
+        {
+            await File.WriteAllTextAsync(config, "<configuration><packageSources /></configuration>", token);
+            return await ValidationProof.HashAsync(stream, token);
+        });
+        reuse.RecordSuccess(before.Digest, await ValidationProof.HashAsync(archive, CancellationToken.None));
+
+        var result = await reuse.BeginAsync(inputs, false, new RepositoryCommandSettlement(),
+            _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
+        Assert.NotNull(result.Inputs.Digest);
+        Assert.NotEqual(before.Digest, result.Inputs.Digest);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.json")));
+
+        File.Delete(config);
+        var unavailable = await CaptureAsync(repository, dotnet);
+        Assert.Null(unavailable.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.NuGetConfigurationUnavailable, unavailable.Reason);
     }
 
     [Theory]
@@ -353,6 +499,30 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
                 "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false),
             new RepositoryCommandSettlement(), CancellationToken.None);
 
+    private static async Task<string> WriteStableDotnetAsync(RepositoryFixture repository)
+    {
+        var sdk = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "sdk")).FullName;
+        var compiler = Directory.CreateDirectory(TestPathUtils.PathUnder(sdk, "Roslyn", "bincore")).FullName;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "dotnet.dll"), "host");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdk, "MSBuild.dll"), "build");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(compiler, "csc.dll"), "compiler");
+        var report = $"""
+            .NET SDK:
+             Version: 10.0.402
+
+            Runtime Environment:
+             Base Path: {sdk}
+
+            Host:
+             Version: 10.0.13
+
+            .NET runtimes installed:
+             Microsoft.NETCore.App 10.0.13 [{sdk}]
+            """;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, ".git", "sdk-info"), report);
+        return WriteFakeDotnet(repository.Root, "cat .git/sdk-info");
+    }
+
     private static string WriteFakeDotnet(string repository, string script)
     {
         if (OperatingSystem.IsWindows())
@@ -360,7 +530,15 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
 
         var fakeHost = Directory.CreateDirectory(TestPathUtils.PathUnder(repository, "fake-host")).FullName;
         var executable = TestPathUtils.PathUnder(fakeHost, "dotnet");
-        File.WriteAllText(executable, "#!/bin/sh\n" + script + "\n");
+        const string reportNugetConfigs = """
+            if [ "$*" = "nuget config paths" ]; then
+                if [ -f .git/nuget-config-paths ]; then
+                    cat .git/nuget-config-paths
+                fi
+                exit $?
+            fi
+            """;
+        File.WriteAllText(executable, "#!/bin/sh\n" + reportNugetConfigs + "\n" + script + "\n");
         File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         return executable;
     }
@@ -396,14 +574,10 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         internal Task IgnoreDirectoryAsync(string relativePath) =>
             File.AppendAllTextAsync(TestPathUtils.PathUnder(Root, ".git", "info", "exclude"), $"/{relativePath.TrimEnd('/')}/\n");
 
-        private static async Task<string> RunGitAsync(string root, params string[] arguments)
-        {
-            var result = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(
-                "git", arguments, root, TimeSpan.FromSeconds(30)));
-            Assert.True(result.ExitCode == 0 && !result.OutputTruncated,
-                $"git {string.Join(' ', arguments)} failed with exit code {result.ExitCode}.{Environment.NewLine}{result.StandardOutput}{Environment.NewLine}{result.StandardError}");
-            return result.StandardOutput.Trim();
-        }
+        internal Task<string> StageAsync(string path) => LocalEvidenceGitTestCommands.RunAsync(Root, "add", "--", path);
+
+        private static Task<string> RunGitAsync(string root, params string[] arguments) =>
+            LocalEvidenceGitTestCommands.RunAsync(root, arguments);
 
         public void Dispose() => NativeEvidenceTestDirectory.Delete(parent);
     }

@@ -40,7 +40,7 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
     /// <param name="settlement">Tracks cleanup of identity probes.</param>
     /// <param name="verifySourceAsync">Checks the pinned source and policy before admitting the retained archive.</param>
     /// <param name="token">Cancels the reuse check.</param>
-    /// <returns>The reuse decision and the observed input snapshot.</returns>
+    /// <returns>The reuse decision and the latest input snapshot, which supplies the starting inputs for a fresh run on a miss.</returns>
     internal async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> BeginAsync(LocalEvidenceInputFingerprint.Inputs inputs,
         bool forceFresh, RepositoryCommandSettlement settlement, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token)
     {
@@ -56,17 +56,32 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
         }
         else if (ReadMatchingReceipt(digest, token, out decision) is { } candidate)
         {
-            snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token);
-            if (snapshot.Digest == digest)
+            var recheck = await RecheckInputsAsync(token);
+            snapshot = recheck.Inputs;
+            if (recheck.Miss is { } inputMiss)
             {
-                await verifySourceAsync(token);
-                decision = await VerifyRetainedPassAsync(candidate, token);
-                if (decision == Decision.Reused)
-                    return (decision, snapshot);
+                decision = inputMiss;
             }
             else
             {
-                decision = snapshot.Digest is null ? ToDecision(snapshot.Reason) : Decision.InputsChanged;
+                (decision, snapshot) = await VerifyRetainedPassAsync(candidate, snapshot, VerifySourceAndInputsAsync, token);
+                if (decision == Decision.Reused)
+                    return (decision, snapshot);
+            }
+
+            async Task<(Decision? Miss, LocalEvidenceInputFingerprint.Snapshot Inputs)> VerifySourceAndInputsAsync(CancellationToken cancellationToken)
+            {
+                await verifySourceAsync(cancellationToken);
+                return await RecheckInputsAsync(cancellationToken);
+            }
+
+            async Task<(Decision? Miss, LocalEvidenceInputFingerprint.Snapshot Inputs)> RecheckInputsAsync(CancellationToken cancellationToken)
+            {
+                var observed = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, cancellationToken);
+                if (observed.Digest is null)
+                    return (ToDecision(observed.Reason), observed);
+
+                return (observed.Digest == digest ? null : Decision.InputsChanged, observed);
             }
         }
 
@@ -112,41 +127,80 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
         }
     }
 
-    private async Task<Decision> VerifyRetainedPassAsync(Receipt candidate, CancellationToken cancellationToken)
+    private async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> VerifyRetainedPassAsync(
+        Receipt candidate, LocalEvidenceInputFingerprint.Snapshot checkedInputs,
+        Func<CancellationToken, Task<(Decision? Miss, LocalEvidenceInputFingerprint.Snapshot Inputs)>> verifySourceAndInputsAsync,
+        CancellationToken cancellationToken)
     {
-        // Recheck the receipt after the input probes, then hash the archive as the final admission check.
+        if (CheckRetainedReceipt(candidate, cancellationToken) is { } initialMiss)
+            return (initialMiss, checkedInputs);
+
+        FileStream? archive = null;
+        try
+        {
+            CoverageArtifactObjectState originalState;
+            try
+            {
+                archive = OpenArchive(cancellationToken);
+                originalState = CoverageRunOutputLease.GetArtifactObjectState(archive.SafeFileHandle);
+                if (candidate.ArchiveDigest != await _hashArchiveAsync(archive, cancellationToken))
+                    return (Decision.ProofUnusable, checkedInputs);
+            }
+            catch (Exception exception) when (IsArchiveReadFailure(exception))
+            {
+                return (ArchiveReadMiss(exception), checkedInputs);
+            }
+
+            // Keep the hashed archive open while verifying source and inputs, outside the archive error handling.
+            var recheck = await verifySourceAndInputsAsync(cancellationToken);
+            var decision = recheck.Miss
+                ?? CheckRetainedReceipt(candidate, cancellationToken)
+                ?? ConfirmArchiveBinding(originalState, cancellationToken);
+            return (decision, recheck.Inputs);
+        }
+        finally
+        {
+            if (archive is not null)
+                await archive.DisposeAsync();
+        }
+    }
+
+    private Decision? CheckRetainedReceipt(Receipt candidate, CancellationToken cancellationToken)
+    {
         var current = ReadMatchingReceipt(candidate.InputDigest, cancellationToken, out var miss);
         if (current is null)
             return miss;
-        if (current != candidate)
-            return Decision.ProofUnusable;
+        return current == candidate ? null : Decision.ProofUnusable;
+    }
 
+    private Decision ConfirmArchiveBinding(CoverageArtifactObjectState originalState, CancellationToken cancellationToken)
+    {
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            RepositoryEvidenceOutputLayout.RequirePlainPath(archivePath);
-            await using var archiveStream = LocalEvidenceInputFile.Open(archivePath, out _);
-            var originalState = CoverageRunOutputLease.GetArtifactObjectState(archiveStream.SafeFileHandle);
-            if (current.ArchiveDigest != await _hashArchiveAsync(archiveStream, cancellationToken))
-                return Decision.ProofUnusable;
-
             // A rename can leave the hashed handle readable while the retained path names a different file.
-            cancellationToken.ThrowIfCancellationRequested();
-            RepositoryEvidenceOutputLayout.RequirePlainPath(archivePath);
-            await using var namedArchive = LocalEvidenceInputFile.Open(archivePath, out _);
+            using var namedArchive = OpenArchive(cancellationToken);
             return CoverageRunOutputLease.GetArtifactObjectState(namedArchive.SafeFileHandle) == originalState
                 ? Decision.Reused
                 : Decision.ProofUnusable;
         }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception exception) when (IsArchiveReadFailure(exception))
         {
-            return Decision.ProofMissing;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
-        {
-            return Decision.ProofUnusable;
+            return ArchiveReadMiss(exception);
         }
     }
+
+    private FileStream OpenArchive(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        RepositoryEvidenceOutputLayout.RequirePlainPath(archivePath);
+        return LocalEvidenceInputFile.Open(archivePath, out _);
+    }
+
+    private static bool IsArchiveReadFailure(Exception exception) =>
+        exception is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException;
+
+    private static Decision ArchiveReadMiss(Exception exception) =>
+        exception is FileNotFoundException or DirectoryNotFoundException ? Decision.ProofMissing : Decision.ProofUnusable;
 
     private void Invalidate()
     {

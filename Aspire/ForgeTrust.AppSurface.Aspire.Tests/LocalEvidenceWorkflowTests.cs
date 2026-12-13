@@ -982,8 +982,10 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         Assert.Equal(2, producerRuns);
     }
 
-    [Fact]
-    public async Task ManagedOutput_InheritedUnixFifoConfigFallsBackFreshWithoutBlocking()
+    [Theory]
+    [InlineData("Directory.Build.props")]
+    [InlineData("NuGet.Config")]
+    public async Task ManagedOutput_InheritedUnixFifoConfigFallsBackFreshWithoutBlocking(string configuration)
     {
         if (OperatingSystem.IsWindows())
             return;
@@ -993,7 +995,7 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var fixture = await CreateFixtureAsync(parent);
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
 
-        var configPath = TestPathUtils.PathUnder(parent, "Directory.Build.props");
+        var configPath = TestPathUtils.PathUnder(parent, configuration);
         var createFifo = await new EvidenceCommandRunner().RunAsync(
             new EvidenceCommandRequest("mkfifo", [configPath], parent, TimeSpan.FromSeconds(5)), CancellationToken.None);
         Assert.Equal(0, createFifo.ExitCode);

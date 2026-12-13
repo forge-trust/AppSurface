@@ -12,6 +12,7 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.PackageIndex.Tests" />
     <Compile Include="../../ForgeTrust.AppSurface.Core/PathUtils.Lexical.cs" Link="PathUtils.Lexical.cs" />
     <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/PackageEvidenceFileNames.cs" Link="PackageEvidenceFileNames.cs" />
+    <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/RepositoryGitEnvironment.cs" Link="RepositoryGitEnvironment.cs" />
     <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs" Link="RepositoryPackageProjectPaths.cs" />
   </ItemGroup>
 

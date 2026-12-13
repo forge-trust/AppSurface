@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Core;
+
 namespace ForgeTrust.AppSurface.RepositoryTooling;
 
 /// <summary>Defines which repository paths the package proof and local evidence fingerprint inspect.</summary>
@@ -14,7 +16,6 @@ internal static class RepositoryPackageProjectPaths
     /// <summary>The name of the validator-owned working directory inside managed local evidence.</summary>
     internal const string LocalEvidenceScratchName = ".scratch";
 
-    private const string LocalEvidenceScratchPath = LocalEvidenceDirectory + "/" + LocalEvidenceScratchName;
     /// <summary>Compares repository paths using Windows case folding and ordinal comparison elsewhere.</summary>
     internal static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -70,8 +71,7 @@ internal static class RepositoryPackageProjectPaths
         Func<PendingDirectory, string, FileSystemInfo, string?> resolvePath,
         (Action<string> CountEntry, Action<string, int> CheckDepth)? budget, CancellationToken token)
     {
-        var ignoredPaths = new GeneratedDirectoryPaths(
-            ignoredBuildDirectories?.Select(path => Path.GetFullPath(JoinNativeRelativePath(repository, path))) ?? [], token);
+        var ignoredPaths = new GeneratedDirectoryPaths(repository, ignoredBuildDirectories, token);
         var pending = new Stack<PendingDirectory>();
         pending.Push(new(repository, new DirectoryInfo(repository), null, 0));
         while (pending.TryPop(out var parent))
@@ -84,11 +84,11 @@ internal static class RepositoryPackageProjectPaths
                 budget?.CountEntry(logicalPath);
                 if (entry is DirectoryInfo directory)
                 {
-                    if (ShouldSkipDirectory(Path.GetRelativePath(repository, logicalPath)) || ignoredPaths.Contains(logicalPath))
+                    if (string.Equals(entry.Name, ".git", PathComparison) || ignoredPaths.Contains(logicalPath))
                         continue;
 
                     var physicalPath = resolvePath(parent, logicalPath, directory);
-                    if (physicalPath is null || (physicalPath != logicalPath && ignoredPaths.ContainsDirectoryOrAncestor(physicalPath)))
+                    if (physicalPath is null || ignoredPaths.ContainsDirectoryOrAncestor(physicalPath))
                         continue;
 
                     var depth = parent.Depth + 1;
@@ -101,7 +101,7 @@ internal static class RepositoryPackageProjectPaths
                 if (entry.Name.EndsWith(".csproj", PathComparison) || entry.Name.EndsWith(".csproj.template", PathComparison))
                 {
                     var readPath = resolvePath(parent, logicalPath, entry);
-                    if (readPath is not null)
+                    if (readPath is not null && !ignoredPaths.ContainsDirectoryOrAncestor(readPath))
                         yield return new(logicalPath, readPath);
                 }
             }
@@ -197,22 +197,40 @@ internal static class RepositoryPackageProjectPaths
 
     private static string? WorktreeRelativePath(string repository, string path, CancellationToken token)
     {
-        repository = Path.TrimEndingDirectorySeparator(repository);
-        if (path == repository)
-            return string.Empty;
+        repository = NormalizeRepositoryPath(repository);
+        // Keep the raw suffix so Unix can follow intermediate links before processing "..".
+        var candidate = TrimTrailingDirectorySeparatorsPreservingRoot(path);
+        var relativeComponents = new Stack<string>();
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (candidate == repository || VerifySameDirectory(candidate, repository, token))
+            {
+                var relative = string.Join(Path.DirectorySeparatorChar, relativeComponents);
+                return relative.Length != 0 && Path.EndsInDirectorySeparator(path)
+                    ? relative + Path.DirectorySeparatorChar
+                    : relative;
+            }
 
-        var prefix = Path.EndsInDirectorySeparator(repository) ? repository : repository + Path.DirectorySeparatorChar;
-        if (path.StartsWith(prefix, StringComparison.Ordinal))
-            return path[prefix.Length..];
-        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
-            !path.Equals(repository, StringComparison.OrdinalIgnoreCase))
-            return null;
+            var name = Path.GetFileName(candidate);
+            var parent = Path.GetDirectoryName(candidate);
+            if (name.Length == 0 || parent is null || parent == candidate)
+                return null;
 
-        // Case folding only identifies a candidate. A case-sensitive volume can contain both directories.
-        if (!VerifySameDirectory(path[..repository.Length], repository, token))
-            return null;
+            relativeComponents.Push(name);
+            candidate = parent;
+        }
+    }
 
-        return path.Length == repository.Length ? string.Empty : path[prefix.Length..];
+    private static string TrimTrailingDirectorySeparatorsPreservingRoot(string path)
+    {
+        var rootLength = Path.GetPathRoot(path)?.Length ?? 0;
+        var length = path.Length;
+        while (length > rootLength && (path[length - 1] == Path.DirectorySeparatorChar
+            || path[length - 1] == Path.AltDirectorySeparatorChar))
+            length--;
+
+        return length == path.Length ? path : path[..length];
     }
 
     /// <summary>Resolves in-worktree link chains whose targets can be verified without lexical aliasing.</summary>
@@ -221,6 +239,7 @@ internal static class RepositoryPackageProjectPaths
     /// <param name="token">Cancels filesystem spelling checks.</param>
     internal static string? ResolveWorktreeLink(string repository, FileSystemInfo link, CancellationToken token = default)
     {
+        var expectsDirectory = link is DirectoryInfo;
         for (var hops = 0; hops < MaximumLinkHops; hops++)
         {
             if (link.LinkTarget is not { } rawTarget || HasAmbiguousParentTraversal(repository, link.FullName, rawTarget, token)
@@ -229,7 +248,12 @@ internal static class RepositoryPackageProjectPaths
                 return null;
 
             if (target.LinkTarget is null)
+            {
+                if (!(expectsDirectory ? Directory.Exists(target.FullName) : File.Exists(target.FullName)))
+                    return null;
+
                 return JoinNativeRelativePath(repository, relative);
+            }
 
             link = target;
         }
@@ -350,7 +374,7 @@ internal static class RepositoryPackageProjectPaths
     }
 
     /// <summary>Matches generated directories by exact paths or filesystem-confirmed alternate spellings for one scan.</summary>
-    /// <param name="paths">The absolute generated directory paths reported by Git.</param>
+    /// <param name="paths">The absolute generated directory paths.</param>
     /// <param name="token">Cancels filesystem checks during the scan.</param>
     /// <param name="directoryExists">Optionally supplies the directory existence check.</param>
     /// <param name="enumerateDirectories">Optionally supplies the sibling directory enumeration.</param>
@@ -363,6 +387,29 @@ internal static class RepositoryPackageProjectPaths
             return GetSpellingKey(path);
         }, StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<(string Path, string ReportedPath), bool> _verifiedSpellings = [];
+
+        /// <summary>Creates a matcher for Git-wholly-ignored build directories and the managed evidence scratch directory.</summary>
+        internal GeneratedDirectoryPaths(string repository, IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token)
+            : this(CreateGeneratedPaths(repository, ignoredBuildDirectories, token), token)
+        {
+        }
+
+        private static IEnumerable<string> CreateGeneratedPaths(string repository,
+            IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token)
+        {
+            var root = NormalizeRepositoryPath(repository);
+            yield return PathUtils.PathUnder(root, LocalEvidenceDirectory, LocalEvidenceScratchName);
+
+            if (ignoredBuildDirectories is null)
+                yield break;
+
+            foreach (var path in ignoredBuildDirectories)
+            {
+                token.ThrowIfCancellationRequested();
+                // Git supplies slash-separated, worktree-relative paths. Path.Join preserves native filename spellings.
+                yield return Path.GetFullPath(JoinNativeRelativePath(root, path));
+            }
+        }
 
         /// <summary>Checks whether the path identifies a generated directory on disk.</summary>
         internal bool Contains(string path)
@@ -378,13 +425,16 @@ internal static class RepositoryPackageProjectPaths
                 || (key is not null && candidates.Any(candidate => IsSameDirectory(path, candidate)));
         }
 
-        /// <summary>Checks whether a resolved directory is generated or lies below a generated directory.</summary>
+        /// <summary>Checks whether a file or directory path is generated or lies below a generated directory.</summary>
+        /// <remarks>Alternate spellings match only after filesystem checks confirm the same directory identity.</remarks>
         internal bool ContainsDirectoryOrAncestor(string path)
         {
+            token.ThrowIfCancellationRequested();
             if (_paths.Count == 0)
                 return false;
 
-            for (string? directory = path; directory is not null; directory = Path.GetDirectoryName(directory))
+            var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            for (string? directory = fullPath; directory is not null; directory = Path.GetDirectoryName(directory))
             {
                 if (Contains(directory))
                     return true;
@@ -404,14 +454,5 @@ internal static class RepositoryPackageProjectPaths
 
             return sameDirectory;
         }
-    }
-
-    /// <summary>Whether to prune a built-in generated directory or Git metadata during package project discovery.</summary>
-    /// <param name="relativePath">The logical directory path relative to the repository root.</param>
-    internal static bool ShouldSkipDirectory(string relativePath)
-    {
-        var normalized = relativePath.Replace(Path.DirectorySeparatorChar, '/');
-        return Path.GetFileName(relativePath) is "bin" or "obj" or ".git"
-            || string.Equals(normalized, LocalEvidenceScratchPath, PathComparison);
     }
 }

@@ -15,6 +15,10 @@ entries:
     category: Path.Join
     path: Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceFingerprintEdgeTests.PackageProjects.cs
     reason: The symlink fixture must retain the authored parent segment in its absolute target so the fingerprint resolves the link with native semantics.
+  - key: path-policy-v1:4d10b3c5da3062edda313e4ba32af3b7345813777be3d9ecd976a49e053b125b
+    category: Path.Join
+    path: Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceFingerprintEdgeTests.PackageProjects.cs
+    reason: This fixture preserves the parent segment after an intermediate symlink in an absolute target so the scanner must resolve the link before applying the parent segment.
   - key: path-policy-v1:f743aca62b80bd0465ba5b33d07c4947f2cc9c59879c13f148dcf287fea33b0a
     category: Path.Join
     path: tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs

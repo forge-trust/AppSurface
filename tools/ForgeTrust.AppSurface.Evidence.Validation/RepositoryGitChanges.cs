@@ -73,6 +73,10 @@ internal sealed class RepositoryGitChanges
     private static Task<string> ResolveCommitAsync(string root, string revision, CancellationToken cancellationToken) =>
         GitText(root, cancellationToken, "rev-parse", "--verify", revision + "^{commit}");
 
+    /// <summary>Lists tracked and non-ignored untracked paths whose filesystem entries can affect a local build.</summary>
+    internal static async Task<IReadOnlyList<string>> ListVisibleWorktreePathsAsync(string root, CancellationToken token) =>
+        ParsePathList(await GitBytes(root, token, "ls-files", "--cached", "--others", "--exclude-standard", "-z"));
+
     /// <summary>Lists ignored worktree inputs, excluding the local validator's output inside the test results tree.</summary>
     internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken)
     {
@@ -788,6 +792,8 @@ internal sealed class RepositoryGitChanges
             process.StartInfo.ArgumentList.Add("core.filemode=true");
         }
         foreach (var arg in args) process.StartInfo.ArgumentList.Add(arg);
+        foreach (var name in RepositoryGitEnvironment.RepositoryOverrides)
+            process.StartInfo.Environment.Remove(name);
         process.StartInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
         return process;
     }

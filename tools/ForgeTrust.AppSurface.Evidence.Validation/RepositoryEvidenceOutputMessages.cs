@@ -54,6 +54,9 @@ internal static class RepositoryEvidenceOutputMessages
 
     private static string DescribeUnavailableInputs(LocalEvidenceInputFingerprint.Snapshot inputs)
     {
+        if (inputs.Reason == LocalEvidenceInputFingerprint.UnavailableReason.NuGetConfigurationUnavailable)
+            return "the effective NuGet configuration could not be fingerprinted.";
+
         const string summary = "validation inputs could not be fingerprinted.";
         var detail = DescribeInventoryFailure(inputs.Reason, inputs.DiagnosticPath);
         return detail is null ? summary : summary + " " + detail;

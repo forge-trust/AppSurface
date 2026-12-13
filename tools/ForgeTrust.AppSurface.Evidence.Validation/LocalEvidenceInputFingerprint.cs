@@ -48,6 +48,7 @@ internal static class LocalEvidenceInputFingerprint
         LinkUnavailable,
         ComparisonChanged,
         SdkUnavailable,
+        NuGetConfigurationUnavailable,
     }
 
     /// <summary>Captures the reusable identity and the independently comparable package project inventory.</summary>
@@ -58,7 +59,7 @@ internal static class LocalEvidenceInputFingerprint
     internal readonly record struct Snapshot(string? Digest, PackageProjectSnapshot PackageProjects, UnavailableReason Reason,
         string? DiagnosticPath = null);
 
-    private readonly record struct InputEntry(string LogicalPath, string PhysicalPath, bool IsDirectory);
+    private readonly record struct InputEntry(string LogicalPath, string PhysicalPath, bool IsDirectory, bool SkipContents = false);
 
     private sealed class DirectoryWalkBudget(int remainingEntries, int maximumDepth)
     {
@@ -93,7 +94,6 @@ internal static class LocalEvidenceInputFingerprint
             ? PackageProjectSnapshot.Unavailable(UnavailableReason.InputsUnavailable)
             : PackageProjectSnapshot.NotSelected;
 
-        var failure = UnavailableReason.InputsUnavailable;
         try
         {
             var ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
@@ -114,13 +114,25 @@ internal static class LocalEvidenceInputFingerprint
             DotnetToolchainReport.SdkIdentity? sdk = null;
             if (inputs.Dotnet is { } dotnet)
             {
+                await RequirePlainVisibleInputsAsync(inputs.Repository, cancellationToken);
                 await CaptureIgnoredFilesAsync(inputs.Repository, files, ignoredBuildDirectories, cancellationToken);
                 CaptureInheritedConfig(inputs.Repository, files, cancellationToken);
-                failure = UnavailableReason.SdkUnavailable;
-                sdk = await CaptureSdkAsync(inputs.Repository, dotnet, files, settlement, cancellationToken);
+                var run = settlement.Track(new EvidenceCommandRunner().RunAsync);
+                var sdkProbe = new EvidenceCommandRequest(dotnet, ["--info"], inputs.Repository, TimeSpan.FromSeconds(15))
+                {
+                    Environment = new Dictionary<string, string>(new RepositoryCheckSettings(inputs.Repository, dotnet, inputs.Repository).CommandEnvironment)
+                    {
+                        ["DOTNET_CLI_UI_LANGUAGE"] = "en-US",
+                    },
+                    MaximumOutputBytes = 16 * 1024,
+                };
+                sdk = await TryCaptureSdkAsync(sdkProbe, run, files, cancellationToken);
                 if (sdk is null)
-                    return new(null, packageProjects, failure);
-                failure = UnavailableReason.InputsUnavailable;
+                    return new(null, packageProjects, UnavailableReason.SdkUnavailable);
+
+                var configProbe = sdkProbe with { Arguments = ["nuget", "config", "paths"] };
+                if (!await TryCaptureNuGetConfigurationAsync(configProbe, run, files, cancellationToken))
+                    return new(null, packageProjects, UnavailableReason.NuGetConfigurationUnavailable);
             }
 
             // Capture inherited settings without persisting their values. The Codex tool call ID
@@ -135,7 +147,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 11,
+                schema = 12,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -158,13 +170,16 @@ internal static class LocalEvidenceInputFingerprint
         {
             return new(null, packageProjects, exception.Reason, DescribePath(inputs.Repository, exception.InputPath));
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException
-            or FormatException or InvalidOperationException or TimeoutException
-            || exception is EvidenceCommandException { CleanupUnconfirmed: false })
+        catch (Exception exception) when (IsRecoverableInputFailure(exception))
         {
-            return new(null, packageProjects, failure);
+            return new(null, packageProjects, UnavailableReason.InputsUnavailable);
         }
     }
+
+    private static bool IsRecoverableInputFailure(Exception exception) =>
+        exception is IOException and not InputInventoryException or UnauthorizedAccessException or InvalidDataException or ArgumentException
+            or FormatException or InvalidOperationException or TimeoutException
+            || exception is EvidenceCommandException { CleanupUnconfirmed: false };
 
     /// <summary>Fingerprints projects and templates under the package proof's logical discovery paths.</summary>
     /// <param name="repository">The absolute worktree root.</param>
@@ -213,6 +228,37 @@ internal static class LocalEvidenceInputFingerprint
         return path.Length > MaximumDiagnosticPathLength ? sanitized + "..." : sanitized;
     }
 
+    private static async Task RequirePlainVisibleInputsAsync(string repository, CancellationToken token)
+    {
+        // Git identifies a visible symbolic link by its destination text. A build can also read the
+        // destination's bytes, including through an ancestor link replacing a tracked directory.
+        var root = Path.TrimEndingDirectorySeparator(repository);
+        RequirePlainInput(root);
+        var inspected = new HashSet<string>(StringComparer.Ordinal) { root };
+        foreach (var relativePath in await RepositoryGitChanges.ListVisibleWorktreePathsAsync(repository, token))
+        {
+            var path = PathUtils.PathUnder(repository, relativePath);
+            for (string? current = path; current is not null && inspected.Add(current); current = Path.GetDirectoryName(current))
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    RequirePlainInput(current);
+                }
+                catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // A tracked path can be deleted. Still check its parents for links.
+                }
+            }
+        }
+
+        static void RequirePlainInput(string path)
+        {
+            if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                throw new InputInventoryException(UnavailableReason.LinkUnavailable, path);
+        }
+    }
+
     private static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files,
         IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token)
     {
@@ -227,12 +273,7 @@ internal static class LocalEvidenceInputFingerprint
         var budget = new DirectoryWalkBudget(MaximumIgnoredInputEntries, MaximumIgnoredInputDepth);
         // pnpm workspace links can expose build directories a second time. Use Git's ignored directory
         // inventory so a registry package's own bin directory still contributes to the fingerprint.
-        var builtInDirectories = paths.Where(path => path.EndsWith('/'))
-            .Select(path => path.TrimEnd('/'))
-            .Where(RepositoryPackageProjectPaths.ShouldSkipDirectory);
-        var generatedDirectories = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths(
-            builtInDirectories.Concat(ignoredBuildDirectories ?? Enumerable.Empty<string>())
-                .Select(path => PathUtils.PathUnder(repository, path)), token);
+        var generatedDirectories = new RepositoryPackageProjectPaths.GeneratedDirectoryPaths(repository, ignoredBuildDirectories, token);
         foreach (var root in EnumerateIgnoredRoots(repository, paths, generatedDirectories, token))
         {
             token.ThrowIfCancellationRequested();
@@ -254,8 +295,8 @@ internal static class LocalEvidenceInputFingerprint
         foreach (var input in inputs)
         {
             token.ThrowIfCancellationRequested();
-            var digest = "directory";
-            if (!input.IsDirectory && !hashedFiles.TryGetValue(input.PhysicalPath, out digest))
+            var digest = input.IsDirectory ? "directory" : "generated-file";
+            if (!input.IsDirectory && !input.SkipContents && !hashedFiles.TryGetValue(input.PhysicalPath, out digest))
             {
                 try
                 {
@@ -298,15 +339,16 @@ internal static class LocalEvidenceInputFingerprint
             if (name == ".DS_Store")
                 continue;
             var fullPath = PathUtils.PathUnder(repository, relative);
+            if (generatedDirectories.ContainsDirectoryOrAncestor(fullPath))
+                continue;
+
             if (!isDirectory)
             {
-                RepositoryEvidenceOutputLayout.RequirePlainPath(fullPath);
-                yield return new(fullPath, fullPath, IsDirectory: false);
+                var physicalPath = ResolveInputPath(repository, fullPath, new FileInfo(fullPath), token);
+                yield return new(fullPath, physicalPath, IsDirectory: false,
+                    SkipContents: generatedDirectories.ContainsDirectoryOrAncestor(physicalPath));
                 continue;
             }
-
-            if (generatedDirectories.Contains(fullPath))
-                continue;
 
             // A producer can import build inputs or consume dependencies from these ignored trees.
             if (!string.Equals(relative, ".gstack", PathComparison)
@@ -338,9 +380,10 @@ internal static class LocalEvidenceInputFingerprint
 
                 var logicalPath = PathUtils.PathUnder(pending.LogicalPath, entry.Name);
                 var physicalPath = ResolveInputPath(repository, logicalPath, entry, token);
-                yield return new(logicalPath, physicalPath, isDirectory);
-                // Bind the link itself even when its target is inside Git-ignored build output.
-                if (isDirectory && (physicalPath == entry.FullName || !generatedDirectories.ContainsDirectoryOrAncestor(physicalPath)))
+                // Bind an alias's destination even when its generated target contributes no file bytes.
+                var isGenerated = physicalPath != entry.FullName && generatedDirectories.ContainsDirectoryOrAncestor(physicalPath);
+                yield return new(logicalPath, physicalPath, isDirectory, SkipContents: isGenerated);
+                if (isDirectory && !isGenerated)
                     directories.Push((new DirectoryInfo(physicalPath), logicalPath, pending.Depth + 1));
             }
         }
@@ -366,67 +409,90 @@ internal static class LocalEvidenceInputFingerprint
         }
     }
 
-    private static async Task<DotnetToolchainReport.SdkIdentity?> CaptureSdkAsync(string repository, string dotnet, IDictionary<string, string> files,
-        RepositoryCommandSettlement settlement, CancellationToken token)
+    private static async Task<DotnetToolchainReport.SdkIdentity?> TryCaptureSdkAsync(EvidenceCommandRequest probe,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> run,
+        IDictionary<string, string> files, CancellationToken token)
     {
-        var run = settlement.Track(new EvidenceCommandRunner().RunAsync);
-        var environment = new Dictionary<string, string>(new RepositoryCheckSettings(repository, dotnet, repository).CommandEnvironment)
+        try
         {
-            ["DOTNET_CLI_UI_LANGUAGE"] = "en-US",
-        };
-        var info = await run(new EvidenceCommandRequest(dotnet, ["--info"], repository, TimeSpan.FromSeconds(15))
+            var info = await run(probe, token);
+            if (info.ExitCode != 0 || info.OutputTruncated)
+                return null;
+
+            var sdk = DotnetToolchainReport.ReadIdentity(info.StandardOutput);
+            if (sdk is null)
+                return null;
+
+            string[] sdkBinaries =
+            [
+                probe.FileName,
+                PathUtils.PathUnder(sdk.BasePath, "dotnet.dll"),
+                PathUtils.PathUnder(sdk.BasePath, "MSBuild.dll"),
+                PathUtils.PathUnder(sdk.BasePath, "Roslyn", "bincore", "csc.dll"),
+            ];
+            foreach (var path in sdkBinaries)
+                files[path] = await ValidationProof.HashAsync(path, token);
+
+            return sdk;
+        }
+        catch (Exception exception) when (IsRecoverableInputFailure(exception))
         {
-            Environment = environment,
-            MaximumOutputBytes = 16 * 1024,
-        }, token);
-        if (info.ExitCode != 0 || info.OutputTruncated)
             return null;
+        }
+    }
 
-        var sdk = DotnetToolchainReport.ReadIdentity(info.StandardOutput);
-        if (sdk is null)
-            return null;
+    private static async Task<bool> TryCaptureNuGetConfigurationAsync(EvidenceCommandRequest probe,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> run,
+        IDictionary<string, string> files, CancellationToken token)
+    {
+        try
+        {
+            // Let the selected SDK report which user, machine, and inherited settings it uses.
+            var configPaths = await run(probe, token);
+            if (configPaths.ExitCode != 0 || configPaths.OutputTruncated || !string.IsNullOrWhiteSpace(configPaths.StandardError))
+                return false;
 
-        string[] sdkBinaries =
-        [
-            dotnet,
-            PathUtils.PathUnder(sdk.BasePath, "dotnet.dll"),
-            PathUtils.PathUnder(sdk.BasePath, "MSBuild.dll"),
-            PathUtils.PathUnder(sdk.BasePath, "Roslyn", "bincore", "csc.dll"),
-        ];
-        foreach (var path in sdkBinaries)
-            files[path] = await ValidationProof.HashAsync(path, token);
-        return sdk;
+            foreach (var path in configPaths.StandardOutput.ReplaceLineEndings("\n").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!Path.IsPathFullyQualified(path) || path.Any(char.IsControl))
+                    return false;
+
+                files[path] = ReadConfigDigest(path, token);
+            }
+            return true;
+        }
+        catch (Exception exception) when (IsRecoverableInputFailure(exception))
+        {
+            return false;
+        }
     }
 
     private static void CaptureInheritedConfig(string repository, IDictionary<string, string> files, CancellationToken token)
     {
+        // Vet the known inputs before asking NuGet to load its configuration inventory.
         for (var parent = Directory.GetParent(repository); parent is not null; parent = parent.Parent)
         {
             foreach (var name in InheritedConfigNames)
-                CaptureConfig(PathUtils.PathUnder(parent.FullName, name), files, token);
+                CaptureOptionalConfig(PathUtils.PathUnder(parent.FullName, name), files, token);
         }
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrEmpty(home))
         {
-            CaptureConfig(PathUtils.PathUnder(home, ".nuget", "NuGet", "NuGet.Config"), files, token);
-            CaptureConfig(PathUtils.PathUnder(home, ".config", "NuGet", "NuGet.Config"), files, token);
+            CaptureOptionalConfig(PathUtils.PathUnder(home, ".nuget", "NuGet", "NuGet.Config"), files, token);
+            CaptureOptionalConfig(PathUtils.PathUnder(home, ".config", "NuGet", "NuGet.Config"), files, token);
         }
 
         var config = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         if (!string.IsNullOrEmpty(config))
-            CaptureConfig(PathUtils.PathUnder(config, "NuGet", "NuGet.Config"), files, token);
+            CaptureOptionalConfig(PathUtils.PathUnder(config, "NuGet", "NuGet.Config"), files, token);
     }
 
-    private static void CaptureConfig(string path, IDictionary<string, string> files, CancellationToken token)
+    private static void CaptureOptionalConfig(string path, IDictionary<string, string> files, CancellationToken token)
     {
         try
         {
-            token.ThrowIfCancellationRequested();
-            RepositoryEvidenceOutputLayout.RequirePlainPath(path);
-            using var input = LocalEvidenceInputFile.Open(path, out _);
-            var bytes = ValidationProof.ReadBoundedBytes(input, EvidenceCanonicalJson.MaximumInputBytes, token);
-            files[path] = EvidenceDigest.Sha256(bytes.Span);
+            files[path] = ReadConfigDigest(path, token);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -434,4 +500,12 @@ internal static class LocalEvidenceInputFingerprint
         }
     }
 
+    private static string ReadConfigDigest(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        RepositoryEvidenceOutputLayout.RequirePlainPath(path);
+        using var input = LocalEvidenceInputFile.Open(path, out _);
+        var bytes = ValidationProof.ReadBoundedBytes(input, EvidenceCanonicalJson.MaximumInputBytes, token);
+        return EvidenceDigest.Sha256(bytes.Span);
+    }
 }

@@ -140,6 +140,15 @@ public sealed class LocalEvidenceSdkIdentityTests
     }
 
     [Fact]
+    public void SelectedSdkIdentity_TreatsCrLfReportsEquivalently()
+    {
+        var report = SdkReport();
+        var crlfReport = report.ReplaceLineEndings("\r\n");
+
+        Assert.Equal(IdentityDigest(report), IdentityDigest(crlfReport));
+    }
+
+    [Fact]
     public void SelectedSdkIdentity_IgnoresBlankLinesWithinHost()
     {
         var before = SdkReport();
@@ -237,6 +246,60 @@ public sealed class LocalEvidenceSdkIdentityTests
     [Theory]
     [InlineData("unavailable")]
     [InlineData("10.0")]
+    [InlineData("10.0.402.1")]
+    [InlineData("10.0.0402")]
+    [InlineData("10.0.402-")]
+    [InlineData("10.0.402-preview..1")]
+    [InlineData("10.0.402-preview.01")]
+    [InlineData("10.0.402+")]
+    [InlineData("10.0.402+build+extra")]
+    public void SelectedSdkIdentity_RejectsInvalidSelectedSdkVersions(string version)
+    {
+        var report = SdkReport().Replace("Version: 10.0.402", $"Version: {version}", StringComparison.Ordinal);
+
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report));
+    }
+
+    [Theory]
+    [InlineData("10.0.100")]
+    [InlineData("10.0.100-preview.3.25178.1")]
+    [InlineData("10.0.100-preview.3.25178.1+build.2")]
+    public void SelectedSdkIdentity_PreservesValidSelectedSdkVersions(string version)
+    {
+        var report = SdkReport().Replace("Version: 10.0.402", $"Version: {version}", StringComparison.Ordinal);
+
+        var identity = Assert.IsType<DotnetToolchainReport.SdkIdentity>(DotnetToolchainReport.ReadIdentity(report));
+        Assert.Equal(version, identity.Version);
+    }
+
+    [Theory]
+    [InlineData("Version: 10.0.402", "Version: 10.0.403")]
+    [InlineData("Workload version: 10.0.400-manifests.abc", "Workload version: 10.0.400-manifests.def")]
+    [InlineData("Version: 10.0.13", "Version: 10.0.16")]
+    [InlineData("Architecture: arm64", "Architecture: x64")]
+    [InlineData("Commit: 4099f83977", "Commit: 52d87c9049")]
+    public void SelectedSdkIdentity_RejectsConflictingFieldsWithinSections(string existingField, string conflictingField)
+    {
+        var report = AddConflictingField(SdkReport(), existingField, conflictingField);
+
+        Assert.Null(DotnetToolchainReport.ReadIdentity(report));
+    }
+
+    [Fact]
+    public void SelectedSdkIdentity_RejectsConflictingSdkBasePaths()
+    {
+        var basePath = TestPathUtils.PathUnder(Path.GetTempPath(), "dotnet", "sdk", "10.0.402");
+        var conflictingPath = TestPathUtils.PathUnder(Path.GetTempPath(), "other dotnet", "sdk", "10.0.402");
+        var report = SdkReport(basePath);
+
+        Assert.Null(DotnetToolchainReport.ReadIdentity(AddConflictingField(report,
+            $"Base Path: {basePath}{Path.DirectorySeparatorChar}",
+            $"Base Path: {conflictingPath}{Path.DirectorySeparatorChar}")));
+    }
+
+    [Theory]
+    [InlineData("unavailable")]
+    [InlineData("10.0")]
     [InlineData("10.0.13.1")]
     [InlineData("10.0.13-")]
     [InlineData("10.0.13-preview_1")]
@@ -263,6 +326,9 @@ public sealed class LocalEvidenceSdkIdentityTests
         var runtime = Assert.Single(identity.InstalledRuntimes, runtime => runtime.Name == CoreRuntimeName);
         Assert.Equal(version, runtime.Version);
     }
+
+    private static string AddConflictingField(string report, string existingField, string conflictingField) =>
+        report.Replace(existingField, existingField + "\n" + conflictingField, StringComparison.Ordinal);
 
     private static string RuntimeRow(string name, string version = "10.0.13") => $"{name} {version} [{RuntimePath(name)}]";
 
@@ -305,6 +371,6 @@ public sealed class LocalEvidenceSdkIdentityTests
             .NET runtimes installed:
               {RuntimeRow(AspNetRuntimeName)}
               {RuntimeRow(CoreRuntimeName)}
-            """;
+            """.ReplaceLineEndings("\n");
     }
 }
