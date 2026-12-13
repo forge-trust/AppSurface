@@ -16,6 +16,19 @@ internal static class KeycloakBaselineDiagnosticCodes
     internal const string AuthorizationChallengeInvalid = "ASKEYC006";
 }
 
+/// <summary>Defines the local seeded-user profile written by realm import generation and checked by readiness.</summary>
+internal static class RealmBaselineSeededUserProfile
+{
+    /// <summary>The surname assigned to each locally seeded user.</summary>
+    internal const string LastName = "Local User";
+
+    /// <summary>The local-only email domain assigned to each locally seeded user.</summary>
+    internal const string EmailDomain = "appsurface.local";
+
+    /// <summary>Builds the default email address from a configured seeded username.</summary>
+    internal static string Email(string username) => $"{username}@{EmailDomain}";
+}
+
 /// <summary>
 /// Describes the nonsecret realm baseline that must be present before a local Keycloak realm is ready.
 /// </summary>
@@ -73,9 +86,6 @@ internal sealed class RealmBaselineException : InvalidOperationException
 /// </remarks>
 internal static class RealmBaselineVerifier
 {
-    private const string SeededUserLastName = "Local User";
-    private const string SeededUserEmailDomain = "appsurface.local";
-
     /// <summary>
     /// Checks metadata, generated realm evidence, and authorization challenge evidence once.
     /// </summary>
@@ -230,12 +240,12 @@ internal static class RealmBaselineVerifier
 
     private static void CheckSeededUserProfileEvidence(JsonElement user, string username)
     {
-        if (!string.Equals(GetOptionalString(user, "lastName"), SeededUserLastName, StringComparison.Ordinal))
+        if (!string.Equals(GetOptionalString(user, "lastName"), RealmBaselineSeededUserProfile.LastName, StringComparison.Ordinal))
         {
             throw RealmEvidence($"seeded user '{username}' does not contain the expected local profile surname.");
         }
 
-        if (!string.Equals(GetOptionalString(user, "email"), $"{username}@{SeededUserEmailDomain}", StringComparison.Ordinal))
+        if (!string.Equals(GetOptionalString(user, "email"), RealmBaselineSeededUserProfile.Email(username), StringComparison.Ordinal))
         {
             throw RealmEvidence($"seeded user '{username}' does not contain the expected local profile email.");
         }
