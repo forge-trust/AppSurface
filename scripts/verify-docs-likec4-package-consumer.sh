@@ -345,7 +345,7 @@ if verify_generated_output "$generated_output_root" "${package_version}-wrong" >
   printf 'The generated manifest verifier accepted a mismatched package version.\n' >&2
   exit 1
 fi
-if ! rg -F -q 'does not match candidate' "$wrong_version_output"; then
+if ! grep -F -q 'does not match candidate' "$wrong_version_output"; then
   cat "$wrong_version_output" >&2
   printf 'The mismatched package-version check failed for an unexpected reason.\n' >&2
   exit 1
