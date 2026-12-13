@@ -28,14 +28,14 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Theory]
-    [InlineData("--unexpected", "value", "Unknown or duplicate validation option")]
+    [InlineData("--unexpected", "value", "Unrecognized option(s)")]
     [InlineData("--event-name", "workflow_dispatch", "Choose --base")]
     [InlineData("--event-file", "unneeded.json", "Choose --base")]
     public async Task Operation_RejectsUnsupportedOrConflictingOptions(string option, string value, string diagnostic)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var result = await Cli.Wrap(TestDotnetHost.ResolveExisting())
-            .WithArguments([typeof(Program).Assembly.Location, "--operation", "path-policy", "--repository", _root,
+            .WithArguments([typeof(Program).Assembly.Location, "path-policy", "--repository", _root,
                 "--base", "main", option, value])
             .WithWorkingDirectory(_root)
             .WithValidation(CommandResultValidation.None)
@@ -49,7 +49,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     public async Task Operation_RequiresARepositoryAndAcceptsADocsOnlyComparison()
     {
         Assert.Equal(2, await Program.RunAsync(
-            ["--operation", "path-policy", "--base", "main"], CancellationToken.None));
+            ["path-policy", "--base", "main"], CancellationToken.None));
 
         await InitializeRepositoryAsync();
         Write(PathPolicyExceptions.RepositoryPath, "entries: []\n");
@@ -59,7 +59,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         await CommitAllAsync("docs only");
 
         var exit = await Program.RunAsync(
-            ["--operation", "path-policy", "--repository", _root, "--base", baseline,
+            ["path-policy", "--repository", _root, "--base", baseline,
                 "--dotnet", TestDotnetHost.ResolveExisting()],
             CancellationToken.None);
 
@@ -808,13 +808,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         });
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyVerifier.RunAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["--repository"] = _root,
-                ["--event-file"] = eventFile,
-                ["--event-name"] = "pull_request",
-                ["--dotnet"] = Environment.ProcessPath!,
-            }, CancellationToken.None));
+            new PathPolicyRequest(_root, EventFile: eventFile, EventName: "pull_request", Dotnet: Environment.ProcessPath!), CancellationToken.None));
 
         Assert.Contains("missing C# source 'src/Missing.cs'", exception.Message, StringComparison.Ordinal);
     }
@@ -855,12 +849,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var head = await CommitAllAsync("duplicate an exception identity");
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyVerifier.RunAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["--repository"] = _root,
-                ["--base"] = baseCommit,
-                ["--dotnet"] = TestDotnetHost.ResolveExisting(),
-            }, CancellationToken.None));
+            new PathPolicyRequest(_root, Base: baseCommit, Dotnet: TestDotnetHost.ResolveExisting()), CancellationToken.None));
 
         Assert.NotEqual(baseCommit, head);
         Assert.Contains($"exception '{key}' is ambiguous", exception.Message, StringComparison.Ordinal);

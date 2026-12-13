@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 
@@ -35,7 +36,7 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
 
         Assert.Empty(generation.Problems);
         Assert.True(policy.AsSpan().SequenceEqual(rendered),
-            "The evidence policy is stale. Run: dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation -- --operation scoped-routes --mode write");
+            "The evidence policy is stale. Run: dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation -- scoped-routes --mode write");
     }
 
     [Fact]
@@ -314,37 +315,30 @@ public sealed class ScopedCoverageRoutesTests : IDisposable
     }
 
     [Fact]
-    public async Task RunAsync_ChecksWritesAndRefusesUnsafeOrUnknownInput()
+    public async Task RunAsync_ChecksWritesAndRefusesUnsafeInput()
     {
         var repository = await CreateRepositoryAsync();
         var policyPath = TestPathUtils.PathUnder(repository, ".github", "evidence.policy.json");
-        Dictionary<string, string> Options(string? mode = null)
-        {
-            var options = new Dictionary<string, string>(StringComparer.Ordinal) { ["--operation"] = "scoped-routes", ["--repository"] = repository };
-            if (mode is not null) options["--mode"] = mode;
-            return options;
-        }
+        using var console = new FakeInMemoryConsole();
+        Task<int> RunAsync(params string[] mode) =>
+            Program.RunAsync(["scoped-routes", "--repository", repository, .. mode], console: console);
 
         // The seeded policy has no routes yet, so the default check reports it stale and leaves it alone.
         var seeded = await File.ReadAllBytesAsync(policyPath);
-        Assert.Equal(1, await ScopedCoverageRoutes.RunAsync(Options(), CancellationToken.None));
+        Assert.Equal(1, await RunAsync());
+        Assert.Contains("is stale. Run scoped-routes --mode write", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.Equal(seeded, await File.ReadAllBytesAsync(policyPath));
 
-        Assert.Equal(0, await ScopedCoverageRoutes.RunAsync(Options("write"), CancellationToken.None));
+        Assert.Equal(0, await RunAsync("--mode", "write"));
         Assert.Contains("scoped-tests-a-tests", await File.ReadAllTextAsync(policyPath));
-        Assert.Equal(0, await ScopedCoverageRoutes.RunAsync(Options("check"), CancellationToken.None));
-        Assert.Equal(0, await ScopedCoverageRoutes.RunAsync(Options("write"), CancellationToken.None));
+        Assert.Equal(0, await RunAsync("--mode", "check"));
+        Assert.Equal(0, await RunAsync("--mode", "write"));
 
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository, ".github", "scoped-coverage-areas.json"),
             """{"areas":[{"id":"missing","directories":["lib/Missing"]}]}""");
         var written = await File.ReadAllBytesAsync(policyPath);
-        Assert.Equal(1, await ScopedCoverageRoutes.RunAsync(Options("write"), CancellationToken.None));
+        Assert.Equal(1, await RunAsync("--mode", "write"));
         Assert.Equal(written, await File.ReadAllBytesAsync(policyPath));
-
-        await Assert.ThrowsAsync<ArgumentException>(() => ScopedCoverageRoutes.RunAsync(Options("fix"), CancellationToken.None));
-        var unknown = Options();
-        unknown["--output"] = _root;
-        await Assert.ThrowsAsync<ArgumentException>(() => ScopedCoverageRoutes.RunAsync(unknown, CancellationToken.None));
     }
 
     [Fact]

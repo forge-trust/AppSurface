@@ -1,3 +1,4 @@
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using SystemConsole = System.Console;
@@ -41,31 +42,26 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
     public async Task Program_RunAsync_RejectsUnsupportedFreshOptions(string operation, string fresh)
     {
         var output = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-invalid-option-" + Guid.NewGuid().ToString("N"));
-        var result = await CaptureConsoleAsync(() => Program.RunAsync(
-            ["--operation", operation, "--fresh", fresh, "--output", output], CancellationToken.None));
+        using var console = new FakeInMemoryConsole();
+        var exitCode = await Program.RunAsync(
+            [operation, "--fresh", fresh, "--output", output], console: console);
 
-        Assert.Equal(1, result.ExitCode);
-        Assert.Contains("Validation failed: ArgumentException.", result.StandardError, StringComparison.Ordinal);
+        Assert.Equal(2, exitCode);
+        Assert.Contains("--fresh", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.False(Directory.Exists(output));
     }
 
-    [Theory]
-    [InlineData("local", "invalid")]
-    [InlineData("local-plan", "false")]
-    public async Task LocalEvidenceWorkflow_RunAsync_RejectsUnsupportedFreshOptionsAtInternalSeam(
-        string operation, string fresh)
+    [Fact]
+    public async Task LocalEvidenceWorkflow_RunAsync_RejectsFreshPlanningAtInternalSeam()
     {
-        var options = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["--operation"] = operation,
-            ["--fresh"] = fresh,
-        };
+        var output = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-invalid-option-" + Guid.NewGuid().ToString("N"));
+        var request = new LocalEvidenceRequest(PlanOnly: true) { Fresh = true, Output = output };
 
-        var failure = await Assert.ThrowsAsync<ArgumentException>(() =>
-            new LocalEvidenceWorkflow().RunAsync(options, CancellationToken.None));
+        var failure = await Assert.ThrowsAsync<ValidationUsageException>(() =>
+            new LocalEvidenceWorkflow().RunAsync(request, CancellationToken.None));
 
-        Assert.Contains("--fresh requires true or false and is only supported by local.", failure.Message,
-            StringComparison.Ordinal);
+        Assert.Contains("--fresh is only supported by local.", failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(output));
     }
 
     [Fact]

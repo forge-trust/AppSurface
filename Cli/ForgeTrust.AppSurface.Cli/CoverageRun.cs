@@ -2775,42 +2775,15 @@ internal sealed class CoverageRunWorkflow
             await console.WriteOutputAsync($"--- BEGIN {result.Project.RelativePath} ---", cancellationToken);
             if (File.Exists(result.LogFile))
             {
-                const int maxReplayCharacters = 80_000;
-                var log = await ReadLogPrefixAsync(result.LogFile, maxReplayCharacters, cancellationToken);
-                if (!string.IsNullOrEmpty(log.Text))
+                var log = await CoverageRunLogReplay.ReadAsync(result.LogFile, cancellationToken);
+                if (log.Length > 0)
                 {
-                    await console.WriteOutputAsync(log.Truncated
-                        ? log.Text + Environment.NewLine + "[log truncated; see full log on disk]" + Environment.NewLine
-                        : log.Text, cancellationToken, appendNewLine: false);
+                    await console.WriteOutputAsync(log, cancellationToken, appendNewLine: false);
                 }
             }
 
             await console.WriteOutputAsync($"--- END {result.Project.RelativePath} (exit {result.ExitCode}) ---", cancellationToken);
         }
-    }
-
-    private static async Task<CoverageLogPrefix> ReadLogPrefixAsync(
-        string logFile,
-        int maxCharacters,
-        CancellationToken cancellationToken)
-    {
-        using var stream = File.OpenRead(logFile);
-        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        var buffer = new char[maxCharacters + 1];
-        var total = 0;
-        while (total < buffer.Length)
-        {
-            var read = await reader.ReadAsync(buffer.AsMemory(total, buffer.Length - total), cancellationToken);
-            if (read == 0)
-            {
-                break;
-            }
-
-            total += read;
-        }
-
-        var truncated = total > maxCharacters;
-        return new CoverageLogPrefix(new string(buffer, 0, Math.Min(total, maxCharacters)), truncated);
     }
 
     private static async Task PrintDiscoveryAsync(
@@ -3914,13 +3887,6 @@ internal sealed record CoverageRunTestResultArtifact(
 /// <param name="Seconds">Elapsed whole seconds spent in the AppSurface build phase.</param>
 /// <param name="TestsShouldSkipBuild">Whether test commands should pass <c>--no-build</c>.</param>
 internal sealed record CoverageRunBuildResult(long Seconds, bool TestsShouldSkipBuild);
-
-/// <summary>
-/// Bounded prefix of a project log replayed to the console.
-/// </summary>
-/// <param name="Text">Log text prefix.</param>
-/// <param name="Truncated">Whether additional log content remains on disk.</param>
-internal sealed record CoverageLogPrefix(string Text, bool Truncated);
 
 /// <summary>
 /// Runs external processes for the coverage run workflow.

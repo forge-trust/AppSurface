@@ -21,7 +21,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// profiles and rules are the policy's <c>scoped-</c> tail; hand-written entries before it are never touched.
 /// </para>
 /// <para>
-/// Run <c>--operation scoped-routes --mode write</c> after editing the area list or any project reference, and commit the
+/// Run <c>scoped-routes --mode write</c> after editing the area list or any project reference, and commit the
 /// regenerated policy. <c>--mode check</c>, the default, fails when the checked-in policy differs from the generated one.
 /// Generation also fails when an area directory is not exactly one project, contains another project, has no affected
 /// test project or holds an assembly its tests cannot instrument, when an <c>extraTests</c> entry is not a solution test
@@ -67,37 +67,35 @@ internal static partial class ScopedCoverageRoutes
     /// <param name="Problems">Human-readable reasons generation is unsafe; empty when the routes can be written.</param>
     internal sealed record Generation(JsonArray Profiles, JsonArray Rules, IReadOnlyList<string> Problems);
 
-    /// <summary>Runs <c>--operation scoped-routes [--repository root] [--mode check|write]</c>.</summary>
-    /// <returns>Zero when the policy is current (check) or was written (write); one otherwise.</returns>
-    internal static async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, CancellationToken cancellationToken)
+    /// <summary>Checks or regenerates the routes for the <c>scoped-routes</c> command.</summary>
+    /// <param name="repository">Full path of the checkout.</param>
+    /// <param name="write">Rewrites a stale policy when true; otherwise only reports it.</param>
+    /// <param name="cancellationToken">Cancels reading, generation and writing.</param>
+    /// <returns>Zero when the policy is current or was written; one when it is stale or generation is unsafe.</returns>
+    internal static async Task<int> RunAsync(string repository, bool write, CancellationToken cancellationToken)
     {
-        string[] allowed = ["--operation", "--repository", "--mode"];
-        if (options.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new ArgumentException("Unsupported scoped-routes option.");
-        var mode = options.GetValueOrDefault("--mode", "check");
-        if (mode is not ("check" or "write")) throw new ArgumentException("--mode must be check or write.");
-        var repository = Path.GetFullPath(options.GetValueOrDefault("--repository", Directory.GetCurrentDirectory()));
         var graph = await RepositoryProjectGraph.LoadAsync(repository, cancellationToken);
         var policyFile = PathUtils.PathUnder(repository, PolicyPath.Split('/'));
         var current = await File.ReadAllBytesAsync(policyFile, cancellationToken);
         var areas = ReadAreas(await File.ReadAllBytesAsync(PathUtils.PathUnder(repository, AreasPath.Split('/')), cancellationToken));
         var (rendered, generation) = Render(current, areas, graph);
-        foreach (var problem in generation.Problems) Console.Error.WriteLine("scoped-routes: " + problem);
+        foreach (var problem in generation.Problems) ValidationConsole.Error.WriteLine("scoped-routes: " + problem);
         if (generation.Problems.Count > 0) return 1;
-        Console.WriteLine($"Scoped routes: {generation.Profiles.Count} profiles, {generation.Rules.Count} rules.");
+        ValidationConsole.Out.WriteLine($"Scoped routes: {generation.Profiles.Count} profiles, {generation.Rules.Count} rules.");
         if (current.AsSpan().SequenceEqual(rendered))
         {
-            Console.WriteLine("The checked-in evidence policy matches the generated scoped routes.");
+            ValidationConsole.Out.WriteLine("The checked-in evidence policy matches the generated scoped routes.");
             return 0;
         }
 
-        if (mode == "write")
+        if (write)
         {
             await File.WriteAllBytesAsync(policyFile, rendered, cancellationToken);
-            Console.WriteLine("Wrote regenerated scoped routes to " + PolicyPath + ".");
+            ValidationConsole.Out.WriteLine("Wrote regenerated scoped routes to " + PolicyPath + ".");
             return 0;
         }
 
-        Console.Error.WriteLine("scoped-routes: " + PolicyPath + " is stale. Run --operation scoped-routes --mode write and commit the result.");
+        ValidationConsole.Error.WriteLine("scoped-routes: " + PolicyPath + " is stale. Run scoped-routes --mode write and commit the result.");
         return 1;
     }
 

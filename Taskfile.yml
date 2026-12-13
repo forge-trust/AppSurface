@@ -38,14 +38,14 @@ tasks:
         cmds:
             - >-
               dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --
-              --operation local-plan {{.CLI_ARGS}}
+              local-plan {{.CLI_ARGS}}
 
     evidence:
         desc: Run the selected evidence checks or reuse a verified pass for unchanged inputs
         cmds:
             - >-
               dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --
-              --operation local {{.CLI_ARGS}}
+              local {{.CLI_ARGS}}
 
     coverage:
         desc: Run full solution coverage and its gates with the Bash compatibility script
