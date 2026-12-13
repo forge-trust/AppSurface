@@ -50,7 +50,7 @@ internal abstract class EvidenceValidationCommand(EvidenceValidationInvocation i
                 console.Error.WriteLine("Invalid option: " + usage.Message);
                 return EvidenceValidationCliApp.UsageExitCode;
             case OperationCanceledException:
-                console.Error.WriteLine("Validation cancelled; no package recipe was marked passed.");
+                console.Error.WriteLine("Validation cancelled; nothing was marked passed.");
                 return EvidenceValidationCliApp.CancelledExitCode;
             default:
                 console.Error.WriteLine("Validation failed: " + exception.GetType().Name

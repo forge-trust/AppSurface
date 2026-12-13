@@ -753,7 +753,7 @@ public sealed class NativeEvidenceProgramTests
                 "--source-commit", new string('a', 40), "--dotnet", TestDotnetHost.Resolve(), "--output", output], cancellation.Token);
 
             Assert.True(result.ExitCode == 130, result.StandardError);
-            Assert.Contains("Validation cancelled", result.StandardError, StringComparison.Ordinal);
+            Assert.Contains("Validation cancelled; nothing was marked passed.", result.StandardError, StringComparison.Ordinal);
             Assert.False(Directory.Exists(output));
         }
         finally { Directory.Delete(root, recursive: true); }

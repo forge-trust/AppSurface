@@ -26,7 +26,7 @@ public sealed class CoverageArtifactNativeValidationProgramTests
         using var writer = new CancelOnLineWriter(cancellation, cancellationLine);
 
         var exitCode = await PackageRecipeWorkflow.RunAsync(
-            new PackageRecipeWorkflow.Request(package, "1.0.0", "source", TestDotnetHost.Resolve(), output)
+            new PackageRecipeWorkflow.Request(package, "1.0.0", new string('a', 40), TestDotnetHost.Resolve(), output)
             {
                 Mode = "storage",
                 ScratchParent = directory.Path,

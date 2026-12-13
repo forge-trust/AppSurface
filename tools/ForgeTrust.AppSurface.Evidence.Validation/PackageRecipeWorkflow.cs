@@ -13,12 +13,6 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// </remarks>
 internal static class PackageRecipeWorkflow
 {
-    /// <summary>Default per-producer scratch budget: 2 GiB.</summary>
-    internal const long DefaultMaximumScratchBytes = 2L * 1024 * 1024 * 1024;
-
-    /// <summary>Default free-space floor: 1 GiB.</summary>
-    internal const long DefaultMinimumFreeBytes = 1024L * 1024 * 1024;
-
     /// <summary>Explicit inputs for one package recipe.</summary>
     /// <param name="PackagePath">Candidate CLI archive.</param>
     /// <param name="Version">Exact candidate version.</param>
@@ -43,10 +37,24 @@ internal static class PackageRecipeWorkflow
         internal string? FanInRequestPath { get; init; }
 
         /// <summary>Gets the scratch budget for each producer.</summary>
-        internal long MaximumScratchBytes { get; init; } = DefaultMaximumScratchBytes;
+        internal long MaximumScratchBytes { get; init; } = ValidationSettings.DefaultMaximumScratchBytes;
 
         /// <summary>Gets the free-space floor checked before and during commands.</summary>
-        internal long MinimumFreeBytes { get; init; } = DefaultMinimumFreeBytes;
+        internal long MinimumFreeBytes { get; init; } = ValidationSettings.DefaultMinimumFreeBytes;
+
+        /// <summary>Rejects invalid option values without reading the package, profile or any other input file.</summary>
+        /// <remarks>The workflow calls this first for every caller.</remarks>
+        /// <exception cref="ValidationUsageException">An option value is invalid.</exception>
+        internal void Validate()
+        {
+            ValidationInputs.CandidateVersion(Version);
+            ValidationInputs.CandidateCommit(SourceCommit);
+            DotnetHost.Resolve(DotnetPath);
+            ValidationInputs.FreshOutput(OutputDirectory);
+            if (Mode is not ("all" or "storage" or "consumer")) throw new ValidationUsageException("--mode must be all, storage or consumer.");
+            if (MaximumScratchBytes <= 0) throw new ValidationUsageException("--maximum-scratch-bytes must be greater than zero.");
+            if (MinimumFreeBytes < 0) throw new ValidationUsageException("--minimum-free-bytes must not be negative.");
+        }
     }
 
     /// <summary>Plans and runs the selected journeys, then verifies and publishes their receipt.</summary>
@@ -57,15 +65,14 @@ internal static class PackageRecipeWorkflow
     /// <exception cref="ValidationUsageException">An input is invalid. No output has been created.</exception>
     internal static async Task<int> RunAsync(Request request, TextWriter standardOut, CancellationToken cancellationToken)
     {
+        request.Validate();
         var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
-        var output = ValidationInputs.FreshOutput(request.OutputDirectory);
-        var dotnet = DotnetHost.Resolve(request.DotnetPath);
+        var output = Path.GetFullPath(request.OutputDirectory);
         var mode = request.Mode;
-        if (mode is not ("all" or "storage" or "consumer")) throw new ValidationUsageException("--mode must be all, storage or consumer.");
         var consumer = ValidationInputs.OptionalPath(request.ConsumerProfilePath, "--consumer-profile") is { } profile
             ? JsonSerializer.Deserialize<ConsumerValidationOptions>(await File.ReadAllTextAsync(profile, cancellationToken), Program.JsonOptions)
                 ?? throw new InvalidDataException("--consumer-profile must contain a JSON object.") : null;
-        var settings = new ValidationSettings(repository, Path.GetFullPath(request.PackagePath), request.Version, request.SourceCommit, dotnet,
+        var settings = new ValidationSettings(repository, Path.GetFullPath(request.PackagePath), request.Version, request.SourceCommit, request.DotnetPath,
             ValidationInputs.OptionalPath(request.ScratchParent, "--scratch-parent") ?? Path.GetFullPath(Path.GetTempPath()), output,
             request.MaximumScratchBytes, request.MinimumFreeBytes, consumer);
         var declarations = new List<EvidenceProducerDeclaration>();
@@ -114,7 +121,7 @@ internal static class PackageRecipeWorkflow
         standardOut.WriteLine($"Recipe: {receipt.RunOutcome}; cleanup: {receipt.CleanupCompleted}; receipt: {receiptPath}");
         foreach (var journey in receipt.Journeys)
             standardOut.WriteLine($"{journey.ProducerId}: {journey.Outcome} {journey.Diagnostic}");
-        return receipt.RunOutcome switch { "passed" => 0, "cancelled" => 130, _ => 1 };
+        return receipt.RunOutcome switch { "passed" => 0, "cancelled" => EvidenceValidationCliApp.CancelledExitCode, _ => 1 };
     }
 
     private sealed class FanInProducer(EvidenceCoverageFanInRequest request) : IEvidenceProducer

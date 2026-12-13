@@ -199,6 +199,36 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task DirectPackageRecipeRequests_ApplyTheSameRulesAsTheCommandBeforeReadingInputs()
+    {
+        var output = TestPathUtils.PathUnder(_root, "recipe-output");
+        var valid = new PackageRecipeWorkflow.Request(TestPathUtils.PathUnder(_root, "missing.nupkg"), "1.0.0",
+            new string('a', 40), TestDotnetHost.Resolve(), output);
+        (PackageRecipeWorkflow.Request Request, string Option)[] invalid =
+        [
+            (valid with { Version = "bad/version" }, "--version"),
+            (valid with { SourceCommit = "source" }, "--source-commit"),
+            (valid with { DotnetPath = "dotnet" }, "--dotnet"),
+            (valid with { OutputDirectory = _root }, "--output"),
+            (valid with { Mode = "typo" }, "--mode"),
+            (valid with { MaximumScratchBytes = 0 }, "--maximum-scratch-bytes"),
+            (valid with { MinimumFreeBytes = -1 }, "--minimum-free-bytes"),
+        ];
+
+        foreach (var (request, option) in invalid)
+        {
+            var exception = await Assert.ThrowsAsync<ValidationUsageException>(() =>
+                PackageRecipeWorkflow.RunAsync(request, TextWriter.Null, CancellationToken.None));
+            Assert.StartsWith(option, exception.Message, StringComparison.Ordinal);
+        }
+
+        // A valid request gets past validation and only then fails on the missing package.
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            PackageRecipeWorkflow.RunAsync(valid, TextWriter.Null, CancellationToken.None));
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
     public void ProducerCatalog_DeclaresEveryRepositoryProducerAndRejectsTheRecipeOnlyJourney()
     {
         Assert.All(EvidenceProducerCatalog.RepositoryIds, id => Assert.Equal(id, EvidenceProducerCatalog.Declaration(id).Id));

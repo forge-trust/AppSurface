@@ -50,19 +50,15 @@ internal sealed partial class PackageRecipeCommand(EvidenceValidationInvocation 
 
     /// <summary>Gets or sets the scratch budget.</summary>
     [CommandOption("maximum-scratch-bytes", Converter = typeof(ByteLimitConverter), Description = "Scratch budget for each producer. Defaults to 2 GiB.")]
-    public long MaximumScratchBytes { get; set; } = PackageRecipeWorkflow.DefaultMaximumScratchBytes;
+    public long MaximumScratchBytes { get; set; } = ValidationSettings.DefaultMaximumScratchBytes;
 
     /// <summary>Gets or sets the free-space floor.</summary>
     [CommandOption("minimum-free-bytes", Converter = typeof(ByteLimitConverter), Description = "Free-space floor. Defaults to 1 GiB.")]
-    public long MinimumFreeBytes { get; set; } = PackageRecipeWorkflow.DefaultMinimumFreeBytes;
+    public long MinimumFreeBytes { get; set; } = ValidationSettings.DefaultMinimumFreeBytes;
 
     /// <inheritdoc />
-    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
-    {
-        if (MaximumScratchBytes == 0) throw new ValidationUsageException("--maximum-scratch-bytes must be greater than zero.");
-        return PackageRecipeWorkflow.RunAsync(new PackageRecipeWorkflow.Request(
-            Package, ValidationInputs.CandidateVersion(PackageVersion),
-            ValidationInputs.CandidateCommit(SourceCommit), Dotnet, Output)
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
+        PackageRecipeWorkflow.RunAsync(new PackageRecipeWorkflow.Request(Package, PackageVersion, SourceCommit, Dotnet, Output)
         {
             Repository = Repository,
             ScratchParent = ScratchParent,
@@ -72,7 +68,6 @@ internal sealed partial class PackageRecipeCommand(EvidenceValidationInvocation 
             MaximumScratchBytes = MaximumScratchBytes,
             MinimumFreeBytes = MinimumFreeBytes,
         }, console.Output, cancellationToken);
-    }
 }
 
 /// <summary>Builds a source-bound feed for the packed proofs.</summary>
