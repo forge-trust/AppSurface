@@ -1,7 +1,7 @@
 """Protect the failed replay receipt and its independently observed stop evidence."""
 
 from contextlib import redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import importlib.util
@@ -798,7 +798,8 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             }}},
         }
         # Both observations would agree if the driver let the seed proceed.
-        with patch.dict(self.replay.ACCEPTANCE_CASES, {"skoolit": ("skoolit-google",)}), \
+        profile = replace(self.replay.ACCEPTANCE_PROFILES["skoolit"], scenarios=("skoolit-google",))
+        with patch.dict(self.replay.ACCEPTANCE_PROFILES, {"skoolit": profile}), \
                 patch.object(self.replay.readback, "observe", return_value=baseline) as observe, \
                 patch.object(self.replay.urllib.request, "urlopen") as web:
             host, receipt = self.run_replay(

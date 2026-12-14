@@ -15,7 +15,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from typing import Callable, Optional, TextIO, Union
+from typing import Callable, Literal, Optional, TextIO, Union
 import urllib.request
 import uuid
 
@@ -51,6 +51,16 @@ class CaseExpectation:
     exit_code: int = 0
     diagnostic: Optional[str] = None
     retains_owner: bool = False
+
+
+@dataclass(frozen=True)
+class AcceptanceProfile:
+    """Select the consumer fixture, ordered scenarios, and optional acceptance controls."""
+
+    scenarios: tuple[str, ...]
+    fixture: Literal['neutral', 'skoolit']
+    legacy_volume: Optional[Literal['generated', 'uid1000']] = None
+    measure_cold_login: bool = False
 
 
 @dataclass
@@ -101,16 +111,22 @@ BROWSER_WATCHDOG_SECONDS = 75
 BROWSER_TERMINATE_GRACE_SECONDS = 10
 BROWSER_KILL_GRACE_SECONDS = 1
 POST_SEED_CASES = ('post-seed-clean', 'drift-client', 'drift-mapper', 'drift-broker')
-ACCEPTANCE_CASES = {
-    'neutral': ('neutral-fresh', 'neutral-repeat'),
-    'skoolit': ('skoolit-fresh', 'skoolit-repeat', 'skoolit-google', 'skoolit-google-removed',
-                'skoolit-seed-failure', 'skoolit-google-id-only', 'skoolit-google-secret-only', 'skoolit-unapproved-issuer'),
-    'cold': ('neutral-fresh',),
-    'legacy': ('legacy-missing', 'legacy-repeat', 'legacy-moved', 'legacy-explicit'),
-    'legacy-uid1000': ('legacy-missing', 'legacy-repeat', 'legacy-moved', 'legacy-explicit'),
-    'tunnel': ('skoolit-tunnel', 'skoolit-unapproved-issuer'),
+LEGACY_VOLUME_CASES = ('legacy-missing', 'legacy-repeat', 'legacy-moved', 'legacy-explicit')
+ACCEPTANCE_PROFILES = {
+    'neutral': AcceptanceProfile(('neutral-fresh', 'neutral-repeat'), fixture='neutral'),
+    'skoolit': AcceptanceProfile(
+        ('skoolit-fresh', 'skoolit-repeat', 'skoolit-google', 'skoolit-google-removed',
+         'skoolit-seed-failure', 'skoolit-google-id-only', 'skoolit-google-secret-only', 'skoolit-unapproved-issuer'),
+        fixture='skoolit',
+    ),
+    'cold': AcceptanceProfile(('neutral-fresh',), fixture='neutral', measure_cold_login=True),
+    'legacy': AcceptanceProfile(LEGACY_VOLUME_CASES, fixture='neutral', legacy_volume='generated'),
+    'legacy-uid1000': AcceptanceProfile(LEGACY_VOLUME_CASES, fixture='neutral', legacy_volume='uid1000'),
+    'tunnel': AcceptanceProfile(('skoolit-tunnel', 'skoolit-unapproved-issuer'), fixture='skoolit'),
 }
-MANAGED_READBACK_CASES = frozenset(POST_SEED_CASES).union(*ACCEPTANCE_CASES.values())
+MANAGED_READBACK_CASES = frozenset(POST_SEED_CASES).union(
+    *(profile.scenarios for profile in ACCEPTANCE_PROFILES.values())
+)
 CASE_EXPECTATIONS = {
     'success': CaseExpectation(),
     'restart': CaseExpectation(),
@@ -356,10 +372,13 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--pilot',action='store_true')
     mode.add_argument('--post-seed', choices=POST_SEED_CASES)
-    mode.add_argument('--acceptance', choices=ACCEPTANCE_CASES)
+    mode.add_argument('--acceptance', choices=ACCEPTANCE_PROFILES)
     a=p.parse_args();os.umask(0o077)
-    historical_uid = a.acceptance == 'legacy-uid1000'
-    legacy = a.acceptance in ('legacy', 'legacy-uid1000')
+    acceptance = ACCEPTANCE_PROFILES.get(a.acceptance)
+    legacy_volume = acceptance.legacy_volume if acceptance else None
+    historical_uid = legacy_volume == 'uid1000'
+    legacy = legacy_volume is not None
+    cold_login = acceptance.measure_cold_login if acceptance else False
     a.evidence.mkdir(parents=True,exist_ok=False)
     preparation = read_json_receipt(a.preparation)
     prepared = preparation.value
@@ -368,9 +387,10 @@ def main():
     closure = Path(prepared['root'])
     dotnet = dotnet_host(a.sdk, prepared.get('sdk'))
     endpoint = docker_endpoint(a.docker_endpoint)
-    neutral = a.acceptance in ('neutral', 'cold') or legacy
-    realm = 'appsurface-dev' if neutral else 'skoolit' if a.acceptance else 'sample'
-    client_id = 'appsurface-web' if neutral else 'skoolit-web' if a.acceptance else 'sample-web'
+    fixture = acceptance.fixture if acceptance else 'sample'
+    neutral = fixture == 'neutral'
+    realm = 'appsurface-dev' if neutral else fixture
+    client_id = 'appsurface-web' if neutral else fixture + '-web'
     callback = '/signin-appsurface-oidc' if neutral else '/signin-oidc'
     signed_out_callback = '/signout-callback-appsurface-oidc' if neutral else '/signout-callback-oidc'
     root = Path(tempfile.mkdtemp(prefix=NORMAL_REPLAY_RUN_PREFIX, dir='/private/tmp'))
@@ -416,7 +436,7 @@ def main():
         env=dict(base_env,DOTNET_ROOT=str(dotnet.parent),DOTNET_ENVIRONMENT='Testing',NUGET_PACKAGES=str(nuget),NUGET_HTTP_CACHE_PATH=str(root/'http'),NUGET_SCRATCH=str(root/'scratch'),
             DOCKER_HOST=endpoint,ASPIRE_ALLOW_UNSECURED_TRANSPORT='true',DOTNET_GENERATE_ASPNET_CERTIFICATE='false',DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1',
             DcpPublisher__CliPath=str(closure/'dcp/dcp'),DcpPublisher__ExtensionsPath=str(closure/'dcp'))
-        if a.acceptance:
+        if acceptance:
             env.update(DOTNET_HOST_TRACE='1', DOTNET_HOST_TRACEFILE=str(case/'host.trace'))
         log=(case/'host.log').open('x')
         proc = subprocess.Popen([dotnet, str(closure / 'host' / NORMAL_REPLAY_APPHOST_DLL), str(case), scenario],
@@ -530,7 +550,7 @@ def main():
                 'ps', '-aq', '--no-trunc', '--filter', 'name=^/' + name + '$'
             ).stdout.strip()
             if not observed_id:
-                if recorded_id is not None or a.acceptance:
+                if recorded_id is not None or acceptance:
                     check('preclean-recorded-container-absent',
                           recorded_id is not None and not stopped_command(
                               'ps', '-aq', '--no-trunc', '--filter', 'id=' + recorded_id
@@ -548,7 +568,7 @@ def main():
             check('preclean-stopped-owned', is_stopped_container_state(item['State']))
             top = stopped_command('top', observed_id, allowed=(0, 1))
             check('preclean-stopped-census', is_stopped_process_census(top))
-            if a.acceptance:
+            if acceptance:
                 verify_acceptance_preclean_container(
                     resource, item, run_directory=run_directory, theme_directory=host_run.inputs.get('ThemeDirectory'),
                     owner_fence_established=marker.get('OwnerFenceEstablished'),
@@ -599,7 +619,7 @@ def main():
             safe = safe.replace(value, '[REDACTED]')
         (a.evidence/(case.name+'.log')).write_text(safe);check('secret-free-host-log',safe==text)
         result=json.loads((case/'host-result.json').read_text()) if (case/'host-result.json').exists() else None
-        if a.acceptance:
+        if acceptance:
             trace = (case/'host.trace').read_text()
             check('host-probes-copied-closure', str(closure/'host') in trace)
             check('host-no-checkout-or-shared-cache-probes',
@@ -663,7 +683,7 @@ def main():
         baseline = read_state(inputs, data)
         check('effective-identities', baseline['realm']['id'] == worker['RealmId']
               and baseline['client']['id'] == worker['ClientInternalId'])
-        if not a.acceptance:
+        if not acceptance:
             check('baseline-config', baseline['client']['publicClient'] is False
                   and baseline['client']['redirectUris'] == ['http://localhost:' + str(inputs['WebPort']) + '/signin-oidc']
                   and baseline['mappers']['managed-role']['config']['claim.value'] == 'viewer'
@@ -715,13 +735,13 @@ def main():
         check('real-seed-completed',
               seed_receipt.value['code'] == ('FixtureDriftWritten' if drift else 'Seeded'))
         timing['seedCompleted'] = time.monotonic() - launch_time
-        observed = read_state(host_run.inputs, data, seed=bool(a.acceptance))
+        observed = read_state(host_run.inputs, data, seed=acceptance is not None)
         projection = json.dumps(verify_post_seed_readback(
             baseline, observed, seed_receipt, scenario=scenario,
-            acceptance_realm=realm if a.acceptance else None, check=check,
+            acceptance_realm=realm if acceptance else None, check=check,
         ), indent=2)
         check('secret-free-readback', not any(value in projection for value in fixture_secrets.values()))
-        name = scenario + '-managed-readback.json' if a.acceptance else 'managed-readback.json'
+        name = scenario + '-managed-readback.json' if acceptance else 'managed-readback.json'
         (a.evidence / name).write_text(projection + '\n')
 
     def theme_container(registration, inputs):
@@ -749,8 +769,8 @@ def main():
         return existing.isdisjoint(names)
     try:
         first_subject = first_identity = first_volume = None
-        if a.acceptance:
-            scenarios = ACCEPTANCE_CASES[a.acceptance]
+        if acceptance:
+            scenarios = acceptance.scenarios
         elif a.post_seed:
             scenarios = (a.post_seed,)
         elif a.pilot:
@@ -815,7 +835,7 @@ def main():
             needs_readback = inputs['HoldForManagedReadback']
             drift = expected_case.startup is StartupOutcome.DRIFT_REJECTED
             while host_run.process.poll() is None:
-                if a.acceptance and 'keycloakStarted' not in timing and (case/'lifecycle-keycloak-started.json').exists():
+                if acceptance and 'keycloakStarted' not in timing and (case/'lifecycle-keycloak-started.json').exists():
                     timing['keycloakStarted'] = time.monotonic() - launch_time
                 if (case/'registration.json').exists() and registration is None:
                     registration=json.loads((case/'registration.json').read_text());check('registration-effect-free',registration['staged'] is False)
@@ -871,10 +891,10 @@ def main():
                 check('browser-exited-successfully', browser['exit'] == 0)
                 check('browser-artifacts-copied', browser['artifactsCopied'])
                 br = read_passing_browser_receipt(browser_evidence / 'receipt.json',
-                                                  cold=a.acceptance == 'cold', tunnel=scenario == 'skoolit-tunnel')
+                                                  cold=cold_login, tunnel=scenario == 'skoolit-tunnel')
                 check('real-oidc-browser:'+scenario, br is not None)
                 timing['loginLogoutVerified'] = time.monotonic() - launch_time
-                if a.acceptance == 'cold':
+                if cold_login:
                     timing['loginVerified'] = timing['browserStarted'] + br['loginVerifiedSeconds']
                     check('verified-first-login-timing',
                           0 < timing['workerCompleted'] <= timing['seedCompleted'] <= timing['webReady']
@@ -890,7 +910,7 @@ def main():
                           and all(route['localAddress'] == '127.0.0.1' for route in br['localRoutes']))
                     (a.evidence/'theme-container.json').write_text(json.dumps(
                         {'before':theme_before,'after':theme_after,'readOnly':True}, indent=2)+'\n')
-                if a.acceptance:
+                if acceptance:
                     browser['copiedProcessesAbsent'] = observe_copied_browser_processes(closure / 'browser')
                     check('copied-browser-processes-absent', browser['copiedProcessesAbsent'] is True)
                 if scenario in ('legacy-repeat', 'legacy-explicit'):
@@ -927,7 +947,7 @@ def main():
                       and seed.get('code') == 'InjectedRequiredSeedFailure')
                 check('required-seed-failure-withholds-web',
                       not (case/'lifecycle-real-web-intent.json').exists())
-            if a.acceptance:
+            if acceptance:
                 result['reconciliationSeconds'] = worker_seconds
                 phase_times[scenario] = timing
                 check('owned-stop-verified-before-clean', result['preclean'] is not None and not result['result']['ActiveRetained']
@@ -999,7 +1019,7 @@ def main():
                 entry['resultReadError'] = result_error
             failure_shutdown.append(entry)
     receipt={'schema':1,'passed':fault is None,'fault':fault,'cases':cases,'assertions':checks,'root':str(root),'volume':volume,'daemon':daemon,'dockerEndpoint':endpoint,'preparationSha256':preparation.sha256}
-    if a.acceptance:
+    if acceptance:
         receipt.update(fixture=a.acceptance,driverDirectory=str(Path(__file__).resolve().parent),
                        preparationPath=str(a.preparation.resolve()),closurePath=str(closure),phaseTimes=phase_times)
     if bootstrap:

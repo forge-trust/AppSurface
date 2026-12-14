@@ -999,13 +999,32 @@ class ReplayCaseExpectationTests(unittest.TestCase):
     def test_every_selected_case_has_one_expectation(self):
         driver = self.driver
         selected = set(driver.DEFAULT_CASES) | set(driver.POST_SEED_CASES)
-        for names in driver.ACCEPTANCE_CASES.values():
-            with self.subTest(names=names):
-                self.assertEqual(len(names), len(set(names)))
-            selected.update(names)
+        for name, profile in driver.ACCEPTANCE_PROFILES.items():
+            with self.subTest(profile=name):
+                self.assertEqual(len(profile.scenarios), len(set(profile.scenarios)))
+            selected.update(profile.scenarios)
         self.assertEqual(selected, set(driver.CASE_EXPECTATIONS))
         self.assertIn("success", driver.DEFAULT_CASES)
         self.assertEqual(driver.MANAGED_READBACK_CASES, selected.difference(driver.DEFAULT_CASES))
+
+    def test_acceptance_profiles_preserve_fixture_modes_and_case_order(self):
+        legacy_scenarios = ("legacy-missing", "legacy-repeat", "legacy-moved", "legacy-explicit")
+        self.assertEqual({
+            "neutral": (("neutral-fresh", "neutral-repeat"), "neutral", None, False),
+            "skoolit": (
+                ("skoolit-fresh", "skoolit-repeat", "skoolit-google", "skoolit-google-removed",
+                 "skoolit-seed-failure", "skoolit-google-id-only", "skoolit-google-secret-only",
+                 "skoolit-unapproved-issuer"),
+                "skoolit", None, False,
+            ),
+            "cold": (("neutral-fresh",), "neutral", None, True),
+            "legacy": (legacy_scenarios, "neutral", "generated", False),
+            "legacy-uid1000": (legacy_scenarios, "neutral", "uid1000", False),
+            "tunnel": (("skoolit-tunnel", "skoolit-unapproved-issuer"), "skoolit", None, False),
+        }, {
+            name: (profile.scenarios, profile.fixture, profile.legacy_volume, profile.measure_cold_login)
+            for name, profile in self.driver.ACCEPTANCE_PROFILES.items()
+        })
 
     def test_startup_evidence_and_host_exit_are_independent(self):
         driver = self.driver
