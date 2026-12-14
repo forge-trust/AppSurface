@@ -16,47 +16,27 @@ public sealed class DocsProjectRunnerTests : IDisposable
     private const string DocsRoot = "/product/docs";
     private const string ViewerRoute = DocsRoot + "/_fence-assets/likec4/viewer.js";
     private const string Viewer = "export {};";
-    private const string StrictSetting = "--AppSurfaceDocs:Harvest:FailOnFailure";
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-project-export-runner-");
 
     [Theory]
-    [InlineData(false, null, null, false)]
-    [InlineData(true, StrictSetting, "true", true)]
-    [InlineData(false, StrictSetting, "false", false)]
-    [InlineData(false, StrictSetting, null, false)]
-    [InlineData(false, StrictSetting, "invalid", false)]
-    [InlineData(true, StrictSetting + "=true", null, true)]
-    [InlineData(false, StrictSetting + "=false", null, false)]
-    [InlineData(false, StrictSetting + "=invalid", null, false)]
-    public async Task ExportsTheFrozenConsumingProject(
-        bool explicitSeeds,
-        string? strictArgument,
-        string? strictValue,
-        bool expectedStrict)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ExportsTheFrozenConsumingProject(bool explicitSeeds, bool strictHarvest)
     {
         await WriteHandoffAsync(EligibleHandoff());
         var launcher = new ProjectLauncher(HandoffPath);
         var exporter = new Exporter(writeArchive: true);
         var runner = CreateRunner(exporter, launcher);
-        var hostArguments = new List<string> { "--other" };
-        if (strictArgument is not null)
-        {
-            hostArguments.Add(strictArgument);
-        }
-
-        if (strictValue is not null)
-        {
-            hostArguments.Add(strictValue);
-        }
-
-        var args = Args(hostArguments.ToArray(), explicitSeeds);
+        var args = Args(["--other"], explicitSeeds, strictHarvest: strictHarvest);
         await runner.ExportAsync(args, CancellationToken.None);
 
         Assert.Equal("Production", launcher.EnvironmentName);
         Assert.True(launcher.SkipHttpReadinessProbe);
         Assert.Equal("export", launcher.Mode);
         Assert.Equal(Instance, launcher.InstanceName);
-        Assert.Equal(expectedStrict, launcher.StrictHarvest);
+        Assert.Equal(strictHarvest, launcher.StrictHarvest);
         Assert.True(launcher.Process.Disposed);
 
         var context = Assert.IsType<ExportContext>(exporter.Context);
@@ -72,6 +52,25 @@ public sealed class DocsProjectRunnerTests : IDisposable
         Assert.Equal("Guide.md", routeManifest.RootElement.GetProperty("entries")[0].GetProperty("sourcePath").GetString());
         Assert.Contains(context.RedirectArtifacts, redirect => redirect.AliasRoute == DocsRoot + "/Guide.md");
         Assert.Contains(context.RedirectArtifacts, redirect => redirect.AliasRoute == DocsRoot + "/old");
+    }
+
+    [Fact]
+    public async Task StrictExportRejectsFenceErrorsBeforeStartingTheCrawler()
+    {
+        await WriteHandoffAsync(EligibleHandoff(
+        [
+            new("appsurfacedocs.markdown_fence.likec4.unknown_view", "Error", "Markdown",
+                "View is missing.", "The model lacks the view.", "Select a declared view.")
+        ]));
+        var launcher = new ProjectLauncher(HandoffPath);
+        var exporter = new Exporter(writeArchive: true);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateRunner(exporter, launcher).ExportAsync(Args([], strictHarvest: true), CancellationToken.None));
+
+        Assert.Contains("strict Markdown fence diagnostics", error.Message, StringComparison.Ordinal);
+        Assert.Null(exporter.Context);
+        Assert.True(launcher.Process.Disposed);
     }
 
     [Fact]
@@ -224,7 +223,8 @@ public sealed class DocsProjectRunnerTests : IDisposable
         string[] arguments,
         bool explicitSeeds = false,
         string? environment = null,
-        TimeSpan? startupTimeout = null)
+        TimeSpan? startupTimeout = null,
+        bool strictHarvest = false)
     {
         var host = new AppSurfaceDocsHostArgs(
             _root.FullName,
@@ -232,6 +232,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
             startupTimeout ?? TimeSpan.FromSeconds(10),
             environment)
         {
+            StrictHarvest = strictHarvest,
             ProjectLaunch = new AppSurfaceDocsProjectLaunch(
                 TestPathUtils.PathUnder(_root.FullName, "consumer.csproj"), "net10.0", Instance)
         };
@@ -241,8 +242,10 @@ public sealed class DocsProjectRunnerTests : IDisposable
             ["/requested"], ExportMode.Cdn, ExportRedirectStrategy.Html, "http://127.0.0.1:0");
     }
 
-    private static AppSurfaceDocsProjectHandoffDocument EligibleHandoff()
+    private static AppSurfaceDocsProjectHandoffDocument EligibleHandoff(
+        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic>? diagnostics = null)
     {
+        diagnostics ??= [];
         AppSurfaceDocsProjectHandoffRoute[] routes =
         [
             new("Guide.md", "guide", DocsRoot + "/guide",
@@ -255,10 +258,10 @@ public sealed class DocsProjectRunnerTests : IDisposable
             new("likec4", "viewer", ViewerRoute, Encoding.UTF8.GetByteCount(Viewer),
                 Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Viewer))), "text/javascript")
         ];
-        var digest = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId(DocsRoot, "/product", routes, concepts, [], assets);
+        var digest = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId(DocsRoot, "/product", routes, concepts, diagnostics, assets);
         var generation = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets);
         return AppSurfaceDocsProjectHandoffDocument.CreateExport(
-            RunId, Instance, DocsRoot, "/product", digest, generation, true, null, routes, concepts, [], assets, 4096);
+            RunId, Instance, DocsRoot, "/product", digest, generation, true, null, routes, concepts, diagnostics, assets, 4096);
     }
 
     private string HandoffPath => TestPathUtils.PathUnder(_root.FullName, "handoff.json");
@@ -305,13 +308,13 @@ public sealed class DocsProjectRunnerTests : IDisposable
 
         public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
             AppSurfaceDocsHostArgs args, string environmentName, CancellationToken cancellationToken,
-            bool skipHttpReadinessProbe, string? handoffMode, string? instanceName, bool strictHarvest)
+            bool skipHttpReadinessProbe, string? handoffMode, string? instanceName)
         {
             EnvironmentName = environmentName;
             SkipHttpReadinessProbe = skipHttpReadinessProbe;
             Mode = handoffMode;
             InstanceName = instanceName;
-            StrictHarvest = strictHarvest;
+            StrictHarvest = args.StrictHarvest;
             onStart?.Invoke();
             return Task.FromResult<IAppSurfaceDocsProjectHostProcess>(Process);
         }

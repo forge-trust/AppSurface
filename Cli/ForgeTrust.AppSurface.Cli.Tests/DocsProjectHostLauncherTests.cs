@@ -24,16 +24,17 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
             CreateHostArgs(
                 [
                     "--environment", "Development",
-                    "--AppSurfaceDocs:Harvest:FailOnFailure", "true",
                     "--keep", "value"
                 ],
-                TimeSpan.FromSeconds(5)),
+                TimeSpan.FromSeconds(5)) with
+            {
+                StrictHarvest = true
+            },
             "Staging",
             CancellationToken.None,
             skipHttpReadinessProbe: true,
             handoffMode: "export",
-            instanceName: "architecture",
-            strictHarvest: true);
+            instanceName: "architecture");
 
         var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
         var publishOutput = GetArgument(publish.Arguments, "-o");
@@ -76,8 +77,10 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         Assert.False(Directory.Exists(runDirectory));
     }
 
-    [Fact]
-    public async Task StartAsync_PreservesStrictHostArgumentForPreviewAndDefaultsTheInstance()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartAsync_ForwardsStrictHostArgumentForPreviewWhenRequested(bool strictHarvest)
     {
         await WriteProjectAsync();
         var executor = new CapturingCommandExecutor();
@@ -86,7 +89,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var launcher = CreateLauncher(executor, processFactory);
 
         var child = await launcher.StartAsync(
-            CreateHostArgs(["--AppSurfaceDocs:Harvest:FailOnFailure", "true"], TimeSpan.FromSeconds(5)),
+            CreateHostArgs([], TimeSpan.FromSeconds(5)) with { StrictHarvest = strictHarvest },
             "Development",
             CancellationToken.None,
             skipHttpReadinessProbe: true,
@@ -96,8 +99,13 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
         var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
 
-        Assert.Contains("--AppSurfaceDocs:Harvest:FailOnFailure", processSpec.Arguments);
-        Assert.Contains("true", processSpec.Arguments);
+        const string strictOption = "--AppSurfaceDocs:Harvest:FailOnFailure";
+        Assert.Equal(strictHarvest, processSpec.Arguments.Contains(strictOption));
+        if (strictHarvest)
+        {
+            Assert.Equal("true", GetArgument(processSpec.Arguments, strictOption));
+        }
+
         Assert.Equal("default", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Instance"]);
         Assert.Equal("preview", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Mode"]);
         Assert.Equal("False", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Strict"]);

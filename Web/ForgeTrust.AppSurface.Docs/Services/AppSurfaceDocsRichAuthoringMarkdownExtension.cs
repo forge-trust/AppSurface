@@ -176,33 +176,19 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         }
 
         var lines = markdown.Split('\n');
-        var inCodeFence = false;
-        char codeFenceCharacter = default;
-        var codeFenceLength = 0;
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
         var richFenceDepth = 0;
         var literalOverflowDepth = 0;
         for (var index = 0; index < lines.Length; index++)
         {
             var line = lines[index];
             var trimmed = line.TrimStart(' ', '\t');
-            if (TryGetCodeFence(trimmed, out var fenceCharacter, out var fenceLength)
-                && (!inCodeFence || IsCodeFenceClosingFence(trimmed, fenceLength)))
+            if (codeFenceTracker.IsCodeLine(trimmed))
             {
-                if (!inCodeFence)
-                {
-                    inCodeFence = true;
-                    codeFenceCharacter = fenceCharacter;
-                    codeFenceLength = fenceLength;
-                }
-                else if (fenceCharacter == codeFenceCharacter && fenceLength >= codeFenceLength)
-                {
-                    inCodeFence = false;
-                }
-
                 continue;
             }
 
-            if (!inCodeFence && TryParseDirectiveOpening(line, out var indent, out var directive, out var arguments))
+            if (TryParseDirectiveOpening(line, out var indent, out var directive, out var arguments))
             {
                 if (literalOverflowDepth > 0 || richFenceDepth >= MaximumNormalizedDirectiveNestingDepth)
                 {
@@ -213,7 +199,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 lines[index] = $"{indent}{new string(':', 3 + richFenceDepth)} {{.appsurface-rich-{directive} data-appsurface-rich-argument=\"{EncodeArgument(arguments)}\"}}";
                 richFenceDepth++;
             }
-            else if (!inCodeFence && (richFenceDepth > 0 || literalOverflowDepth > 0) && TryParseRichClosing(line, out indent))
+            else if ((richFenceDepth > 0 || literalOverflowDepth > 0) && TryParseRichClosing(line, out indent))
             {
                 if (literalOverflowDepth > 0)
                 {
@@ -261,33 +247,13 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         var tabsIdentifier = 0;
         var documentIdentifier = GetDocumentIdentifier(sourcePath);
         string? tabsToken = null;
-        var inCodeFence = false;
-        char codeFenceCharacter = default;
-        var codeFenceLength = 0;
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
         var openSourceDirectives = new List<string>();
         for (var index = 0; index < lines.Length; index++)
         {
             var line = lines[index];
             var trimmed = line.TrimStart(' ', '\t');
-            if (TryGetCodeFence(trimmed, out var fenceCharacter, out var fenceLength)
-                && (!inCodeFence || IsCodeFenceClosingFence(trimmed, fenceLength)))
-            {
-                if (!inCodeFence)
-                {
-                    inCodeFence = true;
-                    codeFenceCharacter = fenceCharacter;
-                    codeFenceLength = fenceLength;
-                }
-                else if (fenceCharacter == codeFenceCharacter && fenceLength >= codeFenceLength)
-                {
-                    inCodeFence = false;
-                }
-
-                result.Add(line);
-                continue;
-            }
-
-            if (inCodeFence)
+            if (codeFenceTracker.IsCodeLine(trimmed))
             {
                 result.Add(line);
                 continue;
@@ -491,34 +457,14 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         panels = [];
         List<string>? panelLines = null;
         string? label = null;
-        var inCodeFence = false;
-        char codeFenceCharacter = default;
-        var codeFenceLength = 0;
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
         var calloutDepth = 0;
 
         for (var index = openingIndex + 1; index < lines.Count; index++)
         {
             var line = lines[index];
             var trimmed = line.TrimStart(' ', '\t');
-            if (TryGetCodeFence(trimmed, out var fenceCharacter, out var fenceLength)
-                && (!inCodeFence || IsCodeFenceClosingFence(trimmed, fenceLength)))
-            {
-                if (!inCodeFence)
-                {
-                    inCodeFence = true;
-                    codeFenceCharacter = fenceCharacter;
-                    codeFenceLength = fenceLength;
-                }
-                else if (fenceCharacter == codeFenceCharacter && fenceLength >= codeFenceLength)
-                {
-                    inCodeFence = false;
-                }
-
-                panelLines?.Add(line);
-                continue;
-            }
-
-            if (inCodeFence)
+            if (codeFenceTracker.IsCodeLine(trimmed))
             {
                 panelLines?.Add(line);
                 continue;
@@ -715,29 +661,6 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         {
             return string.Empty;
         }
-    }
-
-    private static bool TryGetCodeFence(string value, out char character, out int length)
-    {
-        character = default;
-        length = 0;
-        if (value.Length < 3 || (value[0] != '`' && value[0] != '~'))
-        {
-            return false;
-        }
-
-        character = value[0];
-        while (length < value.Length && value[length] == character)
-        {
-            length++;
-        }
-
-        return length >= 3;
-    }
-
-    private static bool IsCodeFenceClosingFence(string value, int fenceLength)
-    {
-        return value[fenceLength..].Trim().Length == 0;
     }
 
     private static string CreateTabsToken()

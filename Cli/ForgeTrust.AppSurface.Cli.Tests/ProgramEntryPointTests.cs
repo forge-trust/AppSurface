@@ -1997,8 +1997,10 @@ public sealed class ProgramEntryPointTests
         Assert.Equal(TimeSpan.FromSeconds(10), args.HostArgs.StartupTimeout);
     }
 
-    [Fact]
-    public async Task DocsExportCommand_Project_Should_Use_Project_Startup_Default_And_Preserve_Source_Configuration()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DocsExportCommand_Project_Should_Use_Project_Startup_Default_And_Preserve_Source_Configuration(bool strictHarvest)
     {
         using var repository = TempDirectory.Create("appsurface-docs-project-export-repo-");
         using var output = TempDirectory.Create("appsurface-docs-project-export-output-");
@@ -2006,15 +2008,21 @@ public sealed class ProgramEntryPointTests
         await File.WriteAllTextAsync(projectPath, "<Project />");
         var runner = new CapturingAppSurfaceDocsExportRunner();
 
+        List<string> commandArguments =
+        [
+            "docs", "export",
+            "--project", projectPath,
+            "--framework", "net10.0",
+            "--instance", "public-docs",
+            "--output", output.Path
+        ];
+        if (strictHarvest)
+        {
+            commandArguments.Add("--strict");
+        }
+
         var result = await InvokeProgramEntryPointAsync(
-            [
-                "docs", "export",
-                "--project", projectPath,
-                "--framework", "net10.0",
-                "--instance", "public-docs",
-                "--output", output.Path
-            ],
-            options => RegisterRunner(options, runner));
+            commandArguments.ToArray(), options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
         Assert.NotNull(runner.Args);
@@ -2023,6 +2031,8 @@ public sealed class ProgramEntryPointTests
             new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
             args.HostArgs.ProjectLaunch);
         Assert.Equal(TimeSpan.FromSeconds(180), args.HostArgs.StartupTimeout);
+        Assert.Equal(strictHarvest, args.HostArgs.StrictHarvest);
+        Assert.DoesNotContain("--AppSurfaceDocs:Harvest:FailOnFailure", args.HostArgs.Args);
         Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", args.HostArgs.Args);
     }
 
@@ -4850,14 +4860,13 @@ public sealed class ProgramEntryPointTests
             CancellationToken cancellationToken,
             bool skipHttpReadinessProbe = false,
             string? handoffMode = null,
-            string? instanceName = null,
-            bool strictHarvest = false)
+            string? instanceName = null)
         {
             EnvironmentName = environmentName;
             SkipHttpReadinessProbe = skipHttpReadinessProbe;
             HandoffMode = handoffMode;
             InstanceName = instanceName;
-            StrictHarvest = strictHarvest;
+            StrictHarvest = args.StrictHarvest;
             return Task.FromResult(process);
         }
     }

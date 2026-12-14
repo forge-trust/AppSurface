@@ -82,44 +82,30 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
 
         var lines = markdown.Split('\n');
         var frames = new List<FenceFrame>();
+        var overflowDepth = 0;
         var clearOpeningLines = new HashSet<int>();
         var closingPlaceholders = new Dictionary<int, string>();
         var mounts = new List<AppSurfaceDocsMarkdownFenceMount>();
         var diagnostics = new List<DocHarvestDiagnostic>();
-        var inCodeFence = false;
-        var codeFenceCharacter = default(char);
-        var codeFenceLength = 0;
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
 
         for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
         {
             var line = lines[lineIndex];
             var parseLine = line.TrimEnd('\r');
             var trimmed = parseLine.TrimStart(' ', '\t');
-            if (TryGetCodeFence(trimmed, out var fenceCharacter, out var fenceLength)
-                && (!inCodeFence || IsCodeFenceClosingFence(trimmed, fenceLength)))
-            {
-                if (!inCodeFence)
-                {
-                    inCodeFence = true;
-                    codeFenceCharacter = fenceCharacter;
-                    codeFenceLength = fenceLength;
-                }
-                else if (fenceCharacter == codeFenceCharacter && fenceLength >= codeFenceLength)
-                {
-                    inCodeFence = false;
-                }
-
-                continue;
-            }
-
-            if (inCodeFence)
+            if (codeFenceTracker.IsCodeLine(trimmed))
             {
                 continue;
             }
 
             if (TryParseDirectiveOpening(parseLine, out var directive, out var arguments))
             {
-                if (frames.Count < MaximumDirectiveNestingDepth)
+                if (overflowDepth > 0 || frames.Count >= MaximumDirectiveNestingDepth)
+                {
+                    overflowDepth++;
+                }
+                else
                 {
                     _providersByDirective.TryGetValue(directive, out var openingProvider);
                     frames.Add(new FenceFrame(lineIndex, directive, arguments, openingProvider));
@@ -128,7 +114,18 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 continue;
             }
 
-            if (!TryParseDirectiveClosing(parseLine) || frames.Count == 0)
+            if (!TryParseDirectiveClosing(parseLine))
+            {
+                continue;
+            }
+
+            if (overflowDepth > 0)
+            {
+                overflowDepth--;
+                continue;
+            }
+
+            if (frames.Count == 0)
             {
                 continue;
             }
@@ -480,29 +477,6 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
         }
 
         return line[(cursor + 3)..].Trim().Length == 0;
-    }
-
-    private static bool TryGetCodeFence(string value, out char character, out int length)
-    {
-        character = default;
-        length = 0;
-        if (value.Length < 3 || (value[0] != '`' && value[0] != '~'))
-        {
-            return false;
-        }
-
-        character = value[0];
-        while (length < value.Length && value[length] == character)
-        {
-            length++;
-        }
-
-        return length >= 3;
-    }
-
-    private static bool IsCodeFenceClosingFence(string value, int openingLength)
-    {
-        return value[openingLength..].Trim().Length == 0;
     }
 
     private sealed record FenceFrame(

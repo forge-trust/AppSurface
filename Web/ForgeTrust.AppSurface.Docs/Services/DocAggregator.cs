@@ -313,7 +313,6 @@ internal sealed record MarkdownDownloadSource(byte[] Bytes, string CanonicalPath
 
 /// <summary>Read-only export projections captured from one pinned Docs snapshot.</summary>
 internal sealed record AppSurfaceDocsPinnedExportSnapshot(
-    string SnapshotId,
     IReadOnlyList<DocNode> Docs,
     AppSurfaceDocsRouteManifest RouteManifest,
     IReadOnlyList<AppSurfaceDocsConceptExportPage> ConceptPages,
@@ -1097,7 +1096,6 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             Diagnostics = snapshot.HarvestHealth.Diagnostics.ToArray()
         };
         return new AppSurfaceDocsPinnedExportSnapshot(
-            snapshot.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture),
             snapshot.DocsByPath.Values.OrderBy(node => node.Path).ToArray(),
             snapshot.RouteManifest,
             BuildConceptExportPages(snapshot),

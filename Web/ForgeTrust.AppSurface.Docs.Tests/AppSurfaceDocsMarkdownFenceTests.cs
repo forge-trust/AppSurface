@@ -450,6 +450,32 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
 
         var nestedPlan = providerSet.Render(deeplyNested, "Nested.md");
         Assert.Equal(64, nestedPlan.Mounts.Count);
+        var firstNestedPlaceholder =
+            $"<span {AppSurfaceDocsMarkdownFenceProtocol.PlaceholderAttribute}=\"{nestedPlan.Mounts[0].PlaceholderToken}\"></span>";
+        Assert.Equal(
+            [":::fixture args", ":::", firstNestedPlaceholder],
+            nestedPlan.Markdown.Split('\n').Skip(64).Take(3));
+
+        var oneUnclosedOverflow = string.Join(
+            "\n",
+            Enumerable.Repeat(":::fixture args", 65)
+                .Concat(Enumerable.Repeat(":::", 64)));
+        var overflowPlan = providerSet.Render(oneUnclosedOverflow, "Overflow.md");
+        Assert.Equal(63, overflowPlan.Mounts.Count);
+        Assert.Equal(2, overflowPlan.Markdown.Split('\n').Count(line => line == ":::fixture args"));
+        Assert.Equal(1, overflowPlan.Markdown.Split('\n').Count(line => line == ":::"));
+        var firstOverflowPlaceholder =
+            $"<span {AppSurfaceDocsMarkdownFenceProtocol.PlaceholderAttribute}=\"{overflowPlan.Mounts[0].PlaceholderToken}\"></span>";
+        var overflowLines = overflowPlan.Markdown.Split('\n');
+        Assert.Equal(":::fixture args", overflowLines[0]);
+        Assert.Equal(
+            [":::fixture args", ":::", firstOverflowPlaceholder],
+            overflowLines.Skip(64).Take(3));
+        var unclosedOuterDirective = Assert.Single(overflowPlan.Diagnostics);
+        Assert.Equal("appsurfacedocs.markdown_fence.fixture.unclosed_fence", unclosedOuterDirective.Code);
+        Assert.Equal(
+            "Markdown fence 'fixture' was not closed. Source: 'Overflow.md', line 1.",
+            unclosedOuterDirective.Problem);
 
         var firstMount = new AppSurfaceDocsMarkdownFenceMount("first", "fixture", "module", "/docs/module.js", "payload");
         var secondMount = new AppSurfaceDocsMarkdownFenceMount("second", "fixture", "module", "/docs/module.js", "payload");

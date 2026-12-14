@@ -562,7 +562,7 @@ internal sealed partial class DocsVerifyHealthCommand : AppSurfaceDocsRepository
         var forwardedArgs = hostArgs.Args.ToList();
         forwardedArgs.Add("--AppSurfaceDocs:Harvest:StartupMode");
         forwardedArgs.Add(nameof(AppSurfaceDocsHarvestStartupMode.Disabled));
-        forwardedArgs.Add("--AppSurfaceDocs:Harvest:FailOnFailure");
+        forwardedArgs.Add(StrictHarvestHostOption);
         forwardedArgs.Add("false");
         forwardedArgs.Add("--AppSurfaceDocs:Harvest:Health:ExposeRoutes");
         forwardedArgs.Add(nameof(AppSurfaceDocsHarvestHealthExposure.Always));
@@ -777,6 +777,9 @@ internal abstract class AppSurfaceDocsPreviewCommand : AppSurfaceDocsStrictRepos
 /// </remarks>
 internal abstract class AppSurfaceDocsRepositoryCommand
 {
+    /// <summary>The host configuration argument used by standalone Docs and consuming-project preview.</summary>
+    internal const string StrictHarvestHostOption = "--AppSurfaceDocs:Harvest:FailOnFailure";
+
     /// <summary>
     /// Gets the repository root to harvest.
     /// </summary>
@@ -958,9 +961,10 @@ internal abstract class AppSurfaceDocsRepositoryCommand
             }
         }
 
-        if (StrictHarvest)
+        var strictHarvest = StrictHarvest;
+        if (projectLaunch is null && strictHarvest)
         {
-            args.Add("--AppSurfaceDocs:Harvest:FailOnFailure");
+            args.Add(StrictHarvestHostOption);
             args.Add("true");
         }
 
@@ -975,7 +979,8 @@ internal abstract class AppSurfaceDocsRepositoryCommand
             ResolveStartupTimeout(projectLaunch is not null),
             environmentName)
         {
-            ProjectLaunch = projectLaunch
+            ProjectLaunch = projectLaunch,
+            StrictHarvest = strictHarvest
         };
     }
 
@@ -1156,7 +1161,7 @@ internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRe
 /// Describes the AppSurface Docs host invocation produced by the CLI option translator.
 /// </summary>
 /// <param name="RepositoryRoot">Absolute repository root that the AppSurface Docs host should harvest.</param>
-/// <param name="Args">Command-line arguments forwarded to the standalone AppSurface Docs host.</param>
+/// <param name="Args">Host arguments. For project launches, the launcher supplies the strict-harvest setting from <see cref="StrictHarvest"/>.</param>
 /// <param name="StartupTimeout">Startup watchdog timeout, or <see langword="null"/> when disabled.</param>
 /// <param name="EnvironmentName">Resolved host environment, or <see langword="null"/> when the host should use its default.</param>
 internal readonly record struct AppSurfaceDocsHostArgs(
@@ -1167,6 +1172,10 @@ internal readonly record struct AppSurfaceDocsHostArgs(
 {
     /// <summary>Gets the optional consuming-project launch selected by the CLI.</summary>
     public AppSurfaceDocsProjectLaunch? ProjectLaunch { get; init; }
+
+    /// <summary>Gets whether the caller requested strict harvest. Defaults to false.</summary>
+    /// <remarks>Consuming-project preview forwards the host setting. Export applies it through the private handoff.</remarks>
+    internal bool StrictHarvest { get; init; }
 }
 
 /// <summary>Identifies the consuming project and Docs instance for project-backed preview or export.</summary>
@@ -1543,8 +1552,7 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
             new AppSurfaceDocsProjectHandoffRequest(
                 args,
                 environmentName,
-                AppSurfaceDocsProjectHandoffService.PreviewMode,
-                StrictHarvest: false),
+                AppSurfaceDocsProjectHandoffService.PreviewMode),
             cancellationToken);
         var docsUrl = AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl(
             project.Process.BaseUrl,
@@ -2300,13 +2308,11 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         var launcher = _projectHostLauncher
                        ?? throw new InvalidOperationException("Project-backed export publishing is not configured.");
         var environmentName = args.HostArgs.EnvironmentName ?? Environments.Production;
-        var strictHarvest = IsStrictHarvestRequested(args.HostArgs.Args);
         await using var project = await launcher.StartAndReadHandoffAsync(
             new AppSurfaceDocsProjectHandoffRequest(
                 args.HostArgs,
                 environmentName,
-                AppSurfaceDocsProjectHandoffService.ExportMode,
-                strictHarvest),
+                AppSurfaceDocsProjectHandoffService.ExportMode),
             cancellationToken);
         var handoff = project.Handoff;
 
@@ -2334,46 +2340,13 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         }
     }
 
-    private static bool IsStrictHarvestRequested(IReadOnlyList<string> args)
-    {
-        const string option = "--AppSurfaceDocs:Harvest:FailOnFailure";
-        for (var index = 0; index < args.Count; index++)
-        {
-            var argument = args[index];
-            if (argument.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase))
-            {
-                return bool.TryParse(argument[(option.Length + 1)..], out var inlineValue) && inlineValue;
-            }
-
-            if (string.Equals(argument, option, StringComparison.OrdinalIgnoreCase))
-            {
-                return index + 1 < args.Count
-                       && bool.TryParse(args[index + 1], out var nextValue)
-                       && nextValue;
-            }
-        }
-
-        return false;
-    }
-
-    private static async Task ConfigureProjectExportContextAsync(
+    private static Task ConfigureProjectExportContextAsync(
         ExportContext context,
         AppSurfaceDocsProjectHandoffDocument handoff,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        context.EnableReleaseArchiveManifest();
-
         var routeManifest = AppSurfaceDocsProjectHandoffReader.CreateRouteManifest(handoff);
-        foreach (var entry in routeManifest.Entries)
-        {
-            context.AddSeedRoute(entry.CanonicalLiveUrl);
-            foreach (var alias in entry.RecoveryAliases.Concat(entry.DeclaredAliases))
-            {
-                context.AddRedirectAlias(alias.LiveUrl, entry.CanonicalLiveUrl);
-            }
-        }
-
         var conceptPages = handoff.Concepts!
             .Select(concept => new AppSurfaceDocsConceptExportPage(
                 concept.CanonicalRoutePath,
@@ -2383,22 +2356,11 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
                 concept.SectionLanding,
                 concept.ConceptIdIsInvalid))
             .ToArray();
-        AppSurfaceDocsConceptIndexExporter.Register(
+        return AppSurfaceDocsExportContextConfigurator.StageAsync(
             context,
+            routeManifest,
             conceptPages,
-            handoff.MaxRewrittenFileSizeBytes!.Value);
-
-        var routeManifestPath = PathUtils.PathUnder(
-            context.OutputPath,
-            AppSurfaceDocsFrozenRouteManifest.FileName);
-        var routeManifestJson = AppSurfaceDocsFrozenRouteManifest.SerializeForExport(routeManifest);
-        await ExportAuthArtifactAuditor.WriteTextArtifactAsync(
-            context.OutputPath,
-            routeManifestPath,
-            "AppSurface Docs frozen route manifest",
-            "/" + AppSurfaceDocsFrozenRouteManifest.FileName,
-            routeManifestJson,
-            encoding: null,
+            handoff.MaxRewrittenFileSizeBytes!.Value,
             cancellationToken);
     }
 
@@ -3011,13 +2973,32 @@ internal sealed class AppSurfaceDocsExportContextConfigurator : IAppSurfaceDocsE
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(context);
 
-        context.EnableReleaseArchiveManifest();
-
         var aggregator = host.Services.GetRequiredService<DocAggregator>();
         var routeManifest = await aggregator.GetRouteManifestAsync(cancellationToken);
         var conceptPages = await aggregator.GetConceptExportPagesAsync(cancellationToken);
         var maxArtifactBytes = checked((int)(host.Services.GetService<IOptions<AppSurfaceDocsOptions>>()?.Value.Versioning.MaxRewrittenFileSizeBytes
             ?? AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes));
+        await StageAsync(context, routeManifest, conceptPages, maxArtifactBytes, cancellationToken);
+    }
+
+    /// <summary>Stages the route graph and archive metadata for either Docs export source.</summary>
+    /// <param name="context">The export context to configure before the crawl starts.</param>
+    /// <param name="routeManifest">Canonical routes and aliases from the selected Docs snapshot.</param>
+    /// <param name="conceptPages">Concept pages from the same snapshot.</param>
+    /// <param name="maxArtifactBytes">The source's byte limit for rewritten concept index output.</param>
+    /// <param name="cancellationToken">Cancellation observed while staging archive metadata.</param>
+    /// <returns>A task that completes once the frozen route manifest has been written.</returns>
+    /// <remarks>The exporter finalizes the staged route artifact before it hashes the archive. Source-specific asset
+    /// verification belongs to the caller.</remarks>
+    internal static Task StageAsync(
+        ExportContext context,
+        AppSurfaceDocsRouteManifest routeManifest,
+        IReadOnlyList<AppSurfaceDocsConceptExportPage> conceptPages,
+        int maxArtifactBytes,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        context.EnableReleaseArchiveManifest();
         AppSurfaceDocsConceptIndexExporter.Register(context, conceptPages, maxArtifactBytes);
 
         foreach (var entry in routeManifest.Entries)
@@ -3030,10 +3011,8 @@ internal sealed class AppSurfaceDocsExportContextConfigurator : IAppSurfaceDocsE
             }
         }
 
-        var manifestPath = AppSurfaceDocsFrozenRouteManifest.BuildManifestPath(
-            context.OutputPath,
-            AppSurfaceDocsFrozenRouteManifest.FileName);
-        await ExportAuthArtifactAuditor.WriteTextArtifactAsync(
+        var manifestPath = PathUtils.PathUnder(context.OutputPath, AppSurfaceDocsFrozenRouteManifest.FileName);
+        return ExportAuthArtifactAuditor.WriteTextArtifactAsync(
             context.OutputPath,
             manifestPath,
             "AppSurface Docs frozen route manifest",

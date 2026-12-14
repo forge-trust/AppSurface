@@ -781,6 +781,19 @@ public sealed class AppSurfaceDocsInstancesTests
     }
 
     [Fact]
+    public void NamedInstances_ShouldIdentifyTheInstanceWhenAFenceProviderIsMissing()
+    {
+        using var fixture = BuildApp(("Architecture", "/architecture"));
+        var endpoints = (IEndpointRouteBuilder)fixture.App;
+        fixture.Instances[0].AddMarkdownFenceProvider<AppSurfaceDocsTestMarkdownFenceProvider>().MapEndpoints(endpoints);
+
+        var exception = Assert.Throws<InvalidOperationException>(endpoints.FinalizeAppSurfaceDocsInstances);
+
+        Assert.Contains(typeof(AppSurfaceDocsTestMarkdownFenceProvider).FullName!, exception.Message, StringComparison.Ordinal);
+        Assert.Contains("mapping instance 'Architecture'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NamedInstances_ShouldRejectOverlappingRouteFamilies()
     {
         using var fixture = BuildApp(

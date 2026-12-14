@@ -894,7 +894,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         var sanitizer = services.GetRequiredService<IAppSurfaceDocsHtmlSanitizer>();
         var docsUrlBuilder = new DocsUrlBuilder(options);
         var markdownFenceProviders = new AppSurfaceDocsMarkdownFenceProviderSet(
-            declaration.MarkdownFenceProviderTypes.Select(providerType => ResolveMarkdownFenceProvider(services, providerType)),
+            declaration.MarkdownFenceProviderTypes.Select(providerType => ResolveMarkdownFenceProvider(services, providerType, name)),
             new AppSurfaceDocsMarkdownFenceInstanceContext(name, docsUrlBuilder.CurrentDocsRootPath, docsUrlBuilder.RouteRootPath),
             docsUrlBuilder);
         var pathPolicy = new AppSurfaceDocsHarvestPathPolicy(
@@ -993,9 +993,11 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         }
     }
 
+    /// <summary>Resolves an opted-in provider or reports which named Docs instance requires its registration.</summary>
     private static IAppSurfaceDocsMarkdownFenceProvider ResolveMarkdownFenceProvider(
         IServiceProvider services,
-        Type providerType)
+        Type providerType,
+        string instanceName)
     {
         if (services.GetService(providerType) is IAppSurfaceDocsMarkdownFenceProvider registeredProvider)
         {
@@ -1007,7 +1009,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         return provider
                ?? throw new InvalidOperationException(
                    $"Named AppSurface Docs Markdown fence provider '{providerType.FullName}' is not registered in the host service collection. "
-                   + $"Register it before mapping instance '{providerType.Name}'.");
+                   + $"Register it before mapping instance '{instanceName}'.");
     }
 
     private static AppSurfaceDocsPublishedTreeHandler? CreateNamedPublishedTree(

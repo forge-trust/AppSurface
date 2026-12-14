@@ -15,8 +15,7 @@ internal interface IAppSurfaceDocsProjectHostLauncher
         CancellationToken cancellationToken,
         bool skipHttpReadinessProbe = false,
         string? handoffMode = null,
-        string? instanceName = null,
-        bool strictHarvest = false);
+        string? instanceName = null);
 }
 
 internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
@@ -38,19 +37,17 @@ internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
 /// <remarks>
 /// Use this request for project-backed preview or export so the startup budget covers both launching the project and
 /// validating its handoff. Set <see cref="HandoffMode"/> to the preview or export mode understood by the consuming host.
-/// Preview requests leave <see cref="StrictHarvest"/> false. Export requests preserve the caller's strict-harvest
-/// setting. The selected instance is derived from <see cref="HostArgs"/> so launch configuration and receipt validation
-/// use the same value. A missing instance is interpreted as <c>default</c> by the reader.
+/// Strict harvest and the selected instance both come from <see cref="HostArgs"/>. Preview applies the strict setting
+/// during host startup, while export checks it through the private handoff. A missing instance is interpreted as
+/// <c>default</c> by the reader.
 /// </remarks>
 /// <param name="HostArgs">The selected project and CLI arguments, including the total startup timeout.</param>
 /// <param name="EnvironmentName">The ASP.NET Core and .NET environment passed to the consuming project.</param>
 /// <param name="HandoffMode">The handoff mode requested from the consuming project.</param>
-/// <param name="StrictHarvest">Whether strict export harvest validation is enabled.</param>
 internal sealed record AppSurfaceDocsProjectHandoffRequest(
     AppSurfaceDocsHostArgs HostArgs,
     string EnvironmentName,
-    string HandoffMode,
-    bool StrictHarvest);
+    string HandoffMode);
 
 /// <summary>
 /// Holds a consuming project and its validated Docs handoff for the lifetime of a preview or export operation.
@@ -96,8 +93,8 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
     /// handoff is the readiness signal, and it measures <see cref="AppSurfaceDocsHostArgs.StartupTimeout"/> from before
     /// launch through receipt validation. On success, the returned session owns the process and must be disposed by the
     /// caller. On an invalid receipt, timeout, or cancellation, this operation disposes the child before rethrowing so a
-    /// process cannot outlive a failed handoff. Export strictness is supplied in the request and passed unchanged to the
-    /// receipt reader.
+    /// process cannot outlive a failed handoff. The launcher and receipt reader use the same typed strict-harvest
+    /// option from the request's host arguments.
     /// </remarks>
     /// <param name="launcher">The existing project-launch seam used to publish and start the selected project.</param>
     /// <param name="request">The launch environment, handoff mode, host arguments, and strictness settings.</param>
@@ -121,8 +118,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
             cancellationToken,
             skipHttpReadinessProbe: true,
             handoffMode: request.HandoffMode,
-            instanceName: instanceName,
-            strictHarvest: request.StrictHarvest);
+            instanceName: instanceName);
 
         try
         {
@@ -130,7 +126,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
                 process,
                 request.HandoffMode,
                 instanceName,
-                request.StrictHarvest,
+                request.HostArgs.StrictHarvest,
                 request.HostArgs.StartupTimeout,
                 cancellationToken,
                 startupClock);
@@ -163,8 +159,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         CancellationToken cancellationToken,
         bool skipHttpReadinessProbe = false,
         string? handoffMode = null,
-        string? instanceName = null,
-        bool strictHarvest = false)
+        string? instanceName = null)
     {
         ArgumentNullException.ThrowIfNull(args.ProjectLaunch);
         ArgumentException.ThrowIfNullOrWhiteSpace(environmentName);
@@ -175,11 +170,12 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
             var runId = Guid.NewGuid().ToString("N");
             var handoffPath = PathUtils.PathUnder(runDirectory, "handoff.json");
             using var startupTimeout = CreateStartupTimeout(args.StartupTimeout, cancellationToken);
+            var isExport = string.Equals(handoffMode, AppSurfaceDocsProjectHandoffService.ExportMode, StringComparison.Ordinal);
             var processArgs = new ExportSourceRequest(
                 ExportSourceKind.Project,
                 args.ProjectLaunch.ProjectPath,
                 args.ProjectLaunch.Framework,
-                BuildApplicationArguments(args.Args, string.Equals(handoffMode, AppSurfaceDocsProjectHandoffService.ExportMode, StringComparison.Ordinal)),
+                BuildApplicationArguments(args.Args, args.StrictHarvest && !isExport),
                 NoBuild: false)
             {
                 PrivateRunDirectory = runDirectory,
@@ -191,7 +187,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
                     handoffPath,
                     runId,
                     instanceName,
-                    strictHarvest)
+                    args.StrictHarvest && isExport)
             };
 
             try
@@ -244,7 +240,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         return path;
     }
 
-    private static IReadOnlyList<string> BuildApplicationArguments(IReadOnlyList<string> args, bool omitStrictHarvest)
+    private static IReadOnlyList<string> BuildApplicationArguments(IReadOnlyList<string> args, bool forwardStrictHarvest)
     {
         var result = new List<string>(args.Count);
         for (var index = 0; index < args.Count; index++)
@@ -255,14 +251,13 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
                 continue;
             }
 
-            if (omitStrictHarvest
-                && string.Equals(args[index], "--AppSurfaceDocs:Harvest:FailOnFailure", StringComparison.OrdinalIgnoreCase))
-            {
-                index++;
-                continue;
-            }
-
             result.Add(args[index]);
+        }
+
+        if (forwardStrictHarvest)
+        {
+            result.Add(AppSurfaceDocsRepositoryCommand.StrictHarvestHostOption);
+            result.Add("true");
         }
 
         return result;
