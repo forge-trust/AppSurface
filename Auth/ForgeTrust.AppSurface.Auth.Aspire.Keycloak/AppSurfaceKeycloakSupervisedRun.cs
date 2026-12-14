@@ -195,8 +195,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         run._keycloak = keycloak;
         if (options.PersistentVolumeName is not null) keycloak.WithDataVolume(options.PersistentVolumeName);
         else if (options.UsePersistentDataVolume) keycloak.WithDataVolume();
-        run.RealmReady = new(builder.AddExecutable(name + "-realm-ready", "/usr/bin/false", AppContext.BaseDirectory)
-            .WithExplicitStart().WaitFor(keycloak));
+        run.RealmReady = new(run.AddLifecycleHandle(name + "-realm-ready").WaitFor(keycloak));
         var wrapper = new AppSurfaceKeycloakResource(keycloak, registration.Projection, run, theme?.Registration);
         builder.OnBeforeStart(async (BeforeStartEvent e, CancellationToken ct) =>
         {
@@ -273,11 +272,16 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             PrivateInputs = workload.PrivateInputs.ToImmutableDictionary()
         };
         var plan = new WorkloadPlan(snapshot, web);
-        var handle = _builder.AddExecutable(plan.Declaration.Name, "/usr/bin/false", AppContext.BaseDirectory).WithExplicitStart();
+        var handle = AddLifecycleHandle(plan.Declaration.Name);
         handle.WaitForCompletion(_workloads.LastOrDefault()?.Handle ?? RealmReady.Resource);
         _workloads.Add(new(plan, handle));
         return handle;
     }
+
+    /// <summary>Registers an Aspire lifecycle handle for a workload that the supervisor launches.</summary>
+    /// <remarks>Explicit start keeps Aspire from running the placeholder executable automatically.</remarks>
+    private IResourceBuilder<ExecutableResource> AddLifecycleHandle(string name) =>
+        _builder.AddExecutable(name, "/usr/bin/false", AppContext.BaseDirectory).WithExplicitStart();
 
     private void ValidateWorkloadRegistration(bool web)
     {
