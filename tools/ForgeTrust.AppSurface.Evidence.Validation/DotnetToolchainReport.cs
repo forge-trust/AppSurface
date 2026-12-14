@@ -55,11 +55,8 @@ internal static class DotnetToolchainReport
         static bool TryReadValue(IEnumerable<string> section, string label, out string? value)
         {
             value = null;
-            foreach (var line in section)
+            foreach (var line in section.Where(line => line.StartsWith(label, StringComparison.Ordinal)))
             {
-                if (!line.StartsWith(label, StringComparison.Ordinal))
-                    continue;
-
                 var currentValue = line[label.Length..].Trim();
                 if (value is not null && !string.Equals(value, currentValue, StringComparison.Ordinal))
                     return false;

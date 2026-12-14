@@ -235,9 +235,9 @@ internal static class LocalEvidenceInputFingerprint
         var root = Path.TrimEndingDirectorySeparator(repository);
         RequirePlainInput(root);
         var inspected = new HashSet<string>(StringComparer.Ordinal) { root };
-        foreach (var relativePath in await RepositoryGitChanges.ListVisibleWorktreePathsAsync(repository, token))
+        var visiblePaths = await RepositoryGitChanges.ListVisibleWorktreePathsAsync(repository, token);
+        foreach (var path in visiblePaths.Select(relativePath => PathUtils.PathUnder(repository, relativePath)))
         {
-            var path = PathUtils.PathUnder(repository, relativePath);
             for (string? current = path; current is not null && inspected.Add(current); current = Path.GetDirectoryName(current))
             {
                 token.ThrowIfCancellationRequested();
