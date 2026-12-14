@@ -36,6 +36,7 @@ internal static partial class LinuxEmptyObservationExecution
         var failed = false;
         var resourceCloser = new ResourceCloser(currentPhase => phase = currentPhase, Record);
         var cleanupToken = CancellationToken.None;
+        string? workerFailureMarker = null;
         try
         {
             phase = EvidenceNativeObservationPhase.CallerCancellation;
@@ -103,8 +104,8 @@ internal static partial class LinuxEmptyObservationExecution
             failed |= !await resourceCloser.DrainServerAndWorkerAsync(() => serverLifetime?.Cancel(), listener,
                 serverTask, worker is null ? null : worker.StopAndJoinAsync).ConfigureAwait(false);
             if (failed && worker is not null && owner is not null)
-                await ReportWorkerFailureAsync(owner.RequireControlIdentity, () => worker.Output,
-                    static (text, ct) => Console.Error.WriteLineAsync(text, ct), cleanupToken).ConfigureAwait(false);
+                workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
+                    () => worker.Output, cleanupToken);
             custody = await resourceCloser.JoinCleanupCustodyAsync(custody, takeCustody, cleanupToken)
                 .ConfigureAwait(false);
             await resourceCloser.CloseWorkspaceResourcesAsync(
@@ -116,8 +117,10 @@ internal static partial class LinuxEmptyObservationExecution
             {
                 cleanupToken.ThrowIfCancellationRequested();
                 owner.RequireControlIdentity(cleanupToken);
-                return (clock.GetTimestamp(), owner.CleanupRemaining);
+                return owner.SampleCleanupBudget();
             }, serverLifetime, job, owner, input, backend);
+            await ReportWorkerFailureAsync(workerFailureMarker,
+                static (text, ct) => Console.Error.WriteLineAsync(text, ct), cleanupToken).ConfigureAwait(false);
         }
         return RequireResult(manifest, failed, resourceCloser.Failed, failures, token);
     }
@@ -133,18 +136,26 @@ internal static partial class LinuxEmptyObservationExecution
         return manifest;
     }
 
-    /// <summary>Reports only a closed failure marker after checking identity and reading the joined pumps.</summary>
-    /// <remarks>Diagnostic failures cannot replace an earlier fault or prevent custody and cleanup.</remarks>
-    internal static async ValueTask ReportWorkerFailureAsync(Action<CancellationToken> requireIdentity,
-        Func<SupervisionOutputReceipt?> joinedOutput, Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine,
-        CancellationToken token)
+    /// <summary>Reads a closed worker-failure marker after checking the original identity and joined output.</summary>
+    /// <remarks>Call before cleanup closes the identity owner; diagnostic faults return no marker and preserve the operation failure.</remarks>
+    internal static string? CaptureWorkerFailureMarker(Action<CancellationToken> requireIdentity,
+        Func<SupervisionOutputReceipt?> joinedOutput, CancellationToken token)
     {
         try
         {
             requireIdentity(token);
-            if (LinuxObservationWorkerFailure.Read(joinedOutput()) is { } marker)
-                await writeLine(marker.AsMemory(), token).ConfigureAwait(false);
+            return LinuxObservationWorkerFailure.Read(joinedOutput());
         }
+        catch (Exception error) when (Recoverable(error)) { return null; }
+    }
+
+    /// <summary>Writes a previously captured worker-failure marker after custody transfer and resource cleanup.</summary>
+    /// <remarks>Write faults cannot replace the worker failure; this operation may block, so cleanup must finish first.</remarks>
+    internal static async ValueTask ReportWorkerFailureAsync(string? marker,
+        Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine, CancellationToken token)
+    {
+        if (marker is null) return;
+        try { await writeLine(marker.AsMemory(), token).ConfigureAwait(false); }
         catch (Exception error) when (Recoverable(error)) { }
     }
 

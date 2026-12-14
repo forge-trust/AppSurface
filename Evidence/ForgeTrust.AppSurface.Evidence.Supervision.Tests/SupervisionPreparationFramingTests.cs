@@ -50,6 +50,7 @@ public sealed class SupervisionPreparationFramingTests
         if (control is "preparation-replay" or "ready-before-start" or "start-replay")
             await framing.WritePreparationAsync(120000, default);
         if (control == "start-replay") await framing.WriteAdmissionStartAsync(default);
+        var validSetupOutput = stream.ToArray();
         var error = await Assert.ThrowsAsync<ControlLineException>(() => control switch
         {
             "start-before-preparation" or "start-replay" => framing.WriteAdmissionStartAsync(default),
@@ -60,6 +61,7 @@ public sealed class SupervisionPreparationFramingTests
         });
         Assert.Equal(ControlLineFailure.InvalidSequence, error.Failure);
         Assert.False(stream.CanWrite);
+        Assert.Equal(validSetupOutput, stream.ToArray());
         Assert.DoesNotContain("descriptor", Encoding.UTF8.GetString(stream.ToArray()[Request.Length..]));
     }
 

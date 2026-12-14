@@ -116,7 +116,7 @@ class HelperPublicationControls(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual([call[1] for call in self.calls], [
             "helper-peer-locked-restore", "helper-peer-publish"])
-        self.assertEqual(verify.call_count, 3)
+        self.assertEqual(verify.call_count, 2)
         for helper_id, row in value.items():
             self.assertEqual(len(row["commands"]), 2)
             self.assertIn("-p:Configuration=Release", row["commands"][0]["argv"])

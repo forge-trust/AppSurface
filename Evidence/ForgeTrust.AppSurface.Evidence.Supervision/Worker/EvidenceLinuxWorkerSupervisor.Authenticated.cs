@@ -36,8 +36,12 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
     /// <summary>Gets the original monotonic timestamp and allowance for downstream budget accounting.</summary>
     internal (long SampledAt, TimeSpan Allowance) JobAllowance => (_started, _allowance);
 
+    /// <summary>Gets whether the authenticated worker can still admit new work.</summary>
+    /// <remarks>Closing admission is irreversible. The original identity and deadline still govern final collection.</remarks>
+    public bool IsArmed => Volatile.Read(ref _closed) == 0 && HasCurrentCollectionLease;
+
     /// <inheritdoc />
-    public bool IsArmed => JobRemaining > TimeSpan.Zero
+    public bool HasCurrentCollectionLease => JobRemaining > TimeSpan.Zero
         && Environment.ProcessId == Descriptor.WorkerPid && GetUid() == Descriptor.WorkerUid;
 
     /// <inheritdoc />

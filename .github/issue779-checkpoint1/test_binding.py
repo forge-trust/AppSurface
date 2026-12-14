@@ -72,6 +72,13 @@ class CaptureTests(unittest.TestCase):
         self.assertIs(value, binding.validate_capture(value, HEAD))
         self.assertNotIn("native_acceptance", value)
 
+    def test_result_rejects_missing_source_before_using_capture(self):
+        keys = ("schema", "source", "source_capture_sha256", "selector", "build_receipt_sha256",
+                "plan_sha256", "exit", "skipped", "cases", "native_acceptance")
+        for raw in (b"{}", b"[]", b"null"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(binding.Rejected, "^capture-fields$"):
+                binding.validate_result(dict.fromkeys(keys), raw)
+
     def test_one_source_field_mutations_reject_after_valid_neighbor(self):
         mutations = (
             ("source", "6" * 40), ("tree", "not-a-tree"), ("count", True),

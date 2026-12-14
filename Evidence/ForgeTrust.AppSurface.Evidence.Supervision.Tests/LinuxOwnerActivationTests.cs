@@ -460,6 +460,31 @@ public sealed class LinuxOwnerActivationTests
     }
 
     [Fact]
+    public void OwnerProjectionRequiresExactExecStartAndConditionStructFieldCounts()
+    {
+        var (unit, service) = Properties();
+        LinuxSystemdBackend.RequireOwnerWireShape(unit, service);
+        Assert.Equal("/usr/bin/env", LinuxOwnerFacts.Parse(unit, service).Executable);
+        var exactConditions = unit["Conditions"];
+
+        unit["Conditions"] = new Array<Struct<string, bool, bool, string, int, int>>
+        {
+            Struct.Create("ConditionPathExists", false, false, LinuxOwnerFacts.GuardPath(Run), 1, 1)
+        }.AsVariantValue();
+        LinuxSystemdBackend.RequireOwnerWireShape(unit, service);
+        AssertClosed(() => LinuxOwnerFacts.Parse(unit, service));
+
+        unit["Conditions"] = exactConditions;
+        var arguments = LinuxOwnerFacts.BootstrapArguments("/runtime/dotnet", "/tool/app.dll", "/run/request.json").ToArray();
+        service["ExecStart"] = new Array<Struct<string, Array<string>, bool, ulong, ulong, ulong, ulong, uint, int>>
+        {
+            Struct.Create("/usr/bin/env", new Array<string>(arguments), false, 0ul, 0ul, 0ul, 0ul, 123u, 0)
+        }.AsVariantValue();
+        LinuxSystemdBackend.RequireOwnerWireShape(unit, service);
+        AssertClosed(() => LinuxOwnerFacts.Parse(unit, service));
+    }
+
+    [Fact]
     public void OwnerProjectionBoundsSampledTextAndRejectsControlCharacters()
     {
         var (unit, service) = Properties();

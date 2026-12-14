@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import subprocess
 import time
+import tempfile
+from unittest.mock import patch
 import unittest
 
 import binding
@@ -37,13 +39,74 @@ class BaselineMaterializationTests(unittest.TestCase):
             for row in inventory["files"] if row.get("ported_path")
         }}
 
+        record = ROOT / "procedures/slot/records-none.py"
+        self.capture["files"][record.relative_to(SOURCE_ROOT).as_posix()] = {
+            "sha256": hashlib.sha256(record.read_bytes()).hexdigest()}
+
     def test_fixed_fixture_reassembles_exact_captured_bytes(self):
         raw = slot.checkpoint_source("None", SOURCE_ROOT, self.capture,
                                      deadline=time.monotonic() + 10)
-        self.assertEqual("876baa089443ef246d63929cca6d35ad33f654d30483c307c943b085709ca8b5",
+        self.assertEqual("67d8cd6761c2d97cbdc7cebb1ae7a85c57ef1f4fed9e2e51846ba45c8b97a53f",
                          hashlib.sha256(raw).hexdigest())
         self.assertEqual({"None"}, set(fixture_source.TEMPLATES))
         self.assertEqual(("N01", "N02", "N03"), binding.CASE_SETS["None"])
+
+    def test_layout_failure_rolls_back_only_our_empty_directories(self):
+        body = (ROOT / "procedures/fragments/fixture-workspace-layout.sh").read_text()
+        body = body[body.index("log=$private/logs"):]
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+set -eu
+stage=stage private=private guard=guard
+left() { return 0; }
+fail() { echo "$1"; exit 1; }
+try_bounded() {
+    if [[ $1 == mkdir && $5 == private/logs ]]; then return 1; fi
+    "$@"
+}
+""" + body
+            for collision in (False, True):
+                if collision:
+                    (Path(directory) / "guard").mkdir()
+                result = subprocess.run(["bash", "-c", script], cwd=directory, capture_output=True, timeout=5)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertEqual(b"fixture-layout\n", result.stdout)
+                self.assertEqual(["guard"] if collision else [], [p.name for p in Path(directory).iterdir()])
+
+    def test_retained_result_binds_input_separately_from_unit_generation(self):
+        records = slot.load_records("None", self.capture, SOURCE_ROOT, deadline=time.monotonic() + 10)
+        fixture = {"generation": "a" * 32, "input_generation": "b" * 32}
+        values = {"fixture-result.json": fixture}
+        with patch.object(records, "inspect_archive", return_value=values), \
+                patch.object(records, "validate_native_result") as validate, patch.object(records, "validate_n03_archive"):
+            args = dict(source="1"*40, base="2"*40, entry_sha="3"*64, modules={})
+            with self.assertRaises(records.Rejected) as caught:
+                records.validate(b"", generation=fixture["generation"], **args)
+            self.assertEqual("fixture-generation", caught.exception.category)
+            validate.assert_not_called()
+            records.validate(b"", generation=fixture["input_generation"], **args)
+            validate.assert_called_once_with(fixture)
+
+    def test_rendered_n03_result_matches_parser_and_missing_newline_is_rejected(self):
+        records = slot.load_records("None", self.capture, SOURCE_ROOT, deadline=time.monotonic() + 10)
+        records.SOURCE = "1" * 40
+        script = slot.checkpoint_source("None", SOURCE_ROOT, self.capture, deadline=time.monotonic() + 10).decode()
+        writer = script[script.index("  try_bounded jq -cS -n --arg source"):]
+        writer = writer.split(' >"$n03log/result.pending"', 1)[0]
+        setup = 'source_revision=' + records.SOURCE + '\nsampled_pid=12 broker_actual_pid=13\ntry_bounded() { "$@"; }\n'
+        raw = subprocess.check_output(["bash", "-c", setup + writer], timeout=5)
+        for data in (raw, raw.rstrip(b"\n")):
+            digest = hashlib.sha256(data).hexdigest()
+            values = {"logs/n03/result.json": json.loads(data), "n03-result-raw": data,
+                      "n03-result-sha256": digest, "fixture-result.json": {"n03_result_sha256": digest}}
+            with patch.object(records, "require_n03_live_records") as live:
+                if data.endswith(b"\n"):
+                    records.validate_n03_archive(values)
+                    live.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, "n03-closed-data-rejected"):
+                        records.validate_n03_archive(values)
+                    live.assert_not_called()
 
     def test_materializer_rejects_a_changed_fragment_pin(self):
         capture = json.loads(json.dumps(self.capture))

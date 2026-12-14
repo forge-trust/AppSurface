@@ -41,6 +41,9 @@ public sealed class LinuxControlConnectionTests
             framing.WriteResponseAsync(Encoding.UTF8.GetBytes("{\"ok\":true}"), default));
         Assert.Equal(ControlLineFailure.InvalidSequence, replay.Failure);
         Assert.Equal(1, stream.WriteCalls);
+        await framing.DisposeAsync();
+        framing.Dispose();
+        Assert.Equal(1, stream.DisposeCount);
     }
 
     [Fact]
@@ -159,8 +162,42 @@ public sealed class LinuxControlConnectionTests
         using var tooLargeStream = new ScriptedStream(Ready);
         using var tooLarge = new SupervisionControlLineFraming(tooLargeStream);
         await tooLarge.ReadRequestAsync(default);
-        await Assert.ThrowsAsync<ControlLineException>(() => tooLarge.WriteResponseAsync(new byte[reply.Length + 1], default));
+        var tooLargeReply = new byte[reply.Length + 1];
+        reply.CopyTo(tooLargeReply, 0);
+        tooLargeReply[^1] = (byte)' ';
+        await Assert.ThrowsAsync<ControlLineException>(() => tooLarge.WriteResponseAsync(tooLargeReply, default));
         Assert.Equal(0, tooLargeStream.WriteCalls);
+    }
+
+    [Fact]
+    public async Task ConcurrentPreparationAndFinalReplyReserveOnlyOneWriter()
+    {
+        using var stream = new ScriptedStream(Ready);
+        using var framing = new SupervisionControlLineFraming(stream);
+        await framing.ReadRequestAsync(default);
+        using var start = new Barrier(2);
+
+        async Task<bool> AttemptAsync(Func<Task> write)
+        {
+            Assert.True(start.SignalAndWait(Guard));
+            try
+            {
+                await write().WaitAsync(Guard);
+                return true;
+            }
+            catch (ControlLineException)
+            {
+                return false;
+            }
+        }
+
+        var preparation = Task.Run(() => AttemptAsync(() => framing.WritePreparationAsync(120000, default)));
+        var response = Task.Run(() => AttemptAsync(() =>
+            framing.WriteResponseAsync(Encoding.UTF8.GetBytes("{\"ok\":true}"), default)));
+        var accepted = await Task.WhenAll(preparation, response).WaitAsync(Guard);
+
+        Assert.True(accepted.Count(static succeeded => succeeded) <= 1);
+        Assert.InRange(stream.WriteCalls, 0, 1);
     }
 
     [Theory]
@@ -389,6 +426,7 @@ public sealed class LinuxControlConnectionTests
             cancellation.Cancel();
             Assert.False(read.IsCompleted);
             stream.ReleaseRead();
+            await stream.ReadCompleted.Task.WaitAsync(Guard);
             Assert.True(stream.ReadFinished);
             Assert.False(read.IsCompleted);
             stream.ReleaseClose();
@@ -435,10 +473,12 @@ public sealed class LinuxControlConnectionTests
     {
         private readonly MemoryStream _input = new(Ready, writable: false);
         private readonly ManualResetEventSlim _releaseClose = new(false);
-        // Inline continuations deliberately make ReleaseRead drain the completed original read before returning.
+        // The explicit completion signal lets the test await the original read independently of ReleaseRead.
         private readonly TaskCompletionSource _releaseRead = new();
         private int _closeCalls;
+        private int _closeStarted;
         internal TaskCompletionSource ReadEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ReadCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource CloseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool ReadFinished { get; private set; }
         internal bool CloseTimedOut { get; private set; }
@@ -456,16 +496,21 @@ public sealed class LinuxControlConnectionTests
             if (gateRead) await _releaseRead.Task.ConfigureAwait(false);
             var count = _input.Read(buffer.Span);
             ReadFinished = true;
+            ReadCompleted.TrySetResult();
             return count;
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing && Interlocked.CompareExchange(ref _closeCalls, 1, 0) == 0)
+            if (disposing)
             {
-                CloseEntered.TrySetResult();
-                CloseTimedOut = !_releaseClose.Wait(Guard);
-                _input.Dispose();
-                if (CloseTimedOut || failClose) throw new IOException("private-close-canary");
+                Interlocked.Increment(ref _closeCalls);
+                if (Interlocked.CompareExchange(ref _closeStarted, 1, 0) == 0)
+                {
+                    CloseEntered.TrySetResult();
+                    CloseTimedOut = !_releaseClose.Wait(Guard);
+                    _input.Dispose();
+                    if (CloseTimedOut || failClose) throw new IOException("private-close-canary");
+                }
             }
             base.Dispose(disposing);
         }
@@ -484,12 +529,15 @@ public sealed class LinuxControlConnectionTests
     {
         private readonly MemoryStream _input = new(input, writable: false);
         private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _disposeCalls;
+        private int _disposeStarted;
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal MemoryStream Written { get; } = new();
         internal int ReadBytes { get; private set; }
         internal int ReadCalls { get; private set; }
-        internal int WriteCalls { get; private set; }
-        internal int DisposeCount { get; private set; }
+        private int _writeCalls;
+        internal int WriteCalls => Volatile.Read(ref _writeCalls);
+        internal int DisposeCount => Volatile.Read(ref _disposeCalls);
         internal int MaximumReadCapacity { get; private set; }
         internal void Release() => _released.TrySetResult();
         public override bool CanRead => true;
@@ -513,7 +561,7 @@ public sealed class LinuxControlConnectionTests
         }
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            WriteCalls++;
+            Interlocked.Increment(ref _writeCalls);
             if (gateWrite)
             {
                 Entered.TrySetResult();
@@ -525,10 +573,11 @@ public sealed class LinuxControlConnectionTests
         protected override void Dispose(bool disposing)
         {
             // Deliberately do not release a gated operation: the controls must observe that it remains owned.
-            if (disposing && DisposeCount == 0)
+            if (disposing)
             {
-                DisposeCount++;
-                if (failClose) throw new IOException("private-close-canary");
+                Interlocked.Increment(ref _disposeCalls);
+                if (Interlocked.CompareExchange(ref _disposeStarted, 1, 0) == 0 && failClose)
+                    throw new IOException("private-close-canary");
             }
             base.Dispose(disposing);
         }

@@ -65,6 +65,20 @@ public sealed class EvidenceEmptyObservationPlanTests
     }
 
     [Fact]
+    public void DiffDecodingRejectsMalformedUtf8ButPreservesAnActualReplacementCharacter()
+    {
+        var policy = Policy() with { Rules = [new("replacement", "docs/\uFFFD/**", "empty")] };
+        var policyBytes = EvidenceCanonicalJson.Serialize(policy);
+        var validDiff = Diff("docs/\uFFFD/A.md");
+        var validPlan = Resolve(Request(paths: [], diff: validDiff), policyBytes, validDiff);
+
+        Assert.Equal("docs/\uFFFD/A.md", Assert.Single(validPlan.ChangedPaths).Path);
+        Assert.Equal("replacement", Assert.Single(validPlan.MatchedRuleIds));
+        var invalidDiff = DiffWithInvalidUtf8ReplacementPath();
+        Reject(() => Resolve(Request(paths: [], diff: invalidDiff), policyBytes, invalidDiff));
+    }
+
+    [Fact]
     public void DiffOnlyRequestCanResolveButAnEmptyPathAndDiffRequestCannot()
     {
         var policy = EvidenceCanonicalJson.Serialize(Policy());
@@ -276,6 +290,20 @@ public sealed class EvidenceEmptyObservationPlanTests
 
     private static byte[] Diff(string path) => Encoding.UTF8.GetBytes(
         $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n");
+
+    private static byte[] DiffWithInvalidUtf8ReplacementPath()
+    {
+        using var diff = new MemoryStream();
+        void Write(string value) => diff.Write(Encoding.UTF8.GetBytes(value));
+        void WriteInvalidPath() { diff.WriteByte(0xff); Write("/A.md"); }
+
+        Write("diff --git a/docs/"); WriteInvalidPath();
+        Write(" b/docs/"); WriteInvalidPath();
+        Write("\n--- a/docs/"); WriteInvalidPath();
+        Write("\n+++ b/docs/"); WriteInvalidPath();
+        Write("\n@@ -1 +1 @@\n-old\n+new\n");
+        return diff.ToArray();
+    }
 
     private static EvidencePlan Resolve(EvidenceSupervisorRequest request, ReadOnlyMemory<byte> bytes,
         ReadOnlyMemory<byte>? diff = null) =>

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -27,6 +28,16 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <c>build.yml</c>, so an overrun fails here and the job can still upload diagnostics before it is cancelled.
     /// </summary>
     internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(75);
+
+    /// <summary>Shares the collector's original CI budget with the optional Observation merge.</summary>
+    /// <param name="elapsed">Monotonic time since collection started, including report validation.</param>
+    /// <returns>Only the unspent portion of the collector's command limit.</returns>
+    internal static TimeSpan ObservationMergeTimeout(TimeSpan elapsed)
+    {
+        if (elapsed < TimeSpan.Zero || elapsed >= CollectionCommandTimeout)
+            throw new TimeoutException("No collection time remains for the Observation coverage merge.");
+        return CollectionCommandTimeout - elapsed;
+    }
 
     /// <summary>Limit for other coverage commands, including collection inside a producer run, which policy also bounds.</summary>
     internal static TimeSpan ProducerCommandTimeout { get; } = TimeSpan.FromMinutes(90);
@@ -212,6 +223,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     {
         if (_settings.DiffFile is not null || _settings.NativeCoverageDirectory is not null || _settings.CoverageCollectionDirectory is not null)
             throw new ArgumentException("Collection accepts no patch override, native captures or previous collection.");
+        if (_settings.ObservationCoverageDirectory is not null && _settings.CoverageCliPath is null)
+            throw new InvalidDataException("Observation coverage intake requires the installed candidate CLI.");
         if (_settings.CoverageCliPath is { } coverageCli
             && (!Path.IsPathFullyQualified(coverageCli) || !File.Exists(coverageCli)))
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
@@ -230,6 +243,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
+        var collectionStart = Stopwatch.GetTimestamp();
         await RunCoverageCollectorAsync(root, coverage, proof, expected, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
         var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
         var timings = PathUtils.PathUnder(coverage, "timings.json");
@@ -237,8 +251,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var projects = ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
         if (_settings.ObservationCoverageDirectory is { } observationCoverageDirectory)
         {
-            if (_settings.CoverageCliPath is null)
-                throw new InvalidDataException("Observation coverage intake requires the installed candidate CLI.");
             var canonicalCoverageReports = ResolveCanonicalReports(coverage, projects);
             var replayContext = new ObservationCoverageSupplement.ReplayContext(
                 CurrentRun: WorkflowRun(evidenceAttempt: null),
@@ -246,8 +258,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 RunnerOs: Environment.GetEnvironmentVariable("RUNNER_OS"),
                 GitHubActions: Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
             await ObservationCoverageSupplement.ComposeAsync(observationCoverageDirectory, root, coverage,
-                canonicalCoverageReports, identity, replayContext, _settings.CoverageCliPath,
-                (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof, token, executable, ProducerCommandTimeout),
+                canonicalCoverageReports, identity, replayContext, _settings.CoverageCliPath!,
+                (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
+                    token, executable, ObservationMergeTimeout(Stopwatch.GetElapsedTime(collectionStart))),
                 cancellationToken).ConfigureAwait(false);
         }
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);

@@ -6,6 +6,7 @@ ROOT_PREFIX = ['/usr/bin/sudo', '-n', '/usr/bin/env', '-i', 'PATH=/usr/bin:/usr/
                'LANG=C', 'LC_ALL=C', '/usr/bin/bash', '--noprofile', '--norc']
 
 LOG_CAP = 40 * 1024 * 1024
+TOTAL_LOG_CAP = 80 * 1024 * 1024
 
 class Rejected(ValueError):
     def __init__(self, category):
@@ -110,8 +111,13 @@ while IFS='=' read -r key value; do
  [[ ! ${values[$key]+present} ]]; values[$key]=$value
 done <<<"$facts"
 [[ ( ${#values[@]} == 6 || ( $checked == *.timer && ${#values[@]} == 4 ) ) && ( ${values[LoadState]} == loaded || ${values[LoadState]} == not-found ) ]]
+# Only a pending systemd job is transient. Failed or malformed queries still reject.
+if [[ -n ${values[Job]} && ${values[Job]} != 0 ]]; then
+ printf 'ROOT_TOOL_JOB_PENDING\n'
+ exit 0
+fi
 [[ ( ${values[ActiveState]} == inactive || ${values[ActiveState]} == failed ) && ( ${values[SubState]} == dead || ${values[SubState]} == failed ) ]]
-[[ ( ${values[MainPID]-0} == 0 ) && ( -z ${values[Job]} || ${values[Job]} == 0 ) ]]
+[[ ${values[MainPID]-0} == 0 ]]
 [[ -z ${values[ControlGroup]-} || ${values[ControlGroup]} == /system.slice/$checked ]]
 group=/sys/fs/cgroup/system.slice/$checked
 if [[ -e $group ]]; then
@@ -196,6 +202,17 @@ class Runner:
         require(value.returncode == 0 and len(value.stdout) <= 4096 and time.monotonic() < end, 'root-metadata-terminal')
         return value.stdout
 
+    def wait_root_settled(self, unit, end):
+        """Wait only for queued jobs, sharing the original cleanup deadline."""
+        while True:
+            status = self.root_metadata(UTILITY_SETTLED, unit, end)
+            if status == b'ROOT_TOOL_CGROUP_SETTLED\n':
+                return
+            remaining = end - time.monotonic()
+            require(status == b'ROOT_TOOL_JOB_PENDING\n' and remaining > 0,
+                    'root-utility-cgroup-unjoined')
+            time.sleep(min(.05, remaining))
+
     def run(self, argv, deadline, allow_failure=False):
         deadline = min(deadline, self.deadline - 5)
         require(time.monotonic() < deadline, 'command-preflight-deadline')
@@ -237,7 +254,7 @@ class Runner:
             row['pid'] = process.pid
             while True:
                 require(all(path.stat().st_size <= LOG_CAP for path in logs)
-                        and self.total_bytes + sum(path.stat().st_size for path in logs) <= 80 * 1024 * 1024,
+                        and self.total_bytes + sum(path.stat().st_size for path in logs) <= TOTAL_LOG_CAP,
                         'command-log-bound')
                 if time.monotonic() >= work_end:
                     row['timed_out'] = True
@@ -293,14 +310,8 @@ class Runner:
                     error = error or caught
             if root_operation and row.get('root_start_guard_created'):
                 try:
-                    left = max(.001, cleanup_end - time.monotonic())
-                    inspect = subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=KILL', str(left),
-                        '/usr/bin/env', '-i', 'PATH=/usr/bin:/usr/sbin', 'LANG=C', 'LC_ALL=C',
-                        '/usr/bin/bash', '--noprofile', '--norc', '-c', UTILITY_SETTLED, '--', unit],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=left,
-                        env={'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C', 'LC_ALL': 'C'})
-                    row['root_utility_cgroup_empty'] = inspect.returncode == 0 and inspect.stdout == b'ROOT_TOOL_CGROUP_SETTLED\n'
-                    require(row['root_utility_cgroup_empty'], 'root-utility-cgroup-unjoined')
+                    self.wait_root_settled(unit, cleanup_end)
+                    row['root_utility_cgroup_empty'] = True
                 except BaseException as caught:
                     error = error or caught
             for handle in handles:
@@ -314,6 +325,7 @@ class Runner:
                     data = read(path, LOG_CAP, cleanup_end)
                     row['logs'].append({'name': path.name, 'bytes': len(data), 'sha256': sha(data)})
                     self.total_bytes += len(data)
+                    require(self.total_bytes <= TOTAL_LOG_CAP, 'command-log-bound')
                 except BaseException as caught:
                     error = error or caught
             if time.monotonic() >= cleanup_end:

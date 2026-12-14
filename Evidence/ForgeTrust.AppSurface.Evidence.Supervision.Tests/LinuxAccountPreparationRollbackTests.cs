@@ -56,6 +56,7 @@ public sealed class LinuxAccountPreparationRollbackTests
     public async Task RollbackOutcomePreservesQuarantinePrecedence(bool cancelled, bool quarantined, int expected)
     {
         var reservations = new LinuxRunAccountReservations(LinuxRunAccountNames.Create(Guid.NewGuid()));
+        _ = reservations.ReserveNext();
         var failures = new LinuxAccountFailureLatch();
         using var caller = new CancellationTokenSource();
         if (cancelled) caller.Cancel();
@@ -72,5 +73,39 @@ public sealed class LinuxAccountPreparationRollbackTests
         Assert.Equal((LinuxRunAccountFailure)expected, error.Failure);
         Assert.Same(failures.First, error.FirstFailure);
         Assert.Null(error.InnerException);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailureBeforeAnyNameReservationSkipsAccountCleanup(bool cancelled)
+    {
+        var reservations = new LinuxRunAccountReservations(LinuxRunAccountNames.Create(Guid.NewGuid()));
+        var failures = new LinuxAccountFailureLatch();
+        using var caller = new CancellationTokenSource();
+        if (cancelled) caller.Cancel();
+        var closeCalls = 0;
+        var quarantineCalls = 0;
+
+        var outcome = await LinuxRunAccounts.RollBackFailedPreparationAsync(reservations, failures,
+            LinuxAccountPreparationStage.NamesAbsent, new IOException("preexisting generated name"),
+            _ => { closeCalls++; return Task.CompletedTask; }, () => quarantineCalls++, caller.Token);
+
+        Assert.Equal(0, closeCalls);
+        Assert.Equal(0, quarantineCalls);
+        Assert.True(reservations.Failed);
+        Assert.Empty(reservations.ReverseCleanup());
+        var first = Assert.IsType<LinuxAccountFailure>(failures.First);
+        Assert.Equal(LinuxAccountPreparationStage.NamesAbsent, first.PreparationStage);
+        if (cancelled)
+        {
+            var error = Assert.IsType<LinuxRunAccountCancelledException>(outcome);
+            Assert.Equal(caller.Token, error.CancellationToken);
+        }
+        else
+        {
+            var error = Assert.IsType<LinuxRunAccountException>(outcome);
+            Assert.Equal(LinuxRunAccountFailure.OperationFailed, error.Failure);
+        }
     }
 }

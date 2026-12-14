@@ -71,6 +71,23 @@ public sealed class LinuxProcessIdentityTests
         Assert.False(ids.Gids.AllEqual(65010));
     }
 
+    [Fact]
+    public void TruncatedUtf8InUnusedProcessNamesDoesNotChangeStrictIdentityFields()
+    {
+        var ids = LinuxProcessData.ParseStatus(TruncateNameAtUtf8Boundary(Status()));
+        var stat = LinuxProcessData.ParseStat(TruncateNameAtUtf8Boundary(Stat()));
+
+        Assert.Equal(new LinuxProcessIds(65010, 65010, 65010, 65010), ids.Uids);
+        Assert.Equal(new LinuxProcessIds(65011, 65011, 65011, 65011), ids.Gids);
+        Assert.Equal(new LinuxProcessStat(123, 987654, 'S'), stat);
+
+        var invalidUid = Status();
+        var uidOffset = invalidUid.AsSpan().IndexOf(Bytes("65010"));
+        Assert.True(uidOffset >= 0);
+        invalidUid[uidOffset] = 0xff;
+        Reject(() => LinuxProcessData.ParseStatus(invalidUid));
+    }
+
     [Theory]
     [InlineData("Uid:\t65010 65010 65010 65010\n")]
     [InlineData("Gid:\t65011 65011 65011 65011\n")]
@@ -495,6 +512,18 @@ public sealed class LinuxProcessIdentityTests
         fields[22] = rssLimit; // Field 25, rsslim (%lu).
         return Bytes(123u.ToString(CultureInfo.InvariantCulture)
             + " (" + comm + ") " + string.Join(' ', fields) + "\n");
+    }
+
+    private static byte[] TruncateNameAtUtf8Boundary(byte[] record)
+    {
+        var name = Bytes("dotnet");
+        var offset = record.AsSpan().IndexOf(name);
+        Assert.True(offset >= 0);
+        var truncated = new byte[record.Length - name.Length + 1];
+        record.AsSpan(0, offset).CopyTo(truncated);
+        truncated[offset] = 0xc3;
+        record.AsSpan(offset + name.Length).CopyTo(truncated.AsSpan(offset + 1));
+        return truncated;
     }
 
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);

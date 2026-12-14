@@ -51,6 +51,19 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Fact]
+    public async Task ComposeAsync_AcceptsRepositoryRootWithTrailingSeparator()
+    {
+        using var fixture = new Fixture(syntheticRepositoryRoot: true);
+        var repositoryRootWithTrailingSeparator = Path.TrimEndingDirectorySeparator(fixture.RepositoryRoot)
+            + Path.DirectorySeparatorChar;
+
+        await fixture.ComposeAsync(fixture.MergeCallback(fixture.ReportGeneratorOutput()),
+            repositoryRoot: repositoryRootWithTrailingSeparator);
+
+        Assert.Equal(fixture.ReportGeneratorOutput(), await File.ReadAllTextAsync(fixture.PrimaryReport));
+    }
+
+    [Fact]
     public async Task CollectAsync_DoesNotWriteReceiptWhenSourceChangesAfterObservationMerge()
     {
         using var fixture = new Fixture(syntheticRepositoryRoot: true);
@@ -1198,6 +1211,78 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Fact]
+    public async Task ComposeAsync_UsesClassAndMethodRowsForGateScoreWhileAllowingMatchingBranchRates()
+    {
+        using var fixture = new Fixture();
+        var baseline = XDocument.Load(fixture.PrimaryReport);
+        AddMethodLine(fixture.SupervisionPackage(baseline), number: 1, hits: 1, branchesCovered: 4, branchesValid: 4);
+        var baselineText = baseline.ToString(SaveOptions.DisableFormatting);
+        await File.WriteAllTextAsync(fixture.PrimaryReport, baselineText);
+        foreach (var rawReport in fixture.RawReports) await File.WriteAllTextAsync(rawReport, baselineText);
+
+        var replay = XDocument.Load(fixture.InputReport);
+        AddMethodLine(fixture.SupervisionPackage(replay), number: 1, hits: 1, branchesCovered: 4, branchesValid: 4);
+        await fixture.WriteBoundReportAsync(replay);
+
+        var composed = fixture.MergedReport();
+        AddMethodLine(fixture.SupervisionPackage(composed), number: 1, hits: 1, branchesCovered: 4, branchesValid: 4);
+        var output = composed.ToString(SaveOptions.DisableFormatting);
+
+        await fixture.ComposeAsync(fixture.MergeCallback(output));
+
+        Assert.Equal(output, await File.ReadAllTextAsync(fixture.PrimaryReport));
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsMethodRowsThatChangeTheInstalledGateBranchScore()
+    {
+        using var fixture = new Fixture();
+        var composed = fixture.MergedReport();
+        AddMethodLine(fixture.SupervisionPackage(composed), number: 1, hits: 1, branchesCovered: 0, branchesValid: 1);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fixture.ComposeAsync(fixture.MergeCallback(composed.ToString(SaveOptions.DisableFormatting))));
+
+        await fixture.AssertCompositionDiagnosticAsync("gate-branch-denominator", expected: 2, actual: 3, line: 1);
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RejectsMethodOnlyHitsThatChangeTheInstalledGateLineScore()
+    {
+        using var fixture = new Fixture();
+        var baseline = XDocument.Load(fixture.PrimaryReport);
+        var baselineClass = fixture.SupervisionPackage(baseline).Elements("classes").Elements("class").Single();
+        baselineClass.Element("lines")!.Add(new XElement("line", new XAttribute("number", 4), new XAttribute("hits", 0)));
+        baseline.Root!.SetAttributeValue("lines-valid", 4);
+        var baselineText = baseline.ToString(SaveOptions.DisableFormatting);
+        await File.WriteAllTextAsync(fixture.PrimaryReport, baselineText);
+        foreach (var rawReport in fixture.RawReports) await File.WriteAllTextAsync(rawReport, baselineText);
+
+        var composed = fixture.MergedReport([new(1, true, 2, 2), new(2, true), new(3, true), new(4, false)]);
+        AddMethodLine(fixture.SupervisionPackage(composed), number: 4, hits: 1);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fixture.ComposeAsync(fixture.MergeCallback(composed.ToString(SaveOptions.DisableFormatting))));
+
+        await fixture.AssertCompositionDiagnosticAsync("gate-source-line-hit", expected: 0, actual: 1, line: 4,
+            expectedPrimary: baselineText);
+    }
+
+    [Fact]
+    public async Task ComposeAsync_RecordsAnInconsistentComposedSummaryBeforeRejectingIt()
+    {
+        using var fixture = new Fixture();
+        var report = fixture.MergedReport();
+        report.Root!.SetAttributeValue("branches-covered", 2);
+        report.Root.SetAttributeValue("branches-valid", 1);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fixture.ComposeAsync(fixture.MergeCallback(report.ToString(SaveOptions.DisableFormatting))));
+
+        await fixture.AssertCompositionDiagnosticAsync("summary-branches-covered", expected: 1, actual: 2);
+    }
+
+    [Fact]
     public async Task ComposeAsync_RecordsTheSourcePointCountWhenCompositionLosesALine()
     {
         using var fixture = new Fixture();
@@ -1805,8 +1890,9 @@ public sealed class ObservationCoverageSupplementTests
         }
 
         internal Task ComposeAsync(Func<string, IReadOnlyList<string>, CancellationToken, Task> merge,
-            IReadOnlyDictionary<string, string?>? run = null, IReadOnlyList<string>? rawReports = null) =>
-            ObservationCoverageSupplement.ComposeAsync(InputDirectory, RepositoryRoot, CoverageDirectory,
+            IReadOnlyDictionary<string, string?>? run = null, IReadOnlyList<string>? rawReports = null,
+            string? repositoryRoot = null) =>
+            ObservationCoverageSupplement.ComposeAsync(InputDirectory, repositoryRoot ?? RepositoryRoot, CoverageDirectory,
                 rawReports ?? RawReports, Identity, ReplayContext with { CurrentRun = run ?? Run }, CandidateCli,
                 merge, CancellationToken.None);
 
@@ -1821,7 +1907,7 @@ public sealed class ObservationCoverageSupplementTests
         }
 
         internal async Task AssertCompositionDiagnosticAsync(string check, long expected, long actual,
-            int? line = null, long? maximum = null)
+            int? line = null, long? maximum = null, string? expectedPrimary = null)
         {
             var bytes = await File.ReadAllBytesAsync(CompositionDiagnostic);
             Assert.InRange(bytes.Length, 1, 512);
@@ -1832,8 +1918,8 @@ public sealed class ObservationCoverageSupplementTests
             Assert.Equal(actual, diagnostic.GetProperty("actual").GetInt64());
             Assert.Equal(line, diagnostic.GetProperty("line").Deserialize<int?>());
             Assert.Equal(maximum, diagnostic.GetProperty("maximum").Deserialize<long?>());
-            Assert.Equal(BaselineReport, await File.ReadAllTextAsync(PrimaryReport));
-            Assert.Equal(BaselineReport, await File.ReadAllTextAsync(OriginalReport));
+            Assert.Equal(expectedPrimary ?? BaselineReport, await File.ReadAllTextAsync(PrimaryReport));
+            Assert.Equal(expectedPrimary ?? BaselineReport, await File.ReadAllTextAsync(OriginalReport));
             Assert.True(File.Exists(RetainedFile(ObservationCoverageSupplement.ReceiptFileName)));
             Assert.NotNull(ScratchRoot);
             Assert.False(Directory.Exists(ScratchRoot));
@@ -1942,7 +2028,8 @@ public sealed class ObservationCoverageSupplementTests
         private static string CreatePhysicalTempDirectory()
         {
             var root = Path.GetFullPath(Path.GetTempPath());
-            if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
+            if (OperatingSystem.IsMacOS() && (root.StartsWith("/var/", StringComparison.Ordinal)
+                || root.StartsWith("/tmp/", StringComparison.Ordinal))) root = "/private" + root;
             var path = TestPathUtils.PathUnder(root, "observation-coverage-supplement-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(path);
             return path;
@@ -1952,5 +2039,19 @@ public sealed class ObservationCoverageSupplementTests
         {
             if (Directory.Exists(_parent)) Directory.Delete(_parent, recursive: true);
         }
+    }
+
+    private static void AddMethodLine(XElement package, int number, int hits,
+        int branchesCovered = 0, int branchesValid = 0)
+    {
+        var line = new XElement("line", new XAttribute("number", number), new XAttribute("hits", hits));
+        if (branchesValid > 0)
+        {
+            line.SetAttributeValue("branch", "true");
+            line.SetAttributeValue("condition-coverage",
+                FormattableString.Invariant($"{branchesCovered * 100 / branchesValid}% ({branchesCovered}/{branchesValid})"));
+        }
+        var coverageClass = package.Elements("classes").Elements("class").Single();
+        coverageClass.Element("methods")!.Add(new XElement("method", new XElement("lines", line)));
     }
 }

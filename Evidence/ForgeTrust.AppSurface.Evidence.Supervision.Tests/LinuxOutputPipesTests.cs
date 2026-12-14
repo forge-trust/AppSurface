@@ -195,12 +195,13 @@ public sealed class LinuxOutputPipesTests
         var resources = new IDisposable?[]
         {
             new DisposeProbe(() => throw fatal),
+            new DisposeProbe(() => throw new InvalidOperationException("later fatal close")),
             new DisposeProbe(() => laterCloseCount++)
         };
 
         Assert.Same(fatal, Assert.Throws<OutOfMemoryException>(() =>
             LinuxOutputPipes.CloseAcquiredResources(resources)));
-        Assert.Equal(0, laterCloseCount);
+        Assert.Equal(1, laterCloseCount);
     }
 
     [Fact]
@@ -773,6 +774,34 @@ public sealed class LinuxOutputPipesTests
         Assert.Equal(1, stderr.DisposeCount);
     }
 
+    [LinuxPipeReaderFact]
+    public async Task CancellationJoinsThePendingNativeReadWhileItsWriterRemainsOpen()
+    {
+        var pipe = PortablePipe();
+        using var server = pipe.Read;
+        using var writer = pipe.Write;
+        using var handle = TakeOwnedHandle(server);
+        await using var reader = LinuxOutputPipes.WrapOwnedRead(handle);
+        using var cancellation = new CancellationTokenSource();
+        var buffer = new byte[1];
+        var read = reader.ReadAsync(buffer, cancellation.Token).AsTask();
+        try
+        {
+            Assert.False(read.IsCompleted);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(Guard));
+            Assert.False(handle.IsClosed);
+            await writer.WriteAsync(new byte[] { 42 }).AsTask().WaitAsync(Guard);
+            Assert.Equal(1, await reader.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None).WaitAsync(Guard));
+            Assert.Equal(42, buffer[0]);
+        }
+        finally
+        {
+            writer.Dispose();
+            await ((Task)read).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
     [Fact]
     public async Task OwnedRawPipeReadWrappingUsesHandleModeAndJoinsBothEofs()
     {
@@ -949,6 +978,15 @@ public sealed class LinuxOutputPipesTests
             await _close.Task.ConfigureAwait(false);
             Dispose();
             if (fail) throw new IOException("private-canary");
+        }
+    }
+
+    private sealed class LinuxPipeReaderFactAttribute : FactAttribute
+    {
+        public LinuxPipeReaderFactAttribute()
+        {
+            if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+                Skip = "The nonblocking pipe reader requires Linux x64.";
         }
     }
 

@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
+
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 /// <summary>Deterministic scheduling controls; none constructs an owner, kernel identity or custody.</summary>
@@ -34,6 +36,29 @@ public sealed class SupervisionTeardownDeadlineTests
         Assert.True(token.IsCancellationRequested);
         Reject(() => { _ = deadline.Remaining; });
         Reject(() => { _ = deadline.Token; });
+    }
+
+    [Fact]
+    public void FinalCloseSamplePairsTimestampAndRemainderBeforeElapsedRecheck()
+    {
+        var clock = new ManualClock();
+        using var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        clock.Advance(TimeSpan.FromSeconds(6), fireTimers: false);
+        var reads = clock.TimestampReads;
+        clock.AfterTimestampRead = () => clock.Advance(TimeSpan.FromSeconds(1), fireTimers: false);
+
+        var sample = deadline.SampleRemaining();
+
+        Assert.Equal(1, clock.TimestampReads - reads);
+        Assert.Equal(TimeSpan.FromSeconds(6).Ticks, sample.StartedAt);
+        Assert.Equal(TimeSpan.FromSeconds(4), sample.Remaining);
+        clock.AfterTimestampRead = null;
+        clock.Advance(TimeSpan.FromSeconds(2.5), fireTimers: false);
+        LinuxEmptyObservationExecution.RequireFinalClose(clock, sample.StartedAt, sample.Remaining);
+        clock.Advance(TimeSpan.FromMilliseconds(500), fireTimers: false);
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxEmptyObservationExecution.RequireFinalClose(clock, sample.StartedAt, sample.Remaining));
     }
 
     [Fact]
@@ -447,13 +472,21 @@ public sealed class SupervisionTeardownDeadlineTests
         internal long Timestamp { get; set; }
         internal DateTimeOffset Utc { get; set; } = new(2026, 10, 6, 0, 0, 0, TimeSpan.Zero);
         internal Action? OnCreate { get; set; }
+        internal Action? AfterTimestampRead { get; set; }
         internal Action? OnTimerDispose { get; set; }
         internal bool FailInitialRearm { get; init; }
         internal bool FailNextChange { get; set; }
+        internal int TimestampReads { get; private set; }
         internal int CreatedTimers { get; private set; }
         internal int DisposedTimers { get; set; }
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => Timestamp;
+        public override long GetTimestamp()
+        {
+            TimestampReads++;
+            var value = Timestamp;
+            AfterTimestampRead?.Invoke();
+            return value;
+        }
         public override DateTimeOffset GetUtcNow() => Utc;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {

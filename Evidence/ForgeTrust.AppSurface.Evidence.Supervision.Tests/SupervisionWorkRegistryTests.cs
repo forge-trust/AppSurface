@@ -163,7 +163,7 @@ public sealed class SupervisionWorkRegistryTests
     {
         var registry = new SupervisionWorkRegistry();
         var start = Barrier();
-        var closed = Barrier();
+        var joinPublished = new TaskCompletionSource<Task<bool>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var registration = Task.Run(async () =>
         {
             await start.Task.WaitAsync(Guard);
@@ -180,12 +180,12 @@ public sealed class SupervisionWorkRegistryTests
         {
             await start.Task.WaitAsync(Guard);
             var join = registry.CloseAndJoinWorkloadsAsync();
-            closed.SetResult();
+            joinPublished.SetResult(join);
             return await join.WaitAsync(Guard);
         });
         start.SetResult();
         var workload = await registration.WaitAsync(Guard);
-        await closed.Task.WaitAsync(Guard);
+        var workloadJoin = await joinPublished.Task.WaitAsync(Guard);
         try
         {
             Assert.True(registry.IsWorkloadAdmissionClosed);
@@ -197,7 +197,7 @@ public sealed class SupervisionWorkRegistryTests
             else
             {
                 Assert.Equal(1, registry.ActiveWorkloads);
-                Assert.False(closing.IsCompleted);
+                Assert.False(workloadJoin.IsCompleted);
                 Assert.True(workload.Complete());
             }
             Assert.True(await closing.WaitAsync(Guard));

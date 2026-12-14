@@ -11,6 +11,8 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 /// </remarks>
 internal static class EvidenceEmptyObservationPlan
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
     /// <summary>Validates copied policy/diff bytes and resolves a genuine allowed empty targeted plan.</summary>
     /// <param name="request">Already parsed immutable launch metadata, without native authority.</param>
     /// <param name="policyBytes">Actual policy bytes, nonempty and at most the canonical JSON input limit.</param>
@@ -61,8 +63,8 @@ internal static class EvidenceEmptyObservationPlan
                 var diffCopy = CopyCounted(diffBytes.Value);
                 if (EvidenceDigest.Sha256(diffCopy) != request.DiffSha256) throw Rejected();
                 token.ThrowIfCancellationRequested();
-                // Match the existing protected worker's unified-diff decoding and planning semantics.
-                paths.AddRange(EvidenceUnifiedDiffReader.Read(Encoding.UTF8.GetString(diffCopy)));
+                // Read(string) cannot detect lossy decoding of the protected bytes.
+                paths.AddRange(EvidenceUnifiedDiffReader.Read(StrictUtf8.GetString(diffCopy)));
             }
 
             token.ThrowIfCancellationRequested();

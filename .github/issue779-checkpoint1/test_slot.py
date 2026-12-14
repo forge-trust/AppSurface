@@ -40,6 +40,21 @@ class SlotArchiveOutputControls(unittest.TestCase):
             bridge.save_archive(self.output, b"1234", deadline=time.monotonic() - 1)
         self.assertFalse(self.output.exists())
 
+    def test_partial_write_never_publishes_and_a_retry_remains_possible(self):
+        write = bridge.os.write
+
+        def partial(fd, data):
+            if len(data) == 4:
+                return write(fd, data[:2])
+            raise OSError("interrupted")
+
+        with patch.object(bridge.os, "write", side_effect=partial):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                bridge.save_archive(self.output, b"abcd", deadline=time.monotonic() + 5)
+        self.assertEqual([], list(self.root.iterdir()))
+        bridge.save_archive(self.output, b"abcd", deadline=time.monotonic() + 5)
+        self.assertEqual(b"abcd", self.output.read_bytes())
+
     def test_occupied_or_symlink_output_keeps_original_and_outside_bytes(self):
         outside = self.root / "outside"
         outside.write_bytes(b"outside sentinel")

@@ -88,6 +88,7 @@ def inspect_archive(data):
                 values[member.name] = decode(content)
                 if member.name == 'logs/n03/result.json':
                     values['n03-result-sha256'] = sha(content)
+                    values['n03-result-raw'] = content
     require(names == sorted(names) and 'retention-selection.json' in values, 'archive-order-or-selection')
     selection = values['retention-selection.json']
     require(set(selection) == {'schema', 'selection_status', 'data_file_count', 'data_bytes', 'missing_fixed_file_count'}
@@ -99,7 +100,7 @@ def inspect_archive(data):
     return values
 
 def validate_native_result(value):
-    require(set(value) == {'worker_unit', 'base_revision', 'file_inspection', 'n03_exit', 'canonical_verification', 'policy_sha256', 'n01_exit', 'n03_result_sha256', 'trusted_enabled', 'native_controls_executed', 'source_revision', 'generation', 'owned_process_groups_joined', 'schema', 'remaining_thirteen_controls', 'n02_exit', 'owner_unit'}, 'native-case-closed-fields')
+    require(set(value) == {'worker_unit', 'input_generation', 'base_revision', 'file_inspection', 'n03_exit', 'canonical_verification', 'policy_sha256', 'n01_exit', 'n03_result_sha256', 'trusted_enabled', 'native_controls_executed', 'source_revision', 'generation', 'owned_process_groups_joined', 'schema', 'remaining_thirteen_controls', 'n02_exit', 'owner_unit'}, 'native-case-closed-fields')
     require(value['schema'] == 'issue779-native-n01-n02-n03-fixture-v1' and value['source_revision'] == SOURCE
             and value['base_revision'] == PARENT
             and re.fullmatch('[0-9a-f]{32}', value['generation']) and re.fullmatch('[0-9a-f]{64}', value['policy_sha256'])
@@ -113,12 +114,12 @@ def validate_native_result(value):
 def validate_n03_archive(values):
     require('logs/n03/result.json' in values, 'n03-result-missing')
     result = values['logs/n03/result.json']
-    require_n03_result((json.dumps(result,separators=(',',':'))+'\n').encode(), SOURCE)
+    require_n03_result(values['n03-result-raw'], SOURCE)
     require(values['fixture-result.json']['n03_result_sha256']==values['n03-result-sha256'], 'n03-result-binding')
     require_n03_live_records(values, result, require=require)
 
 
-def validate(raw, *, source, base, entry_sha, modules):
+def validate(raw, *, source, base, generation, entry_sha, modules):
     """Apply original detached predicates to actual retained bytes only.
 
     The fixed adapter loads a fresh module per call; current expected values
@@ -128,6 +129,8 @@ def validate(raw, *, source, base, entry_sha, modules):
     SOURCE, PARENT, NEGATIVE_CASE, CANDIDATE_ENTRY_SHA = source, base, 'None', entry_sha
     values = inspect_archive(raw)
     require('fixture-result.json' in values, 'fixture-result-missing')
+    require(type(values["fixture-result.json"]) is dict
+            and values["fixture-result.json"].get("input_generation") == generation, "fixture-generation")
     validate_native_result(values["fixture-result.json"])
     validate_n03_archive(values)
     return values

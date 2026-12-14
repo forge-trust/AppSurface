@@ -1,5 +1,5 @@
 [[ $OSTYPE == linux* ]] || fail Linux-x64
-for t in dd sha256sum stat find timeout head jq readelf awk sort cmp cp chmod chown install systemd-run systemctl getent setpriv strace date sleep od tr cut cat grep wc readlink uname setsid ps bash mv; do command -v "$t" >/dev/null || fail missing-trusted-tool; done
+for t in dd sha256sum stat find timeout head jq readelf awk sort cmp cp chmod chown install systemd-run systemctl getent setpriv strace date sleep od tr cut cat grep wc readlink uname setsid ps bash mv mkdir rmdir; do command -v "$t" >/dev/null || fail missing-trusted-tool; done
 monotonic() { local up rest; IFS=' ' read -r up rest </proc/uptime || return 1; [[ $up =~ ^[0-9]+\.[0-9]+$ ]] || return 1; printf '%s' "${up%%.*}"; }
 fixture_start=$(monotonic) || fail monotonic-clock
 readonly fixture_start hard_end=$((fixture_start+FIXTURE_SECONDS)) work_end=$((fixture_start+FIXTURE_SECONDS-CLEANUP_RESERVE))
@@ -76,11 +76,7 @@ ancestor() {
 # Replacement block for the existing fixture, not a standalone/root entry point.
 # Uses only its existing bounded/remaining/ancestor/pin_file/node-schema helpers.
 batch_check_time() {
- local stamp rest now end=$work_end
- [[ $phase != cleanup ]] || end=$hard_end
- IFS=' ' read -r stamp rest </proc/uptime || fail monotonic-clock
- [[ $stamp =~ ^[0-9]+\.[0-9]+$ ]] || fail monotonic-clock
- now=${stamp%%.*}; ((now<end)) || fail fixture-deadline
+ left >/dev/null || fail fixture-deadline
 }
 @BATCH_SCRATCH_SNAPSHOT@
 # Data parser only: caller retains FD and supplies authenticated wanted/mode/length maps.
@@ -92,7 +88,7 @@ batch_check_time() {
 # OS aliases ONLY: do lexical resolution ourselves and match every actually encountered link.
 # No realpath membership substitution, no links accepted in deployment manifests.
 normalize_os_target() {
- local path=$1 s; local -a out=(); [[ $path == /* && ${#path}<=4096 && ! $path =~ [[:cntrl:]] ]] || fail alias-target
+ local path=$1 s; local -a out=(); [[ $path == /* && ${#path} -le 4096 && ! $path =~ [[:cntrl:]] ]] || fail alias-target
  IFS=/ read -r -a pieces <<<"$path"
  for s in "${pieces[@]}"; do case "$s" in ''|.) ;; ..) ((${#out[@]}>0)) || fail alias-root-escape; unset "out[$((${#out[@]}-1))]" ;; *) out+=("$s");; esac; done
  ((${#out[@]}>0)) || fail alias-root-target

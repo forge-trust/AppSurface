@@ -95,10 +95,13 @@ public sealed class EvidenceWorkerNativeHandshakeTests
 
     private sealed class LocalListener : IDisposable
     {
-        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("as-worker-peer-");
+        private readonly DirectoryInfo _directory;
 
         internal LocalListener()
         {
+            var directoryPath = TestPathUtils.PathUnder("/tmp", $"asw-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directoryPath);
+            _directory = new(directoryPath);
             Path = TestPathUtils.PathUnder(_directory.FullName, "control.sock");
             Listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             try

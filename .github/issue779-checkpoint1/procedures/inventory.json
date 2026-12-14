@@ -13,9 +13,9 @@
       "bytes": 14048,
       "delta": [],
       "historical_path": "packet/cases/N03/tooling/.github/issue779-csharp-native/Program.cs",
-      "port_status": "byte-identical-helper-or-parser-only",
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/helpers/peer/Program.cs",
-      "ported_sha256": "02a28424a2d57c56213fae8618d50df1019986cadf89246e2ce11411a23c967a",
+      "ported_sha256": "81325526ac98da738b749b07d932f5276fb303479da8f72bdb5d685134ab4066",
       "sha256": "02a28424a2d57c56213fae8618d50df1019986cadf89246e2ce11411a23c967a"
     },
     {
@@ -60,7 +60,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/checkpoint-none.sh.in",
-      "ported_sha256": "fef1a0e422a5c3dd7cf7a3aa979df33d1c9a8818939427288dcae2caf137a165",
+      "ported_sha256": "d8d79bac620c0f5e811aaab2c858469d9b394aadd0d9d25b7953f38d68f9ec95",
       "sha256": "35833e1d3acd42f54f314a9173f36b3d785c3741d2b2b20b6dc3fd28e118ec7f"
     },
     {
@@ -69,7 +69,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/checkpoint-fixtures.json",
-      "ported_sha256": "41a756b24c79acaa0ccbfae8438592ea7c6324d98b1086ec622439ecd1b71270",
+      "ported_sha256": "2df9648b39a2ad320eb8e9c70755f66126abf81e6f8382ad31c185d88e03c3d1",
       "sha256": "7b6c88fcfe828378a349c59e877def975ca7bcd45cbba3b56eab8ce3f95052c7"
     },
     {
@@ -78,7 +78,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fixture_source.py",
-      "ported_sha256": "14934d1b68c8e213ec3b549fb2928495b99e7fd26ac7b5b2fbd9fcfc64737bc4",
+      "ported_sha256": "c1f1d219ff57deb00d048ccd72afcf1c3d2b00e0cf9622a6b78b37583b6960de",
       "sha256": "c339930a73a7837b16ebe99484779b7f3a0ec69122af5453e0338457759d8422"
     },
     {
@@ -132,7 +132,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/parsers/check_n03_result.py",
-      "ported_sha256": "769e4fa60e61bd0592635e4cdef6e21d8fcb11bc8b39ed8564d7eb210d8e6a06",
+      "ported_sha256": "0ef87874af7714c39f68cbede3cd758f780a9511ac7ae4c8644ef85392aac1d5",
       "sha256": "6ab87aed01250b0a907776d1ae50c7942329aab37b8dc957a6a718a7ca8e0419"
     },
     {
@@ -150,7 +150,7 @@
       "native_execution": false,
       "port_status": "current-source-byte-exact-fixture-fragment",
       "ported_path": "procedures/fragments/n03-run-body.sh.in",
-      "ported_sha256": "6ced0f1f67bc7f06ede68a51f1919a8d3d5de279a1d0e21cf3370ce4d7004537",
+      "ported_sha256": "a99e1f3039447890b60be51a45931ea4fef1bcf338022351253fd09f2063ef9f",
       "sha256": "c0c79eabe41418c8fd3232a0190d4eb6419271fb41651732da78f5d5195f75a3"
     },
     {
@@ -294,7 +294,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fragments/normal-exit-preflight.sh.in",
-      "ported_sha256": "2e1c2ce090a6fbda4788cf6827ff98ee504a996644d75ce195e02146f23b6861",
+      "ported_sha256": "5b08b8a2975d0fde311412d15d86dff9fe9d935ee9703aac5df646df883b1054",
       "sha256": "ae4125d00548f707fb857afb8ea6dd543147afca0d6838555cab84a7f14ee7b8"
     },
     {
@@ -312,7 +312,7 @@
       "native_execution": false,
       "port_status": "current-source-byte-exact-fixture-fragment",
       "ported_path": "procedures/fragments/os-audit-schema.sh",
-      "ported_sha256": "d99c3cd5b871eea144f94f8b76fd419dd3eacbf1a2a5b6d0289bb6f840fb44fb",
+      "ported_sha256": "b0f49bc8c93ad77c3e31c1ec6f8365cf3ed7ae1b946bc2cfcbb136df2f2b03f5",
       "sha256": "d99c3cd5b871eea144f94f8b76fd419dd3eacbf1a2a5b6d0289bb6f840fb44fb"
     },
     {
@@ -330,7 +330,7 @@
       "native_execution": false,
       "port_status": "current-source-byte-exact-fixture-fragment",
       "ported_path": "procedures/fragments/observation-request-preparation.sh",
-      "ported_sha256": "bfebf4e8e65c0f28241d6fd24797147d4b8798be71dae11043833c5f4a418460",
+      "ported_sha256": "5287b5e3a2dff6ad4b01cc1a4a46bfc4bcf0b7bc500c097aa3219478b8840fbd",
       "sha256": "a702486db76c800304d923953130caa14178c5ed4b6966606233b5a80ec879ba"
     },
     {
@@ -357,7 +357,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fragments/fixture-workspace-layout.sh",
-      "ported_sha256": "64984b1329ed74bf35cac9ffa079dd82f0dfa42f21fbcef217526365497ae9a5",
+      "ported_sha256": "b40a4bebe5adec2cddfb8591d0039b007e9c9ef3ee7b5effcbc811621e2da613",
       "sha256": "64984b1329ed74bf35cac9ffa079dd82f0dfa42f21fbcef217526365497ae9a5"
     },
     {

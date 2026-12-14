@@ -129,6 +129,78 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
     }
 
+    [Fact]
+    public async Task DisposalFailureRejectsOtherwiseSuccessfulEvidenceAfterPhysicalSettlement()
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var state = new LinuxWorkerSettlement(lifetime, () => { });
+        await lifetime.StartAsync(_ => Task.CompletedTask, default);
+        await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+        state.NaturalTerminal = Terminal(1, 0);
+        state.ObserveOutput(await SuccessfulOutput());
+        state.FinishJoins(true);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        state.CompleteDisposal(false, disposed);
+
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => disposed.Task);
+
+        Assert.True(state.PhysicallySettled);
+        Assert.False(lifetime.Failed);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+    }
+
+    [Fact]
+    public async Task ContainmentFailureRejectsOtherwiseSuccessfulEvidenceAfterPhysicalSettlement()
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var state = new LinuxWorkerSettlement(lifetime, () => { });
+        await lifetime.StartAsync(_ => Task.CompletedTask, default);
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() => lifetime.StopAsync(
+            () => throw new IOException("containment failed"), () =>
+            {
+                state.FinishJoins(true);
+                return Task.CompletedTask;
+            }));
+        state.NaturalTerminal = Terminal(1, 0);
+        state.ObserveOutput(await SuccessfulOutput());
+
+        Assert.True(state.PhysicallySettled);
+        Assert.True(lifetime.Failed);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+    }
+
+    [Fact]
+    public async Task FailedOutputReceiptRemainsAvailableAfterPhysicalSettlementButBlocksSuccessAndCustody()
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var state = new LinuxWorkerSettlement(lifetime, () => { });
+        var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid()));
+        await lifetime.StartAsync(_ => Task.CompletedTask, default);
+        await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+        await pending.StopAsync(_ => Task.CompletedTask, default);
+        var terminal = Terminal(1, 0);
+        state.Monitor = Task.FromResult(terminal);
+        state.NaturalTerminal = terminal;
+        using var stdout = new MemoryStream([1, 2]);
+        using var stderr = new MemoryStream();
+        var output = await new SupervisionOutputCollector(receivedByteLimit: 1, prefixByteLimit: 0)
+            .CollectAsync(stdout, stderr, default);
+        Assert.False(output.Successful);
+        state.ObserveOutput(output);
+        state.FinishJoins(true);
+
+        Assert.Same(output, state.JoinedOutput);
+        Assert.Throws<EvidenceAdmissionException>(() => state.RequireCustodyJoins(pending.Snapshot));
+        Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+    }
+
+    private static async Task<SupervisionOutputReceipt> SuccessfulOutput()
+    {
+        using var stdout = new MemoryStream([1]);
+        using var stderr = new MemoryStream([2]);
+        return await new SupervisionOutputCollector().CollectAsync(stdout, stderr, default);
+    }
+
     private static LinuxUnitProperties Terminal(int execMainCode, int execMainStatus) => new(
         "appsurface-evidence-worker-00000000000000000000000000000001.service", "loaded", "inactive", "exited",
         "/system.slice/appsurface-evidence-worker-00000000000000000000000000000001.service",

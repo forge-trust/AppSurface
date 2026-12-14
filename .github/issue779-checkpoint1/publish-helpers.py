@@ -136,5 +136,4 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
                  and "sdk" not in image["directories"], "helper-fdd-output")
         results[helper_id] = {"image": image, "commands": command_rows}
         binding.verify_source(capture, source_root, deadline=end)
-    binding.verify_source(capture, source_root, deadline=end)
     return results

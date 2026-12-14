@@ -1,4 +1,3 @@
-using System.IO.Pipes;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -9,34 +8,30 @@ public sealed class EvidenceWorkerHandshakeFramingTests
     [Fact]
     public async Task TwoPhasesWrittenTogetherAreConsumedAsSeparateFrames()
     {
-        using var reader = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
-        using var writer = new AnonymousPipeClientStream(PipeDirection.Out, reader.ClientSafePipeHandle);
+        using var reader = new CountingReadStream(
+            "{\"ok\":true,\"phase\":\"pre-admission\",\"remaining_job_ms\":2500}\n{\"ok\":true,\"phase\":\"admission-start\"}\n"u8.ToArray());
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await writer.WriteAsync("{\"ok\":true,\"phase\":\"pre-admission\",\"remaining_job_ms\":2500}\n{\"ok\":true,\"phase\":\"admission-start\"}\n"u8.ToArray(),
-            deadline.Token);
-        writer.Dispose();
+        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(reader, () => true);
 
-        var preparation = await EvidenceLinuxWorkerSupervisor.ReadHandshakeFrameAsync(
-            reader, () => true, deadline.Token);
+        var preparation = await frameReader.ReadAsync(deadline.Token);
         Assert.Equal(TimeSpan.FromMilliseconds(2500),
             EvidenceLinuxWorkerSupervisor.ParseWorkerPreparationAllowance(preparation));
 
-        var admission = await EvidenceLinuxWorkerSupervisor.ReadHandshakeFrameAsync(
-            reader, () => true, deadline.Token);
+        var admission = await frameReader.ReadAsync(deadline.Token);
         EvidenceLinuxWorkerSupervisor.ValidateWorkerAdmissionStart(admission);
-        Assert.Equal(0, await reader.ReadAsync(new byte[1].AsMemory(), deadline.Token));
+        Assert.Equal(1, reader.ReadCount);
     }
 
     [Theory]
     [InlineData(1, 0)]
-    [InlineData(2, 1)]
-    public async Task FailedTransportCheckStopsReadingAtTheCurrentByte(int rejectCheck, int bytesRead)
+    [InlineData(2, 12)]
+    public async Task FailedTransportCheckStopsAtTheCurrentReadBoundary(int rejectCheck, int bytesRead)
     {
         using var input = new MemoryStream("{\"ok\":true}\n"u8.ToArray());
         var checks = 0;
+        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(input, () => ++checks < rejectCheck);
 
-        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
-            EvidenceLinuxWorkerSupervisor.ReadHandshakeFrameAsync(input, () => ++checks < rejectCheck, default));
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => frameReader.ReadAsync(default));
 
         Assert.Equal("ASEVD402", failure.Code);
         Assert.Equal(rejectCheck, checks);
@@ -49,9 +44,10 @@ public sealed class EvidenceWorkerHandshakeFramingTests
     public async Task UnterminatedFrameRejectsAtEofOrAtTheByteLimit(int payloadLength)
     {
         using var input = new MemoryStream(Enumerable.Repeat((byte)' ', payloadLength).ToArray());
+        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(input, () => true);
 
         var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
-            EvidenceLinuxWorkerSupervisor.ReadHandshakeFrameAsync(input, () => true, default));
+            frameReader.ReadAsync(default));
 
         Assert.Equal("ASEVD402", failure.Code);
         Assert.Equal(payloadLength, input.Position);
@@ -63,10 +59,11 @@ public sealed class EvidenceWorkerHandshakeFramingTests
         using var input = new MemoryStream("{\"ok\":true}\n"u8.ToArray());
         using var caller = new CancellationTokenSource();
         caller.Cancel();
+        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(input,
+            () => throw new InvalidOperationException("Cancelled phases must not read the transport."));
 
         var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            EvidenceLinuxWorkerSupervisor.ReadHandshakeFrameAsync(input,
-                () => throw new InvalidOperationException("Cancelled phases must not read the transport."), caller.Token));
+            frameReader.ReadAsync(caller.Token));
 
         Assert.Equal(caller.Token, error.CancellationToken);
         Assert.Equal(0, input.Position);
@@ -112,5 +109,16 @@ public sealed class EvidenceWorkerHandshakeFramingTests
             EvidenceLinuxWorkerSupervisor.ReadControlResponseAsync(input, default));
 
         Assert.Equal(code, failure.Code);
+    }
+
+    private sealed class CountingReadStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        internal int ReadCount { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadCount++;
+            return base.ReadAsync(buffer, cancellationToken);
+        }
     }
 }

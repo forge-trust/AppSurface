@@ -194,11 +194,19 @@ class ObservationCoverageTests(unittest.TestCase):
         command.assert_not_called()
 
     def test_failed_replay_does_not_publish_any_coverage(self):
+        def fail_after_report(args, **kwargs):
+            self.fake_coverlet(args, **kwargs)
+            if "--output" in args:
+                self.assertTrue(kwargs["check"])
+                raise subprocess.CalledProcessError(1, args)
+
         with (patch.object(binding, "verify_build"),
               patch.object(binding, "validate_result"),
-              patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "coverlet"))):
-            with self.assertRaises(subprocess.CalledProcessError):
+              patch.object(subprocess, "run", side_effect=fail_after_report)):
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
                 coverage.capture()
+        self.assertEqual("coverlet", Path(failed.exception.cmd[0]).name)
+        self.assertTrue((self.replay / "supervisor.json").is_file())
         self.assertFalse(self.artifact.exists())
 
     def test_completed_fixture_is_retained_only_with_exact_joined_receipt(self):
@@ -291,6 +299,14 @@ class ObservationCoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "positive hits"):
                 coverage.capture()
         self.assertFalse(self.artifact.exists())
+
+    def test_each_role_requires_an_exact_type_or_its_nested_class(self):
+        for name in (b"LinuxWorkerProcess", b"EvidenceWorkerExecution"):
+            with self.subTest(name=name):
+                nested = NONE_COMPOSED_REPORT.replace(name, name + b"/Nested")
+                coverage.verify_report(nested, "None")
+                with self.assertRaisesRegex(ValueError, "each measured replay role"):
+                    coverage.verify_report(NONE_COMPOSED_REPORT.replace(name, name + b"Lookalike"), "None")
 
     def test_role_hits_cannot_substitute_for_required_none_type_hits(self):
         for name in (*ROOT_TYPES_REQUIRED_IN_NONE_REPORT, "EvidenceLinuxWorkerSupervisor"):

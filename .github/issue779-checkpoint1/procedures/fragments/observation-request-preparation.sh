@@ -1,6 +1,10 @@
 @OBSERVATION_POLICY_STAGING@
 # UTC is sampled once and capped inside the SAME monotonic work interval, not reset after N02.
-job_deadline_epoch=$(( $(bounded date -u +%s) + $(remaining) - 1 ))
+job_utc=$(bounded date -u +%s) || fail request-utc
+job_remaining=$(remaining) || fail request-remaining
+[[ $job_utc =~ ^[1-9][0-9]{0,11}$ && $job_remaining =~ ^[1-9][0-9]{0,4}$ ]] || fail request-clock
+((job_remaining>1)) || fail request-remaining
+job_deadline_epoch=$((job_utc + job_remaining - 1))
 job_deadline=$(bounded date -u -d "@$job_deadline_epoch" +%Y-%m-%dT%H:%M:%SZ)
 request=$private/request.json
 bounded jq -jcS -n --arg tool "$stage/tool" --arg runtime "$stage/runtime" --arg host "$host" --arg entry "$managed" --arg subject "$stage/subject" --arg base "$base_revision" --arg source "$source_revision" --arg workflow "$workflow_identity" --arg deadline "$job_deadline" '{schema:"evidence-supervisor-linux-v1",mode:"observation",tool_root:$tool,runtime_root:$runtime,runtime_host:$host,entry_path:$entry,policy_file:($tool+"/fixture-policy.json"),subject_root:$subject,base_revision:$base,subject_revision:$source,workflow_identity:$workflow,paths:["docs/designs/issue-779-csharp-supervision-core.md"],observation_profile_ids:["empty"],observation_producer_ids:[],job_deadline_utc:$deadline,admission_seconds:10,start_seconds:30,collection_seconds:10,cleanup_seconds:60,stopping_seconds:5}' >"$request"

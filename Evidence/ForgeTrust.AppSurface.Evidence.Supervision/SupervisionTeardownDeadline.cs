@@ -84,7 +84,31 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
 
     /// <summary>Gets the first reservation's positive remaining time; unbegun, expired or failed state rejects.</summary>
     /// <remarks>Each inspection checks elapsed monotonic time even if the timer callback has not run.</remarks>
-    internal TimeSpan Remaining => Inspect();
+    internal TimeSpan Remaining => SampleRemaining().Remaining;
+
+    /// <summary>Returns one monotonic timestamp and the remaining interval measured at that same sample.</summary>
+    /// <remarks>This preserves the original expiry and rejects clock regression, expiry or failed scheduling.</remarks>
+    internal (long StartedAt, TimeSpan Remaining) SampleRemaining()
+    {
+        var startedAt = 0L;
+        var remaining = TimeSpan.Zero;
+        lock (_gate)
+        {
+            RequireNotDisposed();
+            if (!_begun) throw Unavailable();
+            if (!_failed && !_expired)
+            {
+                try
+                {
+                    startedAt = _clock.GetTimestamp();
+                    remaining = ReadRemaining(startedAt);
+                }
+                catch (Exception error) when (Recoverable(error)) { _failed = true; }
+            }
+        }
+        if (remaining == TimeSpan.Zero) { CancelSource(); throw Unavailable(); }
+        return (startedAt, remaining);
+    }
 
     /// <summary>Gets the borrowed token only while the first reservation is usable.</summary>
     /// <remarks>The owner retains source lifetime. A token borrowed earlier is canceled on expiry or disposal.</remarks>
@@ -152,9 +176,11 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
     }
 
     // Caller holds _gate. An observed clock regression cannot extend the first expiry.
-    private TimeSpan ReadRemaining()
+    private TimeSpan ReadRemaining() => ReadRemaining(_clock.GetTimestamp());
+
+    private TimeSpan ReadRemaining(long now)
     {
-        var elapsed = _clock.GetElapsedTime(_startedAt, _clock.GetTimestamp());
+        var elapsed = _clock.GetElapsedTime(_startedAt, now);
         if (elapsed < _lastElapsed || elapsed < TimeSpan.Zero) throw Unavailable();
         _lastElapsed = elapsed;
         if (elapsed >= _allowance) { _expired = true; return TimeSpan.Zero; }

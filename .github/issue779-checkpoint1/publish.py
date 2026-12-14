@@ -101,8 +101,12 @@ def command(argv, phase, log, source_root, environment, deadline):
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                cleanup_end = time.monotonic() + 5
                 process.wait(timeout=5)
-                binding.require(group_absent(process.pid), "build-final-group")
+                while not group_absent(process.pid):
+                    remaining = cleanup_end - time.monotonic()
+                    binding.require(remaining > 0, "build-final-group")
+                    time.sleep(min(0.01, remaining))
     raw = binding.read(log, binding.MAX_LOG, deadline=deadline)
     binding.require(eof and not timed_out, "build-command-output")
     return {"phase": phase, "argv": argv, "exit": code,
@@ -191,7 +195,7 @@ def publish(args):
     spec = importlib.util.spec_from_file_location("c1_helper_publisher", helper_path)
     binding.require(spec is not None and spec.loader is not None, "publisher-helper-loader")
     helper_module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper_module)
+    exec(compile(helper_raw, str(helper_path), "exec"), helper_module.__dict__)
     helpers = helper_module.publish_helpers(source_root=source_root, capture_raw=capture_raw,
         selector=args.selector, sdk_root=sdk, output=tool.parent / (tool.name + "-helpers"), deadline=deadline)
     for helper_id, helper in helpers.items():

@@ -190,7 +190,8 @@ internal sealed class LinuxWorkerUnit
     /// <remarks>
     /// This composes <see cref="HasRunningMain"/>, <see cref="HasFinished"/> and <see cref="HasStopped"/>
     /// without acquiring identity, accepting an exit outcome or establishing physical settlement. Wrong
-    /// unit/policy and malformed signal status retain fixed ASEVD410 rejection. Uninitialized inactive/dead
+    /// unit/policy and malformed signal status retain fixed ASEVD410 rejection. A valid active/exited signal
+    /// record also rejects startup; it does not count as a stopped-unit sample. Uninitialized inactive/dead
     /// zero-code data and mixed active/running zero-main samples remain pending. A terminal sample rejects
     /// startup even for normal status zero; the original holder must still stop and join its retained operations,
     /// inspect the actual group and join both output pumps.
@@ -198,7 +199,7 @@ internal sealed class LinuxWorkerUnit
     internal LinuxWorkerStartupState ClassifyStartup(LinuxUnitProperties value)
     {
         if (HasRunningMain(value)) return LinuxWorkerStartupState.Running;
-        return HasFinished(value) || HasStopped(value)
+        return HasFinished(value) || HasStopped(value) || HasActiveExitedSignal(value)
             ? LinuxWorkerStartupState.Terminal : LinuxWorkerStartupState.Pending;
     }
 
@@ -250,12 +251,25 @@ internal sealed class LinuxWorkerUnit
     internal bool HasStopped(LinuxUnitProperties value)
     {
         RequireObservedPolicy(value);
-        var signalled = value.ExecMainCode is 2 or 3;
-        if (signalled && value.ExecMainStatus is < 1 or > 64) throw LinuxSystemdBackend.InvalidControl();
+        var signalled = HasSignalTermination(value);
         return (value.ActiveState == "inactive" && value.SubState == "dead"
             || value.ActiveState == "failed" && value.SubState == "failed")
             && value.MainPid == 0 && value.ExecMainPid > 0
             && (value.ExecMainCode == 1 || signalled);
+    }
+
+    private bool HasActiveExitedSignal(LinuxUnitProperties value)
+    {
+        RequireObservedPolicy(value);
+        return value.ActiveState == "active" && value.SubState == "exited" && value.MainPid == 0
+            && value.ExecMainPid > 0 && HasSignalTermination(value);
+    }
+
+    private static bool HasSignalTermination(LinuxUnitProperties value)
+    {
+        var signalled = value.ExecMainCode is 2 or 3;
+        if (signalled && value.ExecMainStatus is < 1 or > 64) throw LinuxSystemdBackend.InvalidControl();
+        return signalled;
     }
 
     private void RequireObservedPolicy(LinuxUnitProperties value)

@@ -72,6 +72,45 @@ class RuntimeCopyControls(unittest.TestCase):
                          hashlib.sha256(b"host").hexdigest())
         self.assertFalse(result["os_qualification"])
 
+    def test_new_output_between_validation_and_promotion_is_preserved(self):
+        promote = runtime._promote
+
+        def race(source, destination):
+            self.output.mkdir()
+            self.racing_identity = self.output.stat()
+            promote(source, destination)
+
+        with patch.object(runtime, "_promote", side_effect=race), self.assertRaises(FileExistsError):
+            runtime.prepare_runtime(self.sdk, self.output, self.receipt)
+        self.assertTrue(os.path.samestat(self.racing_identity, self.output.stat()))
+        self.assertEqual([], list(self.output.iterdir()))
+        self.assertFalse(self.receipt.exists())
+
+    def test_partial_receipt_and_failure_after_promotion_are_retryable(self):
+        write = runtime._write_private
+        def broken_write(path, raw):
+            write(path, raw[:12])
+            raise OSError("interrupted")
+
+        with patch.object(runtime, "_write_private", side_effect=broken_write), self.assertRaises(OSError):
+            runtime.prepare_runtime(self.sdk, self.output, self.receipt)
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.output.exists())
+
+        promote = runtime._promote
+        def collide(source, destination):
+            if destination == self.receipt:
+                self.receipt.write_bytes(b"other writer")
+            promote(source, destination)
+
+        with patch.object(runtime, "_promote", side_effect=collide), self.assertRaises(FileExistsError):
+            runtime.prepare_runtime(self.sdk, self.output, self.receipt)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(b"other writer", self.receipt.read_bytes())
+        self.receipt.unlink()
+        result = runtime.prepare_runtime(self.sdk, self.output, self.receipt)
+        self.assertEqual(str(self.output), result["image"]["root"])
+
     def test_symlink_and_hardlink_reject_without_changing_outside_mode(self):
         outside = self.root / "outside"
         outside.write_bytes(b"outside")

@@ -247,7 +247,7 @@ def verify_report(raw, selector):
     roles = ((MODULE, ROOT_TYPES), (WORKER_NAMESPACE, WORKER_TYPES))
     for namespace, types in roles:
         names = tuple(namespace + "." + name for name in types)
-        if not any(name.startswith(names) for name in hit_types):
+        if hit_types.isdisjoint(names):
             raise ValueError("The native report must contain positive hits for each measured replay role.")
     root_names = tuple(f"{MODULE}.{name}" for name in ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
     for name in (*root_names, f"{WORKER_NAMESPACE}.{WORKER_CONTROL}"):

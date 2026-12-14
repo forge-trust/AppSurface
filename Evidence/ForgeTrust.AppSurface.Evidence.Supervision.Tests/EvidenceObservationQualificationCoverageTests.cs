@@ -511,6 +511,7 @@ public sealed class EvidenceObservationQualificationCoverageTests
 internal sealed class QualificationTestSupervisor : IEvidenceExecutionSupervisor
 {
     public bool IsArmed => true;
+    public bool HasCurrentCollectionLease => IsArmed;
     public string RunId => "qualification-coverage-test";
 
     public void CloseAdmission() { }

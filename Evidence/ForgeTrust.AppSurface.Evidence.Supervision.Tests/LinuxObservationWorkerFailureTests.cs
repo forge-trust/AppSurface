@@ -33,10 +33,10 @@ public sealed class LinuxObservationWorkerFailureTests
         using var writer = new StringWriter();
         using var lifetime = new CancellationTokenSource();
         var operations = new List<string>();
-        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(
+        var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(
             token => { Assert.Equal(lifetime.Token, token); operations.Add("identity"); },
-            () => { operations.Add("output"); return Receipt(text); },
-            writer.WriteLineAsync, lifetime.Token);
+            () => { operations.Add("output"); return Receipt(text); }, lifetime.Token);
+        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker, writer.WriteLineAsync, lifetime.Token);
         Assert.Equal(["identity", "output"], operations);
         Assert.Equal(expected is null ? "" : expected + writer.NewLine, writer.ToString());
     }
@@ -52,10 +52,36 @@ public sealed class LinuxObservationWorkerFailureTests
         {
             if (++attempts == failAt) throw new IOException("private details");
         }
-        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(_ => Step(),
-            () => { Step(); return Receipt("ASEVDOBS:Collect:Io\n"); },
+        var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(_ => Step(),
+            () => { Step(); return Receipt("ASEVDOBS:Collect:Io\n"); }, default);
+        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker,
             (_, _) => { Step(); return Task.CompletedTask; }, default);
         Assert.Equal(failAt, attempts);
+    }
+
+    [Fact]
+    public async Task MarkerWriteCanRemainPendingOnlyAfterCustodyAndResourceCloses()
+    {
+        var operations = new List<string>();
+        var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(
+            _ => operations.Add("identity"),
+            () => { operations.Add("output"); return Receipt("ASEVDOBS:Collect:Io\n"); }, default);
+        operations.Add("custody");
+        operations.Add("resource-closes");
+        var write = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var report = LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker,
+            (_, _) => { operations.Add("write"); return write.Task; }, default);
+
+        try
+        {
+            Assert.Equal(["identity", "output", "custody", "resource-closes", "write"], operations);
+            Assert.False(report.IsCompleted);
+        }
+        finally
+        {
+            write.TrySetResult();
+            await report;
+        }
     }
 
     private static SupervisionOutputReceipt Receipt(string text)

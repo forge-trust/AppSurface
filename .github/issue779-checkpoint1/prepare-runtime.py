@@ -9,11 +9,13 @@ outside the source capture and artifact directory.
 
 from pathlib import Path
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 
@@ -329,6 +331,42 @@ def _write_private(path, raw):
         os.close(fd)
 
 
+def _promote(source, destination):
+    """Atomically install an owned file or tree, never replacing a racing destination."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(destination)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform == "linux":
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise Rejected("runtime-output-fresh")
+    if result != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def _publish_runtime(staged, output, receipt, raw, deadline):
+    """Publish the receipt last. Roll back only our own, still identifiable directory."""
+    if receipt is None:
+        check_deadline(deadline)
+        _promote(staged, output)
+        return
+    with tempfile.TemporaryDirectory(prefix=".c1-receipt-", dir=receipt.parent) as directory:
+        pending = Path(directory) / "receipt"
+        _write_private(pending, raw)
+        owned = staged.lstat()
+        check_deadline(deadline)
+        _promote(staged, output)
+        try:
+            check_deadline(deadline)
+            _promote(pending, receipt)
+        except BaseException:
+            if os.path.samestat(owned, output.lstat()):
+                _promote(output, staged)
+            raise
+
+
 def prepare_runtime(sdk_root, output, receipt=None, *, deadline=None):
     """Create a fresh compact FDD runtime and optionally its private receipt.
 
@@ -363,9 +401,9 @@ def prepare_runtime(sdk_root, output, receipt=None, *, deadline=None):
         sdk_root, deadline)
     before_public = public_snapshot(before)
 
-    temporary = tempfile.TemporaryDirectory(prefix=".c1-runtime-", dir=parent)
-    temp_root = Path(temporary.name)
-    try:
+    with tempfile.TemporaryDirectory(prefix=".c1-runtime-", dir=parent) as private:
+        temp_root = Path(private) / "image"
+        temp_root.mkdir(mode=0o700)
         for rel in sorted(before["directories"], key=lambda value: (value.count("/"), value)):
             target = temp_root / rel
             target.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -391,35 +429,28 @@ def prepare_runtime(sdk_root, output, receipt=None, *, deadline=None):
         require(not (temp_root / "sdk").exists() and not (temp_root / "packs").exists()
                 and not (temp_root / "templates").exists(), "runtime-sdk-content")
         check_deadline(deadline)
-        os.rename(temp_root, output)
-    except BaseException:
-        temporary.cleanup()
-        raise
-    else:
-        temporary.cleanup()
-
-    image = binding.inventory(output, "dotnet", deadline=deadline)
-    require(sum(row["bytes"] for row in image["files"].values()) <= TOTAL_LIMIT
-            and len(image["files"]) + len(image["directories"]) <= NODE_LIMIT,
-            "runtime-image-bound")
-    require(image["files"] == before_public["files"]
-            and image["directories"] == before_public["directories"],
-            "runtime-copy-inventory")
-    value = {
-        "schema": "issue779-checkpoint1-runtime-copy-v1",
-        "sdk_root": str(sdk_root),
-        "host_fxr_version": host_version,
-        "shared_framework_version": framework_version,
-        "source_inventory_sha256": binding.digest(binding.canonical(before_public)),
-        "image": image,
-        "runtime_only_copy": True,
-        "os_qualification": False,
-    }
-    raw = binding.canonical(value)
-    require(len(raw) <= JSON_LIMIT, "runtime-receipt-limit")
-    if receipt is not None:
-        _write_private(receipt, raw)
-    return value
+        image = binding.inventory(temp_root, "dotnet", deadline=deadline)
+        image["root"] = str(output)
+        require(sum(row["bytes"] for row in image["files"].values()) <= TOTAL_LIMIT
+                and len(image["files"]) + len(image["directories"]) <= NODE_LIMIT,
+                "runtime-image-bound")
+        require(image["files"] == before_public["files"]
+                and image["directories"] == before_public["directories"],
+                "runtime-copy-inventory")
+        value = {
+            "schema": "issue779-checkpoint1-runtime-copy-v1",
+            "sdk_root": str(sdk_root),
+            "host_fxr_version": host_version,
+            "shared_framework_version": framework_version,
+            "source_inventory_sha256": binding.digest(binding.canonical(before_public)),
+            "image": image,
+            "runtime_only_copy": True,
+            "os_qualification": False,
+        }
+        raw = binding.canonical(value)
+        require(len(raw) <= JSON_LIMIT, "runtime-receipt-limit")
+        _publish_runtime(temp_root, output, receipt, raw, deadline)
+        return value
 
 
 def failure_diagnostic(error):

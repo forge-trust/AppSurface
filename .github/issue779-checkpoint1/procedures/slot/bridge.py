@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import types
 
@@ -152,6 +153,15 @@ def save_archive(path, raw, *, deadline):
     parent = path.parent.lstat()
     need(stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
          and stat.S_IMODE(parent.st_mode) == 0o700, "archive-output-parent")
+    with tempfile.TemporaryDirectory(prefix=".archive-", dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        _write_archive(staged, raw, deadline)
+        remaining(deadline)
+        os.link(staged, path, follow_symlinks=False)
+
+
+def _write_archive(path, raw, deadline):
+    """Complete the private write and identity checks before exclusive publication."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         os.fchmod(fd, 0o600)
@@ -196,6 +206,7 @@ def prerequisites(context, *, deadline):
                                                  deadline=deadline, source_sealed=False)
     helpers = load(C1 / "procedures/slot/helpers.py", capture, source_root, deadline=deadline)
     peer = helpers.build_peer_inputs(context, prepared, binding, deadline=deadline)
+    need(peer["generation"] == context["generation"], "helper-input-generation")
     base = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
         "-c", "safe.directory=" + str(source_root), "rev-parse", context["source"] + "^"], cwd=source_root,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -260,6 +271,7 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
     need(re.fullmatch("[0-9a-f]{40}", packet["base_revision"]), "packet-base")
     modules = slot_modules(case, capture, source_root, deadline=deadline)
     records.validate(archive_raw, source=context["source"], base=packet["base_revision"],
+        generation=context["generation"],
         entry_sha=build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"],
         modules=modules)
     cases = ("N01", "N02", "N03")
@@ -284,6 +296,42 @@ def validate_commands(commands, capture, *, deadline):
 def verify_command_logs(output, commands, capture, *, deadline):
     _command_receipts(capture, deadline=deadline).verify(
         output, commands, need=_need_command, read=read, decode=decode, deadline=deadline)
+
+
+def _run_fixture(context, native, runner, fixture, reviewed, control, output, *, deadline):
+    """Dispatch only with a full retention reserve, preserving the original failure on cleanup."""
+    case = context["selector"]
+    fixture_error, archive = None, None
+    runner.phase = "actual-" + case
+    dispatch = read(reviewed / "dispatch.sh", 131072, deadline=deadline).decode()
+    # Reserve retention after setup, including the pinned dispatcher read.
+    start = time.monotonic()
+    need(deadline - start > 665, "original-fixture-retention-reserve")
+    try:
+        code, _ = runner.run(native.ROOT_PREFIX + ["-c", dispatch, "--", context["generation"],
+            fixture[2]] + fixture, start + 630, allow_failure=True)
+        need(code == 0, "actual-fixture-exit")
+    except BaseException as caught:
+        fixture_error = caught
+    finally:
+        if deadline - time.monotonic() > 35:
+            try:
+                runner.phase = "private-retention"
+                retain_end = min(deadline - 5, time.monotonic() + 30)
+                _, retention_marker = runner.run(native.ROOT_PREFIX + [str(reviewed / "retain-native.sh"), "--execute",
+                    "--generation", context["generation"], "--deadline-monotonic-ms", native.root_deadline(retain_end),
+                    "--reviewed-script-sha256", sha(read(reviewed / "retain-native.sh", 131072, deadline=retain_end))], retain_end)
+                need(retention_marker.startswith(b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES="), "retention-terminal-marker")
+                archive = read(control / "native.tar", MAX_ARCHIVE, deadline=retain_end)
+                if fixture_error is not None:
+                    save_archive(output / "native-private.tar", archive, deadline=retain_end)
+            except BaseException:
+                if fixture_error is None:
+                    raise
+        if fixture_error is not None:
+            raise fixture_error
+    need(archive is not None, "retention-missing")
+    return archive
 
 
 def execute_case(context, *, deadline):
@@ -334,34 +382,7 @@ def execute_case(context, *, deadline):
         "--n03-helper-nodes", str(peer["nodes"]), "--n03-helper-nodes-sha256", peer["nodes_sha256"],
         "--n03-helper-entry-sha256", peer["entry_sha256"], "--n03-helper-generation", peer["generation"]]
     fixture += extra_flags
-    need(remaining(deadline) > 665, "original-fixture-retention-reserve")
-    fixture_error, archive = None, None
-    try:
-        runner.phase = "actual-" + case
-        dispatch = read(reviewed / "dispatch.sh", 131072, deadline=deadline).decode()
-        code, _ = runner.run(native.ROOT_PREFIX + ["-c", dispatch, "--", context["generation"],
-            fixture[2]] + fixture, min(deadline - 35, time.monotonic() + 630), allow_failure=True)
-        need(code == 0, "actual-fixture-exit")
-    except BaseException as caught:
-        fixture_error = caught
-    finally:
-        if deadline - time.monotonic() > 35:
-            try:
-                runner.phase = "private-retention"
-                retain_end = min(deadline - 5, time.monotonic() + 30)
-                _, retention_marker = runner.run(native.ROOT_PREFIX + [str(reviewed / "retain-native.sh"), "--execute",
-                    "--generation", context["generation"], "--deadline-monotonic-ms", native.root_deadline(retain_end),
-                    "--reviewed-script-sha256", sha(read(reviewed / "retain-native.sh", 131072, deadline=retain_end))], retain_end)
-                need(retention_marker.startswith(b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES="), "retention-terminal-marker")
-                archive = read(control / "native.tar", MAX_ARCHIVE, deadline=retain_end)
-                if fixture_error is not None:
-                    save_archive(output / "native-private.tar", archive, deadline=retain_end)
-            except BaseException:
-                if fixture_error is None:
-                    raise
-        if fixture_error is not None:
-            raise fixture_error
-    need(archive is not None, "retention-missing")
+    archive = _run_fixture(context, native, runner, fixture, reviewed, control, output, deadline=deadline)
     records = load_records(case, capture, source_root, deadline=deadline)
     archive_reader = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
                           source_root, deadline=deadline)

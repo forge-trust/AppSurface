@@ -839,12 +839,20 @@ internal sealed class EvidenceNativeObservationFailureLatch
     internal void CaptureFromOwners(EvidenceNativeObservationPhase phase, Exception error,
         Func<LinuxControlFailure?> control, Func<LinuxCustodyFailure?> custody)
     {
+        LinuxControlFailure? controlFailure = null;
+        LinuxCustodyFailure? custodyFailure = null;
         try
         {
-            Capture(phase, error, EvidenceNativeObservationFailure.UsesControl(phase) ? control() : null,
-                EvidenceNativeObservationFailure.UsesCustody(phase) ? custody() : null);
+            if (EvidenceNativeObservationFailure.UsesControl(phase)) controlFailure = control();
         }
-        catch (Exception) { /* Diagnostics never supersede the original fault. */ }
+        catch (Exception) { /* Missing diagnostics never suppress the original operation fault. */ }
+        try
+        {
+            if (EvidenceNativeObservationFailure.UsesCustody(phase)) custodyFailure = custody();
+        }
+        catch (Exception) { /* Missing diagnostics never suppress the original operation fault. */ }
+        try { Capture(phase, error, controlFailure, custodyFailure); }
+        catch (Exception) { /* Failure projection is best-effort and cannot escape the original handler. */ }
     }
 
     /// <summary>Builds a negative-only exception, with a closed missing-result fallback if no exception was caught.</summary>

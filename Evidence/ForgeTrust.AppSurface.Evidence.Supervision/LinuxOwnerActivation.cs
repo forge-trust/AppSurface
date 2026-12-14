@@ -246,6 +246,15 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
     {
         get { RequireCleanup(default); return _teardown.IsStarted ? _teardown.Remaining : _input.Remaining; }
     }
+
+    /// <summary>Rechecks the original owner and samples its final-close timestamp and remainder together.</summary>
+    /// <remarks>The sample uses the already reserved teardown deadline, or the unchanged input deadline before Begin.</remarks>
+    internal (long StartedAt, TimeSpan Remaining) SampleCleanupBudget()
+    {
+        RequireCleanup(default);
+        return _teardown.IsStarted ? _teardown.SampleRemaining() : _input.SampleRemaining();
+    }
+
     /// <summary>Gets the protected stop reserve, lowered for fixed short account utilities.</summary>
     internal TimeSpan UtilityStopping => TimeSpan.FromSeconds(Math.Min(_input.Request.StoppingSeconds, 5));
     /// <summary>Gets a cleanup allowance capped by both the original job and the protected cleanup reserve.</summary>
@@ -371,16 +380,12 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
 
     private void RecheckRetainedOwner(CancellationToken token, bool duringCleanup)
     {
-        _failureGuard.RunRecheck(token, duringCleanup, () =>
-        {
-            // Active admission observes caller cancellation after checking its latched state.
-            if (!duringCleanup) token.ThrowIfCancellationRequested();
-            RequireOriginalDeadline(allowStopping: duringCleanup);
-            _identity.Recheck(token);
-            _guard.Recheck(token);
-            RequireOriginalDeadline(allowStopping: duringCleanup);
-            token.ThrowIfCancellationRequested();
-        });
+        _failureGuard.RunRetainedRecheck(token, duringCleanup,
+            () => RequireOriginalDeadline(allowStopping: duringCleanup), () =>
+            {
+                _identity.Recheck(token);
+                _guard.Recheck(token);
+            });
     }
 
     private void RequireOriginalDeadline(bool allowStopping)
@@ -496,6 +501,22 @@ internal sealed class LinuxOwnerActivationFailureGuard
             RejectAfterFailure();
             throw;
         }
+    }
+
+    /// <summary>Checks deadline bounds around retained identity checks without latching a deadline rejection.</summary>
+    /// <param name="token">The original caller token, observed at the same points as the retained checks.</param>
+    /// <param name="duringCleanup">Whether work admission has already closed for strict cleanup.</param>
+    /// <param name="requireDeadline">The original owner and teardown deadline check, before and after identity I/O.</param>
+    /// <param name="recheckIdentity">The original retained owner identity and consumed guard checks.</param>
+    /// <remarks>Only failures from retained identity or guard checks reject cleanup; deadline rejection rejects this call.</remarks>
+    internal void RunRetainedRecheck(CancellationToken token, bool duringCleanup, Action requireDeadline,
+        Action recheckIdentity)
+    {
+        if (!duringCleanup) RunRecheck(token, duringCleanup, token.ThrowIfCancellationRequested);
+        requireDeadline();
+        RunRecheck(token, duringCleanup, recheckIdentity);
+        requireDeadline();
+        RunRecheck(token, duringCleanup, token.ThrowIfCancellationRequested);
     }
 
     /// <summary>Closes active admission under the dispatch gate without rejecting cleanup.</summary>

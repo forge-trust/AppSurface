@@ -6,6 +6,40 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class SolutionCoverageProducerCollectionTests
 {
+    [Fact]
+    public void ObservationMergeSharesTheOriginalCollectionBudget()
+    {
+        var limit = SolutionCoverageProducer.CollectionCommandTimeout;
+        Assert.Equal(limit, SolutionCoverageProducer.ObservationMergeTimeout(TimeSpan.Zero));
+        Assert.Equal(TimeSpan.FromSeconds(1), SolutionCoverageProducer.ObservationMergeTimeout(limit - TimeSpan.FromSeconds(1)));
+        Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(limit));
+        Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(limit + TimeSpan.FromTicks(1)));
+        Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(TimeSpan.FromTicks(-1)));
+    }
+
+    [Fact]
+    public async Task ObservationCollectionRequiresInstalledCliBeforeReadingIdentityOrCreatingOutput()
+    {
+        var root = Directory.CreateTempSubdirectory("observation-collection-").FullName;
+        try
+        {
+            var output = TestPathUtils.PathUnder(root, "output");
+            var settings = new RepositoryCheckSettings(root, TestPathUtils.PathUnder(root, "dotnet"), output)
+            {
+                ObservationCoverageDirectory = TestPathUtils.PathUnder(root, "observations")
+            };
+            var producer = new SolutionCoverageProducer(settings,
+                (_, _) => throw new Xunit.Sdk.XunitException("Missing CLI must fail before commands."));
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => producer.CollectAsync(CancellationToken.None));
+            Assert.Contains("installed candidate CLI", error.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(output));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("missing solution")]
     [InlineData("empty inventory")]

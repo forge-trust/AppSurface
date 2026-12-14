@@ -15,6 +15,7 @@ internal sealed class SupervisionWorkerLifetime
 {
     private readonly object _gate = new();
     private readonly AsyncLocal<bool> _insideProcedure = new();
+    private int _signallingThread;
     private TaskCompletionSource? _start;
     private TaskCompletionSource? _stop;
     private CancellationTokenSource? _startupCancellation;
@@ -115,8 +116,21 @@ internal sealed class SupervisionWorkerLifetime
     private async Task RunStopAsync(Func<Task> contain, Func<Task> finalize, Task? startup,
         CancellationTokenSource? cancellation, TaskCompletionSource completion)
     {
-        try { cancellation?.Cancel(); }
+        var previous = _insideProcedure.Value;
+        _insideProcedure.Value = true;
+        try
+        {
+            // Register may restore a context captured outside startup. Synchronous callbacks
+            // still run on the signalling thread, which cannot join its own stop.
+            Volatile.Write(ref _signallingThread, Environment.CurrentManagedThreadId);
+            cancellation?.Cancel();
+        }
         catch (Exception) { Fail(); }
+        finally
+        {
+            Volatile.Write(ref _signallingThread, 0);
+            _insideProcedure.Value = previous;
+        }
         await AttemptAsync(contain).ConfigureAwait(false);
         if (startup is not null)
         {
@@ -142,7 +156,11 @@ internal sealed class SupervisionWorkerLifetime
     }
 
     private void Fail() { lock (_gate) { _failed = true; _closed = true; } }
-    private void RequireExternalCaller() { if (_insideProcedure.Value) throw Rejected(); }
+    private void RequireExternalCaller()
+    {
+        if (_insideProcedure.Value || Volatile.Read(ref _signallingThread) == Environment.CurrentManagedThreadId)
+            throw Rejected();
+    }
     private static EvidenceAdmissionException Rejected() =>
         new("ASEVD410", "The owned worker startup or completion procedure was rejected.");
 }

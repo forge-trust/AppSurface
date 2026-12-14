@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -193,6 +194,36 @@ public sealed class EvidenceLinuxArtifactRootTests
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, GetUnixFileMode(firstPath));
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
             GetUnixFileMode(TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "run", "nested")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task FailedExclusiveWriteKeepsItsQuotaReservationAndPreCreationRejectionDoesNotAddMore()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        using var source = new FailingWriteBuffer();
+        var contents = source.Contents;
+        var failedPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "failed.bin");
+
+        await Assert.ThrowsAsync<IOException>(() => root.WriteAsync("failed.bin", contents, CancellationToken.None).AsTask());
+
+        Assert.True(File.Exists(failedPath));
+        Assert.Equal(0, new FileInfo(failedPath).Length);
+        Assert.Equal(contents.Length, root.ReservedBytes);
+        Assert.Throws<InvalidDataException>(() => EvidenceLinuxArtifactRoot.ValidateTotalSize(
+            root.ReservedBytes, 256L * 1024 * 1024 - contents.Length + 1));
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var rejectedPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts", "cancelled.bin");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => root.WriteAsync("cancelled.bin", new byte[] { 4 }, cancelled.Token).AsTask());
+        Assert.False(File.Exists(rejectedPath));
+        Assert.Equal(contents.Length, root.ReservedBytes);
+
+        await Assert.ThrowsAsync<IOException>(() => root.WriteAsync("failed.bin", new byte[] { 4 }, CancellationToken.None).AsTask());
+        Assert.Equal(contents.Length, root.ReservedBytes);
+        await root.WriteAsync("healthy.bin", new byte[] { 5 }, CancellationToken.None);
+        Assert.Equal(contents.Length + 1, root.ReservedBytes);
     }
 
     [LinuxX64ArtifactFact]
@@ -690,6 +721,17 @@ public sealed class EvidenceLinuxArtifactRootTests
         [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
 
     private static string Digest(byte[] contents) => Convert.ToHexString(SHA256.HashData(contents));
+
+    /// <summary>Expose a known length and fail only when the stream tries to read the bytes.</summary>
+    private sealed class FailingWriteBuffer : MemoryManager<byte>
+    {
+        internal ReadOnlyMemory<byte> Contents => CreateMemory(3);
+
+        public override Span<byte> GetSpan() => throw new IOException("test memory access failed");
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new IOException("test memory pin failed");
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
 
     private static FileStream OpenRetainedSample() =>
         new(TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-artifact-sample-{Guid.NewGuid():N}"),

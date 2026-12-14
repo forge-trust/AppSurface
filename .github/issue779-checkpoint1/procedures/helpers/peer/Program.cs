@@ -15,7 +15,6 @@ internal static class Program
     {
         Socket? listener = null;
         Socket? peer = null;
-        Stream? input = null;
         Deadline? clock = null;
         CancellationTokenRegistration interruption = default;
         int interruptionCloseFailed = 0;
@@ -37,7 +36,6 @@ internal static class Program
             Require(brokerPid > 0);
             ulong start = SelfStart(brokerPid);
             clock = new Deadline(end);
-            input = Console.OpenStandardInput();
             stage = "listen";
             clock.Check();
             // The trusted root caller must have pinned the separate broker directory and full ancestry.
@@ -48,7 +46,6 @@ internal static class Program
                 // Interrupt owned I/O on expiry, then the main method still awaits the original calls.
                 try { peer?.Dispose(); } catch (Exception) { Interlocked.Exchange(ref interruptionCloseFailed, 1); }
                 try { listener?.Dispose(); } catch (Exception) { Interlocked.Exchange(ref interruptionCloseFailed, 1); }
-                try { input?.Dispose(); } catch (Exception) { Interlocked.Exchange(ref interruptionCloseFailed, 1); }
             });
             listener.Bind(new UnixDomainSocketEndPoint(selected.Socket));
             File.SetUnixFileMode(selected.Socket, UnixFileMode.UserRead | UnixFileMode.UserWrite
@@ -77,12 +74,7 @@ internal static class Program
                 + Numbers(("peer_pid", observed.Pid)) + ",\"request_bytes\":0,\"sent_bytes\":0}", clock);
             stage = "release";
             // Root retains the write end. R+LF+EOF is a release, not a success/admission message.
-            foreach (byte expected in new byte[] { (byte)'R', (byte)'\n' })
-            {
-                Require(await input.ReadAsync(one.AsMemory(), clock.Token).ConfigureAwait(false) == 1 && one[0] == expected);
-                clock.Check();
-            }
-            Require(await input.ReadAsync(one.AsMemory(), clock.Token).ConfigureAwait(false) == 0);
+            await RequireReleaseAsync(clock).ConfigureAwait(false);
             clock.Check();
         }
         catch (Exception) { failed = true; }
@@ -92,7 +84,6 @@ internal static class Program
             try { interruption.Dispose(); } catch (Exception) { failed = true; }
             try { peer?.Dispose(); } catch (Exception) { failed = true; }
             try { listener?.Dispose(); } catch (Exception) { failed = true; }
-            try { input?.Dispose(); } catch (Exception) { failed = true; }
             if (clock is not null)
                 try { await clock.DisposeAsync().ConfigureAwait(false); } catch (Exception) { failed = true; }
             if (Volatile.Read(ref interruptionCloseFailed) != 0) failed = true;
@@ -113,6 +104,38 @@ internal static class Program
         }
         catch (Exception) { return 1; }
         return failed ? 1 : 0;
+    }
+
+    /// <summary>Read R+LF+EOF on the broker's private Linux pipe without a blocking console read.</summary>
+    private static async Task RequireReleaseAsync(Deadline clock)
+    {
+        // The fixture execs this broker as the sole reader of a new anonymous pipe.
+        // Root retains only the opposite (write) end, with independent file status flags.
+        const int getFlags = 3, setFlags = 4, nonBlocking = 0x800;
+        const int interrupted = 4, wouldBlock = 11;
+        int flags = FileControl(0, getFlags, 0);
+        Require(flags >= 0 && FileControl(0, setFlags, flags | nonBlocking) == 0);
+        int position = 0;
+        while (true)
+        {
+            clock.Check();
+            nint count = ReadPipe(0, out byte value, 1);
+            if (count < 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error == interrupted) continue;
+                Require(error == wouldBlock);
+                await Task.Delay(10, clock.Token).ConfigureAwait(false);
+                continue;
+            }
+            if (count == 0)
+            {
+                Require(position == 2);
+                return;
+            }
+            Require(position < 2 && value == (position == 0 ? 'R' : '\n'));
+            position++;
+        }
     }
 
     /// <summary>Parses fixed root-selected data; no case, environment, request or command injection is accepted.</summary>
@@ -252,6 +275,10 @@ internal static class Program
         }
     }
 
+    [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int FileControl(int fd, int command, int flags);
+    [DllImport("libc", EntryPoint = "read", SetLastError = true)]
+    private static extern nint ReadPipe(int fd, out byte value, nuint count);
     [DllImport("libc", EntryPoint = "getuid")] private static extern uint GetUid();
     [DllImport("libc", EntryPoint = "geteuid")] private static extern uint GetEffectiveUid();
     [DllImport("libc", EntryPoint = "getgid")] private static extern uint GetGid();

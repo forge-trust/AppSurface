@@ -85,10 +85,11 @@ def require_n03_live_records(values, result, *, require):
             'n03-live-binding',
         )
         for field in ('uid4', 'gid4'):
+            require(type(row[field]) is str, 'n03-credentials')
             parts = row[field].split(':')
             require(len(parts) == 4 and all(re.fullmatch('[1-9][0-9]*', x) for x in parts)
                     and len(set(parts)) == 1, 'n03-credentials')
-        require(re.fullmatch(r'0::/system.slice/issue779-native-tool-[0-9a-f]{32}-[0-9]+\.service', row['cgroup']),
+        require(type(row['cgroup']) is str and re.fullmatch(r'0::/system[.]slice/issue779-native-tool-[0-9a-f]{32}-[0-9]+\.service', row['cgroup']),
                 'n03-cgroup')
     require(values['logs/n03/broker-live.json'] == values['logs/n03/broker-live-after.json'],
             'n03-broker-continuity')

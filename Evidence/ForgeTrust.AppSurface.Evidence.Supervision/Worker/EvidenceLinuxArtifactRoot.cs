@@ -90,6 +90,18 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
     /// <summary>Gets the actual retained root identity for the second admission/activation step.</summary>
     internal EvidenceLinuxArtifactIdentity Identity { get; }
 
+    /// <summary>Gets bytes reserved by successful exclusive creations, including a write that later failed.</summary>
+    /// <remarks>This serialized diagnostic view grants no write authority and reflects conservative quota accounting.</remarks>
+    internal long ReservedBytes
+    {
+        get
+        {
+            _sync.Wait();
+            try { return _totalBytes; }
+            finally { _sync.Release(); }
+        }
+    }
+
     /// <summary>
     /// Resolves and validates an already protected parent, then exclusively creates a fresh child directory.
     /// </summary>
@@ -208,6 +220,10 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
             try
             {
                 file = OpenAt2(parentFd, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, ArtifactFileMode, DescendantResolveFlags);
+                // The created path remains inside this root if any later write or verification step fails.
+                // Reserve its full declared size before the next fallible operation so a partial file cannot
+                // make later writes exceed the aggregate quota.
+                _totalBytes += contents.Length;
                 var bound = IdentityOf(file);
                 var fileInfo = StatFd(file);
                 RequireFilePolicy(fileInfo, _uid, _gid, "Artifact file owner or mode is unsafe.");
@@ -219,7 +235,6 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
                 var handle = stream.SafeFileHandle;
                 _ = RequireFileBinding(relativePath, handle, bound, contents.Length);
                 _files.Add(relativePath, new RetainedFile(handle, bound, contents.Length, stream));
-                _totalBytes += contents.Length;
                 stream = null;
             }
             catch

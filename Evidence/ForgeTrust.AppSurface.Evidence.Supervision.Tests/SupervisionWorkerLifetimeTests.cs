@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -6,6 +7,13 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class SupervisionWorkerLifetimeTests
 {
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static async Task<EvidenceAdmissionException> AssertRejectedStopAsync(Task stop)
+    {
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal("ASEVD410", error.Code);
+        return error;
+    }
 
     [Fact]
     public async Task StopBeforeStartupForbidsDispatchAndSharesCompletion()
@@ -48,7 +56,7 @@ public sealed class SupervisionWorkerLifetimeTests
         }
         finally { release.TrySetResult(); }
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(TimeSpan.FromSeconds(2)));
-        await Assert.ThrowsAnyAsync<Exception>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+        await AssertRejectedStopAsync(stop);
         Assert.True(finalized);
         Assert.True(owner.StartJoined);
         Assert.True(owner.StopJoined);
@@ -73,7 +81,7 @@ public sealed class SupervisionWorkerLifetimeTests
         }
         finally { release.TrySetResult(); }
         await Assert.ThrowsAnyAsync<Exception>(() => start.WaitAsync(TimeSpan.FromSeconds(2)));
-        var error = await Assert.ThrowsAnyAsync<Exception>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+        var error = await AssertRejectedStopAsync(stop);
         Assert.DoesNotContain("private-canary", error.ToString());
         Assert.Null(error.InnerException);
         Assert.True(finalized);
@@ -96,7 +104,7 @@ public sealed class SupervisionWorkerLifetimeTests
         await Assert.ThrowsAnyAsync<Exception>(() => start.WaitAsync(TimeSpan.FromSeconds(2)));
         var calls = 0;
         var stop = owner.StopAsync(() => { calls++; return Task.CompletedTask; }, () => { calls++; return Task.CompletedTask; });
-        var error = await Assert.ThrowsAnyAsync<Exception>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+        var error = await AssertRejectedStopAsync(stop);
         Assert.Equal(2, calls);
         Assert.True(owner.StartJoined);
         Assert.True(owner.StopJoined);
@@ -133,7 +141,7 @@ public sealed class SupervisionWorkerLifetimeTests
         var calls = 0;
         var stop = owner.StopAsync(() => { calls++; return Task.CompletedTask; },
             () => { calls++; return Task.CompletedTask; });
-        await Assert.ThrowsAnyAsync<Exception>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+        await AssertRejectedStopAsync(stop);
         Assert.Equal(2, calls);
         Assert.True(owner.StartJoined);
         Assert.True(owner.StopJoined);
@@ -154,12 +162,65 @@ public sealed class SupervisionWorkerLifetimeTests
         {
             var calls = 0;
             var stop = owner.StopAsync(() => { calls++; return Task.CompletedTask; }, () => { calls++; return Task.CompletedTask; });
-            var error = await Assert.ThrowsAnyAsync<Exception>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+            var error = await AssertRejectedStopAsync(stop);
             Assert.Equal(2, calls);
             Assert.True(owner.StopJoined);
             Assert.DoesNotContain("callback-canary", error.ToString());
         }
         finally { registration.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationCallbackCannotReenterAndJoinTheStopThatIsSignallingIt(bool captureOutsideContext)
+    {
+        var owner = new SupervisionWorkerLifetime();
+        var reentrantOutcome = new TaskCompletionSource<(bool Rejected, bool Joined)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ordinaryCallbackCalls = 0;
+        CancellationTokenRegistration ordinaryRegistration = default;
+        CancellationToken startup = default;
+        await owner.StartAsync(token =>
+        {
+            startup = token;
+            ordinaryRegistration = token.UnsafeRegister(_ => ordinaryCallbackCalls++, null);
+            return Task.CompletedTask;
+        }, default);
+
+        void Reenter(object? state)
+        {
+            try
+            {
+                var reentrantStop = owner.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+                // Bound the old self-join deadlock so a regression fails without hanging cleanup.
+                reentrantOutcome.TrySetResult((false, reentrantStop.Wait(TimeSpan.FromMilliseconds(100))));
+            }
+            catch (EvidenceAdmissionException error)
+            {
+                reentrantOutcome.TrySetResult((error.Code == "ASEVD410", false));
+            }
+        }
+
+        var registration = captureOutsideContext ? startup.Register(Reenter, null) : startup.UnsafeRegister(Reenter, null);
+        try
+        {
+            var calls = 0;
+            await owner.StopAsync(() => { calls++; return Task.CompletedTask; },
+                () => { calls++; return Task.CompletedTask; }).WaitAsync(TimeSpan.FromSeconds(2));
+            var outcome = await reentrantOutcome.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.True(outcome.Rejected);
+            Assert.False(outcome.Joined);
+            Assert.Equal(1, ordinaryCallbackCalls);
+            Assert.Equal(2, calls);
+            Assert.True(owner.StopJoined);
+            Assert.False(owner.Failed);
+        }
+        finally
+        {
+            registration.Dispose();
+            ordinaryRegistration.Dispose();
+        }
     }
 
     [Theory]
@@ -171,7 +232,7 @@ public sealed class SupervisionWorkerLifetimeTests
         await owner.StartAsync(_ => Task.CompletedTask, default);
         var stop = owner.StopAsync(() => Task.CompletedTask,
             () => missing ? null! : Task.FromException(new IOException("final-canary")));
-        var error = await Assert.ThrowsAnyAsync<Exception>(() => stop.WaitAsync(TimeSpan.FromSeconds(2)));
+        var error = await AssertRejectedStopAsync(stop);
         Assert.Same(stop, owner.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask));
         Assert.True(owner.StopJoined);
         Assert.True(owner.Failed);
@@ -235,7 +296,7 @@ public sealed class SupervisionWorkerLifetimeTests
         var start = owner.StartAsync(_ => { calls++; return Task.CompletedTask; }, new CancellationToken(true));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
         Assert.Equal(0, calls);
-        await Assert.ThrowsAnyAsync<Exception>(() => owner.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask));
+        await AssertRejectedStopAsync(owner.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask));
         Assert.True(owner.StartJoined);
         Assert.True(owner.StopJoined);
     }

@@ -742,6 +742,65 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public async Task TerminalStopJoinsTheCleanupStopAndPreservesTheFirstCause()
+    {
+        var supervisor = new FakeSupervisor { PausedPhase = SupervisorPause.RequestStop };
+        var execution = CreateExecution(supervisor);
+        var cleanup = execution.StopAndDisposeAsync().AsTask();
+
+        try
+        {
+            await supervisor.PausedPhaseStarted.Task.WaitAsync(TestGuard);
+            var terminalStop = execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.StageFailed).AsTask();
+            var laterStop = execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.DeadlineExceeded).AsTask();
+
+            Assert.Same(terminalStop, laterStop);
+            Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
+            Assert.Equal(1, supervisor.RequestStopCalls);
+            Assert.False(terminalStop.IsCompleted);
+            Assert.False(cleanup.IsCompleted);
+
+            supervisor.ReleasePausedPhase.TrySetResult();
+            await terminalStop.WaitAsync(TestGuard);
+            Assert.False(await cleanup.WaitAsync(TestGuard));
+        }
+        finally
+        {
+            supervisor.ReleasePausedPhase.TrySetResult();
+            if (!cleanup.IsCompleted)
+            {
+                try { await cleanup.WaitAsync(TestGuard); }
+                catch (InvalidOperationException) { }
+            }
+        }
+
+        Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
+        Assert.Equal(1, supervisor.RequestStopCalls);
+        Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
+    }
+
+    [Fact]
+    public void StageCancellationSourceRemainsLiveUntilTheStopCallbackReturns()
+    {
+        using var source = new CancellationTokenSource();
+        var lifetime = new EvidenceWorkerExecution.StageCancellationLifetime(source);
+        var token = lifetime.Token;
+        var callbackObservedLiveSource = false;
+        using var registration = token.Register(() =>
+        {
+            lifetime.ReleaseStage();
+            callbackObservedLiveSource = lifetime.Token == token;
+        });
+        lifetime.AcquireStopLease();
+
+        lifetime.CancelAndReleaseStopLease();
+
+        Assert.True(callbackObservedLiveSource);
+        Assert.True(token.IsCancellationRequested);
+        Assert.Throws<ObjectDisposedException>(() => _ = lifetime.Token);
+    }
+
+    [Fact]
     public async Task StopAndDisposeAsync_RecordsDisposerFailureAndStillAllowsFinalCollection()
     {
         var execution = CreateExecution();
@@ -862,8 +921,11 @@ public sealed class EvidenceWorkerExecutionPortableTests
     [Fact]
     public async Task CollectAsync_CompletesOnceAfterSuccessfulCleanup()
     {
-        var execution = CreateExecution();
+        var supervisor = new FakeSupervisor();
+        var execution = CreateExecution(supervisor, new ManualClock());
         Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        Assert.False(supervisor.IsArmed);
+        Assert.True(supervisor.HasCurrentCollectionLease);
         var collectorCalls = 0;
 
         var result = await execution.CollectAsync(
@@ -1357,8 +1419,10 @@ public sealed class EvidenceWorkerExecutionPortableTests
     {
         private Action? _onNextLeaseRead;
 
+        private int _closed;
         internal bool IsLeaseArmed { get; set; } = true;
-        public bool IsArmed
+        public bool IsArmed => Volatile.Read(ref _closed) == 0 && HasCurrentCollectionLease;
+        public bool HasCurrentCollectionLease
         {
             get
             {
@@ -1382,7 +1446,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
 
         public void CloseAdmission()
         {
-            // The supervisor's admission-close contract is synchronous.
+            Interlocked.Exchange(ref _closed, 1);
             if (PausedPhase == SupervisorPause.CloseAdmission)
                 PauseIfSelectedAsync(SupervisorPause.CloseAdmission).GetAwaiter().GetResult();
             FailIfSelected(SupervisorFailure.CloseAdmission);

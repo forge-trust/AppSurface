@@ -139,6 +139,8 @@ pin_file "$source_review" "$source_review_sha256" "$MAX_MANIFEST_BYTES"
 @ORDINARY_OS_AUDIT_INPUT@
 if [[ $mode == prepare-only ]]; then printf '%s\n' 'PREPARATION_INPUT_PINS_MATCHED:N01_NOT_RUN:N02_NOT_RUN'; exit 0; fi
 @FIXTURE_ROOT_PREFLIGHT@
+# Input generation identifies the staged tree. G is the independent, fresh unit namespace.
+[[ $n03_helper_generation =~ ^[0-9a-f]{32}$ && $source_root == "/var/lib/appsurface-evidence-input-$n03_helper_generation/source" ]] || fail input-generation
 @FIXTURE_WORKSPACE_LAYOUT@
 launched=0; launch_pid=; observer_pid=; success=0
 declare -A owned_start=()
@@ -196,7 +198,7 @@ cleanup() {
  left >/dev/null || bad=1
  if ((original!=0 || bad!=0 || success!=1)); then printf '%s\n' 'NATIVE_FIXTURE_FAILED:PATHS_AND_ACCOUNTS_PRESERVED'; exit 1; fi
  # Publication happens ONLY after joins/group checks and final original deadline check.
- try_bounded jq -jcS -n --arg g "$G" --arg source "$source_revision" --arg base "$base_revision" --arg policy "$policy_sha" --arg owner "$owner" --arg worker "$worker" --argjson n01 "$n01" --argjson n02 "$n02" --argjson n03 "$n03_exit" --arg n03sha "$n03_result_sha256" '{schema:"issue779-native-n01-n02-n03-fixture-v1",generation:$g,source_revision:$source,base_revision:$base,policy_sha256:$policy,owner_unit:$owner,worker_unit:$worker,n01_exit:$n01,n02_exit:$n02,n03_exit:$n03,n03_result_sha256:$n03sha,native_controls_executed:["N02","N03","N01"],file_inspection:"raw-bytes-sha-json-facts-only",canonical_verification:"actual-csharp-RootCustody",owned_process_groups_joined:true,trusted_enabled:false,remaining_thirteen_controls:"pending"}' >"$private/fixture-result.pending" || status=1
+ try_bounded jq -jcS -n --arg g "$G" --arg input "$n03_helper_generation" --arg source "$source_revision" --arg base "$base_revision" --arg policy "$policy_sha" --arg owner "$owner" --arg worker "$worker" --argjson n01 "$n01" --argjson n02 "$n02" --argjson n03 "$n03_exit" --arg n03sha "$n03_result_sha256" '{schema:"issue779-native-n01-n02-n03-fixture-v1",generation:$g,input_generation:$input,source_revision:$source,base_revision:$base,policy_sha256:$policy,owner_unit:$owner,worker_unit:$worker,n01_exit:$n01,n02_exit:$n02,n03_exit:$n03,n03_result_sha256:$n03sha,native_controls_executed:["N02","N03","N01"],file_inspection:"raw-bytes-sha-json-facts-only",canonical_verification:"actual-csharp-RootCustody",owned_process_groups_joined:true,trusted_enabled:false,remaining_thirteen_controls:"pending"}' >"$private/fixture-result.pending" || status=1
  left >/dev/null || status=1
  ((status==0)) || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:PUBLICATION'; exit 1; }
  try_bounded mv -T -- "$private/fixture-result.pending" "$private/fixture-result.json" || exit 1
@@ -222,8 +224,12 @@ if ((observed != 0)); then printf 'FIXTURE_N01_OBSERVER_JOIN_STATUS:%d\n' "$obse
 bounded jq -e 'keys==["ClaimKind","CleanupCompleted","Eligibility","ExecutionVerdict","Mode"] and .Mode=="Observation" and .ClaimKind=="ObservationOnly" and .Eligibility=="Informational" and .ExecutionVerdict=="Passed" and .CleanupCompleted==true' "$log/n01.stdout" >/dev/null || fail N01-summary
 absent_accounts
 workspace=/run/appsurface-evidence-$G; slot=$workspace/output/evidence
-[[ -d $slot && ! -L $slot && -z $(bounded find -P "$workspace/raw-results" -mindepth 1 -print -quit) ]] || fail final-workspace
-[[ $(bounded find -P "$slot" -mindepth 1 -maxdepth 1 -printf x | wc -c) == 3 ]] || fail final-file-set
+[[ -d $slot && ! -L $slot ]] || fail final-workspace
+[[ -d $workspace/raw-results && ! -L $workspace/raw-results ]] || fail final-workspace
+raw_entries=$(bounded find -P "$workspace/raw-results" -mindepth 1 -printf x -quit) || fail final-workspace
+[[ -z $raw_entries ]] || fail final-workspace
+slot_entries=$(bounded find -P "$slot" -mindepth 1 -maxdepth 1 -printf x | wc -c) || fail final-file-set
+[[ $slot_entries == 3 ]] || fail final-file-set
 for name in evidence-plan.json evidence-manifest.json evidence-summary.json; do
  p=$slot/$name; absolute "$p"
  [[ -f $p && $(bounded stat -c '%u:%g:%a:%h' "$p") == 0:0:400:1 && $(bounded stat -c %s "$p") -le 20971520 ]] || fail final-file-custody

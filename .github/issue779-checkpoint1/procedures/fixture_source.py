@@ -88,9 +88,8 @@ def _expand_fragments(template, case, fragments, read_pinned_source):
             continue
         body = read_pinned_source(path)
         if marker == N03_RUN_BODY_MARKER:
-            # Preserve the two original result encodings, including LF framing.
-            flags = b"-jcS" if case in NORMAL_EXIT_CASES else b"-cS"
-            body = _replace(body, b"@N03_RESULT_JQ_FLAGS@", flags)
+            # The detached parser checks the original bytes, including the terminal LF.
+            body = _replace(body, b"@N03_RESULT_JQ_FLAGS@", b"-cS")
         elif marker == BOUNDED_FAILURE_REPORTING_MARKER:
             body = _replace(body, b"@PYTHON_TRUST_STAGE@", b"")
         template = _replace(template, marker, body)

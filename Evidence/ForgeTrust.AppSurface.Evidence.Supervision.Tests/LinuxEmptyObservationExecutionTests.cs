@@ -74,6 +74,23 @@ public sealed class LinuxEmptyObservationExecutionTests
     }
 
     [Fact]
+    public void DiagnosticReadFailureStillCapturesTheOriginalServerFailure()
+    {
+        var failures = new EvidenceNativeObservationFailureLatch();
+        var original = new IOException("original server failure");
+
+        failures.CaptureFromOwners(EvidenceNativeObservationPhase.ServerRun, original,
+            () => throw new IOException("diagnostic read failed"), () => null);
+        var first = Assert.IsType<EvidenceNativeObservationFailure>(failures.First);
+        failures.Capture(EvidenceNativeObservationPhase.WorkerClose, new InvalidOperationException("later cleanup"));
+
+        Assert.Same(first, failures.First);
+        Assert.Equal(EvidenceNativeObservationPhase.ServerRun, first.Phase);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, first.ErrorKind);
+        Assert.Null(first.ControlFailure);
+    }
+
+    [Fact]
     public void DeliberateDeadlineDisposalDoesNotMakeCapturedFinalClosesExpired()
     {
         var clock = new Clock();

@@ -435,6 +435,8 @@ public sealed class LinuxWorkerUnitTests
     [InlineData("failed", "failed", 1, 0)]
     [InlineData("failed", "failed", 1, 1)]
     [InlineData("active", "exited", 1, 0)]
+    [InlineData("active", "exited", 2, 9)]
+    [InlineData("active", "exited", 3, 6)]
     [InlineData("inactive", "dead", 1, 1)]
     public void StartupClassifierRecognizesRecordedTerminalWithoutAcceptingTheExit(string state, string substate,
         int code, int status)
@@ -456,6 +458,8 @@ public sealed class LinuxWorkerUnitTests
             recipe.ClassifyStartup(terminal with { ControlGroup = string.Empty }));
         Assert.Equal(code, terminal.ExecMainCode);
         Assert.Equal(status, terminal.ExecMainStatus);
+        if (state == "active" && substate == "exited" && code is 2 or 3)
+            Assert.False(recipe.HasStopped(terminal));
         Assert.False(output.IsClosed);
         Assert.False(error.IsClosed);
     }
@@ -483,6 +487,8 @@ public sealed class LinuxWorkerUnitTests
             recipe.ClassifyStartup(pending with { ExecMainPid = 4001 }));
         Assert.Equal(LinuxWorkerStartupState.Terminal,
             recipe.ClassifyStartup(pending with { ExecMainPid = 4001, ExecMainCode = 1 }));
+        Assert.Equal(LinuxWorkerStartupState.Pending,
+            recipe.ClassifyStartup(pending with { ActiveState = "active", SubState = "exited", ExecMainPid = 4001 }));
     }
 
     /// <summary>The valid running neighbor reaches kernel capture; a mixed zero-main sample continues waiting.</summary>
@@ -592,9 +598,35 @@ public sealed class LinuxWorkerUnitTests
         Assert.Empty(samples);
     }
 
+    [Fact]
+    public async Task MonitorWaitRetriesMixedZeroMainNormalExitBeforeAcceptingConsistentTerminalSample()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var monitor = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var running = Running(recipe);
+        var mixed = running with { MainPid = 0, ExecMainCode = 1, ExecMainStatus = 0 };
+        var terminal = Exited(running, status: 0);
+        var samples = new Queue<LinuxUnitProperties>([mixed, terminal]);
+        var reads = 0;
+
+        var result = await LinuxWorkerProcess.WaitForNaturalTerminalAsync(recipe, running.MainPid, token =>
+        {
+            Assert.Equal(monitor.Token, token);
+            reads++;
+            return Task.FromResult(samples.Dequeue());
+        }, monitor.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Same(terminal, result);
+        Assert.Equal(2, reads);
+        Assert.Empty(samples);
+    }
+
     [Theory]
     [InlineData("running-replacement")]
     [InlineData("terminal-replacement")]
+    [InlineData("mixed-zero-main-replacement")]
     [InlineData("signal-exit")]
     public async Task MonitorWaitRejectsSamplesThatCannotBelongToTheOriginalNaturalExit(string mismatch)
     {
@@ -607,6 +639,7 @@ public sealed class LinuxWorkerUnitTests
         {
             "running-replacement" => running with { MainPid = running.MainPid + 1, ExecMainPid = running.MainPid + 1 },
             "terminal-replacement" => terminal with { ExecMainPid = terminal.ExecMainPid + 1 },
+            "mixed-zero-main-replacement" => running with { MainPid = 0, ExecMainCode = 1, ExecMainPid = running.ExecMainPid + 1 },
             "signal-exit" => terminal with { ActiveState = "failed", SubState = "failed", ExecMainCode = 2, ExecMainStatus = 9 },
             _ => throw new ArgumentOutOfRangeException(nameof(mismatch)),
         };

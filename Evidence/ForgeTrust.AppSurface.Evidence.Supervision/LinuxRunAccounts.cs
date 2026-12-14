@@ -415,13 +415,18 @@ internal sealed class LinuxRunAccounts
     /// <param name="quarantine">Permanently blocks reuse if cleanup cannot be confirmed.</param>
     /// <param name="token">The original caller token, sampled after cleanup to preserve terminal precedence.</param>
     /// <returns>The fixed cleanup failure, caller cancellation or preparation failure.</returns>
-    /// <remarks>The production caller supplies the original close operation and its independent cleanup allowance.</remarks>
+    /// <remarks>The production caller supplies the original close operation and its independent cleanup allowance.
+    /// If no generated name was reserved, there is no run-owned account to reconcile and that close is skipped.</remarks>
     internal static async Task<Exception> RollBackFailedPreparationAsync(LinuxRunAccountReservations reservations,
         LinuxAccountFailureLatch failures, LinuxAccountPreparationStage stage, Exception error,
         Func<CancellationToken, Task> close, Action quarantine, CancellationToken token)
     {
         failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error);
         reservations.MarkFailed();
+        if (reservations.ReverseCleanup().IsEmpty)
+            return token.IsCancellationRequested
+                ? new LinuxRunAccountCancelledException(token, failures.First)
+                : new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, failures.First);
         try { await close(CancellationToken.None).ConfigureAwait(false); }
         catch (Exception)
         {

@@ -56,47 +56,61 @@ internal static class LinuxProcessData
     internal const int MaximumCgroupBytes = 4096;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
-    /// <summary>Decodes one canonical Uid and Gid row; unrelated bounded status rows are not retained.</summary>
+    /// <summary>Reads canonical Uid and Gid rows without decoding unrelated process-name bytes.</summary>
     internal static (LinuxProcessIds Uids, LinuxProcessIds Gids) ParseStatus(ReadOnlySpan<byte> bytes)
     {
-        var text = Decode(bytes, MaximumStatusBytes);
+        if (bytes.IsEmpty || bytes.Length > MaximumStatusBytes || bytes[^1] != (byte)'\n')
+            throw LinuxProcessIdentity.Rejected();
+
         LinuxProcessIds? uids = null;
         LinuxProcessIds? gids = null;
-        var rows = text[..^1].Split('\n');
-        if (rows.Length > 512) throw LinuxProcessIdentity.Rejected();
-        foreach (var row in rows)
+        var content = bytes[..^1];
+        var rowCount = 1;
+        foreach (var value in content) if (value == (byte)'\n') rowCount++;
+        if (rowCount > 512) throw LinuxProcessIdentity.Rejected();
+
+        var offset = 0;
+        while (offset <= content.Length)
         {
-            var colon = row.IndexOf(':');
+            var remaining = content[offset..];
+            var newline = remaining.IndexOf((byte)'\n');
+            var row = newline < 0 ? remaining : remaining[..newline];
+            var colon = row.IndexOf((byte)':');
             if (colon < 1 || row.Length > 8192) throw LinuxProcessIdentity.Rejected();
             var name = row[..colon];
-            if (name.Equals("Uid", StringComparison.OrdinalIgnoreCase))
+            if (!name.SequenceEqual("Name"u8)) RequireStatusRowEncoding(row);
+            if (AsciiEqualsIgnoreCase(name, "uid"u8))
             {
-                if (name != "Uid" || uids is not null) throw LinuxProcessIdentity.Rejected();
+                if (!name.SequenceEqual("Uid"u8) || uids is not null) throw LinuxProcessIdentity.Rejected();
                 uids = ParseIds(row[(colon + 1)..]);
             }
-            else if (name.Equals("Gid", StringComparison.OrdinalIgnoreCase))
+            else if (AsciiEqualsIgnoreCase(name, "gid"u8))
             {
-                if (name != "Gid" || gids is not null) throw LinuxProcessIdentity.Rejected();
+                if (!name.SequenceEqual("Gid"u8) || gids is not null) throw LinuxProcessIdentity.Rejected();
                 gids = ParseIds(row[(colon + 1)..]);
             }
+
+            if (newline < 0) break;
+            offset += newline + 1;
         }
         return (uids ?? throw LinuxProcessIdentity.Rejected(), gids ?? throw LinuxProcessIdentity.Rejected());
     }
 
-    /// <summary>Decodes field 22 after the final ')' without interpreting or returning comm text.</summary>
+    /// <summary>Decodes field 22 after the final ')' without interpreting or decoding comm bytes.</summary>
     /// <remarks>Requires the complete 52-field Linux stat shape; signed unrelated fields remain valid.</remarks>
     internal static LinuxProcessStat ParseStat(ReadOnlySpan<byte> bytes)
     {
-        var text = Decode(bytes, MaximumStatBytes);
-        var firstSpace = text.IndexOf(' ');
-        var closing = text.LastIndexOf(')');
-        // Decode requires a final LF, so a found space always has a following character.
-        if (firstSpace < 1 || text[firstSpace + 1] != '('
-            || closing <= firstSpace + 1 || closing + 2 >= text.Length || text[closing + 1] != ' ')
+        if (bytes.IsEmpty || bytes.Length > MaximumStatBytes || bytes[^1] != (byte)'\n')
             throw LinuxProcessIdentity.Rejected();
-        var pid = Unsigned(text[..firstSpace]);
+        var firstSpace = bytes.IndexOf((byte)' ');
+        var closing = bytes.LastIndexOf((byte)')');
+        // The comm field is deliberately opaque; only the PID and fields after its final ')' are decoded.
+        if (firstSpace < 1 || firstSpace + 1 >= bytes.Length || bytes[firstSpace + 1] != (byte)'('
+            || closing <= firstSpace + 1 || closing + 2 >= bytes.Length || bytes[closing + 1] != (byte)' ')
+            throw LinuxProcessIdentity.Rejected();
+        var pid = Unsigned(bytes[..firstSpace]);
         if (pid is 0 or > int.MaxValue) throw LinuxProcessIdentity.Rejected();
-        var fields = text[(closing + 2)..^1].Split(' ');
+        var fields = Encoding.ASCII.GetString(bytes[(closing + 2)..^1]).Split(' ');
         if (fields.Length != 50 || fields[0].Length != 1 || !"RSDZTtXxKWPI".Contains(fields[0][0]))
             throw LinuxProcessIdentity.Rejected();
         for (var i = 1; i < fields.Length; i++)
@@ -240,18 +254,59 @@ internal static class LinuxProcessData
         if (actual != expected) throw LinuxProcessIdentity.Rejected();
     }
 
-    private static LinuxProcessIds ParseIds(string row)
+    private static LinuxProcessIds ParseIds(ReadOnlySpan<byte> row)
     {
-        var values = row.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-        if (values.Length != 4) throw LinuxProcessIdentity.Rejected();
-        return new(Unsigned(values[0]), Unsigned(values[1]), Unsigned(values[2]), Unsigned(values[3]));
+        Span<uint> values = stackalloc uint[4];
+        var count = 0;
+        var offset = 0;
+        while (offset < row.Length)
+        {
+            while (offset < row.Length && (row[offset] == (byte)' ' || row[offset] == (byte)'\t')) offset++;
+            if (offset == row.Length) break;
+            var end = offset;
+            while (end < row.Length && row[end] != (byte)' ' && row[end] != (byte)'\t') end++;
+            if (count == values.Length) throw LinuxProcessIdentity.Rejected();
+            values[count++] = Unsigned(row[offset..end]);
+            offset = end;
+        }
+        if (count != values.Length) throw LinuxProcessIdentity.Rejected();
+        return new(values[0], values[1], values[2], values[3]);
     }
 
-    private static uint Unsigned(string value)
+    private static uint Unsigned(ReadOnlySpan<byte> value)
     {
-        if (!Digits(value) || !uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number))
-            throw LinuxProcessIdentity.Rejected();
+        if (value.IsEmpty) throw LinuxProcessIdentity.Rejected();
+        uint number = 0;
+        foreach (var digit in value)
+        {
+            if (digit is < (byte)'0' or > (byte)'9') throw LinuxProcessIdentity.Rejected();
+            var valueDigit = (uint)(digit - (byte)'0');
+            if (number > (uint.MaxValue - valueDigit) / 10) throw LinuxProcessIdentity.Rejected();
+            number = number * 10 + valueDigit;
+        }
         return number;
+    }
+
+    private static bool AsciiEqualsIgnoreCase(ReadOnlySpan<byte> value, ReadOnlySpan<byte> lowercase)
+    {
+        if (value.Length != lowercase.Length) return false;
+        for (var index = 0; index < value.Length; index++)
+        {
+            var actual = value[index];
+            if (actual is >= (byte)'A' and <= (byte)'Z') actual = (byte)(actual + ('a' - 'A'));
+            if (actual != lowercase[index]) return false;
+        }
+        return true;
+    }
+
+    private static void RequireStatusRowEncoding(ReadOnlySpan<byte> row)
+    {
+        try
+        {
+            var text = Utf8.GetString(row);
+            if (text.Contains('\0') || text.Contains('\r')) throw LinuxProcessIdentity.Rejected();
+        }
+        catch (DecoderFallbackException) { throw LinuxProcessIdentity.Rejected(); }
     }
 
     private static bool Digits(ReadOnlySpan<char> value)

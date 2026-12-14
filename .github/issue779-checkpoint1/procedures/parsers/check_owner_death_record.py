@@ -9,6 +9,7 @@ TOP = {"schema", "case", "generation", "phase_line", "accepted_reply_committed",
        "termination", "pipes", "positive_files_before", "positive_files_after",
        "accounts", "workspace", "owner_death_outcome_preserved", "native_credit"}
 IDENTITY = {"pid", "starttime", "uid", "gid", "unit", "cgroup"}
+MAX_RECEIPT_BYTES = 65536
 
 def need(value, reason):
     if not value:
@@ -16,6 +17,22 @@ def need(value, reason):
 
 def shape(value, keys, reason):
     need(type(value) is dict and set(value) == keys, reason)
+
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        need(key not in result, "duplicate-json-key")
+        result[key] = value
+    return result
+
+def decode_receipt(raw):
+    return json.loads(raw, object_pairs_hook=reject_duplicate_keys)
+
+def read_receipt(path):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_RECEIPT_BYTES + 1)
+    need(len(raw) <= MAX_RECEIPT_BYTES, "receipt-size")
+    return raw
 
 def ident(value):
     shape(value, IDENTITY, "identity-shape")
@@ -104,6 +121,8 @@ def validate(record):
          and type(terminal["owner_exec_main_code"]) is int
          and terminal["owner_exec_main_code"] == 2
          and type(terminal["owner_exec_main_status"]) is int, "termination-time-and-signal")
+    need(terminal["from_activation_usec"] >= signal["from_activation_usec"],
+         "termination-before-signal")
     if case == "N13":
         need(terminal["owner_exec_main_status"] == 9, "n13-sigkill-required")
     else:
@@ -157,9 +176,8 @@ def validate(record):
 def main():
     try:
         need(len(sys.argv) == 2, "argument-count")
-        raw = Path(sys.argv[1]).read_bytes()
-        need(len(raw) <= 65536, "receipt-size")
-        validate(json.loads(raw))
+        raw = read_receipt(sys.argv[1])
+        validate(decode_receipt(raw))
     except (OSError, IndexError, json.JSONDecodeError, ValueError) as error:
         print(f"OWNER_DEATH_RECORD_REJECTED:{error}", file=sys.stderr)
         return 2

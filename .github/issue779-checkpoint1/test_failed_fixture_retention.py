@@ -1,12 +1,4 @@
-"""Actual failure-block orchestration and ordinary files; no native execution.
-
-The extracted statements are the live execute_case try/except/finally block,
-without its root prerequisites or success/acceptance path. Stub command outcomes
-model failures only. Reads and archive saves use the real bounded file helpers.
-"""
-
-import ast
-import copy
+"""Exercise the fixture runner's failure handling with stub commands and real private files."""
 import importlib.util
 import os
 from pathlib import Path
@@ -28,28 +20,8 @@ def load_bridge(family):
     return bridge, path
 
 
-def failure_block(bridge, path, namespace):
-    """Compile the exact live failure block, not a copied implementation."""
-    tree = ast.parse(path.read_text())
-    function = next(node for node in tree.body
-                    if isinstance(node, ast.FunctionDef) and node.name == "execute_case")
-    start = next(index for index, node in enumerate(function.body)
-                 if isinstance(node, ast.Assign)
-                 and ast.unparse(node.targets[0]) == "(fixture_error, archive)")
-    statements = function.body[start:start + 2]
-    if not isinstance(statements[1], ast.Try) or not statements[1].finalbody:
-        raise AssertionError("execute_case failure block changed")
-    wrapper = ast.parse("def invoke():\n    pass\n")
-    wrapper.body[0].body = copy.deepcopy(statements)
-    ast.fix_missing_locations(wrapper)
-    scope = dict(bridge.__dict__)
-    scope.update(namespace)
-    exec(compile(wrapper, str(path), "exec"), scope)
-    return scope["invoke"]
-
-
 class FailedFixtureRetentionTests(unittest.TestCase):
-    def exercise(self, family, *, save_failure=None, nonzero=False):
+    def exercise(self, family, *, save_failure=None, nonzero=False, budget=700):
         bridge, path = load_bridge(family)
         with tempfile.TemporaryDirectory(prefix="c1-failed-retention-") as temporary:
             root = Path(temporary).resolve()
@@ -67,7 +39,7 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                 target.write_bytes(sentinel)
             original = RuntimeError("original fixture failure")
             now = time.monotonic()
-            deadline = now + 120
+            deadline = now + budget
             calls, saves, write_fds = [], [], []
             primary = []
 
@@ -79,9 +51,11 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                     raise original
                 return 0, b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES=1\n"
 
+            need, save_archive = bridge.need, bridge.save_archive
+
             def checked_need(ok, category):
                 try:
-                    return bridge.need(ok, category)
+                    return need(ok, category)
                 except ValueError as error:
                     if category == "actual-fixture-exit":
                         primary.append(error)
@@ -95,22 +69,28 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                 saves.append((destination, data, deadline))
                 if save_failure == "expired":
                     with patch.object(bridge.time, "monotonic", return_value=deadline):
-                        return bridge.save_archive(destination, data, deadline=deadline)
+                        return save_archive(destination, data, deadline=deadline)
                 if save_failure == "io":
                     with patch.object(bridge.os, "write", side_effect=failed_write):
-                        return bridge.save_archive(destination, data, deadline=deadline)
-                return bridge.save_archive(destination, data, deadline=deadline)
+                        return save_archive(destination, data, deadline=deadline)
+                return save_archive(destination, data, deadline=deadline)
 
             runner = types.SimpleNamespace(run=run)
             native = types.SimpleNamespace(ROOT_PREFIX=[], root_deadline=repr)
-            invoke = failure_block(bridge, path, {
-                "context": {"generation": "a" * 32}, "case": family,
-                "output": output, "control": control, "reviewed": reviewed,
-                "fixture": ["--execute", "--reviewed-script-sha256", "b" * 64],
-                "runner": runner, "native": native, "deadline": deadline,
-                "time": types.SimpleNamespace(monotonic=lambda: now),
-                "save_archive": save, "need": checked_need,
-            })
+            def invoke():
+                with patch.object(bridge, "save_archive", side_effect=save), \
+                        patch.object(bridge, "need", side_effect=checked_need), \
+                        patch.object(bridge.time, "monotonic", return_value=now):
+                    bridge._run_fixture({"generation": "a" * 32, "selector": family}, native, runner,
+                                        ["--execute", "--reviewed-script-sha256", "b" * 64],
+                                        reviewed, control, output, deadline=deadline)
+
+            if budget <= 665:
+                with self.assertRaisesRegex(ValueError, "original-fixture-retention-reserve"):
+                    invoke()
+                self.assertEqual([], calls)
+                self.assertEqual([], saves)
+                return
             with self.assertRaises(ValueError if nonzero else RuntimeError) as caught:
                 invoke()
             self.assertIs(caught.exception, primary[0] if nonzero else original)
@@ -128,10 +108,13 @@ class FailedFixtureRetentionTests(unittest.TestCase):
             elif save_failure == "expired":
                 self.assertFalse(target.exists())
             else:
-                self.assertEqual(b"", target.read_bytes())
+                self.assertFalse(target.exists())
                 self.assertEqual(1, len(write_fds))
                 with self.assertRaises(OSError):
                     os.fstat(write_fds[0])
+
+    def test_insufficient_reserve_never_dispatches_or_collects(self):
+        self.exercise("slot", budget=665)
 
     def test_original_exception_is_rethrown_after_unchanged_bytes_are_saved(self):
         self.exercise("slot")

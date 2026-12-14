@@ -114,32 +114,70 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         }
     }
 
-    /// <summary>Attempts all acquired-resource closes while suppressing only recoverable cleanup errors.</summary>
+    /// <summary>Attempts all acquired-resource closes, suppressing recoverable errors and retaining the first fatal one.</summary>
     /// <param name="resources">The partially acquired handles and streams in the established cleanup order.</param>
-    /// <remarks>A fatal cleanup error remains visible; this helper creates no pipe or protected descriptor authority.</remarks>
+    /// <remarks>A fatal cleanup error is rethrown after all closes are attempted; this helper creates no pipe or protected descriptor authority.</remarks>
     internal static void CloseAcquiredResources(IReadOnlyList<IDisposable?> resources)
     {
         ArgumentNullException.ThrowIfNull(resources);
+        Exception? fatalFailure = null;
         foreach (var resource in resources)
         {
             try { resource?.Dispose(); }
             catch (Exception closeError) when (Recoverable(closeError)) { }
+            catch (Exception closeError) { fatalFailure ??= closeError; }
         }
+        if (fatalFailure is not null) ExceptionDispatchInfo.Capture(fatalFailure).Throw();
     }
 
-    /// <summary>Transfers an owned read handle to a 4096-byte buffered stream using the handle's actual mode.</summary>
+    /// <summary>Transfers the owned reader without altering the blocking write end.</summary>
     /// <param name="readHandle">An exclusively owned readable handle; the caller retains it if construction fails.</param>
     /// <returns>A read stream owning the same handle, without duplicating the native descriptor.</returns>
     /// <remarks>
-    /// The three-argument constructor derives asynchronous mode from the SafeFileHandle. A raw Unix
-    /// descriptor wrapped by SafeFileHandle is not marked asynchronous; forcing isAsync:true rejects it.
-    /// ReadAsync remains available on the derived-mode stream and the paired collector owns every read.
-    /// On Windows the constructor likewise follows the handle's mode; this helper does not change it.
-    /// This intentional wrapping seam creates no LinuxOutputPipes instance or native identity authority.
-    /// Production acquisition still validates platform, FIFO identity, access modes and CLOEXEC first.
+    /// Only Linux x64 uses the native nonblocking reader. The factory verifies platform, FIFO
+    /// identity, access modes and CLOEXEC before transfer. The portable test path retains the handle mode.
     /// </remarks>
-    internal static FileStream WrapOwnedRead(SafeFileHandle readHandle) =>
-        new(readHandle, FileAccess.Read, bufferSize: 4096);
+    internal static FileStream WrapOwnedRead(SafeFileHandle readHandle)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return new FileStream(readHandle, FileAccess.Read, bufferSize: 4096);
+
+        const int getFlags = 3, setFlags = 4, nonBlocking = 0x800;
+        var flags = Fcntl(readHandle, getFlags);
+        if (flags < 0 || SetFlags(readHandle, setFlags, flags | nonBlocking) < 0)
+            throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+        return new PipeReader(readHandle);
+    }
+
+    /// <summary>One owned read at a time. An open writer cannot strand a pump in a blocking syscall.</summary>
+    /// <remarks>The paired collector exclusively uses asynchronous reads. FileStream retains descriptor ownership.</remarks>
+    private sealed class PipeReader(SafeFileHandle handle) : FileStream(handle, FileAccess.Read, bufferSize: 1)
+    {
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            const int interrupted = 4, wouldBlock = 11;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = ReadAvailable(SafeFileHandle, buffer.Span);
+                if (count >= 0) return count;
+                var error = Marshal.GetLastPInvokeError();
+                if (error == interrupted) continue;
+                if (error != wouldBlock) throw new IOException("Worker output read failed.");
+                // Retry the same read under the original token. Only a kernel zero is EOF.
+                await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private static unsafe int ReadAvailable(SafeFileHandle reader, Span<byte> buffer)
+        {
+            fixed (byte* data = buffer)
+                return (int)ReadPipe(reader, data, (nuint)buffer.Length);
+        }
+    }
 
     /// <summary>Registers the one owned collector task before either pump can dispatch.</summary>
     /// <param name="token">Cancellation from the existing owner deadline/stop; no new timer is created.</param>
@@ -165,8 +203,8 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
 
     /// <summary>Closes local writes, joins the original collector, then closes both reads exactly once.</summary>
     /// <remarks>
-    /// Join the actual start and stop externally owned writers first. This can block while inherited writers
-    /// ignore cancellation. Concurrent calls share the same disposal task, including its sticky failure.
+    /// Join the actual start and stop externally owned writers first. Pump cancellation is a failure,
+    /// never an EOF. Concurrent calls share the same disposal task, including its sticky failure.
     /// </remarks>
     public ValueTask DisposeAsync() => Ownership.DisposeAsync();
 
@@ -249,6 +287,10 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     private static unsafe partial int Pipe2(int* descriptors, int flags);
     [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     private static partial int Fcntl(SafeFileHandle handle, int command);
+    [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static partial int SetFlags(SafeFileHandle handle, int command, int flags);
+    [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
+    private static unsafe partial nint ReadPipe(SafeFileHandle handle, byte* data, nuint count);
 }
 
 /// <summary>Portable owned-stream lifecycle primitive; it cannot construct or authenticate Linux pipes.</summary>

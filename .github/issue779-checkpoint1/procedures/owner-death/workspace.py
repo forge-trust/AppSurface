@@ -164,9 +164,10 @@ def copy_role(src, dst, nodes, deadline_ms):
              before.st_uid == 0 and before.st_gid == 0 and
              stat.S_IMODE(before.st_mode) == int(rec["mode"], 8), "copy-source-shape")
         infd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        outfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        h = hashlib.sha256(); total = 0
+        outfd = None
         try:
+            outfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            h = hashlib.sha256(); total = 0
             opened = os.fstat(infd)
             need(identity(before) == identity(opened), "copy-source-substitution")
             while True:
@@ -185,7 +186,11 @@ def copy_role(src, dst, nodes, deadline_ms):
             os.fchmod(outfd, 0o555 if int(rec["mode"],8) & 0o111 else 0o444)
             os.fsync(outfd)
         finally:
-            os.close(infd); os.close(outfd)
+            try:
+                os.close(infd)
+            finally:
+                if outfd is not None:
+                    os.close(outfd)
     for rel, rec in sorted(nodes["directories"].items(), key=lambda x: (-x[0].count("/"), x[0])):
         target = dst if rel == "." else dst / rel
         os.chown(target, 0, 0, follow_symlinks=False)
@@ -197,7 +202,10 @@ def verify_materialized(root, nodes, deadline_ms, allow_policy=False, policy_pat
     if allow_policy: expected.add("fixture-policy.json")
     dirs_expected = set(nodes["directories"])
     seen_f, seen_d = set(), set()
-    for base, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    def reject_walk_error(error):
+        raise Reject("sealed-tree-traversal") from error
+    for base, dirs, files in os.walk(root, topdown=True, followlinks=False,
+                                     onerror=reject_walk_error):
         check_deadline(deadline_ms)
         bp = Path(base); relbase = bp.relative_to(root).as_posix()
         if relbase == ".": relbase = "."

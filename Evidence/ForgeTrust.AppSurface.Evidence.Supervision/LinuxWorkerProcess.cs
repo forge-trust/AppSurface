@@ -334,7 +334,9 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// <param name="readUnit">Reads the original unit after owner, input and output checks.</param>
     /// <param name="token">The original monitor token used for each read and delay.</param>
     /// <returns>The matching terminal sample, which the caller still binds to its current owner.</returns>
-    /// <remarks>Control I/O separately rechecks the actual live process. Output, group and custody joins remain separate.</remarks>
+    /// <remarks>A mixed zero-main, normal-exit sample is reread after the unit poll interval because the two
+    /// systemd property interfaces may straddle the same exit. Control I/O separately rechecks the actual live
+    /// process. Output, group and custody joins remain separate.</remarks>
     internal static async Task<LinuxUnitProperties> WaitForNaturalTerminalAsync(LinuxWorkerUnit recipe, uint workerPid,
         Func<CancellationToken, Task<LinuxUnitProperties>> readUnit, CancellationToken token)
     {
@@ -346,7 +348,13 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                 if (facts.ExecMainPid != workerPid) throw LinuxSystemdBackend.InvalidControl();
                 return facts;
             }
-            if (!recipe.HasRunningMain(facts) || facts.MainPid != workerPid)
+            var runningMain = recipe.HasRunningMain(facts);
+            if (runningMain && facts.MainPid == workerPid)
+            {
+                await Task.Delay(UnitPollInterval, token).ConfigureAwait(false);
+                continue;
+            }
+            if (facts.MainPid != 0 || facts.ExecMainPid != workerPid || facts.ExecMainCode != 1)
                 throw LinuxSystemdBackend.InvalidControl();
             await Task.Delay(UnitPollInterval, token).ConfigureAwait(false);
         }
@@ -400,6 +408,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             waitForStoppedUnitAndGroup: WaitForStoppedUnitAndGroup,
             monitor: _settlement.Monitor,
             finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(_settlement.ObserveOutput) : null,
+            latchExecutionFailure: _settlement.Fail,
             disposeObservations: () => _observations?.Dispose(),
             sampleFinalState: SampleFinalStateAsync,
             backend: _backend,
@@ -440,15 +449,16 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// <param name="waitForStoppedUnitAndGroup">Joins the selected unit and its group after dispatch.</param>
     /// <param name="monitor">The original worker exit monitor.</param>
     /// <param name="finalizeOutput">Joins and closes both original output pumps.</param>
+    /// <param name="latchExecutionFailure">Latches monitor/output failure without converting it into incomplete pipe closure.</param>
     /// <param name="disposeObservations">Closes the original observation backend.</param>
     /// <param name="sampleFinalState">Reads the final authenticated unit and group state.</param>
     /// <param name="backend">The original backend, retained through final sampling.</param>
     /// <param name="checkAfterBackendClose">Checks pending-start settlement and the original owner after backend close.</param>
-    /// <returns>True only when all joins, closes and final checks complete successfully.</returns>
-    /// <remarks>This sequences existing operations. Its result grants no owner, worker, admission or custody capability.</remarks>
+    /// <returns>True only when physical joins, closes and final checks complete successfully.</returns>
+    /// <remarks>Output failure is latched separately from pipe closure. This result grants no owner, worker, admission or custody capability.</remarks>
     internal static async Task<bool> FinalizeWorkerResourcesAsync(bool dispatched,
         Func<Task> waitForStoppedUnitAndGroup, Task? monitor,
-        Func<Task<(bool Closed, bool Failed)>>? finalizeOutput, Action disposeObservations,
+        Func<Task<(bool Closed, bool Failed)>>? finalizeOutput, Action latchExecutionFailure, Action disposeObservations,
         Func<Task<(bool UnitJoined, bool GroupJoined)>> sampleFinalState, IDisposable? backend,
         Func<bool> checkAfterBackendClose)
     {
@@ -467,7 +477,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         }
 
         var (pipesClosed, outputFailed) = await JoinMonitorAndCloseOutputAsync(monitor, finalizeOutput).ConfigureAwait(false);
-        failed |= outputFailed;
+        if (outputFailed)
+        {
+            try { latchExecutionFailure(); }
+            catch { failed = true; }
+        }
         try { disposeObservations(); }
         catch { failed = true; unitJoined = false; }
 

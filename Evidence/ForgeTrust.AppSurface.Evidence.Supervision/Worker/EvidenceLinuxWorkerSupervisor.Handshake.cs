@@ -12,7 +12,9 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
         Socket socket, string socketPath, int brokerPid, long handshakeStarted, CancellationTokenSource handshakeDeadline,
         CancellationToken handshakeToken, CancellationToken cancellationToken)
     {
-        var response = await ExchangeHandshakeAsync(socket, brokerPid, handshakeToken).ConfigureAwait(false);
+        using var stream = new NetworkStream(socket, ownsSocket: false);
+        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(stream, () => RequireRootPeer(socket) == brokerPid);
+        var response = await ExchangeHandshakeAsync(socket, brokerPid, stream, frameReader, handshakeToken).ConfigureAwait(false);
         if (response.TryGetProperty("phase", out _))
         {
             // Only an already authenticated root can announce preparation. The first connect/read
@@ -25,7 +27,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
             using var preparationDeadline = new CancellationTokenSource(remaining);
             using var preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken, preparationDeadline.Token);
-            response = await ReadHandshakeResponseAsync(socket, brokerPid, preparationCancellation.Token).ConfigureAwait(false);
+            response = await frameReader.ReadAsync(preparationCancellation.Token).ConfigureAwait(false);
             ValidateWorkerAdmissionStart(response);
             remaining = WorkerPreparationRemaining(preparationAllowance,
                 TimeProvider.System.GetElapsedTime(handshakeStarted));
@@ -33,7 +35,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
                 ? remaining : EvidenceRunBudgetLimits.Admission);
             using var admissionCancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 preparationCancellation.Token, admissionDeadline.Token);
-            response = await ReadHandshakeResponseAsync(socket, brokerPid, admissionCancellation.Token).ConfigureAwait(false);
+            response = await frameReader.ReadAsync(admissionCancellation.Token).ConfigureAwait(false);
             return ParseAndBindReadyResponse(response, socket, socketPath, brokerPid,
                 handshakeStarted, preparationAllowance, admissionCancellation.Token);
         }
@@ -138,50 +140,60 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
             && descriptor.JobDeadlineUtc > utcNow);
     }
 
-    private static async Task<JsonElement> ExchangeHandshakeAsync(Socket socket, int brokerPid, CancellationToken token)
+    private static async Task<JsonElement> ExchangeHandshakeAsync(Socket socket, int brokerPid, NetworkStream stream,
+        EvidenceLinuxWorkerHandshakeFrameReader frameReader, CancellationToken token)
     {
         if (RequireRootPeer(socket) != brokerPid) throw InvalidWorkerDescriptor();
-        using var stream = new NetworkStream(socket, ownsSocket: false);
         await stream.WriteAsync(EvidenceCanonicalJson.Serialize(new { op = "ready" }), token).ConfigureAwait(false);
         await stream.WriteAsync(new byte[] { (byte)'\n' }, token).ConfigureAwait(false);
-        return await ReadHandshakeResponseAsync(socket, brokerPid, token).ConfigureAwait(false);
+        return await frameReader.ReadAsync(token).ConfigureAwait(false);
     }
 
-    private static async Task<JsonElement> ReadHandshakeResponseAsync(Socket socket, int brokerPid, CancellationToken token)
-    {
-        // Reading one bounded byte preserves the next phase even if root frames arrive in one packet.
-        // Artifact exchanges retain their separate existing bulk reader.
-        using var stream = new NetworkStream(socket, ownsSocket: false);
-        return await ReadHandshakeFrameAsync(stream, () => RequireRootPeer(socket) == brokerPid, token)
-            .ConfigureAwait(false);
-    }
+}
 
-    /// <summary>Reads one detached JSON frame while the original transport check remains valid.</summary>
-    /// <param name="stream">The caller-owned stream for observing the existing handshake.</param>
-    /// <param name="checkTransport">Checks continuity before and after each byte read.</param>
-    /// <param name="token">The original phase token or worker preparation allowance.</param>
-    /// <returns>The bounded decoded frame, leaving the next phase unread.</returns>
-    /// <remarks>The original socket caller supplies the live root-peer check. Decoded data conveys no authentication or admission.</remarks>
-    internal static async Task<JsonElement> ReadHandshakeFrameAsync(Stream stream, Func<bool> checkTransport, CancellationToken token)
+/// <summary>Reads bounded handshake frames in order while retaining bytes after each newline for the next phase.</summary>
+/// <remarks>The caller owns the stream and supplies the connected socket's live peer check. This reader grants no identity or admission.</remarks>
+internal sealed class EvidenceLinuxWorkerHandshakeFrameReader(Stream stream, Func<bool> checkTransport)
+{
+    private const int MaximumFrameBytes = 64 * 1024;
+    private readonly byte[] _buffer = new byte[8192];
+    private int _offset;
+    private int _count;
+
+    /// <summary>Reads the next bounded JSON frame without consuming any following frame bytes.</summary>
+    /// <param name="token">The original phase or job deadline token.</param>
+    /// <returns>Detached JSON data; the original caller remains responsible for phase validation and admission.</returns>
+    internal async Task<JsonElement> ReadAsync(CancellationToken token)
     {
         using var output = new MemoryStream();
-        var one = new byte[1];
-        while (output.Length < 64 * 1024)
+        while (true)
         {
             token.ThrowIfCancellationRequested();
-            if (!checkTransport() || await stream.ReadAsync(one, token).ConfigureAwait(false) != 1)
-                throw InvalidWorkerDescriptor();
-            if (!checkTransport()) throw InvalidWorkerDescriptor();
-            token.ThrowIfCancellationRequested();
-            if (one[0] == '\n')
+            if (!checkTransport()) throw InvalidWorkerHandshakeFrame();
+            if (_offset == _count)
             {
-                var response = EvidenceCanonicalJson.Deserialize<JsonElement>(output.ToArray(), 64 * 1024);
+                _count = await stream.ReadAsync(_buffer.AsMemory(), token).ConfigureAwait(false);
+                _offset = 0;
+                if (_count == 0 || !checkTransport()) throw InvalidWorkerHandshakeFrame();
                 token.ThrowIfCancellationRequested();
-                return response;
             }
-            output.WriteByte(one[0]);
+
+            var newline = Array.IndexOf(_buffer, (byte)'\n', _offset, _count - _offset);
+            var bytesToCopy = newline < 0 ? _count - _offset : newline - _offset;
+            if (bytesToCopy >= MaximumFrameBytes - output.Length)
+                throw InvalidWorkerHandshakeFrame();
+            output.Write(_buffer, _offset, bytesToCopy);
+            _offset += bytesToCopy;
+            if (newline < 0) continue;
+
+            _offset++;
+            var response = EvidenceCanonicalJson.Deserialize<JsonElement>(output.ToArray(), MaximumFrameBytes);
+            token.ThrowIfCancellationRequested();
+            if (!checkTransport()) throw InvalidWorkerHandshakeFrame();
+            return response;
         }
-        throw InvalidWorkerDescriptor();
     }
 
+    private static EvidenceAdmissionException InvalidWorkerHandshakeFrame() =>
+        new("ASEVD402", "The protected worker descriptor or acknowledgement is invalid.");
 }

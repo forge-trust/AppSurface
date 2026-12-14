@@ -58,6 +58,13 @@ class PublisherControls(unittest.TestCase):
         self.assertEqual(row["log_bytes"], len(raw))
         self.assertEqual((self.root / "build.log").stat().st_mode & 0o777, 0o600)
 
+    def test_log_failure_survives_delayed_process_group_settlement(self):
+        with patch.object(publisher.binding, "MAX_LOG", 1), \
+                patch.object(publisher, "group_absent", side_effect=[True, False, True]) as absent:
+            with self.assertRaisesRegex(publisher.binding.Rejected, "^build-log-limit$"):
+                self.invoke("print('too long')")
+            self.assertEqual(3, absent.call_count)
+
     def test_nonzero_exit_is_preserved_without_publishing_a_receipt(self):
         row = self.invoke("raise SystemExit(7)")
         self.assertEqual(row["exit"], 7)

@@ -30,7 +30,7 @@ negative_os_alias_declarations_initialize() {
     [[ $ordinal =~ ^[0-9]{1,2}$ ]] || fail alias-declaration-link-index
     ((10#$ordinal==seen)) || fail alias-declaration-link-index
     lexical "$path"
-    [[ -n $target && ${#target}<=4096 && ! $target =~ [[:cntrl:]] && $metadata =~ ^0:0:777:[0-9]+:[1-9][0-9]*$ ]] || fail alias-declaration-link
+    [[ -n $target && ${#target} -le 4096 && ! $target =~ [[:cntrl:]] && $metadata =~ ^0:0:777:[0-9]+:[1-9][0-9]*$ ]] || fail alias-declaration-link
     os_alias_link_paths+=("$path"); os_alias_link_targets+=("$target"); os_alias_link_metadata+=("$metadata")
     seen=$((seen+1))
    else fail alias-declaration-kind; fi

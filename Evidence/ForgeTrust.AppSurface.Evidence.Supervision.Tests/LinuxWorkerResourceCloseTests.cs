@@ -245,6 +245,7 @@ public sealed class LinuxWorkerResourceCloseTests
                 calls.Add("output");
                 return Task.FromResult((Closed: true, Failed: false));
             },
+            latchExecutionFailure: () => calls.Add("execution-failed"),
             disposeObservations: () => calls.Add("observations"),
             sampleFinalState: () =>
             {
@@ -278,7 +279,7 @@ public sealed class LinuxWorkerResourceCloseTests
     }
 
     [Fact]
-    public async Task ObservationCloseFailureStillRunsFinalSamplingAndRejectsSettlement()
+    public async Task FailedOutputLatchesExecutionFailureWithoutBlockingPhysicalSettlement()
     {
         var calls = new List<string>();
         using var backend = new DeadlineClose(() => calls.Add("backend-close"));
@@ -290,8 +291,47 @@ public sealed class LinuxWorkerResourceCloseTests
             finalizeOutput: () =>
             {
                 calls.Add("output");
+                return Task.FromResult((Closed: true, Failed: true));
+            },
+            latchExecutionFailure: () => calls.Add("execution-failed"),
+            disposeObservations: () => calls.Add("observations"),
+            sampleFinalState: () =>
+            {
+                calls.Add("sample");
+                return Task.FromResult((UnitJoined: true, GroupJoined: true));
+            },
+            backend: backend,
+            checkAfterBackendClose: () =>
+            {
+                calls.Add("check");
+                Assert.Throws<ObjectDisposedException>(() => _ = backend.Token);
+                return true;
+            });
+
+        Assert.True(settled);
+        Assert.Equal(["output", "execution-failed", "observations", "sample", "backend-close", "check"], calls);
+    }
+
+    [Fact]
+    public async Task ObservationCloseFailureStillRunsFinalSamplingAndRejectsSettlement()
+    {
+        var calls = new List<string>();
+        using var backend = new DeadlineClose(() => calls.Add("backend-close"));
+
+        var settled = await LinuxWorkerProcess.FinalizeWorkerResourcesAsync(
+            dispatched: false,
+            waitForStoppedUnitAndGroup: () =>
+            {
+                calls.Add("unit-group");
+                throw new InvalidOperationException("No dispatch should be joined.");
+            },
+            monitor: Task.CompletedTask,
+            finalizeOutput: () =>
+            {
+                calls.Add("output");
                 return Task.FromResult((Closed: true, Failed: false));
             },
+            latchExecutionFailure: () => calls.Add("execution-failed"),
             disposeObservations: () =>
             {
                 calls.Add("observations");

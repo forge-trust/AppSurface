@@ -6,6 +6,9 @@ namespace ForgeTrust.AppSurface.Evidence.Contracts;
 /// </summary>
 internal interface IEvidenceExecutionSupervisor : IEvidenceArmedWorker
 {
+    /// <summary>Gets whether the original process and deadline still permit final collection after admission closes.</summary>
+    bool HasCurrentCollectionLease { get; }
+
     /// <summary>Closes admission for new stages, child launches, and artifact writes.</summary>
     void CloseAdmission();
 
@@ -61,9 +64,10 @@ internal sealed class EvidenceWorkerExecution
     private readonly string _runId;
     private readonly List<Task> _ownedWork = [];
     private readonly List<Func<CancellationToken, ValueTask>> _disposers = [];
+    private Task? _stopAndJoinTask;
     private readonly long _startedAt;
     private long? _cleanupStartedAt;
-    private CancellationTokenSource? _activeStage;
+    private StageCancellationLifetime? _activeStage;
     private EvidenceWorkerTerminalCode _terminalCode;
     private Exception? _terminalException;
     private bool _admissionClosed;
@@ -75,6 +79,70 @@ internal sealed class EvidenceWorkerExecution
     private bool _collectionStarted;
     private bool _collectionCompleted;
     private readonly EvidenceAdmissionResult? _admission;
+
+    /// <summary>Keeps a stage token source alive while a reserved stop call cancels it outside lifecycle locks.</summary>
+    /// <remarks>Stage completion and stop cancellation release independent ownership claims; disposal occurs after both.</remarks>
+    internal sealed class StageCancellationLifetime
+    {
+        private readonly object _gate = new();
+        private readonly CancellationTokenSource _source;
+        private bool _stageReleased;
+        private bool _stopOwnsLifetime;
+        private bool _disposed;
+
+        /// <summary>Wraps the linked token source created for one admitted stage.</summary>
+        /// <param name="source">The original stage source, never shared with another stage.</param>
+        internal StageCancellationLifetime(CancellationTokenSource source) => _source = source;
+
+        /// <summary>Gets the stage's original cancellation token while its lifetime remains retained.</summary>
+        internal CancellationToken Token => _source.Token;
+
+        /// <summary>Reserves the source for the one stop sequence before cancellation is dispatched.</summary>
+        internal void AcquireStopLease()
+        {
+            lock (_gate)
+            {
+                if (_stageReleased || _stopOwnsLifetime || _disposed)
+                    throw new InvalidOperationException("Stage cancellation lifetime is no longer available.");
+                _stopOwnsLifetime = true;
+            }
+        }
+
+        /// <summary>Releases the stage's ownership and disposes only when no stop lease remains.</summary>
+        internal void ReleaseStage()
+        {
+            bool dispose;
+            lock (_gate)
+            {
+                _stageReleased = true;
+                dispose = MarkDisposedIfReleased();
+            }
+            if (dispose) _source.Dispose();
+        }
+
+        /// <summary>Cancels outside the lifecycle lock, then releases the stop's ownership even if callbacks fail.</summary>
+        internal void CancelAndReleaseStopLease()
+        {
+            try { _source.Cancel(); }
+            finally
+            {
+                bool dispose;
+                lock (_gate)
+                {
+                    _stopOwnsLifetime = false;
+                    dispose = MarkDisposedIfReleased();
+                }
+                if (dispose) _source.Dispose();
+            }
+        }
+
+        private bool MarkDisposedIfReleased()
+        {
+            if (!_stageReleased || _stopOwnsLifetime || _disposed) return false;
+            _disposed = true;
+            return true;
+        }
+    }
 
     /// <summary>Creates a lifecycle with a monotonic job allowance and bounded teardown settings.</summary>
     /// <param name="supervisor">An armed consumer supervisor whose run identity remains current.</param>
@@ -224,7 +292,7 @@ internal sealed class EvidenceWorkerExecution
             throw new ArgumentOutOfRangeException(nameof(deadline), "Stage deadline is outside its protected bound.");
         }
 
-        CancellationTokenSource? stageCancellation = null;
+        StageCancellationLifetime? stageCancellation = null;
         Task<T>? callbackTask = null;
         long stageStartedAt = 0;
         EvidenceWorkerTerminalCode rejectedCode = EvidenceWorkerTerminalCode.None;
@@ -247,7 +315,8 @@ internal sealed class EvidenceWorkerExecution
                 }
                 else
                 {
-                    stageCancellation = CancellationTokenSource.CreateLinkedTokenSource(callerCancellationToken);
+                    stageCancellation = new StageCancellationLifetime(
+                        CancellationTokenSource.CreateLinkedTokenSource(callerCancellationToken));
                     _activeStage = stageCancellation;
                     stageStartedAt = _timeProvider.GetTimestamp();
                     callbackTask = Task.Run(async () => await callback(stageCancellation.Token).ConfigureAwait(false), CancellationToken.None);
@@ -352,7 +421,7 @@ internal sealed class EvidenceWorkerExecution
             finally
             {
                 lock (_gate) if (ReferenceEquals(_activeStage, stageCancellation)) _activeStage = null;
-                stageCancellation!.Dispose();
+                stageCancellation!.ReleaseStage();
             }
         }
 
@@ -366,7 +435,7 @@ internal sealed class EvidenceWorkerExecution
         _ = callbackTask.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         lock (_gate) if (ReferenceEquals(_activeStage, stageCancellation)) _activeStage = null;
-        stageCancellation!.Dispose();
+        stageCancellation!.ReleaseStage();
         return (cause == EvidenceWorkerTerminalCode.CallerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, default);
     }
 
@@ -452,7 +521,7 @@ internal sealed class EvidenceWorkerExecution
         EvidenceWorkerTerminalCode terminalCodeAtCollectionStart;
         lock (_gate)
         {
-            if (!_ownedExitEstablished || !_cleanupFinished || _collectionStarted || JobRemaining < deadline || !HasCurrentArmedLease())
+            if (!_ownedExitEstablished || !_cleanupFinished || _collectionStarted || JobRemaining < deadline || !HasCurrentCollectionLease())
                 return (EvidenceWorkerStageOutcome.Rejected, default);
             _collectionStarted = true;
             terminalCodeAtCollectionStart = _terminalCode;
@@ -491,7 +560,7 @@ internal sealed class EvidenceWorkerExecution
             var value = await task.ConfigureAwait(false);
             lock (_gate)
             {
-                var stateAndLeaseAreCurrent = _terminalCode == terminalCodeAtCollectionStart && HasCurrentArmedLease();
+                var stateAndLeaseAreCurrent = _terminalCode == terminalCodeAtCollectionStart && HasCurrentCollectionLease();
                 if (Remaining(deadline, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
                 {
                     LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence collection deadline exceeded."));
@@ -523,29 +592,54 @@ internal sealed class EvidenceWorkerExecution
         }
     }
 
-    private async ValueTask StopAndJoinAsync(EvidenceWorkerTerminalCode? code, Exception? cause)
+    private ValueTask StopAndJoinAsync(EvidenceWorkerTerminalCode? code, Exception? cause)
     {
+        TaskCompletionSource completion;
         Task[] tasks;
         lock (_gate)
         {
             if (code is EvidenceWorkerTerminalCode terminalCode) LatchLocked(terminalCode, cause);
             if (_terminalCode != EvidenceWorkerTerminalCode.None) _admission?.LatchFailure();
             _admissionClosed = true;
-            if (_ownedExitEstablished) return;
+            if (_stopAndJoinTask is { } existing) return new ValueTask(existing);
+            if (_ownedExitEstablished) return ValueTask.CompletedTask;
             _cleanupStartedAt ??= _timeProvider.GetTimestamp();
             tasks = _ownedWork.ToArray();
+            completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stopAndJoinTask = completion.Task;
         }
 
+        _ = CompleteStopAndJoinAsync(completion, tasks);
+        return new ValueTask(completion.Task);
+    }
+
+    private async Task CompleteStopAndJoinAsync(TaskCompletionSource completion, Task[] tasks)
+    {
+        try
+        {
+            await StopAndJoinCoreAsync(tasks).ConfigureAwait(false);
+            completion.TrySetResult();
+        }
+        catch (OperationCanceledException error) { completion.TrySetCanceled(error.CancellationToken); }
+        catch (Exception error) { completion.TrySetException(error); }
+    }
+
+    private async Task StopAndJoinCoreAsync(Task[] tasks)
+    {
         var grace = Min(_stoppingAllowance, Min(CleanupRemaining, JobRemaining));
         if (grace <= TimeSpan.Zero) throw _fatalTermination("Evidence stopping budget exhausted.");
         var stopStartedAt = _timeProvider.GetTimestamp();
 
         var closeTask = Task.Run(_supervisor.CloseAdmission, CancellationToken.None);
-        CancellationTokenSource? activeStage;
-        lock (_gate) activeStage = _activeStage;
+        StageCancellationLifetime? activeStage;
+        lock (_gate)
+        {
+            activeStage = _activeStage;
+            activeStage?.AcquireStopLease();
+        }
         var cancelTask = activeStage is null
             ? Task.CompletedTask
-            : Task.Run(activeStage.Cancel, CancellationToken.None);
+            : Task.Run(activeStage.CancelAndReleaseStopLease, CancellationToken.None);
         using var stoppingCancellation = new CancellationTokenSource(grace, _timeProvider);
         if (!await WaitWithinStopDeadlineAsync(Task.WhenAll(closeTask, cancelTask), stopStartedAt, grace).ConfigureAwait(false))
         {
@@ -699,6 +793,9 @@ internal sealed class EvidenceWorkerExecution
     private static bool IsRecoverableException(Exception exception) => !IsFatalRuntimeException(exception)
         && exception is not EvidenceWorkerTestInterruptionException;
     private static TimeSpan Min(TimeSpan left, TimeSpan right) => left <= right ? left : right;
+    private bool HasCurrentCollectionLease() =>
+        _supervisor.HasCurrentCollectionLease && string.Equals(_supervisor.RunId, _runId, StringComparison.Ordinal);
+
     private bool HasCurrentArmedLease() => _supervisor.IsArmed && string.Equals(_supervisor.RunId, _runId, StringComparison.Ordinal);
 
     private static Exception FatalTermination(string message)

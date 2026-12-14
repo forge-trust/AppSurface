@@ -246,6 +246,127 @@ with socket.socket(socket.AF_UNIX) as stream:
         if len(data) >= 64: raise ValueError()
     sys.stdout.write(data.decode('ascii'))
 LAUNCHER_CLIENT_PY
+read -r -d '' OWNER_PIDFD_SIGNAL_CODE <<'OWNER_PIDFD_SIGNAL_PY' || :
+import os, select, signal, subprocess, sys, time
+
+def fail(reason):
+    raise ValueError(reason)
+
+def boottime():
+    if sys.platform != 'linux' or not hasattr(time, 'CLOCK_BOOTTIME'):
+        fail('boottime-unavailable')
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+def proc_identity(pid):
+    with open('/proc/' + str(pid) + '/stat', 'r', encoding='ascii') as stream:
+        text = stream.read(8192)
+    prefix, separator, tail = text.rpartition(')')
+    fields = tail.split()
+    if not separator or not prefix.startswith(str(pid) + ' (') or len(fields) <= 19:
+        fail('proc-stat-shape')
+    starttime = int(fields[19])
+    values = {}
+    with open('/proc/' + str(pid) + '/status', 'r', encoding='ascii') as stream:
+        for line in stream:
+            if line.startswith('Uid:') or line.startswith('Gid:'):
+                parts = line.split()
+                if len(parts) != 5 or parts[0] in values:
+                    fail('proc-id-shape')
+                values[parts[0]] = int(parts[2])
+    cgroups = []
+    with open('/proc/' + str(pid) + '/cgroup', 'r', encoding='ascii') as stream:
+        for line in stream:
+            parts = line.rstrip('\n').split(':', 2)
+            if len(parts) == 3 and parts[0] == '0':
+                cgroups.append(parts[2])
+    if starttime <= 0 or set(values) != {'Uid:', 'Gid:'} or len(cgroups) != 1:
+        fail('proc-identity-shape')
+    return starttime, values['Uid:'], values['Gid:'], cgroups[0]
+
+def unit_facts(unit, deadline):
+    properties = ('MainPID', 'ActiveState', 'SubState', 'Type', 'Restart',
+                  'RemainAfterExit', 'RuntimeMaxUSec', 'TimeoutStopUSec',
+                  'KillMode', 'SendSIGKILL', 'FinalKillSignal',
+                  'ActiveEnterTimestampMonotonic')
+    left = deadline - boottime()
+    if left <= 0:
+        fail('deadline')
+    args = ['/usr/bin/systemctl', 'show', unit]
+    for property in properties:
+        args.extend(('-p', property))
+    result = subprocess.run(args, capture_output=True, text=True, encoding='ascii',
+                            errors='strict', check=False, timeout=min(5, left))
+    if result.returncode != 0:
+        fail('systemd-query')
+    facts = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition('=')
+        if not separator or key not in properties or key in facts:
+            fail('systemd-facts-shape')
+        facts[key] = value
+    if set(facts) != set(properties):
+        fail('systemd-facts-incomplete')
+    return facts
+
+def main():
+    (owner_pid_text, owner_start_text, owner_uid_text, owner_gid_text, owner_cgroup,
+     worker_pid_text, worker_start_text, worker_uid_text, worker_gid_text, worker_cgroup,
+     generation, active_enter_text, case, deadline_text) = sys.argv[1:]
+    if not (generation and len(generation) == 32 and
+            all(char in '0123456789abcdef' for char in generation) and
+            case in ('N13', 'N14')):
+        fail('input-shape')
+    owner_pid, worker_pid = int(owner_pid_text), int(worker_pid_text)
+    owner_expected = (int(owner_start_text), int(owner_uid_text),
+                      int(owner_gid_text), owner_cgroup)
+    worker_expected = (int(worker_start_text), int(worker_uid_text),
+                      int(worker_gid_text), worker_cgroup)
+    active_enter = int(active_enter_text)
+    deadline = int(deadline_text) / 1000
+    owner_unit = 'appsurface-evidence-owner-' + generation + '.service'
+    worker_unit = 'appsurface-evidence-worker-' + generation + '.service'
+    if (owner_pid <= 0 or worker_pid <= 0 or owner_pid == worker_pid or active_enter <= 0
+            or owner_expected[0] <= 0 or worker_expected[0] <= 0
+            or owner_expected[1:3] != (0, 0)
+            or worker_expected[1] <= 0 or worker_expected[2] <= 0
+            or owner_cgroup != '/system.slice/' + owner_unit
+            or worker_cgroup != '/system.slice/' + worker_unit):
+        fail('identity-input')
+    signal_number = signal.SIGKILL if case == 'N13' else signal.SIGSTOP
+    pidfd = os.pidfd_open(owner_pid, 0)
+    try:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        def require_original_live():
+            if poller.poll(0):
+                fail('owner-exited-before-signal')
+            if boottime() >= deadline:
+                fail('deadline')
+        require_original_live()
+        if proc_identity(owner_pid) != owner_expected:
+            fail('owner-presignal-changed')
+        if proc_identity(worker_pid) != worker_expected:
+            fail('worker-presignal-changed')
+        owner = unit_facts(owner_unit, deadline)
+        worker = unit_facts(worker_unit, deadline)
+        if (owner['MainPID'] != owner_pid_text or owner['ActiveState'] != 'active'
+                or owner['SubState'] != 'running' or owner['Type'] != 'exec'
+                or owner['Restart'] != 'no' or owner['RemainAfterExit'] != 'no'
+                or owner['RuntimeMaxUSec'] not in ('2min', '120000000')
+                or owner['TimeoutStopUSec'] not in ('5s', '5000000')
+                or owner['KillMode'] != 'control-group' or owner['SendSIGKILL'] != 'yes'
+                or owner['FinalKillSignal'] != '9'
+                or owner['ActiveEnterTimestampMonotonic'] != active_enter_text
+                or worker['MainPID'] != worker_pid_text or worker['ActiveState'] != 'active'
+                or worker['SubState'] != 'running'):
+            fail('presignal-unit-changed')
+        require_original_live()
+        signal.pidfd_send_signal(pidfd, signal_number, None, 0)
+    finally:
+        os.close(pidfd)
+
+main()
+OWNER_PIDFD_SIGNAL_PY
 # BEGIN PREMEASUREMENT CLEANUP PROCEDURE
 cleanup_deadline_ms=0 cleanup_cgroup_root=/sys/fs/cgroup/system.slice
 cleanup_remaining_ms(){ local now; now=$(mono_ms) || return 1; ((now<cleanup_deadline_ms)) || return 1; printf '%s' "$((cleanup_deadline_ms-now))"; }
@@ -321,8 +442,16 @@ launcher_owner_start(){
  [[ ! -e $pidfile && ! -L $pidfile && ! -e $control && ! -L $control ]] || return 1
  /usr/bin/python3.12 -I -S -B -c "$LAUNCHER_OWNER_CODE" "$pidfile" "$control" "$ready" "$deadline" "$@" & launch_guard_pid=$!
  launch_owner_socket=$control; launch_pid=; launch_pgid=
- local now
+ local now guard_check guard_status
  while [[ ! -f $pidfile ]]; do
+  if cleanup_guard_exited; then
+   if [[ -f $pidfile && ! -L $pidfile ]]; then break; fi
+   guard_status=0; wait "$launch_guard_pid" || guard_status=$?; launch_guard_pid=
+   launch_status=$guard_status
+   printf 'LAUNCHER_GUARD_EXIT_BEFORE_PID:%d\n' "$guard_status" >&2
+   return 1
+  else guard_check=$?; fi
+  ((guard_check==1)) || return 1
   now=$(mono_ms) || return 1; ((now<deadline)) || return 1
   /bin/sleep .01
  done
@@ -529,7 +658,8 @@ runtime_show=$(field "$owner_facts" RuntimeMaxUSec); timeout_show=$(field "$owne
 runtime_usec=$(systemd_policy_usec RuntimeMaxUSec "$runtime_show") || fail owner-runtime-policy
 timeout_usec=$(systemd_policy_usec TimeoutStopUSec "$timeout_show") || fail owner-runtime-policy
 [[ $runtime_usec == 120000000 && $timeout_usec == 5000000 ]] || fail owner-runtime-policy
-# Immediate pre-signal reread binds PID/starttime/UID/GID/cgroup; signal exactly the owner PID.
+# Immediate pre-signal reread binds PID/starttime/UID/GID/cgroup before the pidfd helper
+# opens the owner handle and repeats all process and unit checks against that stable handle.
 read -r check_start check_uid check_gid check_cg < <(proc_facts "$owner_pid") || fail owner-presignal-reread
 [[ $check_start == "$owner_start" && $check_uid == "$owner_uid" && $check_gid == "$owner_gid" && $check_cg == "$owner_cg" ]] || fail owner-presignal-changed
 read -r worker_check_start worker_check_uid worker_check_gid worker_check_cg < <(proc_facts "$worker_pid") || fail worker-presignal-reread
@@ -538,9 +668,19 @@ owner_pre_facts=$(unit_sample "$owner") || fail owner-presignal-unit
 worker_pre_facts=$(unit_sample "$worker") || fail worker-presignal-unit
 [[ $(field "$owner_pre_facts" MainPID) == "$owner_pid" && $(field "$worker_pre_facts" MainPID) == "$worker_pid" && $(field "$owner_pre_facts" ActiveState) == active && $(field "$worker_pre_facts" ActiveState) == active ]] || fail presignal-unit-changed
 for property in RuntimeMaxUSec TimeoutStopUSec KillMode SendSIGKILL FinalKillSignal Restart RemainAfterExit ActiveEnterTimestampMonotonic; do [[ $(field "$owner_pre_facts" "$property") == "$(field "$owner_facts" "$property")" ]] || fail owner-policy-changed; done
-signal_start=$(mono_ms) || fail monotonic-clock
-if [[ $OWNER_DEATH_CASE == N13 ]]; then kill -KILL "$owner_pid" || fail owner-sigkill; else kill -STOP "$owner_pid" || fail owner-sigstop; fi
+if [[ $OWNER_DEATH_CASE == N13 ]]; then
+ bounded_exec /usr/bin/python3.12 -I -S -B -c "$OWNER_PIDFD_SIGNAL_CODE" \
+  "$owner_pid" "$owner_start" "$owner_uid" "$owner_gid" "$owner_cgroup" \
+  "$worker_pid" "$worker_start" "$worker_uid" "$worker_gid" "$worker_cgroup" \
+  "$G" "$active_enter_usec" "$OWNER_DEATH_CASE" "$work_end_ms" || fail owner-sigkill
+else
+ bounded_exec /usr/bin/python3.12 -I -S -B -c "$OWNER_PIDFD_SIGNAL_CODE" \
+  "$owner_pid" "$owner_start" "$owner_uid" "$owner_gid" "$owner_cgroup" \
+  "$worker_pid" "$worker_start" "$worker_uid" "$worker_gid" "$worker_cgroup" \
+  "$G" "$active_enter_usec" "$OWNER_DEATH_CASE" "$work_end_ms" || fail owner-sigstop
+fi
 signal_sent=1
+signal_start=$(mono_ms) || fail monotonic-clock
 signal_from_activation_usec=$((signal_start*1000-active_enter_usec)); ((signal_from_activation_usec>=0 && signal_from_activation_usec<runtime_usec)) || fail signal-outside-original-runtime
 # N14 sends no follow-up signal and creates no timer: wait for the already-running systemd
 # RuntimeMax/TimeoutStop/final-kill policy, within the original monotonic job bound.
@@ -572,8 +712,12 @@ for pid in "$owner_pid" "$worker_pid"; do pid_absent "$pid" || fail original-pro
 for unit in "$owner" "$worker"; do
  cg=/sys/fs/cgroup/system.slice/$unit
  if [[ -e $cg || -L $cg ]]; then [[ ! -L $cg && -r $cg/cgroup.events && $(bounded_exec awk '$1=="populated"{print $2}' "$cg/cgroup.events") == 0 ]] || fail cgroup-not-empty
- else [[ $(systemctl_bounded show "$unit" -p ControlGroup --value 2>/dev/null || :) == '' ]] || fail cgroup-disappearance-unbound; fi
+ else
+  control_group=$(systemctl_bounded show "$unit" -p ControlGroup --value 2>/dev/null) || fail cgroup-disappearance-query
+  [[ -z $control_group ]] || fail cgroup-disappearance-unbound
+ fi
 done
+elapsed_from_activation_usec=$(( $(mono_ms)*1000-active_enter_usec )); ((elapsed_from_activation_usec>=0 && elapsed_from_activation_usec<=runtime_usec+timeout_usec)) || fail original-deadline-exceeded
 # wait is the actual systemd-run EOF/join boundary; preserve its numeric status as data.
 cleanup_deadline_ms=$work_end_ms
 while :; do
@@ -599,7 +743,6 @@ IFS=: read -r wg_name _ worker_group_gid _ <<<"$worker_group"
 IFS=: read -r sg_name _ subject_group_gid _ <<<"$subject_group"
 IFS=: read -r rg_name _ results_group_gid _ <<<"$results_group"
 [[ $pw_name == "${names[0]}" && $subj_name == "${names[1]}" && $wg_name == "${names[0]}" && $sg_name == "${names[1]}" && $rg_name == "${names[2]}" && $worker_account_uid == "$worker_uid" && $worker_account_gid == "$worker_gid" && $worker_group_gid == "$worker_gid" && $subject_account_uid =~ ^[1-9][0-9]*$ && $subject_account_gid == "$subject_group_gid" && $results_group_gid =~ ^[1-9][0-9]*$ && $worker_account_uid != "$subject_account_uid" && $results_group_gid != "$worker_gid" && $results_group_gid != "$subject_group_gid" ]] || fail account-identity-binding
-elapsed_from_activation_usec=$(( $(mono_ms)*1000-active_enter_usec )); ((elapsed_from_activation_usec>=0 && elapsed_from_activation_usec<=runtime_usec+timeout_usec)) || fail original-deadline-exceeded
 measurement_done=1
 # Keep a bounded, nonsecret result record. Raw root output stays private and is not copied into JSON.
 bounded_exec jq -cnS \

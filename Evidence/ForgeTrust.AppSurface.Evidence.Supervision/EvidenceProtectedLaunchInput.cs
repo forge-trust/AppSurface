@@ -40,6 +40,10 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
     /// <summary>Gets the unexpired remainder of the original retained input lifetime.</summary>
     internal TimeSpan Remaining => _lifetime.Remaining;
 
+    /// <summary>Samples the original input remainder and its monotonic timestamp together.</summary>
+    /// <remarks>This reads the unchanged input deadline and cannot create a fresh allowance.</remarks>
+    internal (long StartedAt, TimeSpan Remaining) SampleRemaining() => _lifetime.SampleRemaining();
+
     /// <summary>Shares one monotonic deadline and sticky close/expiry state across all reads.</summary>
     /// <remarks>Holds no input, descriptor or owner. Only the private factory binds this to a deployment.</remarks>
     internal sealed class Lifetime(LinuxInputDeadline deadline)
@@ -53,15 +57,19 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
         /// <summary>Rejects closed or expired inputs without giving later reads a fresh allowance.</summary>
         internal TimeSpan Remaining
         {
-            get
-            {
-                if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _expired) != 0)
-                    throw LinuxProtectedDeployment.InvalidDeployment();
-                var remaining = Deadline.Allowance - TimeProvider.System.GetElapsedTime(Deadline.StartedAt);
-                if (remaining > TimeSpan.Zero) return remaining;
-                Interlocked.Exchange(ref _expired, 1);
+            get => SampleRemaining().Remaining;
+        }
+
+        /// <summary>Returns the same clock sample used to calculate the unchanged input deadline remainder.</summary>
+        internal (long StartedAt, TimeSpan Remaining) SampleRemaining()
+        {
+            if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _expired) != 0)
                 throw LinuxProtectedDeployment.InvalidDeployment();
-            }
+            var startedAt = TimeProvider.System.GetTimestamp();
+            var remaining = Deadline.Allowance - TimeProvider.System.GetElapsedTime(Deadline.StartedAt, startedAt);
+            if (remaining > TimeSpan.Zero) return (startedAt, remaining);
+            Interlocked.Exchange(ref _expired, 1);
+            throw LinuxProtectedDeployment.InvalidDeployment();
         }
 
         /// <summary>Closes further use before the first caller releases the original descriptors.</summary>

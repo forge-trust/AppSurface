@@ -9,7 +9,7 @@ bounded jq -e '
  (.files|type=="array" and length>0 and length<=4096) and
  (.elf|type=="array" and length>0 and length<=2048) and
  (.aliases|type=="array" and length<=64) and
- all(.files[]; keys==["path","sha256"] and (.path|path) and (.sha256|hash)) and
+ all(.files[]; keys==["path","sha256"] and (.path|path and (contains("\\")|not)) and (.sha256|hash)) and
  all(.elf[]; keys==["interpreter","path","resolved","sha256"] and (.path|path) and (.sha256|hash) and
   (.interpreter==null or (.interpreter|path)) and (.resolved|type=="array" and length<=128) and
   all(.resolved[];keys==["path","sha256","soname"] and (.path|path) and (.sha256|hash) and (.soname|type=="string" and test("^[A-Za-z0-9_.+-]{1,256}$")))) and

@@ -214,13 +214,16 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
     internal const int MaximumRequestLineBytes = EvidenceControlProtocol.MaximumRequestBytes;
     /// <summary>Checkpoint-one response line bound including LF; larger artifact replies are not yet supported.</summary>
     internal const int MaximumResponseLineBytes = 64 * 1024;
+    private const int ReadyForPreparationOrResponse = 0;
+    private const int PreparationComplete = 2;
+    private const int ReadyForResponseAfterAdmissionStart = 4;
+    private const int FinalResponseReserved = 5;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly Func<Memory<byte>, CancellationToken, ValueTask<int>> _readAsync;
     private readonly Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> _writeAsync;
     private readonly Action _close;
+    private int _writerState;
     private int _readAttempt;
-    private int _writeAttempt;
-    private int _preparationPhase;
     private int _validated;
     private int _readyValidated;
     private int _closeStarted;
@@ -301,31 +304,31 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
     /// <param name="token">Existing owner/job token; cancellation closes and joins original I/O.</param>
     /// <remarks>No callback, credential, deadline reset or admission capability is created by this portable framing seam.</remarks>
     internal Task WritePreparationAsync(long remainingJobMilliseconds, CancellationToken token) =>
-        WritePhaseAsync(0, remainingJobMilliseconds, token);
+        WritePhaseAsync(ReadyForPreparationOrResponse, remainingJobMilliseconds, token);
 
     /// <summary>Writes the single admission-start phase only after the original preparation frame completed.</summary>
     /// <param name="token">Existing owner/admission token; cancellation cannot detach an original write.</param>
-    internal Task WriteAdmissionStartAsync(CancellationToken token) => WritePhaseAsync(2, null, token);
+    internal Task WriteAdmissionStartAsync(CancellationToken token) => WritePhaseAsync(PreparationComplete, null, token);
 
 
     private async Task WritePhaseAsync(int expectedPhase, long? milliseconds, CancellationToken token)
     {
         try
         {
-            if (Volatile.Read(ref _validated) != 1 || Volatile.Read(ref _readyValidated) != 1 || Volatile.Read(ref _writeAttempt) != 0
-                || (expectedPhase == 0 && (milliseconds is null or <= 0 or > 3600000))
-                || Interlocked.CompareExchange(ref _preparationPhase, expectedPhase + 1, expectedPhase) != expectedPhase)
+            if (Volatile.Read(ref _validated) != 1 || Volatile.Read(ref _readyValidated) != 1
+                || (expectedPhase == ReadyForPreparationOrResponse && (milliseconds is null or <= 0 or > 3600000))
+                || Interlocked.CompareExchange(ref _writerState, expectedPhase + 1, expectedPhase) != expectedPhase)
                 throw Reject(ControlLineFailure.InvalidSequence);
             using var cancellation = token.Register(static state => ((SupervisionControlLineFraming)state!).Dispose(), this);
             token.ThrowIfCancellationRequested(); EnsureOpen();
-            var bytes = expectedPhase == 0
+            var bytes = expectedPhase == ReadyForPreparationOrResponse
                 ? EvidenceCanonicalJson.Serialize(new { ok = true, phase = "pre-admission", remaining_job_ms = milliseconds!.Value })
                 : EvidenceCanonicalJson.Serialize(new { ok = true, phase = "admission-start" });
             var frame = new byte[bytes.Length + 1]; bytes.CopyTo(frame, 0); frame[^1] = (byte)'\n';
             await _writeAsync(frame.AsMemory(), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested(); EnsureOpen();
-            // The two reservations accept only even states. No other writer can change this odd state.
-            Volatile.Write(ref _preparationPhase, expectedPhase + 2);
+            // One shared state reserves preparation, admission-start and final response writers atomically.
+            Volatile.Write(ref _writerState, expectedPhase + 2);
         }
         catch (Exception error) when (token.IsCancellationRequested && Recoverable(error))
         {
@@ -346,8 +349,7 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
     {
         try
         {
-            if (Volatile.Read(ref _validated) != 1 || Volatile.Read(ref _preparationPhase) is not (0 or 4)
-                || Interlocked.CompareExchange(ref _writeAttempt, 1, 0) != 0)
+            if (Volatile.Read(ref _validated) != 1 || !TryReserveFinalResponse())
                 throw Reject(ControlLineFailure.InvalidSequence);
             using var cancellation = cancellationToken.Register(static state => ((SupervisionControlLineFraming)state!).Dispose(), this);
             cancellationToken.ThrowIfCancellationRequested();
@@ -381,6 +383,16 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
         {
             if (Volatile.Read(ref _closeStarted) != 0)
                 await _closeCompleted.Task.ConfigureAwait(false);
+        }
+    }
+
+    private bool TryReserveFinalResponse()
+    {
+        while (true)
+        {
+            var state = Volatile.Read(ref _writerState);
+            if (state is not (ReadyForPreparationOrResponse or ReadyForResponseAfterAdmissionStart)) return false;
+            if (Interlocked.CompareExchange(ref _writerState, FinalResponseReserved, state) == state) return true;
         }
     }
 

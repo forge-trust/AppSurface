@@ -770,7 +770,8 @@ def validate_result(value, capture_raw):
     exact(value, ("schema", "source", "source_capture_sha256", "selector", "build_receipt_sha256",
                   "plan_sha256", "exit", "skipped", "cases", "native_acceptance"), "result-fields")
     capture = decode(capture_raw)
-    validate_capture(capture, capture["source"])
+    require(type(capture) is dict, "capture-fields")
+    validate_capture(capture, capture.get("source"))
     require(value["schema"] == "issue779-checkpoint1-result-v1"
             and value["source"] == capture["source"] and value["source_capture_sha256"] == digest(capture_raw)
             and value["selector"] in SELECTORS and value["native_acceptance"] is False,
