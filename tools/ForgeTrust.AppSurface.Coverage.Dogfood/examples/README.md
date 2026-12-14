@@ -70,6 +70,8 @@ dotnet run --project tools/ForgeTrust.AppSurface.Coverage.Dogfood \
   --attempt "$ATTEMPT"
 ```
 
+On Linux, the raw index and timings must come from an unfiltered run of the native projects, or pass a full-solution run through [`--solution-collection-root`](../README.md#linux-solution-collection) instead.
+
 Run this once per required native producer using that producer's real runner and artifacts. Each invocation demonstrates capture on its current host; it does not stand in for the full platform set or assert a platform pass.
 
 On the receiving job, provide the real complete primary report/timings and the downloaded native capture directories:

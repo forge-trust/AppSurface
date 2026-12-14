@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -12,7 +13,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the complete repository solution coverage workflow and closes its aggregate and optional patch gates.</summary>
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
-    private const string ProducerId = "solution-coverage";
+    private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
     private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];
@@ -55,12 +56,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var stage = "settings";
         try
         {
-            if (!Directory.Exists(root) || !File.Exists(Path.Join(root, "ForgeTrust.AppSurface.slnx"))
+            if (!Directory.Exists(root) || !File.Exists(RepositorySolution.PathIn(root))
                 || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
                 || !Path.IsPathFullyQualified(output) || !IsContained(output, coverage)
                 || (Directory.Exists(coverage) && Directory.EnumerateFileSystemEntries(coverage).Any()))
                 throw new InvalidOperationException("Invalid or non-fresh solution coverage paths.");
-            var expected = ReadInventory(Path.Join(root, "ForgeTrust.AppSurface.slnx"));
+            var expected = RepositorySolution.ReadTestProjects(root);
             if (expected.Count == 0) throw new InvalidDataException("The solution contains no test projects.");
             var nativeFanIn = !string.IsNullOrWhiteSpace(_settings.NativeCoverageDirectory);
             var nativeContract = _settings.NativeCoverageContractVersion;
@@ -119,6 +120,14 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             {
                 stage = "native-fan-in";
                 var fanInOutput = Path.Join(output, "coverage-fanin");
+                var nativeDirectoryNames = Directory.GetDirectories(_settings.NativeCoverageDirectory!)
+                    .Select(path => Path.GetFileName(path)!)
+                    .ToHashSet(StringComparer.Ordinal);
+                var expectedNativeProducers = NativeCoverageProducerInventory.Create(_settings.IncludeKeycloakNativeCoverage)
+                    .Select(producer => producer.Id)
+                    .ToHashSet(StringComparer.Ordinal);
+                if (!nativeDirectoryNames.SetEquals(expectedNativeProducers))
+                    throw new InvalidDataException("Native fan-in requires exactly the selected producer inventory.");
                 var run = selectedRun ?? ResolveWorkflowRun();
                 var dogfoodArgs = new List<string>
                 {
@@ -131,7 +140,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                     "--run-id", run.RunId, "--attempt", run.EvidenceAttempt,
                 };
                 if (nativeContract == 3)
-                    dogfoodArgs.AddRange(["--diff-policy-id", NativeCoverageProducerInventory.V3DiffPolicyId]);
+                    dogfoodArgs.AddRange(["--diff-policy-id", CoverageFanInPolicy.VisualBaselinePngDiffPolicyId]);
                 if (_settings.IncludeKeycloakNativeCoverage)
                 {
                     dogfoodArgs.AddRange(["--include-keycloak-native", "true", "--primary-compiler-symbols",
@@ -224,9 +233,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var coverage = Path.Join(Path.GetFullPath(_settings.OutputDirectory), "coverage");
-        var solution = PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx");
-        var expected = File.Exists(solution) ? ReadInventory(solution) : [];
-        if (expected.Count == 0
+        var expected = RepositorySolution.ReadTestProjects(root);
+        if (!File.Exists(RepositorySolution.PathIn(root)) || expected.Count == 0
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
@@ -260,13 +268,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         List<string> runArgs = installedCli is null
             ? [
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--",
+                "--configuration", "Release", "--", "coverage", "run", "--solution", RepositorySolution.PathIn(root),
+                "--output", coverage, "--configuration", "Release", "--parallelism", "2",
             ]
-            : [];
-        runArgs.AddRange([
-            "coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
-            "--output", coverage, "--configuration", "Release", "--parallelism", "2",
-            "--schedule", "longest-first"]);
+            : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
+                "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
+        runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
         runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, ExclusiveProjectPolicyPath)]);
@@ -316,9 +323,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (head != commit || status.Length != 0) throw new InvalidDataException("CI coverage requires the unchanged checked-out commit.");
     }
 
-    private static IReadOnlyList<string> ReadInventory(string solution) => CoverageSolutionTestProjects.Read(solution)
-        .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-
     private static CollectedCoverage ValidateCollectedOutputs(
         string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
@@ -329,7 +333,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new InvalidDataException("The merged solution coverage report is missing.");
         return new(report, timings);
     }
-
     private static void ValidateTimings(string path, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
         using var document = ReadJson(path, 16 * 1024 * 1024, cancellationToken);
@@ -463,7 +466,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             || diff.GetProperty("headCommit").GetString() != commit
             || !IsRepositoryCommit(diff.GetProperty("mergeBaseCommit").GetString()))
             throw new InvalidDataException("Native v3 patch proof is not bound to the requested base and head.");
-        if (diff.GetProperty("diffPolicyId").GetString() != NativeCoverageProducerInventory.V3DiffPolicyId
+        if (diff.GetProperty("diffPolicyId").GetString() != CoverageFanInPolicy.VisualBaselinePngDiffPolicyId
             || diff.GetProperty("diffSha256").GetString() != receipt.GetProperty("diffSha256").GetString())
             throw new InvalidDataException("Native v3 diff metadata does not bind the required diff policy and accepted patch.");
 
@@ -543,7 +546,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         };
     }
 
-    private static bool IsRepositoryCommit(string? value) => value is { Length: 40 }
+    /// <summary>Checks the lowercase SHA-1 spelling that native capture contract 3 pins.</summary>
+    internal static bool IsRepositoryCommit(string? value) => value is { Length: 40 }
         && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     private static async Task WriteNewFileAsync(string path, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)

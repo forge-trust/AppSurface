@@ -116,7 +116,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             var proofRoot = TestPathUtils.PathUnder(scratch, "proof");
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var result = await ValidationProgram.RunAsync(
-                ["--operation", "reuse-package-proof", "--feed", feed, "--version", "0.1.0-test",
+                ["reuse-package-proof", "--feed", feed, "--version", "0.1.0-test",
                     "--output", proofRoot, "--dotnet", TestDotnetHost.ResolveExisting(), "--source-commit",
                     "0123456789abcdef0123456789abcdef01234567"], deadline.Token);
 
@@ -134,7 +134,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
+    [PinnedSdkFact]
     public async Task ActualPackedConsumersRestoreTheOriginalReportsAndSkipWarmHostStartup()
     {
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
@@ -169,7 +169,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
 
             progress?.Record("consumer-proof", "started");
             var result = await ValidationProgram.RunAsync(
-                ["--operation", "reuse-package-proof", "--feed", feed, "--version", version,
+                ["reuse-package-proof", "--feed", feed, "--version", version,
                     "--output", proofRoot, "--dotnet", dotnet, "--source-commit", commit], deadline.Token);
             progress?.Record("consumer-proof", "completed", result);
             var reportPath = TestPathUtils.PathUnder(proofRoot, "proof.json");
@@ -191,6 +191,18 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
                 NativeEvidenceTestDirectory.Delete(scratch);
             }
             else output.WriteLine("Retained packed consumer diagnostics: " + scratch);
+        }
+    }
+
+    /// <summary>Skips the exact-SDK proof on contributor hosts without the pinned version, but never in GitHub Actions.</summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class PinnedSdkFactAttribute : FactAttribute
+    {
+        public PinnedSdkFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true"
+                && !TestSdkSelection.HasPinnedSdk(TestDotnetHost.ResolveExisting()))
+                Skip = "Requires the exact SDK version pinned in global.json; newer SDKs are rejected by design.";
         }
     }
 

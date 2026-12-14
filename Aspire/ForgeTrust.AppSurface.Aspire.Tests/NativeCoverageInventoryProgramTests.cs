@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -11,9 +12,9 @@ public sealed class NativeCoverageInventoryProgramTests
     [Theory]
     [InlineData(false, 3)]
     [InlineData(true, 5)]
-    public async Task InventoryOperationWritesSelectedClosedProducerSet(bool includeKeycloak, int expectedCount)
+    public async Task InventoryCommandWritesSelectedClosedProducerSet(bool includeKeycloak, int expectedCount)
     {
-        var args = new List<string> { "--operation", "native-coverage-inventory" };
+        var args = new List<string> { "native-coverage-inventory" };
         if (includeKeycloak) args.AddRange(["--include-keycloak-native", "true"]);
 
         var invocation = await InvokeAsync(args.ToArray());
@@ -103,36 +104,46 @@ public sealed class NativeCoverageInventoryProgramTests
     }
 
     [Theory]
-    [InlineData("--include-keycloak-native", "false")]
-    [InlineData("--unexpected-option", "value")]
-    [InlineData("--operation", "native-coverage-inventory")]
-    public async Task InventoryOperationRejectsInvalidOrAmbiguousArguments(string option, string value)
+    [InlineData("bare-option")]
+    [InlineData("false-value")]
+    [InlineData("unknown-option")]
+    [InlineData("duplicate-option")]
+    public async Task InventoryCommandRejectsInvalidOrAmbiguousArguments(string scenario)
     {
-        var invocation = await InvokeAsync(["--operation", "native-coverage-inventory", option, value]);
+        var args = new List<string> { "native-coverage-inventory" };
+        switch (scenario)
+        {
+            case "bare-option":
+                args.Add("--include-keycloak-native");
+                break;
+            case "false-value":
+                args.AddRange(["--include-keycloak-native", "false"]);
+                break;
+            case "unknown-option":
+                args.AddRange(["--unexpected-option", "value"]);
+                break;
+            case "duplicate-option":
+                args.AddRange(["--include-keycloak-native", "true", "--include-keycloak-native", "true"]);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
 
-        Assert.Equal(1, invocation.ExitCode);
-        Assert.Empty(invocation.StandardOutput);
-        Assert.Contains("Validation failed: ArgumentException.", invocation.StandardError, StringComparison.Ordinal);
+        var invocation = await InvokeAsync(args.ToArray());
+
+        Assert.Equal(2, invocation.ExitCode);
+        if (scenario is "unknown-option" or "duplicate-option")
+            Assert.Contains("USAGE", invocation.StandardOutput, StringComparison.Ordinal);
+        else
+            Assert.Empty(invocation.StandardOutput);
+        Assert.NotEmpty(invocation.StandardError);
     }
 
     private static async Task<InvocationResult> InvokeAsync(string[] args)
     {
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        var originalOutput = System.Console.Out;
-        var originalError = System.Console.Error;
-        try
-        {
-            System.Console.SetOut(output);
-            System.Console.SetError(error);
-            var exitCode = await Program.RunAsync(args);
-            return new InvocationResult(exitCode, output.ToString(), error.ToString());
-        }
-        finally
-        {
-            System.Console.SetOut(originalOutput);
-            System.Console.SetError(originalError);
-        }
+        using var console = new FakeInMemoryConsole();
+        var exitCode = await Program.RunAsync(args, console: console);
+        return new InvocationResult(exitCode, console.ReadOutputString(), console.ReadErrorString());
     }
 
     private sealed record InvocationResult(int ExitCode, string StandardOutput, string StandardError);

@@ -119,7 +119,12 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
 
         Assert.True(selection.RootElement.GetProperty("requiresCoverage").GetBoolean());
         Assert.Equal(expected, selection.RootElement.GetProperty("requiresKeycloakNativeCoverage").GetBoolean());
-        if (expected) Assert.True(selection.RootElement.GetProperty("requiresNativeCoverage").GetBoolean());
+        if (expected)
+        {
+            Assert.True(selection.RootElement.GetProperty("requiresNativeCoverage").GetBoolean());
+            Assert.True(selection.RootElement.GetProperty("requiresSolutionCoverage").GetBoolean());
+            Assert.False(selection.RootElement.GetProperty("requiresScopedCoverage").GetBoolean());
+        }
         var coverage = Assert.Single(planned.Plan.Profile.Producers);
         Assert.Equal(new EvidenceCoverageGateRequirements(95, 85, 95, 85, "codecov", 0.5m), coverage.CoverageGate);
     }
@@ -244,7 +249,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             new NormalizedDiffPath("docs/feature-guide.md", "renamed", "src/feature.cs"),
         ]);
         var output = NewPath("rename-plan");
-        var options = PlanOptions(paths, CheckedInPolicyPath, output);
+        var options = PlanRequest(paths, CheckedInPolicyPath, output);
 
         await RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None);
 
@@ -256,8 +261,10 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     [Fact]
     public async Task TestOnlyCodeSelectsCoverageAndMixedCoveragePackageUnionIsDeterministic()
     {
-        var test = await PlanAsync(["Aspire/ForgeTrust.AppSurface.Aspire.Tests/ExampleTests.cs"]);
+        var test = await PlanAsync(["tests/Coverage.Tests/ExampleTests.cs"]);
         Assert.Equal(["solution-coverage"], test.Plan.Profile.Producers.Select(producer => producer.Id));
+        var routedTest = await PlanAsync(["Aspire/ForgeTrust.AppSurface.Aspire.Tests/ExampleTests.cs"]);
+        Assert.Equal(["scoped-tests-aspire-tests"], routedTest.Plan.Profile.Producers.Select(producer => producer.Id));
 
         var first = await PlanAsync(["src/new-feature.cs", "docs/guide.md"]);
         var second = await PlanAsync(["docs/guide.md", "src/new-feature.cs"]);
@@ -328,7 +335,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var currentPolicy = await WritePolicyAsync(currentPolicyDowngrade);
         var currentPathFile = await WritePathsAsync(currentPaths);
         await Assert.ThrowsAsync<InvalidOperationException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(currentPathFile, currentPolicy, NewPath("policy-current-plan")), CancellationToken.None));
+            PlanRequest(currentPathFile, currentPolicy, NewPath("policy-current-plan")), CancellationToken.None));
 
         var previousPolicyDowngrade = policy with
         {
@@ -339,7 +346,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             new NormalizedDiffPath("docs/moved-guide.md", "renamed", PolicyPath),
         ]);
         await Assert.ThrowsAsync<InvalidOperationException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(previousPathFile, previousPolicy, NewPath("policy-previous-plan")), CancellationToken.None));
+            PlanRequest(previousPathFile, previousPolicy, NewPath("policy-previous-plan")), CancellationToken.None));
     }
 
     [Fact]
@@ -348,7 +355,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var paths = await WritePathsAsync([]);
 
         await Assert.ThrowsAsync<EvidencePlanningException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(paths, CheckedInPolicyPath, NewPath("empty-plan")), CancellationToken.None));
+            PlanRequest(paths, CheckedInPolicyPath, NewPath("empty-plan")), CancellationToken.None));
     }
 
     [Fact]
@@ -358,12 +365,12 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
 
         var emptyConservative = await WritePolicyAsync(ReadCheckedInPolicy() with { ConservativeProfileId = "no-evidence" });
         await Assert.ThrowsAsync<EvidencePlanningException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(paths, emptyConservative, NewPath("invalid-policy-plan")), CancellationToken.None));
+            PlanRequest(paths, emptyConservative, NewPath("invalid-policy-plan")), CancellationToken.None));
 
         var unknownProducer = RenameProducerEverywhere(ReadCheckedInPolicy(), "packed-storage", "future-native-producer");
         var unknownProducerPath = await WritePolicyAsync(unknownProducer);
         await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(paths, unknownProducerPath, NewPath("unknown-producer-plan")), CancellationToken.None));
+            PlanRequest(paths, unknownProducerPath, NewPath("unknown-producer-plan")), CancellationToken.None));
 
         var policy = ReadCheckedInPolicy();
         var weakenedProfiles = policy.Profiles.Select(profile => profile.Id == "storage"
@@ -372,7 +379,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var weakened = await WritePolicyAsync(policy with { Profiles = weakenedProfiles });
         var storagePaths = await WritePathsAsync([new NormalizedDiffPath(StoragePath)]);
         await Assert.ThrowsAsync<InvalidOperationException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(storagePaths, weakened, NewPath("weakened-plan")), CancellationToken.None));
+            PlanRequest(storagePaths, weakened, NewPath("weakened-plan")), CancellationToken.None));
     }
 
     [Fact]
@@ -387,7 +394,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var paths = await WritePathsAsync([new NormalizedDiffPath("src/new-feature.cs")]);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => RepositoryEvidenceWorkflow.RunAsync(
-            PlanOptions(paths, narrowedPolicy, NewPath("narrowed-conservative-plan")), CancellationToken.None));
+            PlanRequest(paths, narrowedPolicy, NewPath("narrowed-conservative-plan")), CancellationToken.None));
     }
 
     [Fact]
@@ -395,7 +402,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     {
         var paths = await WritePathsAsync([new NormalizedDiffPath("README.md")]);
         var output = NewPath("local-plan-rejected");
-        var options = PlanOptions(paths, CheckedInPolicyPath, output);
+        var options = PlanRequest(paths, CheckedInPolicyPath, output);
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(
             _ => Task.CompletedTask, new LocalEvidenceOutput.ManagedRun(null));
 
@@ -431,9 +438,11 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             Assert.Equal(EvidenceClaimKind.ObservationOnly, staged.ClaimKind);
             Assert.Equal(EvidenceClaimEligibility.Informational, staged.Eligibility);
         }, managedRun);
-        var options = WorkflowOptions("run", paths, CheckedInPolicyPath,
-            ("--plan", TestPathUtils.PathUnder(planned.Output, RepositoryEvidenceOutputLayout.PlanFileName)),
-            ("--output", output));
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, RepositoryEvidenceOutputLayout.PlanFileName),
+            Output = output,
+        };
 
         var candidate = await RepositoryEvidenceWorkflow.RunLocalAsync(options, CancellationToken.None, execution);
 
@@ -630,14 +639,19 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Equal("no-evidence", planned.Plan.Profile.Id);
 
         var runOutput = NewPath("no-evidence-run");
-        var runOptions = WorkflowOptions("run", paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")),
-            ("--output", runOutput));
+        var runOptions = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = runOutput,
+        };
         if (collectionOptions)
         {
-            runOptions["--coverage-collection"] = NewPath("unused-collection");
-            runOptions["--coverage-schedule-timings"] = NewPath("unused-timings.json");
-            runOptions["--evidence-attempt"] = "1";
+            runOptions = runOptions with
+            {
+                CoverageCollection = NewPath("unused-collection"),
+                CoverageScheduleTimings = NewPath("unused-timings.json"),
+                EvidenceAttempt = 1,
+            };
         }
         Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(runOptions, CancellationToken.None));
         var manifestPath = Path.Join(runOutput, "evidence-manifest.json");
@@ -645,24 +659,30 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, manifest.ClaimKind);
         Assert.Empty(manifest.ProducerResults);
 
-        var verifyOptions = WorkflowOptions("verify", paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")),
-            ("--manifest", manifestPath),
-            ("--artifact-root", Path.Join(runOutput, "artifacts")));
+        var verifyOptions = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Verify, CheckedInPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Manifest = manifestPath,
+            ArtifactRoot = TestPathUtils.PathUnder(runOutput, "artifacts"),
+        };
         Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(verifyOptions, CancellationToken.None));
 
         var changedPaths = await WritePathsAsync([new NormalizedDiffPath("docs/another-guide.md")]);
-        var mismatchedPlanOptions = WorkflowOptions("run", changedPaths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")),
-            ("--output", NewPath("changed-diff-run")));
+        var mismatchedPlanOptions = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, changedPaths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = NewPath("changed-diff-run"),
+        };
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RepositoryEvidenceWorkflow.RunAsync(mismatchedPlanOptions, CancellationToken.None));
 
         var changedPolicyPath = await WritePolicyAsync(ReadCheckedInPolicy() with { Version = "1.0.1" });
-        var driftedPolicyOptions = WorkflowOptions("verify", paths, changedPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")),
-            ("--manifest", manifestPath),
-            ("--artifact-root", Path.Join(runOutput, "artifacts")));
+        var driftedPolicyOptions = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Verify, changedPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Manifest = manifestPath,
+            ArtifactRoot = TestPathUtils.PathUnder(runOutput, "artifacts"),
+        };
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RepositoryEvidenceWorkflow.RunAsync(driftedPolicyOptions, CancellationToken.None));
     }
@@ -679,11 +699,13 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Equal(["package-checks", "solution-coverage"],
             planned.Plan.Profile.Producers.Select(producer => producer.Id).Order(StringComparer.Ordinal));
         var output = NewPath("minimal-repository-run");
-        var options = WorkflowOptions("run", paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")),
-            ("--output", output),
-            ("--repository", repository),
-            ("--dotnet", TestDotnetHost.Resolve()));
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            Repository = repository,
+            Dotnet = TestDotnetHost.Resolve(),
+        };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
 
@@ -722,16 +744,18 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var paths = await WritePathsAsync([new NormalizedDiffPath(sourcePath)]);
         var planned = await PlanAsync(paths, CheckedInPolicyPath, "native");
         var output = NewPath("invalid-package-run");
-        var options = WorkflowOptions("run", paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")),
-            ("--output", output),
-            ("--scope", "native"),
-            ("--package", Path.Join(_temporaryRoot, "missing-candidate.nupkg")),
-            ("--version", "1.0.0-test"),
-            ("--source-commit", "test-source"),
-            ("--dotnet", ExistingProcessPath()),
-            ("--repository", _repository),
-            ("--scratch-parent", _temporaryRoot));
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            Scope = "native",
+            Package = TestPathUtils.PathUnder(_temporaryRoot, "missing-candidate.nupkg"),
+            PackageVersion = "1.0.0-test",
+            SourceCommit = new string('a', 40),
+            Dotnet = ExistingProcessPath(),
+            Repository = _repository,
+            ScratchParent = _temporaryRoot,
+        };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
@@ -817,20 +841,6 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     }
 
     [Fact]
-    public async Task RunAsync_RejectsUnknownOperationAndUnsupportedOption()
-    {
-        var paths = await WritePathsAsync([new NormalizedDiffPath("README.md")]);
-        var invalidOperation = WorkflowOptions("publish", paths, CheckedInPolicyPath);
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            RepositoryEvidenceWorkflow.RunAsync(invalidOperation, CancellationToken.None));
-
-        var unsupported = PlanOptions(paths, CheckedInPolicyPath, NewPath("unsupported-option-plan"));
-        unsupported["--unexpected"] = "value";
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            RepositoryEvidenceWorkflow.RunAsync(unsupported, CancellationToken.None));
-    }
-
-    [Fact]
     public async Task PlanningPreflight_RejectsCancellationMissingOptionsAndExistingOutput()
     {
         var paths = await WritePathsAsync([new NormalizedDiffPath("README.md")]);
@@ -838,18 +848,18 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Directory.CreateDirectory(output);
         var sentinel = Path.Join(output, "sentinel.txt");
         await File.WriteAllTextAsync(sentinel, "preserve");
-        var options = PlanOptions(paths, CheckedInPolicyPath, output);
-        await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+        var options = PlanRequest(paths, CheckedInPolicyPath, output);
+        await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         Assert.Equal("preserve", await File.ReadAllTextAsync(sentinel));
         Assert.Single(Directory.EnumerateFiles(output));
 
-        options["--output"] = NewPath("cancelled-output");
+        options = options with { Output = NewPath("cancelled-output") };
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         await Assert.ThrowsAsync<OperationCanceledException>(() => RepositoryEvidenceWorkflow.RunAsync(options, cancellation.Token));
-        Assert.False(Directory.Exists(options["--output"]));
-        options.Remove("--policy");
-        await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+        Assert.False(Directory.Exists(options.Output));
+        options = options with { Policy = " " };
+        await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
     }
 
     [Fact]
@@ -858,10 +868,13 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var paths = await WritePathsAsync([new NormalizedDiffPath(StoragePath)]);
         var planned = await PlanAsync(paths, CheckedInPolicyPath);
         var output = NewPath("missing-dotnet-output");
-        var options = WorkflowOptions("run", paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")), ("--output", output),
-            ("--dotnet", NewPath("missing-dotnet")));
-        await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            Dotnet = NewPath("missing-dotnet"),
+        };
+        await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         Assert.False(Directory.Exists(output));
     }
 
@@ -884,15 +897,22 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     {
         var planned = await PlanAsync(["tests/Coverage.Tests/ExampleTests.cs"]);
         var output = NewPath("coverage-cli-output");
-        var options = WorkflowOptions("run", planned.Paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")), ("--output", output),
-            ("--dotnet", ExistingProcessPath()), ("--repository", NewPath("missing-repository")));
-        if (input == "native-without-cli") options["--native-coverage-directory"] = NewPath("native");
-        else options["--coverage-cli"] = input switch
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, planned.Paths)
         {
-            "relative-cli" => "appsurface",
-            "missing-cli" => NewPath("missing-appsurface"),
-            _ => ExistingProcessPath(),
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            Dotnet = ExistingProcessPath(),
+            Repository = NewPath("missing-repository"),
+        };
+        if (input == "native-without-cli") options = options with { NativeCoverageDirectory = NewPath("native"), DiffBase = new string('a', 40) };
+        else options = options with
+        {
+            CoverageCli = input switch
+            {
+                "relative-cli" => "appsurface",
+                "missing-cli" => NewPath("missing-appsurface"),
+                _ => ExistingProcessPath(),
+            },
         };
         if (input == "valid-cli")
         {
@@ -902,51 +922,58 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         }
         else
         {
-            await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+            await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
             Assert.False(Directory.Exists(output));
         }
     }
 
     [Theory]
-    [InlineData("3", false, "tests/Coverage.Tests/ExampleTests.cs")]
-    [InlineData("2", false, "tests/Coverage.Tests/ExampleTests.cs")]
-    [InlineData("4", true, "tests/Coverage.Tests/ExampleTests.cs")]
-    [InlineData("03", true, "tests/Coverage.Tests/ExampleTests.cs")]
-    [InlineData("3", true, "docs/README.md")]
+    [InlineData(3, false, "tests/Coverage.Tests/ExampleTests.cs")]
+    [InlineData(2, false, "tests/Coverage.Tests/ExampleTests.cs")]
+    [InlineData(4, true, "tests/Coverage.Tests/ExampleTests.cs")]
+    [InlineData(3, true, "docs/README.md")]
     public async Task CoverageRunPreflight_RejectsNativeContractWithoutSupportedCoverageInputs(
-        string version, bool withCaptures, string changedPath)
+        int version, bool withCaptures, string changedPath)
     {
         var planned = await PlanAsync([changedPath]);
         var output = NewPath("native-contract-output");
-        var options = WorkflowOptions("run", planned.Paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")), ("--output", output),
-            ("--dotnet", ExistingProcessPath()), ("--coverage-cli", ExistingProcessPath()),
-            ("--native-coverage-contract-version", version));
-        if (withCaptures) options["--native-coverage-directory"] = NewPath("native");
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, planned.Paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            Dotnet = ExistingProcessPath(),
+            CoverageCli = ExistingProcessPath(),
+            NativeCoverageContractVersion = version,
+        };
+        if (withCaptures) options = options with { NativeCoverageDirectory = NewPath("native"), DiffBase = new string('a', 40) };
 
-        await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+        await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         Assert.False(Directory.Exists(output));
     }
 
     [Theory]
     [InlineData(null)]
-    [InlineData("2")]
-    public async Task CoverageRunPreflight_KeycloakPullRequestRejectsOlderNativeContracts(string? contract)
+    [InlineData(2)]
+    public async Task CoverageRunPreflight_KeycloakPullRequestRejectsOlderNativeContracts(int? contract)
     {
         var planned = await PlanAsync(["Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakVolumeIncarnation.cs"], scope: "coverage");
         var output = NewPath("keycloak-native-contract-output");
-        var options = WorkflowOptions("run", planned.Paths, CheckedInPolicyPath,
-            ("--scope", "coverage"), ("--plan", TestPathUtils.PathUnder(planned.Output, "evidence-plan.json")),
-            ("--output", output), ("--native-coverage-directory", NewPath("native")));
-        if (contract is not null)
-            options["--native-coverage-contract-version"] = contract;
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, planned.Paths)
+        {
+            Scope = "coverage",
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            NativeCoverageDirectory = NewPath("native"),
+            DiffBase = new string('a', 40),
+            NativeCoverageContractVersion = contract,
+        };
 
         const string eventName = "GITHUB_EVENT_NAME";
         var previous = Environment.GetEnvironmentVariable(eventName);
         try
         {
             Environment.SetEnvironmentVariable(eventName, "pull_request");
-            var error = await Assert.ThrowsAsync<ArgumentException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
+            var error = await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
             Assert.Equal("Selected Keycloak pull-request coverage requires native v3 captures.", error.Message);
             Assert.False(Directory.Exists(output));
         }
@@ -957,23 +984,28 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     }
 
     [Theory]
-    [InlineData("2")]
-    [InlineData("3")]
-    public async Task CoverageRunPreflight_AdmitsSupportedNativeContractForSelectedCoverage(string version)
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task CoverageRunPreflight_AdmitsSupportedNativeContractForSelectedCoverage(int version)
     {
         var planned = await PlanAsync(["tests/Coverage.Tests/ExampleTests.cs"]);
         var output = NewPath("native-contract-output");
-        var options = WorkflowOptions("run", planned.Paths, CheckedInPolicyPath,
-            ("--plan", Path.Join(planned.Output, "evidence-plan.json")), ("--output", output),
-            ("--dotnet", ExistingProcessPath()), ("--coverage-cli", ExistingProcessPath()),
-            ("--repository", NewPath("missing-repository")),
-            ("--native-coverage-directory", NewPath("native")),
-            ("--native-coverage-contract-version", version));
+        var options = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, planned.Paths)
+        {
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = output,
+            Dotnet = ExistingProcessPath(),
+            CoverageCli = ExistingProcessPath(),
+            Repository = NewPath("missing-repository"),
+            NativeCoverageDirectory = NewPath("native"),
+            DiffBase = new string('a', 40),
+            NativeCoverageContractVersion = version,
+        };
 
         // Admission succeeds; the producer then rejects the absent checkout before running any commands.
         await Assert.ThrowsAsync<InvalidOperationException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         var manifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
-            await File.ReadAllBytesAsync(Path.Join(output, "evidence-manifest.json")));
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output, "evidence-manifest.json")));
         var producer = Assert.Single(manifest.ProducerResults);
         Assert.Equal("solution-coverage", producer.ProducerId);
         Assert.Equal(EvidenceProducerOutcome.Failed, producer.Outcome);
@@ -1024,8 +1056,8 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     private async Task<PlannedEvidence> PlanAsync(string pathsPath, string policyPath, string? scope = null)
     {
         var output = NewPath("plan");
-        var options = PlanOptions(pathsPath, policyPath, output);
-        if (scope is not null) options["--scope"] = scope;
+        var options = PlanRequest(pathsPath, policyPath, output);
+        if (scope is not null) options = options with { Scope = scope };
         Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
             await File.ReadAllBytesAsync(Path.Join(output, "evidence-plan.json")));
@@ -1049,30 +1081,14 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         return path;
     }
 
-    private Dictionary<string, string> PlanOptions(string paths, string policy, string output) =>
-        WorkflowOptions("plan", paths, policy, ("--output", output));
-
-    private static Dictionary<string, string> WorkflowOptions(
-        string operation,
-        string paths,
-        string policy,
-        params (string Key, string Value)[] additional)
-    {
-        var options = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["--operation"] = operation,
-            ["--policy"] = policy,
-            ["--changed-paths"] = paths,
-        };
-        foreach (var (key, value) in additional) options.Add(key, value);
-        return options;
-    }
+    private static RepositoryEvidenceRequest PlanRequest(string paths, string policy, string output) =>
+        new(RepositoryEvidenceOperation.Plan, policy, paths) { Output = output };
 
     private async Task<SyntheticEvidence> CreateSyntheticEvidenceAsync()
     {
         var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
         var declaration = plan.Profile.Producers.Single();
-        Assert.Equal(EvidenceDigest.CanonicalSha256(RepositoryEvidenceWorkflow.Declaration(declaration.Id)),
+        Assert.Equal(EvidenceDigest.CanonicalSha256(EvidenceProducerCatalog.Declaration(declaration.Id)),
             EvidenceDigest.CanonicalSha256(declaration));
         var artifactRoot = NewPath("artifacts");
         var writer = new EvidenceArtifactWriter(declaration, Path.Join(artifactRoot, declaration.Id));

@@ -11,7 +11,10 @@ internal static class CoverageSolutionTestProjects
     internal static string[] Read(string solutionPath) => XDocument.Load(solutionPath).Descendants("Project")
         .Select(static project => (string?)project.Attribute("Path"))
         .OfType<string>()
-        .Where(static path => path.EndsWith(".Tests.csproj", StringComparison.Ordinal)
-            || path.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal))
+        .Where(IsTestProject)
         .Select(static path => path.Replace('\\', '/')).ToArray();
+
+    /// <summary>Identifies test project paths by the repository's solution naming convention.</summary>
+    internal static bool IsTestProject(string path) =>
+        path.EndsWith(".Tests.csproj", StringComparison.Ordinal) || path.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal);
 }

@@ -43,9 +43,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~CoverageArtifactEnumerationDecisionTests",
     ];
 
-    private static readonly string[] ExpectedCoverageSecurityOnlySelectors =
+    private static readonly string[] ExpectedNativeCoverageCliSelectors =
     [
         "FullyQualifiedName~CoverageRunArtifactReaderTests",
+        "FullyQualifiedName~CoverageRunLogReplayTests",
         "FullyQualifiedName~CoverageRunOutputGuardSecurityTests",
         "FullyQualifiedName~CoverageGateTests",
         "FullyQualifiedName~CoverageArtifact",
@@ -53,6 +54,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~CoverageRunProcessContractTests",
         "FullyQualifiedName~CoverageRunCollectorVersionPreflightTests",
         "FullyQualifiedName~CoverageFanIn",
+    ];
+
+    private static readonly string[] ExpectedNativeCoverageAspireSelectors =
+    [
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceHost",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePrepared",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceProducerKeyMaterialExecution",
@@ -60,6 +65,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceReusePackageProofTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidencePackedReuseJourneyTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeEvidenceProgramTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceValidationCommandTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceValidationOptionTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicyCompilerContextTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicyInfrastructureTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicySemanticRuleTests",
@@ -70,6 +77,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceCommandRunnerTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowContractTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryScopedCoverageRoutingTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.ScopedCoverageProducerTests",
+        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.ScopedCoverageRoutesTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PackageChecksProducerTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.NativeProducerCleanupTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryCommandSettlementTests",
@@ -153,7 +163,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var sdk = global.RootElement.GetProperty("sdk");
         var pinnedSdk = sdk.GetProperty("version").GetString();
         Assert.Equal("10.0.402", pinnedSdk);
-        Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
+        // Local builds may use a newer .NET 10 SDK; each worker below still installs only the exact version.
+        Assert.Equal("latestFeature", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
 
         var setups = 0;
@@ -347,7 +358,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(securitySteps, restoreStep) < IndexOf(securitySteps, preparationStep));
         Assert.Equal(CoverageReuseFeed, preparationStep["env"].AsMapping()["APPSURFACE_PACKED_JOURNEY_FEED"].AsScalar());
         var prepare = preparationStep["run"].AsScalar();
-        Assert.Contains("--operation pack-candidate-feed --mode reuse", prepare);
+        Assert.Contains("pack-candidate-feed --mode reuse", prepare);
         Assert.Contains("--output $env:APPSURFACE_PACKED_JOURNEY_FEED", prepare);
         Assert.Contains("--source-commit $env:COVERAGE_SOURCE_COMMIT", prepare);
         Assert.Contains("--no-restore true", prepare);
@@ -488,9 +499,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var inventory = ReadSelectorInventory(repository);
         var selectors = inventory.Where(entry => entry.Scope is "native" or "shared-cli")
             .Select(entry => entry.Selector).ToArray();
-        var expected = ExpectedCoverageSecurityOnlySelectors.Take(8)
+        var expected = ExpectedNativeCoverageCliSelectors
             .Concat(ExpectedSharedCliSelectors.Take(2))
-            .Concat(ExpectedCoverageSecurityOnlySelectors.Skip(8))
+            .Concat(ExpectedNativeCoverageAspireSelectors)
             .Concat(ExpectedSharedCliSelectors.Skip(2))
             .Concat(ExpectedDocsAndCachingSelectors)
             .ToArray();
@@ -631,7 +642,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
         Assert.Contains("steps.build.outcome == 'success'", collect["if"].AsScalar());
         var command = collect["run"].AsScalar();
-        Assert.Contains("--operation collect", command);
+        Assert.Contains(" collect --repository ", command);
         Assert.Contains("--repository $env:GITHUB_WORKSPACE", command);
         Assert.Contains("--event-file $env:GITHUB_EVENT_PATH", command);
         Assert.Contains("--event-name $env:GITHUB_EVENT_NAME", command);
@@ -793,9 +804,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         })
         {
             var command = FindStep(steps, name)["run"].AsScalar();
-            Assert.Contains($"--operation {operation} --scope native", command);
+            Assert.Contains($"{operation} --scope native", command);
         }
-        Assert.Contains("'--operation', 'run', '--scope', 'native'", FindStep(steps, "Run selected evidence producers")["run"].AsScalar());
+        Assert.Contains("'run', '--scope', 'native'", FindStep(steps, "Run selected evidence producers")["run"].AsScalar());
     }
 
     [Fact]
@@ -819,10 +830,17 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var preflightPlan = FindStep(preflight["steps"].AsSequence(), "Collect and plan solution coverage");
         Assert.Equal("${{ github.event.pull_request.base.sha }}", preflightPlan["env"].AsMapping()["GITHUB_PULL_REQUEST_BASE_SHA"].AsScalar());
         var preflightRun = preflightPlan["run"].AsScalar();
-        Assert.Contains("--operation collect", preflightRun);
+        Assert.Contains(" collect --repository ", preflightRun);
         Assert.Contains("source.baseCommit", preflightRun);
-        Assert.Contains("--operation plan --scope coverage", preflightRun);
+        Assert.Contains("plan --scope coverage", preflightRun);
         Assert.Contains("selection.requiresCoverage", preflightRun);
+        Assert.Contains("requires_solution_coverage=$solutionRequired", preflightRun);
+        Assert.Contains("requires_scoped_coverage=$scopedRequired", preflightRun);
+        // Pull requests may take a scoped route; pushes, schedules and manual runs always run the repository-wide gate.
+        Assert.Contains("--full-coverage $fullCoverage", preflightRun);
+        Assert.Contains("\"full_coverage=$fullCoverage\"", preflightRun);
+        Assert.Equal("${{ steps.plan.outputs.full_coverage }}", preflight["outputs"].AsMapping()["full_coverage"].AsScalar());
+        Assert.Contains("$env:GITHUB_EVENT_NAME -eq 'pull_request') { 'false' } else { 'true' }", preflightRun);
         Assert.Contains("selection.requiresNativeCoverage", preflightRun);
         Assert.Contains("requires_native_coverage=$nativeRequired", preflightRun);
         Assert.Contains("$isPullRequest = $env:GITHUB_EVENT_NAME -eq 'pull_request'", preflightRun);
@@ -830,9 +848,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("use_v3_fanin=$($useV3FanIn.ToString().ToLowerInvariant())", preflightRun);
         Assert.Contains("$includeKeycloakNative = $selection.includeKeycloakNativeCoverage", preflightRun);
         Assert.Contains("$useV3FanIn -isnot [bool] -or $includeKeycloakNative -isnot [bool]", preflightRun);
-        Assert.Contains("$selection.requiresCoverage -isnot [bool] -or $selection.requiresNativeCoverage -isnot [bool]", preflightRun);
+        Assert.Contains("$selection.requiresCoverage -isnot [bool] -or $selection.requiresSolutionCoverage -isnot [bool]", preflightRun);
+        Assert.Contains("$selection.requiresScopedCoverage -isnot [bool] -or $selection.requiresNativeCoverage -isnot [bool]", preflightRun);
         Assert.Contains("include_keycloak_native_coverage=$($includeKeycloakNative.ToString().ToLowerInvariant())", preflightRun);
-        Assert.Contains("--operation', 'native-coverage-inventory", preflightRun);
+        Assert.Contains("@('native-coverage-inventory')", preflightRun);
+        Assert.DoesNotContain("--operation", preflightRun, StringComparison.Ordinal);
         Assert.Contains("if ($includeKeycloakNative) {\n  $inventoryArgs += @('--include-keycloak-native', 'true')", preflightRun);
         Assert.Contains("native_coverage_inventory=$($inventory | ConvertTo-Json -Compress -Depth 8)", preflightRun);
         Assert.DoesNotContain("native_coverage_matrix=", preflightRun, StringComparison.Ordinal);
@@ -854,7 +874,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true'", coverageSecurity["if"].AsScalar());
         Assert.Equal("${{ fromJSON(needs.coverage-evidence-plan.outputs.native_coverage_inventory).matrix }}",
             coverageSecurity["strategy"].AsMapping()["matrix"].AsScalar());
-        Assert.Equal("${{ (matrix.nativePlatform == 'Darwin' || matrix.nativePlatform == 'Windows') && 60 || 35 }}",
+        Assert.Equal("${{ (matrix.nativePlatform == 'Darwin' || matrix.nativePlatform == 'Windows') && 85 || 35 }}",
             coverageSecurity["timeout-minutes"].AsScalar());
         Assert.Equal("Coverage security contracts (${{ matrix.runner }})", coverageSecurity["name"].AsScalar());
         Assert.Equal("${{ matrix.keycloak }}",
@@ -1111,14 +1131,38 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(BuildLockedValidatorInvocation, validatorBuild["run"].AsScalar());
         Assert.True(IndexOf(steps, validatorBuild) < IndexOf(steps, run));
         Assert.Contains("validation=\"$VALIDATOR_DLL\"", command);
-        Assert.Contains("--operation plan --scope coverage --policy .github/evidence.policy.json", command);
-        Assert.Contains("--operation run --scope coverage", command);
-        Assert.Contains("--operation verify --scope coverage", command);
+        Assert.Contains("plan --scope coverage --full-coverage \"$full_coverage\"", command);
+        Assert.Contains("run --scope coverage --full-coverage \"$full_coverage\"", command);
+        Assert.Contains("verify --scope coverage --full-coverage \"$full_coverage\"", command);
         Assert.Contains("--manifest \"$evidence_root/evidence-manifest.json\" --artifact-root \"$evidence_root/artifacts\"", command);
         Assert.Contains("--native-coverage-directory \"$COVERAGE_NATIVE_INPUTS\"", command);
         Assert.Contains("--native-coverage-contract-version 3", command);
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", command);
         Assert.Contains("if [[ \"$COVERAGE_USE_V3_FANIN\" == \"true\" ]]; then", command);
+        Assert.Contains("jq -r '.requiresCoverage'", command);
+        Assert.Contains("jq -r '.requiresSolutionCoverage'", command);
+        Assert.Equal(3, command.Split("--full-coverage \"$full_coverage\"", StringSplitOptions.None).Length - 1);
+        Assert.Contains("full_coverage=\"$FULL_COVERAGE\"", command);
+        Assert.DoesNotContain("full_coverage=false", command, StringComparison.Ordinal);
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.full_coverage }}", run["env"].AsMapping()["FULL_COVERAGE"].AsScalar());
+        Assert.Contains("require_plan_match requiresScopedCoverage", command);
+        Assert.Contains("require_plan_match useV3FanIn", command);
+        Assert.Contains("require_plan_match includeKeycloakNativeCoverage", command);
+        foreach (var step in new[] { "Setup pnpm for scoped coverage", "Setup Node.js for scoped coverage", "Prepare pinned Aspire CLI bundle for scoped coverage" }
+            .Select(name => FindStep(steps, name)))
+        {
+            Assert.Contains("needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true'", step["if"].AsScalar());
+            Assert.True(IndexOf(steps, step) < IndexOf(steps, run));
+        }
+
+        // The collection job's Aspire step is pinned to the AppHost SDK; the scoped copy must stay identical to it.
+        var collectionSteps = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping()["steps"].AsSequence();
+        Assert.Equal(FindStep(collectionSteps, "Prepare pinned Aspire CLI bundle")["run"].AsScalar(),
+            FindStep(steps, "Prepare pinned Aspire CLI bundle for scoped coverage")["run"].AsScalar());
+
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'",
+            FindStep(steps, "Download same-attempt coverage collection")["if"].AsScalar());
+        Assert.Contains("require_plan_match requiresNativeCoverage", command);
         Assert.Equal(1, command.Split("--diff-base", StringSplitOptions.None).Length - 1);
         Assert.Contains("patch_base=\"$COVERAGE_V3_DIFF_BASE\"", command);
         Assert.Contains("--diff-base \"$patch_base\"", command);
@@ -1149,10 +1193,14 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("evidence-plan.json", unselectedCoveragePaths);
         Assert.Contains("selection.json", unselectedCoveragePaths);
         Assert.Contains("evidence-manifest.json", unselectedCoveragePaths);
+        var gateReports = FindStep(steps, "Upload coverage gate reports")["with"].AsMapping()["path"].AsScalar();
+        Assert.Contains("TestResults/coverage-evidence/artifacts/scoped-*/**", gateReports);
+        Assert.Contains("TestResults/coverage-evidence/coverage-scoped/*/*.log", gateReports);
+        // Scoped routes publish no repository-wide report, so Codecov only receives full-gate coverage.
         var coverageUpload = FindStep(steps, "Upload coverage reports to Codecov");
         Assert.True(IndexOf(steps, qualification) < IndexOf(steps, coverageUpload));
         Assert.Equal(
-            "${{ success() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && steps.solution-coverage.outcome == 'success' && env.CODECOV_TOKEN_PRESENT == 'true' }}",
+            "${{ success() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' && steps.solution-coverage.outcome == 'success' && env.CODECOV_TOKEN_PRESENT == 'true' }}",
             coverageUpload["if"].AsScalar());
         var uploadInputs = coverageUpload["with"].AsMapping();
         Assert.Equal("${{ " + fanInDecision + " && 'TestResults/coverage-evidence/coverage-fanin/composed/coverage.cobertura.xml'"
@@ -1236,6 +1284,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var job = jobs["path-policy"].AsMapping();
         Assert.Equal("${{ github.event_name == 'pull_request' }}", job["if"].AsScalar());
+        Assert.Equal("30", job["timeout-minutes"].AsScalar());
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("needs")));
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var permissions = job["permissions"].AsMapping();
@@ -1272,7 +1321,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var check = checkStep["run"].AsScalar();
         Assert.True(IndexOf(steps, FindStep(steps, "Select exact coverage SDK")) < IndexOf(steps, build));
         Assert.True(IndexOf(steps, build) < IndexOf(steps, FindStep(steps, "Check pull request path policy")));
-        Assert.Contains("dotnet \"$VALIDATOR_DLL\" --operation path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
+        Assert.Contains("dotnet \"$VALIDATOR_DLL\" path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
 
         foreach (var name in new[] { "coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build" })
         {
@@ -1473,7 +1522,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(steps, preparation) < IndexOf(steps, reuseProof));
         Assert.Contains("steps.pack.outcome == 'success'", preparation["if"].AsScalar());
         var preparationCommand = preparation["run"].AsScalar();
-        var neutralFeedCommand = FindDotnetInvocation(preparationCommand, "--operation", "pack-candidate-feed");
+        var neutralFeedCommand = FindDotnetInvocation(preparationCommand, "pack-candidate-feed");
         AssertCommandOption(neutralFeedCommand, "--mode", "neutral");
         AssertCommandOption(neutralFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
         AssertCommandOption(neutralFeedCommand, "--output", "$env:NATIVE_PACKAGE_FEED");
@@ -1504,13 +1553,13 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("& ./.github/scripts/new-packed-reuse-root.ps1", reuseCommand, StringComparison.Ordinal);
         Assert.Contains("Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value \"proof-path=$proof\"", reuseCommand, StringComparison.Ordinal);
         Assert.Contains("$validation = $env:VALIDATOR_DLL", reuseCommand, StringComparison.Ordinal);
-        var extendFeedCommand = FindDotnetInvocation(reuseCommand, "--operation", "pack-candidate-feed");
+        var extendFeedCommand = FindDotnetInvocation(reuseCommand, "pack-candidate-feed");
         AssertCommandOption(extendFeedCommand, "--mode", "extend-neutral");
         AssertCommandOption(extendFeedCommand, "--repository", "$env:GITHUB_WORKSPACE");
         AssertCommandOption(extendFeedCommand, "--output", "$env:NATIVE_PACKAGE_FEED");
         AssertCommandOption(extendFeedCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
         AssertCommandOption(extendFeedCommand, "--source-commit", "$env:SOURCE_COMMIT");
-        var reuseProofCommand = FindDotnetInvocation(reuseCommand, "--operation", "reuse-package-proof");
+        var reuseProofCommand = FindDotnetInvocation(reuseCommand, "reuse-package-proof");
         AssertCommandOption(reuseProofCommand, "--feed", "$env:NATIVE_PACKAGE_FEED");
         AssertCommandOption(reuseProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
         AssertCommandOption(reuseProofCommand, "--source-commit", "$env:SOURCE_COMMIT");
@@ -1576,9 +1625,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var candidateInstall = FindStep(steps, "Verify and install candidate CLI");
         var collect = FindStep(steps, "Collect solution coverage");
         Assert.True(IndexOf(steps, FindStep(steps, "Verify Cloud Run execution fixture comparisons")) < IndexOf(steps, collect));
-        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_coverage == 'true'", candidateInstall["if"].AsScalar());
-        Assert.Contains("requires_coverage == 'true'", collect["if"].AsScalar());
-        Assert.Contains("--operation collect-coverage", collect["run"].AsScalar());
+        Assert.True(IndexOf(steps, candidateInstall) < IndexOf(steps, collect));
+        Assert.Contains("needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true'", candidateInstall["if"].AsScalar());
+        Assert.Contains("requires_solution_coverage == 'true'", collect["if"].AsScalar());
+        Assert.Contains("collect-coverage --repository ", collect["run"].AsScalar());
+        Assert.DoesNotContain("--operation", collect["run"].AsScalar(), StringComparison.Ordinal);
         Assert.Contains("--coverage-cli \"$COVERAGE_CLI_PATH\"", collect["run"].AsScalar());
         Assert.Equal("${{ needs.coverage-evidence-plan.outputs.include_keycloak_native_coverage }}",
             collect["env"].AsMapping()["COVERAGE_INCLUDE_KEYCLOAK"].AsScalar());
@@ -1609,7 +1660,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(collectionPath + "/**", diagnostics["with"].AsMapping()["path"].AsScalar().TrimEnd());
         const string summaryStepName = "Publish bounded test-result and slow-test diagnostics summary";
         var diagnosticsSummary = FindStep(steps, summaryStepName);
-        Assert.Equal("${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' }}",
+        Assert.Equal("${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}",
             diagnosticsSummary["if"].AsScalar());
         var summaryCommand = diagnosticsSummary["run"].AsScalar();
         Assert.Contains($"diagnostics_markdown=\"{collectionShellPath}/coverage/slow-test-diagnostics.md\"",
@@ -1618,7 +1669,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("""Download the \`coverage-collection-diagnostics\` artifact for the complete report.""", summaryCommand);
         const string junitUploadName = "Upload test results to Codecov";
         var testResults = FindStep(steps, junitUploadName);
-        Assert.Equal("${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && env.CODECOV_TOKEN_PRESENT == 'true' }}",
+        Assert.Equal("${{ always() && !cancelled() && needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' && env.CODECOV_TOKEN_PRESENT == 'true' }}",
             testResults["if"].AsScalar());
         Assert.Equal("${{ secrets.CODECOV_TOKEN != '' }}", collection["env"].AsMapping()["CODECOV_TOKEN_PRESENT"].AsScalar());
         var testResultsInputs = testResults["with"].AsMapping();
@@ -1643,6 +1694,46 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(collectionPath + "/coverage/timings.json", timings["with"].AsMapping()["path"].AsScalar());
         Assert.Contains("github.event_name == 'push'", timings["if"].AsScalar());
         Assert.Contains("github.ref == 'refs/heads/main'", timings["if"].AsScalar());
+    }
+
+    [Fact]
+    public void LinuxNativeCaptureReusesUnfilteredSolutionCollection()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
+        Assert.StartsWith("ubuntu-", collection["runs-on"].AsScalar(), StringComparison.Ordinal);
+        var steps = collection["steps"].AsSequence();
+        var collect = FindStep(steps, "Collect solution coverage");
+        var capture = FindStep(steps, "Attest Linux native coverage from the solution collection");
+        var upload = FindStep(steps, "Upload attested Linux native coverage");
+        Assert.True(IndexOf(steps, collect) < IndexOf(steps, capture));
+        Assert.True(IndexOf(steps, capture) < IndexOf(steps, upload));
+        const string selected = "${{ success() && needs.coverage-evidence-plan.outputs.requires_native_coverage == 'true' }}";
+        Assert.Equal(selected, capture["if"].AsScalar());
+        Assert.Equal(selected, upload["if"].AsScalar());
+
+        var command = capture["run"].AsScalar();
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.include_keycloak_native_coverage }}",
+            capture["env"].AsMapping()["COVERAGE_INCLUDE_KEYCLOAK"].AsScalar());
+        Assert.Contains("if [[ \"$COVERAGE_INCLUDE_KEYCLOAK\" == \"true\" ]]; then\n    args+=(--include-keycloak-native true)", command);
+        Assert.Contains("--native-platform Linux", command);
+        Assert.Contains("--solution-collection-root \"$RUNNER_TEMP/solution-coverage-collection/coverage\"", command);
+        Assert.Contains("--contract-version 3 --diff-policy-id appsurface-visual-baseline-png-v1 --diff-base \"$COVERAGE_V3_DIFF_BASE\"", command);
+        Assert.Contains("\"$COVERAGE_V3_DIFF_BASE\" =~ ^[0-9a-f]{40}$", command);
+        Assert.Contains("--contract-version 2", command);
+        Assert.Contains("--attempt \"$COVERAGE_RUN_ATTEMPT\"", command);
+        Assert.Equal("coverage-native-linux-${{ needs.coverage-evidence-plan.outputs.evidence_attempt }}", upload["with"].AsMapping()["name"].AsScalar());
+        Assert.Equal(capture["env"].AsMapping()["COVERAGE_DOGFOOD_OUTPUT"].AsScalar(), upload["with"].AsMapping()["path"].AsScalar());
+
+        // The Linux policy declares an unfiltered run, so the collector must never gain a test filter.
+        var producer = File.ReadAllText(TestPathUtils.PathUnder(repository,
+            "tools", "ForgeTrust.AppSurface.Evidence.Validation", "SolutionCoverageProducer.cs"));
+        Assert.Contains("\"coverage\", \"run\", \"--solution\"", producer, StringComparison.Ordinal);
+        Assert.DoesNotContain("--filter", producer, StringComparison.Ordinal);
+        Assert.DoesNotContain("--test-argument", producer, StringComparison.Ordinal);
+        var solution = File.ReadAllText(TestPathUtils.PathUnder(repository, "ForgeTrust.AppSurface.slnx"));
+        Assert.All(File.ReadAllLines(TestPathUtils.PathUnder(repository, ".github", "workflows", "native-coverage-test-projects.txt")),
+            project => Assert.Contains($"Path=\"{project}\"", solution, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1712,13 +1803,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     }
 
     [Fact]
-    public void FullSolutionCollectionUsesTheSupportedPlaywrightUbuntuImage()
+    public void BrowserCoverageJobsUseTheSupportedPlaywrightUbuntuImage()
     {
         // Protects real browser execution when ubuntu-latest advances beyond the pinned Playwright host table.
         // The native security matrix still exercises its declared platforms; no test or gate is omitted.
-        var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
+        // The build job runs the same browser suites when a pull request takes a scoped route.
+        var jobs = _buildWorkflow["jobs"].AsMapping();
 
-        Assert.Equal("ubuntu-24.04", collection["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs["coverage-collection"].AsMapping()["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs["build"].AsMapping()["runs-on"].AsScalar());
     }
 
     [Fact]
@@ -1732,6 +1825,50 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}", deploy["if"].AsScalar());
     }
 
+    /// <summary>
+    /// The pnpm and Node.js setup steps are repeated across the repository's ordinary workflows. Pins the pnpm version to
+    /// <c>Web/package.json</c>'s <c>packageManager</c> and every Node.js major to one value, so a toolchain bump that misses
+    /// a copy fails here instead of running that workflow's web build on a different toolchain. The evidence-profile
+    /// study workflows take their versions as inputs on purpose and are excluded.
+    /// </summary>
+    [Fact]
+    public void WorkflowWebToolchainPinsMatchThePackageManagerDeclaration()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        using var package = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(repository, "Web", "package.json")));
+        var packageManager = package.RootElement.GetProperty("packageManager").GetString()!;
+        Assert.StartsWith("pnpm@", packageManager, StringComparison.Ordinal);
+        var pnpmVersion = packageManager["pnpm@".Length..];
+        var pnpmPins = new List<string>();
+        var nodePins = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml")
+            .Where(file => !Path.GetFileName(file).StartsWith("evidence-profile-study", StringComparison.Ordinal)))
+        {
+            var workflow = LoadWorkflow(repository, Path.GetFileName(file));
+            foreach (var (_, job) in workflow["jobs"].AsMapping().Children)
+            {
+                if (!job.AsMapping().Children.TryGetValue(new YamlScalarNode("steps"), out var steps)) continue;
+                foreach (var step in steps.AsSequence().Select(node => node.AsMapping())
+                    .Where(step => step.Children.ContainsKey(new YamlScalarNode("uses"))))
+                {
+                    var uses = step["uses"];
+                    var with = step.Children.TryGetValue(new YamlScalarNode("with"), out var inputs) ? inputs.AsMapping() : new YamlMappingNode();
+                    var name = step.Children.TryGetValue(new YamlScalarNode("name"), out var named) ? named.AsScalar() : uses.AsScalar();
+                    var location = $"{Path.GetFileName(file)} step '{name}'";
+                    if (uses.AsScalar().StartsWith("pnpm/action-setup@", StringComparison.Ordinal))
+                        pnpmPins.Add(location + " pnpm " + with["version"].AsScalar());
+                    else if (uses.AsScalar().StartsWith("actions/setup-node@", StringComparison.Ordinal))
+                        nodePins.Add(location + " node " + with["node-version"].AsScalar());
+                }
+            }
+        }
+
+        Assert.NotEmpty(pnpmPins);
+        Assert.All(pnpmPins, pin => Assert.EndsWith(" pnpm " + pnpmVersion, pin, StringComparison.Ordinal));
+        Assert.NotEmpty(nodePins);
+        Assert.Single(nodePins.Select(pin => pin[(pin.LastIndexOf(" node ", StringComparison.Ordinal) + 6)..]).Distinct(StringComparer.Ordinal));
+    }
+
     [Fact]
     public void PackageGatePlansBeforeNodeAndUsesOnlyScopedPackageProducer()
     {
@@ -1739,8 +1876,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var steps = job["steps"].AsSequence();
         var plan = FindStep(steps, "Collect and plan package checks");
         var planCommand = plan["run"].AsScalar();
-        Assert.Contains("--operation collect", planCommand);
-        Assert.Contains("--operation plan --scope packages", planCommand);
+        Assert.Contains(" collect --repository ", planCommand);
+        Assert.Contains("plan --scope packages", planCommand);
         Assert.Contains("requiresPackageChecks", planCommand);
 
         var pnpm = FindStep(steps, "Setup pnpm");
@@ -1752,8 +1889,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(steps, plan) < IndexOf(steps, node));
 
         var evidence = FindStep(steps, "Run and verify scoped package evidence");
-        Assert.Contains("--operation run --scope packages", evidence["run"].AsScalar());
-        Assert.Contains("--operation verify --scope packages", evidence["run"].AsScalar());
+        Assert.Contains("run --scope packages", evidence["run"].AsScalar());
+        Assert.Contains("verify --scope packages", evidence["run"].AsScalar());
         var allCommands = string.Join("\n", steps.Select(step => step.AsMapping().Children.TryGetValue(new YamlScalarNode("run"), out var run) ? run.AsScalar() : ""));
         Assert.DoesNotContain("dotnet restore ForgeTrust.AppSurface.slnx", allCommands, StringComparison.Ordinal);
         Assert.DoesNotContain("dotnet build ForgeTrust.AppSurface.slnx", allCommands, StringComparison.Ordinal);

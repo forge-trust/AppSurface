@@ -405,11 +405,11 @@ public sealed class RepositoryPathPolicyTests
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
 
-        var help = await repository.RunExecutableAsync([]);
+        var help = await repository.RunExecutableAsync(["path-policy", "--help"]);
 
-        AssertExitCode(help, 2);
-        Assert.Contains("--operation path-policy --repository <checkout>", help.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("--base <target-ref> OR --event-file <event.json> --event-name pull_request", help.StandardOutput, StringComparison.Ordinal);
+        AssertExitCode(help, 0);
+        Assert.Contains("path-policy --repository <value>", help.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("--event-file", help.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("Exits 0 pass, 1 violation, 2 check error, 130 cancelled.", help.StandardOutput, StringComparison.Ordinal);
     }
 
@@ -422,16 +422,6 @@ public sealed class RepositoryPathPolicyTests
 
         AssertExitCode(result, 0);
         Assert.Contains("no affected source or exception entries", result.StandardOutput, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Verifier_RejectsUnsupportedOptionsBeforeRepositoryResolution()
-    {
-        var exception = await Assert.ThrowsAsync<ArgumentException>(() => PathPolicyVerifier.RunAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal) { ["--unexpected"] = "value" },
-            CancellationToken.None));
-
-        Assert.Contains("Unsupported path-policy option", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1338,6 +1328,38 @@ public sealed class RepositoryPathPolicyTests
         AssertExitCode(await repository.RunPullRequestAsync(), 0);
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 2)]
+    public async Task Operation_RescansForGlobalJsonOnlyWhenItCanChangeTheCompiler(bool changesOtherSettings, int expected)
+    {
+        var sdk = await RunProcessAsync(TestDotnetHost.ResolveExisting(), ["--version"],
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory));
+        AssertExitCode(sdk, 0);
+        var version = sdk.StandardOutput.Trim();
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            ["global.json"] = JsonSerializer.Serialize(new { sdk = new { version, rollForward = "disable" } }),
+            ["unrelated/Unrelated.csproj"] = CompilerContextMustNotBuild,
+            ["unrelated/Anchor.cs"] = "internal static class Anchor { }"
+        });
+        var selection = new { version, rollForward = "patch" };
+        await repository.CreateBranchAsync("sdk-roll-forward", new Dictionary<string, string>
+        {
+            ["global.json"] = changesOtherSettings
+                ? JsonSerializer.Serialize(new { sdk = selection, test = new { runner = "VSTest" } })
+                : JsonSerializer.Serialize(new { sdk = selection }),
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, expected);
+        Assert.Equal(!changesOtherSettings,
+            result.Output.Contains("SDK selection is unchanged by global.json", StringComparison.Ordinal));
+        Assert.Equal(changesOtherSettings,
+            result.Output.Contains("Path policy selected an unrelated project.", StringComparison.Ordinal));
+    }
+
     private const string CompilerContextMustNotBuild = """
         <Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -1488,6 +1510,7 @@ public sealed class RepositoryPathPolicyTests
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
+                ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
                 [path] = source,
                 ["tools/Fixture.Generators/Fixture.Generators.csproj"] = """
                     <Project Sdk="Microsoft.NET.Sdk">
@@ -2100,7 +2123,7 @@ public sealed class RepositoryPathPolicyTests
         {
             return
             [
-                "--operation", "path-policy",
+                "path-policy",
                 "--repository", Root,
                 .. comparisonArguments,
                 "--dotnet", TestDotnetHost.ResolveExisting(),

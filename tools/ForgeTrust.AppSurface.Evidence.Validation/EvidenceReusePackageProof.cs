@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
@@ -114,7 +115,7 @@ internal static class EvidenceReusePackageProof
                 limitations = "Cooperative local workload proof on the current OS; no containment or unregistered-child settlement claim."
             }, JsonOptions), cancellationToken).ConfigureAwait(false);
             progress?.Record("proof-write", "completed");
-            Console.WriteLine("Packed Evidence CLI and prepared Kestrel host reuse proof passed.");
+            ValidationConsole.Out.WriteLine("Packed Evidence CLI and prepared Kestrel host reuse proof passed.");
             return 0;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -138,7 +139,7 @@ internal static class EvidenceReusePackageProof
             }
             catch (Exception reportException) when (reportException is IOException or UnauthorizedAccessException)
             {
-                Console.Error.WriteLine("ASEVD917 Could not write the packed reuse failure report 'proof.json'.");
+                ValidationConsole.Error.WriteLine("ASEVD917 Could not write the packed reuse failure report 'proof.json'.");
             }
             return RejectedProofExitCode;
         }
@@ -198,20 +199,33 @@ internal static class EvidenceReusePackageProof
             ? exception.Message : null;
 
     private static void WriteFailure(string stage, string reason)
-        => Console.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
+        => ValidationConsole.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
 
-    // The embedded pin keeps copied validators independent of the checkout they are run from.
+    // The embedded pin keeps copied validators independent of the checkout they are run from. The checkout lets local
+    // builds roll forward; the proof disables that so a host holding newer SDKs still runs the exact recorded version.
     private static async Task<string> WritePinnedSdkConfigurationAsync(string output, CancellationToken cancellationToken)
     {
         using var resource = typeof(EvidenceReusePackageProof).Assembly.GetManifestResourceStream(PinnedSdkConfigurationResource)
             ?? throw new InvalidOperationException("The validator SDK configuration is missing.");
         using var reader = new StreamReader(resource);
         var configuration = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(configuration);
-        var version = document.RootElement.GetProperty("sdk").GetProperty("version").GetString()
-            ?? throw new InvalidDataException("The validator SDK version is missing.");
-        await File.WriteAllTextAsync(Path.Join(output, "global.json"), configuration, cancellationToken).ConfigureAwait(false);
+        var (version, pinned) = PinSdkVersion(configuration);
+        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "global.json"), pinned, cancellationToken)
+            .ConfigureAwait(false);
         return version;
+    }
+
+    /// <summary>Converts a checkout's SDK selection into one that accepts only its stated version.</summary>
+    /// <param name="configuration">Complete <c>global.json</c> content.</param>
+    /// <returns>The stated version and the same configuration with roll-forward disabled.</returns>
+    /// <exception cref="InvalidDataException">The content has no <c>sdk</c> object with a version.</exception>
+    internal static (string Version, string Configuration) PinSdkVersion(string configuration)
+    {
+        if (JsonNode.Parse(configuration) is not JsonObject document || document["sdk"] is not JsonObject sdk
+            || sdk["version"] is not JsonValue version)
+            throw new InvalidDataException("The validator SDK version is missing.");
+        sdk["rollForward"] = "disable";
+        return (version.GetValue<string>(), document.ToJsonString());
     }
 
     private static bool PathEntryExists(string path)
@@ -716,7 +730,7 @@ internal static class EvidenceReusePackageProof
     private static string FindRepository()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-            if (File.Exists(Path.Join(directory.FullName, "ForgeTrust.AppSurface.slnx"))) return directory.FullName;
+            if (File.Exists(RepositorySolution.PathIn(directory.FullName))) return directory.FullName;
         // A copied validator can still carry the closed fixture. Its current directory is recorded, never referenced by the consumer.
         return Directory.GetCurrentDirectory();
     }

@@ -26,7 +26,7 @@ internal static class CoverageDogfood
         if (args.Length == 1 && args[0] == "--help")
         {
             Console.WriteLine("Print the ordered test filter with --print-test-filter native|shared-cli|lifecycle-cli.");
-            Console.WriteLine("Native inputs: --collection-root <coverage-run-output> or --raw-index <project-to-original-json> --timings <json>.");
+            Console.WriteLine("Native inputs: --collection-root <coverage-run-output> (Windows|Darwin), --solution-collection-root <full-solution-coverage-run-output> (Linux), or --raw-index <project-to-original-json> --timings <json>.");
             Console.WriteLine("AppSurface policy adapter: --operation native|fanin --repository <clean-root> --cli <installed-appsurface> --output <fresh-parent> --configuration Debug|Release [--contract-version 2|3 (default 2)] [--diff-policy-id appsurface-visual-baseline-png-v1 (v3 only)] [--include-keycloak-native true (v3 only)] [--native-platform Linux|Windows|Darwin] [--primary <report> --timings <json> --native-inputs <directory> --diff-base <ref>] --run-scope <repository> --run-id <id> --attempt <positive-integer>");
             Console.WriteLine("Keycloak ARM64 captures require --native-producer <id> --collection <fresh-directory> and --include-keycloak-native true.");
             Console.WriteLine("Keycloak fan-in also requires --primary-compiler-symbols <same-run-directory>.");
@@ -42,7 +42,7 @@ internal static class CoverageDogfood
             }
             if (args.Length % 2 != 0) throw new ArgumentException();
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
-            var allowed = new[] { "operation", "repository", "cli", "output", "configuration", "contract-version", "diff-policy-id", "native-platform", "native-producer", "collection", "include-keycloak-native", "collection-root", "raw-index", "primary", "primary-compiler-symbols", "timings", "native-inputs", "diff-base", "run-scope", "run-id", "attempt" }.ToHashSet(StringComparer.Ordinal);
+            var allowed = new[] { "operation", "repository", "cli", "output", "configuration", "contract-version", "diff-policy-id", "native-platform", "native-producer", "collection", "include-keycloak-native", "collection-root", "solution-collection-root", "raw-index", "primary", "primary-compiler-symbols", "timings", "native-inputs", "diff-base", "run-scope", "run-id", "attempt" }.ToHashSet(StringComparer.Ordinal);
             for (var i = 0; i < args.Length; i += 2)
                 if (!args[i].StartsWith("--", StringComparison.Ordinal) || !allowed.Contains(args[i][2..]) || !options.TryAdd(args[i][2..], args[i + 1])) throw new ArgumentException();
             var root = Path.GetFullPath(RequireOption(options, "repository"));
@@ -72,9 +72,13 @@ internal static class CoverageDogfood
             // Repository-specific inventory is intentionally supplied by this adapter, never inferred by the reusable API.
             var solution = EvidenceArtifactValidation.GetContainedPath(root, "ForgeTrust.AppSurface.slnx");
             var projects = CoverageSolutionTestProjects.Read(solution).Order(StringComparer.Ordinal).ToArray();
+            var nativeProjects = NativeCoverageTestInventory.ReadNativeProjects();
             var producerInventory = NativeCoverageProducerInventory.Create(includeKeycloak);
             var supplements = producerInventory
-                .Select(producer => new CoverageSupplement(producer.Id, producer.NativePlatform, producer.Filter, producer.TestProjects))
+                .Select(producer => new CoverageSupplement(producer.Id, producer.NativePlatform,
+                    producer.NativePlatform == "Linux" && !producer.Keycloak
+                        ? NativeCoverageCaptureInputs.UnfilteredScope : producer.Filter,
+                    producer.TestProjects))
                 .ToArray();
             var selectedProducer = operationArguments switch
             {
@@ -90,6 +94,10 @@ internal static class CoverageDogfood
             var collectionInputs = operationArguments is CollectionArguments collection
                 ? NativeCoverageCaptureInputs.FromCollection(collection.Root, selectedProducer!.TestProjects, checked((int)limits.JsonBytes))
                 : null;
+            byte[]? selectedTimings = null;
+            if (operationArguments is SolutionCollectionArguments solutionCollection)
+                (collectionInputs, selectedTimings) = NativeCoverageCaptureInputs.FromSolutionCollection(solutionCollection.Root,
+                    projects, nativeProjects, configuration, checked((int)limits.JsonBytes), output);
             var measurements = new InvocationMeasurements();
             string gitVersion = "not-checked-v2";
             string commit;
@@ -148,6 +156,11 @@ internal static class CoverageDogfood
                 ? null : CoverageFanInNativeInputs.Discover(fanIn.NativeInputs, policy.Supplements.Select(x => x.Id));
             stage = "prepare-output";
             Directory.CreateDirectory(output);
+            if (selectedTimings is not null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(collectionInputs!.TimingsPath)!);
+                await File.WriteAllBytesAsync(collectionInputs.TimingsPath, selectedTimings);
+            }
             var accounting = new List<OperationAccounting>();
             async Task Invoke(object request, string suffix)
             {
@@ -247,15 +260,20 @@ internal static class CoverageDogfood
     {
         var operation = RequireOption(options, "operation");
         var hasCollectionRoot = options.ContainsKey("collection-root");
+        var hasSolutionCollectionRoot = options.ContainsKey("solution-collection-root");
         var hasPrimarySymbols = options.ContainsKey("primary-compiler-symbols");
         if (hasPrimarySymbols != (includeKeycloak && operation == "fanin"))
             throw new ArgumentException("Primary compiler symbols are required only for Keycloak fan-in.");
         var hasKeycloakCollection = options.ContainsKey("collection") || options.ContainsKey("native-producer");
         if (hasKeycloakCollection && (operation != "native" || hasCollectionRoot || options.ContainsKey("raw-index")
-                || options.ContainsKey("timings") || options.ContainsKey("primary") || options.ContainsKey("native-inputs")))
+                || hasSolutionCollectionRoot || options.ContainsKey("timings") || options.ContainsKey("primary")
+                || options.ContainsKey("native-inputs")))
             throw new ArgumentException("Keycloak ARM64 captures require fresh observed collection with no external reports.");
         if (hasCollectionRoot && (operation != "native" || options.ContainsKey("raw-index") || options.ContainsKey("timings")))
             throw new ArgumentException("--collection-root is valid only for native capture and cannot be combined with explicit replay inputs.");
+
+        if (hasSolutionCollectionRoot && (operation != "native" || hasCollectionRoot || options.ContainsKey("raw-index") || options.ContainsKey("timings")))
+            throw new ArgumentException("--solution-collection-root is valid only for native capture and cannot be combined with other inputs.");
 
         if (operation == "fanin")
             return new FanInArguments(RequireOption(options, "primary"), RequireOption(options, "timings"),
@@ -267,6 +285,11 @@ internal static class CoverageDogfood
         if (platform is not ("Linux" or "Windows" or "Darwin")) throw new ArgumentException();
         if (hasKeycloakCollection)
             return new KeycloakArguments(platform, RequireOption(options, "native-producer"), RequireOption(options, "collection"));
+        // The policy declares unfiltered Linux execution and filtered Windows/Darwin execution.
+        if (platform == "Linux" ? hasCollectionRoot : hasSolutionCollectionRoot)
+            throw new ArgumentException("Linux uses --solution-collection-root; Windows and Darwin use --collection-root.");
+        if (hasSolutionCollectionRoot)
+            return new SolutionCollectionArguments(platform, RequireOption(options, "solution-collection-root"));
         return hasCollectionRoot
             ? new CollectionArguments(platform, RequireOption(options, "collection-root"))
             : new ReplayArguments(platform, RequireOption(options, "raw-index"), RequireOption(options, "timings"));
@@ -279,6 +302,7 @@ internal static class CoverageDogfood
     private abstract record NativeArguments(string Platform) : OperationArguments;
     private sealed record KeycloakArguments(string Platform, string ProducerId, string Collection) : NativeArguments(Platform);
     private sealed record CollectionArguments(string Platform, string Root) : NativeArguments(Platform);
+    private sealed record SolutionCollectionArguments(string Platform, string Root) : NativeArguments(Platform);
     private sealed record ReplayArguments(string Platform, string RawIndex, string Timings) : NativeArguments(Platform);
     private sealed record FanInArguments(string Primary, string Timings, string NativeInputs, string? SymbolsDirectory) : OperationArguments;
 

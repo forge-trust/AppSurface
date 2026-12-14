@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise solution coverage routing and the final workflow verdict."""
 
+from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -29,7 +31,7 @@ if args[0] in ("restore", "build"):
     sys.exit(0)
 with Path(os.environ["FIXTURE_COVERAGE_CALLS"]).open("a") as calls:
     calls.write(json.dumps(args[1:]) + "\\n")
-if args[args.index("--operation") + 1] == "plan":
+if args[1] == "plan":
     output = Path(args[args.index("--output") + 1])
     output.mkdir()
     (output / "selection.json").write_text(os.environ["FIXTURE_COVERAGE_SELECTION"])
@@ -44,7 +46,8 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
 
     def run_gate(self, event: str, published: str, selection: dict, *,
                  published_required: str = "true", published_native: str = "false",
-                 published_keycloak: str = "false") -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+                 published_keycloak: str = "false", published_solution: str | None = None,
+                 published_scoped: str = "false") -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         with tempfile.TemporaryDirectory(prefix="coverage routing ") as temporary:
             root = Path(temporary).resolve()
             dotnet = root / "dotnet"
@@ -67,6 +70,9 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 VALIDATOR_DLL=str(root / "validator.dll"),
                 COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME,
                 COVERAGE_REQUIRED=published_required,
+                COVERAGE_SOLUTION_REQUIRED=published_required if published_solution is None else published_solution,
+                COVERAGE_SCOPED_REQUIRED=published_scoped,
+                FULL_COVERAGE=str(event != "pull_request").lower(),
                 COVERAGE_NATIVE_REQUIRED=published_native,
                 COVERAGE_USE_V3_FANIN=published,
                 COVERAGE_INCLUDE_KEYCLOAK=published_keycloak,
@@ -99,17 +105,19 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             with self.subTest(route=name):
                 result, calls = self.run_gate(event, published, {
                     "requiresCoverage": coverage_required,
+                    "requiresSolutionCoverage": coverage_required,
+                    "requiresScopedCoverage": False,
                     "requiresNativeCoverage": native_required,
                     "useV3FanIn": published == "true",
                     "includeKeycloakNativeCoverage": published_keycloak == "true",
                 }, published_required=str(coverage_required).lower(), published_native=str(native_required).lower(),
                     published_keycloak=published_keycloak)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual([args[:2] for args in calls], [
-                    ["--operation", "collect"], ["--operation", "plan"],
-                    ["--operation", "run"], ["--operation", "verify"],
+                self.assertEqual([args[0] for args in calls], [
+                    "collect", "plan",
+                    "run", "verify",
                 ])
-                args = calls[2]
+                args = calls[2][1:]
                 options = dict(zip(args[::2], args[1::2]))
                 self.assertEqual(len(args), 2 * len(options))
                 self.assertEqual(options.get("--diff-base"), expected_base)
@@ -121,6 +129,24 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 collection_directory = str(root / FIXTURE_COLLECTION_NAME) if coverage_required else None
                 self.assertEqual(options.get("--coverage-collection"), collection_directory)
                 self.assertEqual(options.get("--evidence-attempt"), "1" if coverage_required else None)
+                for arguments in calls[1:]:
+                    option_values = dict(zip(arguments[1::2], arguments[2::2]))
+                    self.assertEqual(option_values["--full-coverage"], str(event != "pull_request").lower())
+
+    def test_scoped_coverage_does_not_reuse_solution_collection(self) -> None:
+        result, calls = self.run_gate("pull_request", "false", {
+            "requiresCoverage": True,
+            "requiresSolutionCoverage": False,
+            "requiresScopedCoverage": True,
+            "requiresNativeCoverage": False,
+            "useV3FanIn": False,
+            "includeKeycloakNativeCoverage": False,
+        }, published_solution="false", published_scoped="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([args[0] for args in calls], ["collect", "plan", "run", "verify"])
+        self.assertIn("--coverage-cli", calls[2])
+        self.assertNotIn("--coverage-collection", calls[2])
+        self.assertNotIn("--evidence-attempt", calls[2])
 
     def test_gate_refuses_a_published_route_that_disagrees_with_the_replan(self) -> None:
         for event, planned_v3_fanin, published in (
@@ -133,14 +159,16 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 native_required = planned_v3_fanin or event == "push"
                 result, calls = self.run_gate(event, published, {
                     "requiresCoverage": True,
+                    "requiresSolutionCoverage": True,
+                    "requiresScopedCoverage": False,
                     "requiresNativeCoverage": native_required,
                     "useV3FanIn": planned_v3_fanin,
                     "includeKeycloakNativeCoverage": False,
                 }, published_native=str(native_required).lower())
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(ROUTE_MISMATCH, result.stderr)
-                self.assertEqual([args[:2] for args in calls], [
-                    ["--operation", "collect"], ["--operation", "plan"],
+                self.assertEqual([args[0] for args in calls], [
+                    "collect", "plan",
                 ])
 
     def test_gate_refuses_keycloak_mismatch_even_when_v3_agrees(self) -> None:
@@ -148,14 +176,16 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             with self.subTest(selected=selected, published_keycloak=published_keycloak):
                 result, calls = self.run_gate("pull_request", "true", {
                     "requiresCoverage": True,
+                    "requiresSolutionCoverage": True,
+                    "requiresScopedCoverage": False,
                     "requiresNativeCoverage": True,
                     "useV3FanIn": True,
                     "includeKeycloakNativeCoverage": selected,
                 }, published_native="true", published_keycloak=published_keycloak)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(KEYCLOAK_MISMATCH, result.stderr)
-                self.assertEqual([args[:2] for args in calls], [
-                    ["--operation", "collect"], ["--operation", "plan"],
+                self.assertEqual([args[0] for args in calls], [
+                    "collect", "plan",
                 ])
 
     def test_gate_refuses_mismatched_published_coverage_requirements(self) -> None:
@@ -164,6 +194,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 with self.subTest(field=field, selected=selected, published=published):
                     selection = {
                         "requiresCoverage": True, "requiresNativeCoverage": False,
+                        "requiresSolutionCoverage": True, "requiresScopedCoverage": False,
                         "useV3FanIn": False, "includeKeycloakNativeCoverage": False,
                     }
                     selection[field] = selected
@@ -172,13 +203,14 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                         published_native=published if field == "requiresNativeCoverage" else "false")
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"The {label} decision does not match the coverage plan for this checkout.", result.stderr)
-                    self.assertEqual([args[:2] for args in calls], [
-                        ["--operation", "collect"], ["--operation", "plan"],
+                    self.assertEqual([args[0] for args in calls], [
+                        "collect", "plan",
                     ])
 
     def test_gate_requires_boolean_replan_decisions(self) -> None:
         valid = {
             "requiresCoverage": True, "requiresNativeCoverage": False,
+            "requiresSolutionCoverage": True, "requiresScopedCoverage": False,
             "useV3FanIn": False, "includeKeycloakNativeCoverage": False,
         }
         for field, selected in valid.items():
@@ -191,8 +223,8 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                         selection[field] = value
                     result, calls = self.run_gate("pull_request", "false", selection)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual([args[:2] for args in calls], [
-                        ["--operation", "collect"], ["--operation", "plan"],
+                    self.assertEqual([args[0] for args in calls], [
+                        "collect", "plan",
                     ])
 
 
