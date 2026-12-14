@@ -99,7 +99,11 @@ public sealed class CoverageAsyncOperandDecodingTests
         var method = type.GetMethods().Select(metadata.GetMethodDefinition)
             .Single(definition => metadata.GetString(definition.Name) == methodName);
         var body = pe.GetMethodBody(method.RelativeVirtualAddress);
-        return new CoverageAsyncOperandIdentity(metadata).Read(method, method, body, il ?? body.GetILBytes()!)?.Operands;
+        var decoder = new CoverageAsyncOperandIdentity(metadata);
+        var identity = il is null
+            ? decoder.Read(method, method, body)
+            : decoder.ReadWithInstructionBytes(method, method, body, il);
+        return identity?.Operands;
     }
 
     private static byte[] WithToken(byte opcode, int token)

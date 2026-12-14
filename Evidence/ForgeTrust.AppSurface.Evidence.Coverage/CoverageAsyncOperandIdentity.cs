@@ -24,6 +24,12 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
     /// <summary>Encodes resolved operands and exception regions for the method fingerprint.</summary>
     /// <returns>The two fingerprint components, or null when the method body cannot be decoded.</returns>
     internal (string Operands, string ExceptionRegions)? Read(MethodDefinition kickoff, MethodDefinition moveNext,
+        MethodBodyBlock body) =>
+        body.GetILBytes() is { Length: > 0 } il ? ReadWithInstructionBytes(kickoff, moveNext, body, il) : null;
+
+    /// <summary>Encodes supplied instruction bytes with a fixture method body for decoder tests.</summary>
+    /// <returns>The two fingerprint components, or null when the supplied instructions cannot be decoded.</returns>
+    internal (string Operands, string ExceptionRegions)? ReadWithInstructionBytes(MethodDefinition kickoff, MethodDefinition moveNext,
         MethodBodyBlock body, ReadOnlySpan<byte> il)
     {
         try

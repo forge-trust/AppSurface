@@ -63,9 +63,7 @@ internal static class CoverageAsyncMethodMetadata
 
                 if (ReadSequencePoints(debug, candidate.MoveNext, sourceRoot) is not { } sequencePoints) continue;
                 var body = pe.GetMethodBody(moveNext.RelativeVirtualAddress);
-                var il = body.GetILBytes();
-                if (il is not { Length: > 0 }) continue;
-                if (operands.Read(kickoff, moveNext, body, il) is not { } bodyIdentity) continue;
+                if (operands.Read(kickoff, moveNext, body) is not { } bodyIdentity) continue;
 
                 var fingerprint = Fingerprint(assemblyName, sourceType, sourceMethod, stateMachineType,
                     sequencePoints, bodyIdentity);
