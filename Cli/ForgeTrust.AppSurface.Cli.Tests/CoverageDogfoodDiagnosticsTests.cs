@@ -148,11 +148,12 @@ public sealed class CoverageDogfoodDiagnosticsTests
 
         foreach (var (operation, request) in requests)
         {
-            var bytes = CoverageDogfood.SerializeRequest(contractVersion, operation, request);
+            var (serializedOperation, bytes) = CoverageDogfood.SerializeRequest(contractVersion, request);
             var parsed = CoverageFanInRequestReader.Parse(bytes);
             CoverageFanInRequestReader.ValidateOperationRequest(parsed);
             CoverageFanInRequestReader.ValidateCanonicalPolicy(parsed);
             Assert.Equal(contractVersion, parsed.ContractVersion);
+            Assert.Equal(operation, serializedOperation);
             Assert.Equal(operation, parsed.Operation);
             Assert.IsType(request.GetType(), parsed.Request);
 

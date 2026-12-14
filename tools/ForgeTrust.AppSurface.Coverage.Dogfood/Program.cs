@@ -149,12 +149,13 @@ internal static class CoverageDogfood
             stage = "prepare-output";
             Directory.CreateDirectory(output);
             var accounting = new List<OperationAccounting>();
-            async Task Invoke(string operation, object request, string suffix)
+            async Task Invoke(object request, string suffix)
             {
                 stage = "command-" + suffix;
                 var requestFile = Path.Join(output, suffix + "-request.json");
                 var resultFile = Path.Join(output, suffix + "-result.json");
-                await File.WriteAllBytesAsync(requestFile, SerializeRequest(contractVersion, operation, request));
+                var (operation, bytes) = SerializeRequest(contractVersion, request);
+                await File.WriteAllBytesAsync(requestFile, bytes);
                 var cliArgs = new List<string> { "coverage", "fan-in", operation == "collect" ? "capture" : operation,
                     "--request", requestFile, "--result", resultFile, "--json" };
                 if (operation == "collect") cliArgs.Add("--collect");
@@ -168,7 +169,7 @@ internal static class CoverageDogfood
                 var capture = EvidenceArtifactValidation.GetContainedPath(output, "capture");
                 if (native is KeycloakArguments keycloak)
                 {
-                    await Invoke("collect", new CoverageCollectRequest(requestPolicy, root, capture,
+                    await Invoke(new CoverageCollectRequest(requestPolicy, root, capture,
                         Path.GetFullPath(keycloak.Collection), selectedProducer!.Id, policy.Limits!.OperationSeconds, NoRestore: true)
                     {
                         CompilerSymbolAssemblies = KeycloakCoverageCompilerInputs.AssemblyPaths(
@@ -180,7 +181,7 @@ internal static class CoverageDogfood
                     var inputs = native is ReplayArguments replay
                         ? NativeCoverageCaptureInputs.FromReplay(replay.RawIndex, replay.Timings)
                         : collectionInputs!;
-                    await Invoke("capture", new CoverageCaptureRequest(requestPolicy, root, capture, selectedProducer!.Id,
+                    await Invoke(new CoverageCaptureRequest(requestPolicy, root, capture, selectedProducer!.Id,
                         TimingsPath: inputs.TimingsPath, RawCoveragePaths: inputs.RawCoveragePaths), "native");
                 }
                 stage = "native-proof";
@@ -195,7 +196,7 @@ internal static class CoverageDogfood
             else if (fanIn is not null)
             {
                 var primary = Path.Join(output, "primary");
-                await Invoke("capture", new CoverageCaptureRequest(requestPolicy, root, primary, "primary", fanIn.Primary, fanIn.Timings)
+                await Invoke(new CoverageCaptureRequest(requestPolicy, root, primary, "primary", fanIn.Primary, fanIn.Timings)
                 {
                     CompilerSymbolAssemblies = fanIn.SymbolsDirectory is null ? null
                         : KeycloakCoverageCompilerInputs.AssemblyPaths(Path.GetFullPath(fanIn.SymbolsDirectory))
@@ -205,20 +206,20 @@ internal static class CoverageDogfood
                 {
                     var input = nativeInputs![supplement.Id];
                     var destination = Path.Join(output, "native-" + supplement.Id);
-                    await Invoke("capture", new CoverageCaptureRequest(requestPolicy, root, destination, supplement.Id,
+                    await Invoke(new CoverageCaptureRequest(requestPolicy, root, destination, supplement.Id,
                         ImportDirectory: input.Directory, OriginalSourceRoot: input.SourceRoot), supplement.Id);
                     imported.Add(destination);
                 }
                 var composed = Path.Join(output, "composed"); var accepted = Path.Join(output, "accepted");
-                await Invoke("compose", new CoverageComposeRequest(requestPolicy, root, primary, imported, composed), "compose");
-                await Invoke("accept", new CoverageAcceptRequest(requestPolicy, root, primary, imported, composed, accepted)
+                await Invoke(new CoverageComposeRequest(requestPolicy, root, primary, imported, composed), "compose");
+                await Invoke(new CoverageAcceptRequest(requestPolicy, root, primary, imported, composed, accepted)
                 {
                     ExpectedPatchSha256 = expectedPatchSha256
                 }, "accept");
                 if (contractVersion == 3)
                     CoverageDogfoodResultValidation.RequireV3AcceptedResult(
                         Path.Join(output, "accept-result.json"), "accept", policy.Gate.Mode);
-                await Invoke("verify", new CoverageVerifyRequest(requestPolicy, root, primary, imported, composed, accepted), "verify");
+                await Invoke(new CoverageVerifyRequest(requestPolicy, root, primary, imported, composed, accepted), "verify");
                 if (contractVersion == 3)
                 {
                     CoverageDogfoodResultValidation.RequireV3AcceptedResult(
@@ -390,15 +391,21 @@ internal static class CoverageDogfood
 
     /// <summary>Serializes the given typed fan-in request with a previously validated policy snapshot.</summary>
     /// <param name="contractVersion">The CLI request envelope version.</param>
-    /// <param name="operation">The CLI operation selected for the request.</param>
     /// <param name="request">One of the five public fan-in request types.</param>
-    /// <returns>The UTF-8 JSON CLI request envelope.</returns>
-    internal static byte[] SerializeRequest(int contractVersion, string operation, object request)
+    /// <returns>The operation selected by the request type and its UTF-8 JSON envelope.</returns>
+    /// <exception cref="InvalidDataException">The request type is unsupported.</exception>
+    internal static (string Operation, byte[] Bytes) SerializeRequest(int contractVersion, object request)
     {
-        if (request is not (CoverageCaptureRequest or CoverageCollectRequest or CoverageComposeRequest
-            or CoverageAcceptRequest or CoverageVerifyRequest))
-            throw new InvalidDataException("Unsupported fan-in request type.");
-        return JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = contractVersion, operation, request }, Json);
+        var operation = request switch
+        {
+            CoverageCaptureRequest => "capture",
+            CoverageCollectRequest => "collect",
+            CoverageComposeRequest => "compose",
+            CoverageAcceptRequest => "accept",
+            CoverageVerifyRequest => "verify",
+            _ => throw new InvalidDataException("Unsupported fan-in request type.")
+        };
+        return (operation, JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = contractVersion, operation, request }, Json));
     }
 
     private static OperationAccounting ReadOperationAccounting(string path, string operation, long expectedLimit)
