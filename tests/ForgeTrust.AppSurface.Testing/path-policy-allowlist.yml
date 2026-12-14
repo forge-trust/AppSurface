@@ -11,10 +11,10 @@ entries:
     category: DynamicUnderBasePath
     path: Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs
     reason: README link policy intentionally resolves authored relative links with platform path semantics before asserting the result remains under the repository root.
-  - key: path-policy-v1:e989a53fe57deea3010ed5341ecca94557ced2af78db7620c12d04a017a1175f
+  - key: path-policy-v1:a2bdb80c59b06af6c7d94466ec2d53c67b9bee81e28a890ce45b56533a322bc3
     category: Path.Combine
     path: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs
-    reason: The standalone worker probes the receipt parent with a generated GUID filename and uses the BCL to keep AppSurface.Core out of its packaged runtime closure.
+    reason: ReceiptStagingPath joins a generated GUID sibling for the destination probe and same-directory atomic receipt replacement. This preserves the worker package closure pending the shared Console migration in issue 989.
   - key: path-policy-v1:3f62c3e9bd9b751f4a489765f0e9352e7740ac28dfc6a858287c0f516771b198
     category: Path.Join
     path: ForgeTrust.AppSurface.Core/PathUtils.cs
