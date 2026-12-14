@@ -7,11 +7,12 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Collection("Native evidence program")]
-public sealed class LocalEvidenceWorkflowTests : IDisposable
+public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : IDisposable
 {
     private const string PolicyPath = ".github/evidence.policy.json";
     private const string StoragePath = "tools/ForgeTrust.AppSurface.Evidence.Validation/PackedStorageProducer.cs";
@@ -436,15 +437,16 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         var workflow = new LocalEvidenceWorkflow((_, _) => throw new Xunit.Sdk.XunitException("Docs do not select a producer."));
         var retainedArchive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
 
+        bool? archivePresentAtSuccess = null;
         var result = await CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
         {
             if (line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)
-                Assert.True(File.Exists(retainedArchive));
+                archivePresentAtSuccess ??= File.Exists(retainedArchive);
         });
 
         Assert.Equal(0, result.ExitCode);
         Assert.Equal(["Local evidence output: " + retainedArchive], LocalEvidenceOutputLines(result.Output));
-        Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
+        Assert.True(archivePresentAtSuccess, "The archive must exist when the workflow first announces success.");
     }
 
     [Fact]
@@ -1504,10 +1506,12 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
 
         if (forceFresh)
             options = options with { Fresh = true };
-        await AssertFreshRunAsync(workflow, options, forceFresh
+        var fresh = await AssertFreshRunAsync(workflow, options, forceFresh
             ? "--fresh true was requested."
             : "the retained proof or its receipt is unusable.");
 
+        Assert.Contains("Could not record the local evidence reuse receipt:", fresh.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain("Could not record the local evidence reuse receipt:", fresh.Output, StringComparison.Ordinal);
         Assert.Equal("preserve this data", await File.ReadAllTextAsync(sentinel));
         Assert.True(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.revoked")));
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
@@ -1724,9 +1728,12 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
 
         options = options with { Fresh = true };
         replaceInput = true;
+        var successAnnounced = false;
         var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
             CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
-                Assert.False(line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)));
+                successAnnounced |= line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true));
+
+        Assert.False(successAnnounced, "The workflow announced success before reporting the archive failure.");
 
         Assert.Equal(removeInput
             ? $"Local evidence archive is missing the verified bytes for {inputName}"
@@ -1751,9 +1758,12 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
             return manifest;
         });
 
+        var successAnnounced = false;
         var failure = await Record.ExceptionAsync(() =>
             CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
-                Assert.False(line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true)));
+                successAnnounced |= line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true));
+
+        Assert.False(successAnnounced, "The workflow announced success before reporting the archive failure.");
 
         Assert.True(failure is IOException or UnauthorizedAccessException, $"Expected a blocked archive move, got: {failure}");
         Assert.True(Directory.Exists(destination));
@@ -1940,31 +1950,36 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         }
     }
 
-    private static async Task VerifyInitialReuseAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options)
+    private async Task VerifyInitialReuseAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options)
     {
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
         await AssertReusedRunAsync(workflow, options);
     }
 
-    private static async Task AssertFreshRunAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options,
+    private async Task<CapturedRun> AssertFreshRunAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options,
         string? expectedReuseSkipReason = null)
     {
         var result = await CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None));
-        Assert.Equal(0, result.ExitCode);
-        Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
+        AssertSuccessfulRunOutput(result, "Local evidence gate passed:");
         if (expectedReuseSkipReason is not null)
-            Assert.Contains("Local evidence reuse skipped: " + expectedReuseSkipReason, result.Output, StringComparison.Ordinal);
+            AssertSuccessfulRunOutput(result, "Local evidence reuse skipped: " + expectedReuseSkipReason);
+        return result;
     }
 
-    private static async Task AssertReusedRunAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options)
+    private async Task AssertReusedRunAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options)
     {
         var result = await CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None));
-        Assert.Equal(0, result.ExitCode);
-        Assert.Contains("Local evidence gate reused the verified pass", result.Output, StringComparison.Ordinal);
+        AssertSuccessfulRunOutput(result, "Local evidence gate reused the verified pass");
     }
 
-    private static async Task<((int ExitCode, string Output) Result, bool CompletedPromptly)> CompleteFifoSensitiveRunAsync(
-        Task<(int ExitCode, string Output)> pendingRun, string fifoPath)
+    private static void AssertSuccessfulRunOutput(CapturedRun result, string expected)
+    {
+        if (result.ExitCode != 0 || !result.Output.Contains(expected, StringComparison.Ordinal))
+            Assert.Fail($"Expected successful local evidence with '{expected}', got exit code {result.ExitCode}.\n{result.Output}");
+    }
+
+    private static async Task<(CapturedRun Result, bool CompletedPromptly)> CompleteFifoSensitiveRunAsync(
+        Task<CapturedRun> pendingRun, string fifoPath)
     {
         var finished = await Task.WhenAny(pendingRun, Task.Delay(TimeSpan.FromSeconds(15)));
         if (finished != pendingRun)
@@ -2013,21 +2028,21 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
         .Where(line => line.StartsWith("Local evidence output:", StringComparison.Ordinal))
         .ToArray();
 
-    private static async Task<(int ExitCode, string Output)> CaptureConsoleOutputAsync(
-        Func<Task<int>> run,
-        Action<string?>? afterWriteLine = null)
+    private async Task<CapturedRun> CaptureConsoleOutputAsync(Func<Task<int>> run, Action<string?>? afterWriteLine = null)
     {
-        var originalOutput = global::System.Console.Out;
-        using var capturedOutput = new CallbackTextWriter(afterWriteLine ?? (_ => { }));
+        using var output = new CallbackTextWriter(afterWriteLine ?? (_ => { }));
+        using var error = new StringWriter();
+        ValidationConsole.Use(output, error);
         try
         {
-            global::System.Console.SetOut(capturedOutput);
             var exitCode = await run();
-            return (exitCode, capturedOutput.ToString());
+            return new(exitCode, output.ToString(), error.ToString());
         }
         finally
         {
-            global::System.Console.SetOut(originalOutput);
+            // Keep diagnostics from an earlier fresh run with the test if a later reuse assertion fails.
+            if (error.GetStringBuilder().Length > 0)
+                testOutput.WriteLine(error.ToString());
         }
     }
 
@@ -2139,6 +2154,8 @@ public sealed class LocalEvidenceWorkflowTests : IDisposable
     }
 
     private sealed record Fixture(string Root, string Head);
+
+    private sealed record CapturedRun(int ExitCode, string Output, string Error);
 
     private sealed class CallbackTextWriter(Action<string?> afterWriteLine) : StringWriter
     {
