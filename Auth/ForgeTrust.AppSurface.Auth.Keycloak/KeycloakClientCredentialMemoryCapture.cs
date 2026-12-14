@@ -22,8 +22,8 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
     private const int AddSeals = 1033;
     private const int GetSeals = 1034;
     private const int RequiredSeals = 15;
-    private const uint RequiredStatx = LinuxArm64Statx.TypeField | LinuxArm64Statx.ModeField | LinuxArm64Statx.LinkCountField
-        | LinuxArm64Statx.UserIdField | LinuxArm64Statx.InodeField | LinuxArm64Statx.SizeField;
+    private const uint RequiredStatx = LinuxStatx.TypeField | LinuxStatx.ModeField | LinuxStatx.LinkCountField
+        | LinuxStatx.UserIdField | LinuxStatx.InodeField | LinuxStatx.SizeField;
     private const int MaximumHeaderBytes = 4096;
     private const int MaximumFrameBytes = 12 + MaximumHeaderBytes + KeycloakClientCredentialText.MaximumBytes;
     private const int Interrupted = 4;
@@ -372,7 +372,7 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
     private static void ValidateFileStatus(MemoryFileStatus status, uint effectiveUserId, int maximumSize)
     {
         if ((status.Mask & RequiredStatx) != RequiredStatx
-            || !LinuxArm64Statx.IsRegularFile(status.Mode)
+            || !LinuxStatx.IsRegularFile(status.Mode)
             || (status.Mode & 0xFFF) != 0x100
             || status.UserId != effectiveUserId
             || status.LinkCount != 0
@@ -420,10 +420,10 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
     /// <exception cref="InvalidDataException">The buffer does not have the expected statx size.</exception>
     internal static MemoryFileStatus ParseStatxMemoryStatus(ReadOnlySpan<byte> statx)
     {
-        if (statx.Length != LinuxArm64Statx.BufferSize)
+        if (statx.Length != LinuxStatx.BufferSize)
             throw new InvalidDataException("Sealed credential file metadata was rejected.");
 
-        var status = new LinuxArm64Statx(statx);
+        var status = new LinuxStatx(statx);
         return new MemoryFileStatus(status.Mask, status.Mode, status.UserId, status.LinkCount, status.Inode, status.Size);
     }
 
@@ -461,8 +461,8 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
 
         public MemoryFileStatus GetFileStatus(int descriptor)
         {
-            var stat = new byte[LinuxArm64Statx.BufferSize];
-            if (LinuxArm64Statx.ReadNative(descriptor, RequiredStatx, stat) != 0)
+            var stat = new byte[LinuxStatx.BufferSize];
+            if (LinuxStatx.ReadNative(descriptor, RequiredStatx, stat) != 0)
                 throw new IOException("Sealed credential file metadata could not be read.");
             return ParseStatxMemoryStatus(stat);
         }

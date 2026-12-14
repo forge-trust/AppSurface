@@ -3,9 +3,9 @@ using System.Runtime.InteropServices;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
-/// <summary>Reads fields from the fixed little-endian Linux ARM64 <c>statx</c> layout.</summary>
+/// <summary>Reads fields from the fixed little-endian Linux <c>statx</c> layout.</summary>
 /// <remarks>Callers provide a complete buffer and choose the required field mask and validation for their operation.</remarks>
-internal readonly ref struct LinuxArm64Statx
+internal readonly ref struct LinuxStatx
 {
     /// <summary>Size in bytes of the native result buffer.</summary>
     internal const int BufferSize = 256;
@@ -27,7 +27,7 @@ internal readonly ref struct LinuxArm64Statx
     private readonly ReadOnlySpan<byte> _bytes;
 
     /// <summary>Creates a view over a complete native result buffer.</summary>
-    internal LinuxArm64Statx(ReadOnlySpan<byte> bytes)
+    internal LinuxStatx(ReadOnlySpan<byte> bytes)
     {
         _bytes = bytes;
     }

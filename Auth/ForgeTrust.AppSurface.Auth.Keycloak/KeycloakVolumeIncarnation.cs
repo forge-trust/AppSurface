@@ -33,10 +33,10 @@ internal sealed record KeycloakVolumeIncarnation(
     internal const string VolumeRoot = "/volume";
     private const int AtFdcwd = -100;
     private const int AtSymlinkNoFollow = 0x100;
-    private const uint OwnerFields = LinuxArm64Statx.UserIdField | LinuxArm64Statx.GroupIdField;
+    private const uint OwnerFields = LinuxStatx.UserIdField | LinuxStatx.GroupIdField;
     private const uint DatabaseOwnershipStatxMask =
-        LinuxArm64Statx.TypeField | LinuxArm64Statx.LinkCountField | LinuxArm64Statx.InodeField | OwnerFields;
-    private const uint RequestedStatxMask = LinuxArm64Statx.TypeField | LinuxArm64Statx.InodeField | LinuxArm64Statx.BirthTimeField;
+        LinuxStatx.TypeField | LinuxStatx.LinkCountField | LinuxStatx.InodeField | OwnerFields;
+    private const uint RequestedStatxMask = LinuxStatx.TypeField | LinuxStatx.InodeField | LinuxStatx.BirthTimeField;
 
     /// <summary>Reads only the mount root's filesystem identity metadata.</summary>
     /// <param name="volumeRoot">The fixed worker mount or an isolated native test directory.</param>
@@ -144,7 +144,7 @@ internal sealed record KeycloakVolumeIncarnation(
             if (h2Descriptor is null) return null;
             directories.Add(h2Descriptor);
 
-            var stat = new byte[LinuxArm64Statx.BufferSize];
+            var stat = new byte[LinuxStatx.BufferSize];
             if (nativeOperations.Statx(
                     h2Descriptor.DangerousGetHandle().ToInt32(), "keycloakdb.mv.db",
                     AtSymlinkNoFollow, DatabaseOwnershipStatxMask, stat, out var error) != 0)
@@ -153,9 +153,9 @@ internal sealed record KeycloakVolumeIncarnation(
                 throw new IOException("The pinned H2 database metadata could not be read.");
             }
 
-            var status = new LinuxArm64Statx(stat);
+            var status = new LinuxStatx(stat);
             if (!status.HasFields(DatabaseOwnershipStatxMask)
-                || !LinuxArm64Statx.IsRegularFile(status.Mode) || status.LinkCount == 0 || status.Inode == 0)
+                || !LinuxStatx.IsRegularFile(status.Mode) || status.LinkCount == 0 || status.Inode == 0)
                 throw new InvalidDataException("The pinned H2 database metadata was incomplete or unsafe.");
 
             return (status.UserId, status.GroupId);
@@ -170,7 +170,7 @@ internal sealed record KeycloakVolumeIncarnation(
     internal static (KeycloakVolumeIncarnation Incarnation, uint Uid, uint Gid) ParseOwnership(ReadOnlySpan<byte> stat)
     {
         var incarnation = Parse(stat);
-        var status = new LinuxArm64Statx(stat);
+        var status = new LinuxStatx(stat);
         if (!status.HasFields(OwnerFields))
             throw InvalidMetadata();
         return (incarnation, status.UserId, status.GroupId);
@@ -181,7 +181,7 @@ internal sealed record KeycloakVolumeIncarnation(
         uint mask,
         IKeycloakVolumeIncarnationNativeOperations nativeOperations)
     {
-        var stat = new byte[LinuxArm64Statx.BufferSize];
+        var stat = new byte[LinuxStatx.BufferSize];
         if (nativeOperations.Statx(AtFdcwd, volumeRoot, AtSymlinkNoFollow, mask, stat, out _) != 0)
             throw new IOException("Keycloak volume root metadata could not be read.");
         return stat;
@@ -192,14 +192,14 @@ internal sealed record KeycloakVolumeIncarnation(
     /// <exception cref="InvalidDataException">The result has the wrong size or lacks a supported directory identity.</exception>
     internal static KeycloakVolumeIncarnation Parse(ReadOnlySpan<byte> stat)
     {
-        if (stat.Length != LinuxArm64Statx.BufferSize)
+        if (stat.Length != LinuxStatx.BufferSize)
             throw InvalidMetadata();
 
-        var status = new LinuxArm64Statx(stat);
+        var status = new LinuxStatx(stat);
         if (!status.HasFields(RequestedStatxMask))
             throw InvalidMetadata();
 
-        if (!LinuxArm64Statx.IsDirectory(status.Mode))
+        if (!LinuxStatx.IsDirectory(status.Mode))
             throw InvalidMetadata();
 
         var inode = status.Inode;
@@ -251,7 +251,7 @@ internal sealed record KeycloakVolumeIncarnation(
 
         public int Statx(int directoryDescriptor, string path, int flags, uint mask, byte[] buffer, out int error)
         {
-            var result = LinuxArm64Statx.ReadNative(directoryDescriptor, path, flags, mask, buffer);
+            var result = LinuxStatx.ReadNative(directoryDescriptor, path, flags, mask, buffer);
             error = result != 0 ? Marshal.GetLastPInvokeError() : 0;
             return result;
         }

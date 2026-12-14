@@ -106,14 +106,14 @@ internal static class AppSurfaceKeycloakWorkerInputs
 
     private static ushort ReadLinuxMode(int descriptor)
     {
-        const uint required = LinuxArm64Statx.TypeField | LinuxArm64Statx.ModeField;
-        var buffer = new byte[LinuxArm64Statx.BufferSize];
-        if (LinuxArm64Statx.ReadNative(descriptor, required, buffer) != 0)
+        const uint required = LinuxStatx.TypeField | LinuxStatx.ModeField;
+        var buffer = new byte[LinuxStatx.BufferSize];
+        if (LinuxStatx.ReadNative(descriptor, required, buffer) != 0)
             throw new InvalidDataException();
 
         // statx has the same fixed result layout on the Linux architectures qualified above.
-        var metadata = new LinuxArm64Statx(buffer);
-        if (!metadata.HasFields(required) || !LinuxArm64Statx.IsRegularFile(metadata.Mode))
+        var metadata = new LinuxStatx(buffer);
+        if (!metadata.HasFields(required) || !LinuxStatx.IsRegularFile(metadata.Mode))
             throw new InvalidDataException();
         return metadata.Mode;
     }
