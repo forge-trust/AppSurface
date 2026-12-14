@@ -92,7 +92,10 @@ internal sealed class EvidenceWorkerExecution
 
         /// <summary>Wraps the linked token source created for one admitted stage.</summary>
         /// <param name="source">The original stage source, never shared with another stage.</param>
-        internal StageCancellationLifetime(CancellationTokenSource source) => _source = source;
+        internal StageCancellationLifetime(CancellationTokenSource source)
+        {
+            _source = source;
+        }
 
         /// <summary>Gets the stage's original cancellation token while its lifetime remains retained.</summary>
         internal CancellationToken Token => _source.Token;

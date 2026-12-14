@@ -193,10 +193,20 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertFalse(self.artifact.exists())
         command.assert_not_called()
 
-    def test_failed_replay_does_not_publish_any_coverage(self):
+    def test_failed_supervisor_replay_does_not_publish_any_coverage(self):
+        self.assert_failed_replay_is_unpublished("supervisor")
+        self.assertFalse((self.replay / "worker").exists())
+
+    def test_failed_worker_replay_does_not_publish_any_coverage(self):
+        self.assert_failed_replay_is_unpublished("worker")
+        worker = self.replay / "worker"
+        self.assertEqual(NONE_COMPOSED_REPORT, (worker / "coverage.cobertura.xml").read_bytes())
+        self.assertTrue((worker / "coverage.json").is_file())
+
+    def assert_failed_replay_is_unpublished(self, role):
         def fail_after_report(args, **kwargs):
             self.fake_coverlet(args, **kwargs)
-            if "--output" in args:
+            if "--targetargs" in args and args[args.index("--targetargs") + 1].endswith(f" replay {role}"):
                 self.assertTrue(kwargs["check"])
                 raise subprocess.CalledProcessError(1, args)
 
@@ -205,7 +215,9 @@ class ObservationCoverageTests(unittest.TestCase):
               patch.object(subprocess, "run", side_effect=fail_after_report)):
             with self.assertRaises(subprocess.CalledProcessError) as failed:
                 coverage.capture()
-        self.assertEqual("coverlet", Path(failed.exception.cmd[0]).name)
+        command = failed.exception.cmd
+        self.assertEqual("coverlet", Path(command[0]).name)
+        self.assertEqual(role == "worker", "--merge-with" in command)
         self.assertTrue((self.replay / "supervisor.json").is_file())
         self.assertFalse(self.artifact.exists())
 

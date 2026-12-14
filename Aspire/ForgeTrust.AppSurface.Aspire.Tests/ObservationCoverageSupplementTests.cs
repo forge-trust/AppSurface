@@ -1246,6 +1246,60 @@ public sealed class ObservationCoverageSupplementTests
         await fixture.AssertCompositionDiagnosticAsync("gate-branch-denominator", expected: 2, actual: 3, line: 1);
     }
 
+    [Theory]
+    [InlineData("matching", 1)]
+    [InlineData("matching", 2)]
+    [InlineData("extra-hit", 1)]
+    [InlineData("substitution", 1)]
+    [InlineData("duplicate", 1)]
+    [InlineData("missing", 1)]
+    [InlineData("different-replay", 1)]
+    public async Task ComposeAsync_RequiresExactLocalFunctionBranchProjection(string scenario, int covered)
+    {
+        using var fixture = new Fixture(replayBranchesCovered: covered);
+        var baseline = XDocument.Load(fixture.PrimaryReport);
+        var package = fixture.SupervisionPackage(baseline);
+        var first = package.Descendants("line").First();
+        first.SetAttributeValue("hits", 0);
+        first.SetAttributeValue("condition-coverage", "0% (0/2)");
+        baseline.Root!.SetAttributeValue("lines-covered", 1);
+        baseline.Root.SetAttributeValue("branches-covered", 0);
+        AddMethodLine(package, 1, 0, 0, 2, "Open");
+        AddMethodLine(package, 1, 0, 0, 2, "Walk");
+        var baselineText = baseline.ToString(SaveOptions.DisableFormatting);
+        await File.WriteAllTextAsync(fixture.PrimaryReport, baselineText);
+        foreach (var rawReport in fixture.RawReports) await File.WriteAllTextAsync(rawReport, baselineText);
+
+        var replay = XDocument.Load(fixture.InputReport);
+        AddMethodLine(fixture.SupervisionPackage(replay), 1, 1, scenario == "different-replay" ? 0 : covered, 2, "<Open>g__Walk|7_0");
+        await fixture.WriteBoundReportAsync(replay);
+
+        var composed = fixture.MergedReport([new(1, true, covered, 2), new(2, true), new(3, true)]);
+        package = fixture.SupervisionPackage(composed);
+        AddMethodLine(package, 1, 1, covered, 2, "Open");
+        if (scenario != "missing")
+            AddMethodLine(package, 1, 1, scenario == "extra-hit" ? 2 : covered, 2,
+                scenario switch { "substitution" => "Other", "duplicate" => "Open", _ => "Walk" });
+        var output = composed.ToString(SaveOptions.DisableFormatting);
+        if (scenario == "matching")
+        {
+            await fixture.ComposeAsync(fixture.MergeCallback(output));
+            Assert.Equal(output, await File.ReadAllTextAsync(fixture.PrimaryReport));
+            return;
+        }
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(fixture.MergeCallback(output)));
+        var (check, expected, actual) = scenario switch
+        {
+            "missing" => ("gate-branch-denominator", 6, 4),
+            "different-replay" => ("gate-branch-hits-out-of-range", 1, 3),
+            "substitution" => ("gate-method-projection", 2, 1),
+            _ => ("gate-method-projection", 2, 0),
+        };
+        await fixture.AssertCompositionDiagnosticAsync(check, expected, actual, 1,
+            maximum: scenario == "different-replay" ? 1 : null, expectedPrimary: baselineText);
+    }
+
     [Fact]
     public async Task ComposeAsync_RejectsMethodOnlyHitsThatChangeTheInstalledGateLineScore()
     {
@@ -2042,7 +2096,7 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     private static void AddMethodLine(XElement package, int number, int hits,
-        int branchesCovered = 0, int branchesValid = 0)
+        int branchesCovered = 0, int branchesValid = 0, string? methodName = null)
     {
         var line = new XElement("line", new XAttribute("number", number), new XAttribute("hits", hits));
         if (branchesValid > 0)
@@ -2052,6 +2106,12 @@ public sealed class ObservationCoverageSupplementTests
                 FormattableString.Invariant($"{branchesCovered * 100 / branchesValid}% ({branchesCovered}/{branchesValid})"));
         }
         var coverageClass = package.Elements("classes").Elements("class").Single();
-        coverageClass.Element("methods")!.Add(new XElement("method", new XElement("lines", line)));
+        var method = new XElement("method", new XElement("lines", line));
+        if (methodName is not null)
+        {
+            method.SetAttributeValue("name", methodName);
+            method.SetAttributeValue("signature", "()");
+        }
+        coverageClass.Element("methods")!.Add(method);
     }
 }

@@ -448,7 +448,12 @@ already-aggregated ReportGenerator report is never an input. Before promotion, t
 union of the original and replay source lines, including zero-hit lines. The branch denominator at each
 source line must match the largest count reported by one input. Report totals may grow by those verified
 line and branch points, and baseline covered counts must be preserved. The composed covered branch count
-at each line is bounded by the hits reported by the inputs. The original aggregate remains
+at each line is bounded by the hits reported by the inputs. The patch gate also reads method rows.
+For a local function, Coverlet can report a branch under one method while ReportGenerator repeats
+the same observation under both the function and its enclosing method. The validator counts that
+observation across the baseline rows only when each method row matches its class row, branch
+denominators agree and the merged methods match the baseline names, classes and signatures.
+The class summary is still checked independently. The original aggregate remains
 at `coverage/coverage-original.cobertura.xml`, and the retained N01–N03 result, report and receipt remain under
 `coverage/observation-coverage-supplement/None/`. A source point or summary mismatch leaves the original report
 in place. The `coverage-collection-diagnostics` artifact includes
