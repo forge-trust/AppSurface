@@ -63,10 +63,10 @@ internal sealed class AppSurfaceDocsProjectHostSession : IAsyncDisposable
     /// Initializes a session that owns a started consuming project and its validated handoff.
     /// </summary>
     /// <param name="process">The child process whose lifetime is owned by this session.</param>
-    /// <param name="handoff">The validated receipt produced by the child process.</param>
+    /// <param name="handoff">The launch data validated against the child process and requested operation.</param>
     internal AppSurfaceDocsProjectHostSession(
         IAppSurfaceDocsProjectHostProcess process,
-        AppSurfaceDocsProjectHandoffDocument handoff)
+        AppSurfaceDocsProjectHandoff handoff)
     {
         Process = process ?? throw new ArgumentNullException(nameof(process));
         Handoff = handoff ?? throw new ArgumentNullException(nameof(handoff));
@@ -75,8 +75,8 @@ internal sealed class AppSurfaceDocsProjectHostSession : IAsyncDisposable
     /// <summary>Gets the child process and its base URL and exit-wait operation.</summary>
     internal IAppSurfaceDocsProjectHostProcess Process { get; }
 
-    /// <summary>Gets the handoff document after mode, run identity, instance, and mode-specific validation.</summary>
-    internal AppSurfaceDocsProjectHandoffDocument Handoff { get; }
+    /// <summary>Gets the validated Docs root and any export data supplied by this launch.</summary>
+    internal AppSurfaceDocsProjectHandoff Handoff { get; }
 
     /// <summary>Stops and disposes the child process and removes its private run directory.</summary>
     public ValueTask DisposeAsync() => Process.DisposeAsync();

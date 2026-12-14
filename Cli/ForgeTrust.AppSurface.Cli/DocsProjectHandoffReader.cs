@@ -7,6 +7,23 @@ using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Cli;
 
+/// <summary>Validated launch information produced by the consuming Docs host.</summary>
+/// <param name="DocsRootPath">The app-relative root of the selected Docs instance.</param>
+/// <param name="Export">The validated export data, or <see langword="null"/> for preview.</param>
+internal sealed record AppSurfaceDocsProjectHandoff(string DocsRootPath, AppSurfaceDocsProjectExportData? Export);
+
+/// <summary>Export inputs derived from the verified, pinned Docs snapshot.</summary>
+/// <param name="RouteManifest">The canonical routes and aliases checked by the handoff reader.</param>
+/// <param name="ConceptPages">The concept metadata used to build the release index.</param>
+/// <param name="Assets">The module inventory to verify against the exported files.</param>
+/// <param name="MaxRewrittenFileSizeBytes">The selected Docs instance's artifact size limit in bytes.</param>
+internal sealed record AppSurfaceDocsProjectExportData(
+    AppSurfaceDocsRouteManifest RouteManifest,
+    IReadOnlyList<AppSurfaceDocsConceptExportPage> ConceptPages,
+    IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> Assets,
+    int MaxRewrittenFileSizeBytes);
+
+/// <summary>Reads a private project handoff and projects the validated data needed by preview or export.</summary>
 internal static class AppSurfaceDocsProjectHandoffReader
 {
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
@@ -14,7 +31,16 @@ internal static class AppSurfaceDocsProjectHandoffReader
         PropertyNameCaseInsensitive = true
     };
 
-    internal static async Task<AppSurfaceDocsProjectHandoffDocument> ReadAsync(
+    /// <summary>Waits for the selected host to publish its handoff and validates it before returning.</summary>
+    /// <param name="process">The consuming project and its private handoff file location.</param>
+    /// <param name="expectedMode">The preview or export operation requested from the host.</param>
+    /// <param name="selectedInstance">The requested Docs instance, or <see langword="null"/> for the default instance.</param>
+    /// <param name="strictHarvest">Whether blocking fence diagnostics make an export ineligible.</param>
+    /// <param name="startupTimeout">The startup budget, or <see langword="null"/> to disable the deadline.</param>
+    /// <param name="cancellationToken">Cancellation observed while waiting for and reading the file.</param>
+    /// <param name="startupClock">A clock started before launching the host, when launch shares the startup budget.</param>
+    /// <returns>The Docs root and, for an eligible export, the validated snapshot data.</returns>
+    internal static async Task<AppSurfaceDocsProjectHandoff> ReadAsync(
         IAppSurfaceDocsProjectHostProcess process,
         string expectedMode,
         string? selectedInstance,
@@ -64,7 +90,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
     }
 
-    private static async Task<AppSurfaceDocsProjectHandoffDocument> ReadAndValidateAsync(
+    private static async Task<AppSurfaceDocsProjectHandoff> ReadAndValidateAsync(
         string path,
         string expectedMode,
         string expectedRunId,
@@ -114,16 +140,15 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project handoff version, run identity, selected instance, or Docs root is invalid.");
         }
 
-        if (string.Equals(expectedMode, AppSurfaceDocsProjectHandoffService.PreviewMode, StringComparison.Ordinal))
-        {
-            return document;
-        }
-
-        ValidateExportDocument(document, strictHarvest);
-        return document;
+        var export = string.Equals(expectedMode, AppSurfaceDocsProjectHandoffService.PreviewMode, StringComparison.Ordinal)
+            ? null
+            : ValidateExportDocument(document, strictHarvest);
+        return new AppSurfaceDocsProjectHandoff(document.DocsRootPath, export);
     }
 
-    private static void ValidateExportDocument(AppSurfaceDocsProjectHandoffDocument document, bool strictHarvest)
+    private static AppSurfaceDocsProjectExportData ValidateExportDocument(
+        AppSurfaceDocsProjectHandoffDocument document,
+        bool strictHarvest)
     {
         if (document.ExportEligible != true)
         {
@@ -141,7 +166,8 @@ internal static class AppSurfaceDocsProjectHandoffReader
             || document.Concepts is null
             || document.Diagnostics is null
             || document.Assets is null
-            || document.MaxRewrittenFileSizeBytes is null or <= 0)
+            || document.MaxRewrittenFileSizeBytes is not int maxRewrittenFileSizeBytes
+            || maxRewrittenFileSizeBytes <= 0)
         {
             throw new InvalidOperationException("The project export handoff is missing required pinned snapshot fields.");
         }
@@ -177,7 +203,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
 
         var duplicateAsset = document.Assets
-            .GroupBy(asset => (asset.ProviderId, asset.AssetId), StringTupleComparer.Instance)
+            .GroupBy(asset => (asset.ProviderId, asset.AssetId))
             .Any(group => group.Count() > 1);
         if (duplicateAsset)
         {
@@ -208,7 +234,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff contains incomplete route, concept, or diagnostic records.");
         }
 
-        var routeManifest = CreateRouteManifest(document);
+        var routeManifest = CreateRouteManifest(document.Routes, document.Diagnostics);
         try
         {
             _ = AppSurfaceDocsFrozenRouteManifest.SerializeForExport(routeManifest);
@@ -220,7 +246,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
 
         var expectedSnapshotId = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId(
             document.DocsRootPath,
-            document.RouteRootPath!,
+            document.RouteRootPath,
             document.Routes,
             document.Concepts,
             document.Diagnostics,
@@ -235,25 +261,36 @@ internal static class AppSurfaceDocsProjectHandoffReader
         {
             throw new InvalidOperationException("The project export handoff asset generation digest does not match its mounted asset inventory.");
         }
+
+        var conceptPages = document.Concepts.Select(concept => new AppSurfaceDocsConceptExportPage(
+            concept.CanonicalRoutePath,
+            concept.Locale,
+            concept.ConceptId,
+            concept.Title,
+            concept.SectionLanding,
+            concept.ConceptIdIsInvalid)).ToArray();
+        return new AppSurfaceDocsProjectExportData(routeManifest, conceptPages, document.Assets, maxRewrittenFileSizeBytes);
     }
 
-    internal static AppSurfaceDocsRouteManifest CreateRouteManifest(AppSurfaceDocsProjectHandoffDocument document)
+    private static AppSurfaceDocsRouteManifest CreateRouteManifest(
+        IReadOnlyList<AppSurfaceDocsProjectHandoffRoute> routes,
+        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics)
     {
-        var entries = document.Routes!.Select(route => new AppSurfaceDocsRouteManifestEntry(
+        var entries = routes.Select(route => new AppSurfaceDocsRouteManifestEntry(
             route.SourcePath,
             route.CanonicalRoutePath,
             route.CanonicalLiveUrl,
             route.RecoveryAliases.Select(CreateAlias).ToArray(),
             route.DeclaredAliases.Select(CreateAlias).ToArray(),
             route.SourcePathIsMarkdown)).ToArray();
-        var diagnostics = document.Diagnostics!.Select(diagnostic => new DocHarvestDiagnostic(
+        var harvestDiagnostics = diagnostics.Select(diagnostic => new DocHarvestDiagnostic(
             diagnostic.Code,
             Enum.Parse<DocHarvestDiagnosticSeverity>(diagnostic.Severity),
             diagnostic.HarvesterType,
             diagnostic.Problem,
             diagnostic.Cause,
             diagnostic.Fix)).ToArray();
-        return new AppSurfaceDocsRouteManifest(entries, diagnostics);
+        return new AppSurfaceDocsRouteManifest(entries, harvestDiagnostics);
     }
 
     private static AppSurfaceDocsRouteAlias CreateAlias(AppSurfaceDocsProjectHandoffAlias alias)
@@ -288,23 +325,5 @@ internal static class AppSurfaceDocsProjectHandoffReader
     private static bool IsSha256(string? value)
     {
         return value is { Length: 64 } && value.All(Uri.IsHexDigit);
-    }
-
-    private sealed class StringTupleComparer : IEqualityComparer<(string ProviderId, string AssetId)>
-    {
-        internal static readonly StringTupleComparer Instance = new();
-
-        public bool Equals((string ProviderId, string AssetId) x, (string ProviderId, string AssetId) y)
-        {
-            return string.Equals(x.ProviderId, y.ProviderId, StringComparison.Ordinal)
-                   && string.Equals(x.AssetId, y.AssetId, StringComparison.Ordinal);
-        }
-
-        public int GetHashCode((string ProviderId, string AssetId) value)
-        {
-            return HashCode.Combine(
-                StringComparer.Ordinal.GetHashCode(value.ProviderId),
-                StringComparer.Ordinal.GetHashCode(value.AssetId));
-        }
     }
 }

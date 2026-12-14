@@ -669,5 +669,3 @@ internal sealed record AppSurfaceDocsProjectHandoffAsset(
     long Length,
     string Sha256,
     string ContentType);
-
-internal sealed record AppSurfaceDocsProjectHandoffDestination(string Path, string RunId);

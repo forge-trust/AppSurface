@@ -12,14 +12,16 @@ namespace ForgeTrust.AppSurface.Docs;
 /// Providers validate their directive operands and return an opaque browser payload, the module asset that consumes it,
 /// and source diagnostics. AppSurface Docs retains ownership of Markdown parsing, caption rendering, HTML sanitization,
 /// mount provenance, and the authorized asset route. Implementations should be stateless across render calls because one
-/// provider registration can be used by multiple documentation pages and instances.
+/// provider registration can be used by multiple documentation pages and instances. Directive names are
+/// case-insensitive. The built-in <c>callout</c>, <c>tabs</c>, and <c>tab</c> rich-authoring directives are reserved by
+/// AppSurface Docs and cannot be claimed by a provider.
 /// </remarks>
 public interface IAppSurfaceDocsMarkdownFenceProvider
 {
     /// <summary>Gets the stable, route-safe identifier used by mounts and asset URLs.</summary>
     string Id { get; }
 
-    /// <summary>Gets the directive names claimed by this provider, without the opening <c>:::</c> fence.</summary>
+    /// <summary>Gets the case-insensitive directive names claimed by this provider, without the opening <c>:::</c> fence.</summary>
     IReadOnlyCollection<string> Directives { get; }
 
     /// <summary>Validates one authored fence and produces its passive mount payload and module asset reference.</summary>

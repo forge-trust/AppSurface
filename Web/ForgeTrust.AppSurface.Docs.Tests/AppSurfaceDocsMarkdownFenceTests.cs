@@ -352,6 +352,23 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Empty(unclaimedDirective.Diagnostics);
     }
 
+    [Theory]
+    [InlineData("callout")]
+    [InlineData("tabs")]
+    [InlineData("tab")]
+    [InlineData("CaLlOuT")]
+    [InlineData("TaBs")]
+    [InlineData("TaB")]
+    public void MarkdownFenceProviderSet_ShouldRejectBuiltInRichAuthoringDirectives(string directive)
+    {
+        var exception = Assert.Throws<InvalidOperationException>(() => CreateProviderSet(
+            [new ConfigurableMarkdownFenceProvider("fixture", [directive], _ => null)]));
+
+        Assert.Equal(
+            $"Markdown fence provider 'fixture' cannot claim reserved AppSurface Docs rich-authoring directive '{directive}'.",
+            exception.Message);
+    }
+
     [Fact]
     public void MarkdownFenceProviderSet_ShouldDiagnoseProviderFailuresAndMalformedResults()
     {

@@ -148,6 +148,17 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
     private const int MaximumPromptRunes = 160;
     private const int MaximumLabelRunes = 80;
 
+    /// <summary>Determines whether a name belongs to a built-in rich-authoring directive.</summary>
+    /// <param name="directiveName">The directive name to check.</param>
+    /// <returns><see langword="true"/> when the name is <c>callout</c>, <c>tabs</c>, or <c>tab</c>, ignoring case.</returns>
+    internal static bool IsBuiltInDirectiveName(string? directiveName)
+    {
+        return directiveName is not null
+               && (directiveName.Equals("callout", StringComparison.OrdinalIgnoreCase)
+                   || directiveName.Equals("tabs", StringComparison.OrdinalIgnoreCase)
+                   || directiveName.Equals("tab", StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// Gets the largest directive nesting level converted to Markdig fences in one document.
     /// </summary>
@@ -612,7 +623,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         }
 
         directive = line[directiveStart..cursor].ToLowerInvariant();
-        if (directive is not ("callout" or "tabs" or "tab")
+        if (!IsBuiltInDirectiveName(directive)
             || (cursor < line.Length && !char.IsWhiteSpace(line[cursor])))
         {
             return false;

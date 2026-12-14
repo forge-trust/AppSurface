@@ -2314,10 +2314,11 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
                 environmentName,
                 AppSurfaceDocsProjectHandoffService.ExportMode),
             cancellationToken);
-        var handoff = project.Handoff;
+        var exportData = project.Handoff.Export
+                         ?? throw new InvalidOperationException("The validated project handoff is missing export data.");
 
         var initialSeedRoutes = args.SeedRoutesPath is null
-            ? new[] { handoff.DocsRootPath }
+            ? new[] { project.Handoff.DocsRootPath }
             : args.InitialSeedRoutes;
         var context = new ExportContext(
             args.OutputPath,
@@ -2328,9 +2329,14 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
             args.RedirectStrategy,
             args.HybridOptions);
 
-        await ConfigureProjectExportContextAsync(context, handoff, cancellationToken);
+        await AppSurfaceDocsExportContextConfigurator.StageAsync(
+            context,
+            exportData.RouteManifest,
+            exportData.ConceptPages,
+            exportData.MaxRewrittenFileSizeBytes,
+            cancellationToken);
         context.RegisterReleaseArchiveArtifactFinalizer(
-            (export, token) => AppSurfaceDocsProjectExportAssetVerifier.VerifyAsync(export, handoff.Assets!, token));
+            (export, token) => AppSurfaceDocsProjectExportAssetVerifier.VerifyAsync(export, exportData.Assets, token));
 
         _logger.LogInformation("AppSurface Docs project export host started at {BaseUrl}.", project.Process.BaseUrl);
         await _exporter.ExportAsync(context, cancellationToken);
@@ -2338,30 +2344,6 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         {
             throw new InvalidOperationException("The project export did not produce the required release archive manifest.");
         }
-    }
-
-    private static Task ConfigureProjectExportContextAsync(
-        ExportContext context,
-        AppSurfaceDocsProjectHandoffDocument handoff,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var routeManifest = AppSurfaceDocsProjectHandoffReader.CreateRouteManifest(handoff);
-        var conceptPages = handoff.Concepts!
-            .Select(concept => new AppSurfaceDocsConceptExportPage(
-                concept.CanonicalRoutePath,
-                concept.Locale,
-                concept.ConceptId,
-                concept.Title,
-                concept.SectionLanding,
-                concept.ConceptIdIsInvalid))
-            .ToArray();
-        return AppSurfaceDocsExportContextConfigurator.StageAsync(
-            context,
-            routeManifest,
-            conceptPages,
-            handoff.MaxRewrittenFileSizeBytes!.Value,
-            cancellationToken);
     }
 
     /// <summary>

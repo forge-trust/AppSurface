@@ -52,6 +52,12 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                         $"Markdown fence provider '{provider.Id}' declares an invalid directive name.");
                 }
 
+                if (AppSurfaceDocsRichAuthoringSyntax.IsBuiltInDirectiveName(directive))
+                {
+                    throw new InvalidOperationException(
+                        $"Markdown fence provider '{provider.Id}' cannot claim reserved AppSurface Docs rich-authoring directive '{directive}'.");
+                }
+
                 if (!providersByDirective.TryAdd(directive, provider))
                 {
                     throw new InvalidOperationException($"Markdown fence directive '{directive}' is claimed by more than one provider.");

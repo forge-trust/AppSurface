@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -21,9 +23,10 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     {
         await WriteAsync(AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "architecture", "/architecture/guide"));
 
-        var document = await ReadAsync("preview", "Architecture");
+        var handoff = await ReadAsync("preview", "Architecture");
 
-        Assert.Equal("/architecture/guide", document.DocsRootPath);
+        Assert.Equal("/architecture/guide", handoff.DocsRootPath);
+        Assert.Null(handoff.Export);
     }
 
     [Fact]
@@ -32,15 +35,19 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         var expected = CreateExport();
         await WriteAsync(expected);
 
-        var actual = await ReadAsync();
+        var handoff = await ReadAsync();
 
-        Assert.Equal(expected.SnapshotId, actual.SnapshotId);
-        Assert.Equal(expected.AssetGenerationId, actual.AssetGenerationId);
-        Assert.Equal(expected.Assets, actual.Assets);
+        Assert.Equal("/docs", handoff.DocsRootPath);
+        var export = Assert.IsType<AppSurfaceDocsProjectExportData>(handoff.Export);
+        Assert.Equal(4096, export.MaxRewrittenFileSizeBytes);
+        Assert.Equal(expected.Assets, export.Assets);
         Assert.Collection(
-            actual.Routes!,
+            export.RouteManifest.Entries,
             root => Assert.Equal(string.Empty, root.CanonicalRoutePath),
             guide => Assert.Equal("/docs/guide", guide.CanonicalRoutePath));
+        Assert.Equal(
+            new AppSurfaceDocsConceptExportPage("/docs/guide", "en", "guide", "Guide", false, false),
+            Assert.Single(export.ConceptPages));
     }
 
     [Theory]
@@ -246,7 +253,12 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
 
         var receipt = await ReadAsync(strict: true);
 
-        Assert.Equal(diagnostic, Assert.Single(receipt.Diagnostics!));
+        var export = Assert.IsType<AppSurfaceDocsProjectExportData>(receipt.Export);
+        Assert.Equal(
+            new DocHarvestDiagnostic(
+                diagnostic.Code, DocHarvestDiagnosticSeverity.Warning, diagnostic.HarvesterType,
+                diagnostic.Problem, diagnostic.Cause, diagnostic.Fix),
+            Assert.Single(export.RouteManifest.Diagnostics));
     }
 
     [Fact]
@@ -289,7 +301,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         File.Move(staged, HandoffPath);
 
         var actual = await pending;
-        Assert.Equal(document, actual);
+        Assert.Equal(new AppSurfaceDocsProjectHandoff(document.DocsRootPath, Export: null), actual);
     }
 
     [Fact]
@@ -314,7 +326,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
                 new HostProcess(HandoffPath), "export", null, true, null, new CancellationToken(true)));
     }
 
-    private Task<AppSurfaceDocsProjectHandoffDocument> ReadAsync(string mode = "export", string? instance = null, bool strict = false) =>
+    private Task<AppSurfaceDocsProjectHandoff> ReadAsync(string mode = "export", string? instance = null, bool strict = false) =>
         AppSurfaceDocsProjectHandoffReader.ReadAsync(
             new HostProcess(HandoffPath), mode, instance, strict, TimeSpan.FromSeconds(10), CancellationToken.None);
 
