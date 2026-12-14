@@ -949,6 +949,7 @@ public sealed class PathPolicyCompilerContextTests
         internal ScratchDirectory()
         {
             Directory.CreateDirectory(Root);
+            TestSdkSelection.CopyTo(Root);
         }
 
         public void Dispose() => NativeEvidenceTestDirectory.Delete(Root);

@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
@@ -200,18 +201,31 @@ internal static class EvidenceReusePackageProof
     private static void WriteFailure(string stage, string reason)
         => ValidationConsole.Error.WriteLine($"ASEVD917 Packed reuse proof failed at {stage}: {reason}. Inspect retained stage logs and candidate closure.");
 
-    // The embedded pin keeps copied validators independent of the checkout they are run from.
+    // The embedded pin keeps copied validators independent of the checkout they are run from. The checkout lets local
+    // builds roll forward; the proof disables that so a host holding newer SDKs still runs the exact recorded version.
     private static async Task<string> WritePinnedSdkConfigurationAsync(string output, CancellationToken cancellationToken)
     {
         using var resource = typeof(EvidenceReusePackageProof).Assembly.GetManifestResourceStream(PinnedSdkConfigurationResource)
             ?? throw new InvalidOperationException("The validator SDK configuration is missing.");
         using var reader = new StreamReader(resource);
         var configuration = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(configuration);
-        var version = document.RootElement.GetProperty("sdk").GetProperty("version").GetString()
-            ?? throw new InvalidDataException("The validator SDK version is missing.");
-        await File.WriteAllTextAsync(Path.Join(output, "global.json"), configuration, cancellationToken).ConfigureAwait(false);
+        var (version, pinned) = PinSdkVersion(configuration);
+        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "global.json"), pinned, cancellationToken)
+            .ConfigureAwait(false);
         return version;
+    }
+
+    /// <summary>Converts a checkout's SDK selection into one that accepts only its stated version.</summary>
+    /// <param name="configuration">Complete <c>global.json</c> content.</param>
+    /// <returns>The stated version and the same configuration with roll-forward disabled.</returns>
+    /// <exception cref="InvalidDataException">The content has no <c>sdk</c> object with a version.</exception>
+    internal static (string Version, string Configuration) PinSdkVersion(string configuration)
+    {
+        if (JsonNode.Parse(configuration) is not JsonObject document || document["sdk"] is not JsonObject sdk
+            || sdk["version"] is not JsonValue version)
+            throw new InvalidDataException("The validator SDK version is missing.");
+        sdk["rollForward"] = "disable";
+        return (version.GetValue<string>(), document.ToJsonString());
     }
 
     private static bool PathEntryExists(string path)
