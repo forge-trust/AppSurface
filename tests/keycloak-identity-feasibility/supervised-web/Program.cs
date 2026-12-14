@@ -1,10 +1,5 @@
-using System.Net;
-using System.Net.Security;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Claims;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.AspNetCore.Oidc;
@@ -83,9 +78,9 @@ try
     }
 
     stage = "certificate-pin";
-    using var expectedCertificate = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(certificatePath));
-    var certificatePin = expectedCertificate.GetCertHash(HashAlgorithmName.SHA256);
-    var authorityUri = new Uri(authority, UriKind.Absolute);
+    using var backchannel = SupervisedFixtureTransport.CreateClient(
+        new Uri(authority, UriKind.Absolute), keycloakPort, await File.ReadAllTextAsync(certificatePath),
+        "OIDC backchannel target rejected.");
     var webUri = new Uri(webBaseAddress, UriKind.Absolute);
 
     stage = "oidc-registration";
@@ -133,42 +128,7 @@ try
             oidc.CorrelationCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
             oidc.NonceCookie.SameSite = SameSiteMode.Lax;
             oidc.NonceCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
-            oidc.Backchannel = new HttpClient(new SocketsHttpHandler
-            {
-                UseProxy = false,
-                AllowAutoRedirect = false,
-                ConnectCallback = async (connection, cancellationToken) =>
-                {
-                    if (!string.Equals(connection.DnsEndPoint.Host, authorityUri.Host, StringComparison.OrdinalIgnoreCase)
-                        || connection.DnsEndPoint.Port != authorityUri.Port)
-                        throw new IOException("OIDC backchannel target rejected.");
-
-                    var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
-                    try
-                    {
-                        await socket.ConnectAsync(IPAddress.Loopback, keycloakPort, cancellationToken);
-                        return new NetworkStream(socket, ownsSocket: true);
-                    }
-                    catch
-                    {
-                        socket.Dispose();
-                        throw;
-                    }
-                },
-                SslOptions = new SslClientAuthenticationOptions
-                {
-                    RemoteCertificateValidationCallback = (_, certificate, _, errors) => certificate is X509Certificate2 leaf
-                        && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0
-                        && DateTime.UtcNow >= leaf.NotBefore.ToUniversalTime()
-                        && DateTime.UtcNow <= leaf.NotAfter.ToUniversalTime()
-                        && CryptographicOperations.FixedTimeEquals(
-                            certificate.GetCertHash(HashAlgorithmName.SHA256), certificatePin)
-                }
-            })
-            {
-                Timeout = TimeSpan.FromSeconds(8),
-                MaxResponseContentBufferSize = 1024 * 1024
-            };
+            oidc.Backchannel = backchannel;
             oidc.Events.OnRedirectToIdentityProviderForSignOut = context =>
             {
                 context.ProtocolMessage.ClientId = clientId;

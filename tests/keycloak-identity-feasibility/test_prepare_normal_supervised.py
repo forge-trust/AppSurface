@@ -894,18 +894,20 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
             library: {"type": "package", "runtime": dict.fromkeys(members, {})},
         }
         staged_source_hashes = {}
-        receipt_source = Path(self.preparer.__file__).with_name("SeedReceipt.cs")
-        contract_bytes = b"shared receipt source snapshot"
-        contract_reads = 0
+        shared_sources = {
+            "SeedReceipt.cs": b"shared receipt source snapshot",
+            "SupervisedFixtureTransport.cs": b"shared transport source snapshot",
+        }
+        shared_reads = dict.fromkeys(shared_sources, 0)
+        fixtures = Path(self.preparer.__file__).parent
         original_read_bytes = Path.read_bytes
 
         def read_source(path):
-            nonlocal contract_reads
-            if path == receipt_source:
-                contract_reads += 1
-                if contract_reads == 1:
-                    return contract_bytes
-                return b"receipt source changed after the first read"
+            if path.parent == fixtures and path.name in shared_sources:
+                shared_reads[path.name] += 1
+                if shared_reads[path.name] == 1:
+                    return shared_sources[path.name]
+                return b"shared source changed after the first read"
             return original_read_bytes(path)
 
         def publish_fixture(dotnet, project, *, publish_to, **kwargs):
@@ -943,7 +945,8 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
                 self.assertEqual({}, references)
                 self.assertTrue((code_directory / "SupervisedWeb.dll").is_file())
             staged_source_hashes[project.parent.name] = hashlib.sha256(source.read_bytes()).hexdigest()
-            self.assertEqual(contract_bytes, source.with_name("SeedReceipt.cs").read_bytes())
+            for name, contents in shared_sources.items():
+                self.assertEqual(contents, source.with_name(name).read_bytes())
             source.write_bytes(b"mutated after source snapshot")
             publish_to.mkdir()
             (publish_to / PURE_LIBRARY).write_bytes(b"original candidate")
@@ -965,10 +968,10 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
         receipt = json.loads((evidence / "receipt.json").read_text())
         self.assertTrue(receipt["passed"])
         self.assertEqual({}, replacements)
-        self.assertEqual(1, contract_reads)
+        self.assertEqual(dict.fromkeys(shared_sources, 1), shared_reads)
         self.assertEqual({"supervised-web", "supervised-seed"}, set(staged_source_hashes))
-        self.assertEqual({**staged_source_hashes, "SeedReceipt.cs": hashlib.sha256(contract_bytes).hexdigest()},
-                         receipt["sourceHashes"])
+        shared_hashes = {name: hashlib.sha256(contents).hexdigest() for name, contents in shared_sources.items()}
+        self.assertEqual({**staged_source_hashes, **shared_hashes}, receipt["sourceHashes"])
         for path in (pure, adapter, dependency):
             self.assertNotEqual(original_hashes[path.name], hashlib.sha256(path.read_bytes()).hexdigest())
             self.assertEqual(original_hashes[path.name], receipt["packages"][path.name])

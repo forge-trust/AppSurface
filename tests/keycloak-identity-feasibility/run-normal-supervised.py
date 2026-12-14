@@ -751,6 +751,61 @@ def main():
         check('theme-directory-mounted-read-only', theme_mount_matches(mount, inputs['ThemeDirectory']))
         return {'id': native, 'startedAt': item['State']['StartedAt']}
 
+    def run_browser_proof(host_run, registration, timing, launch_time, first_subject):
+        """Record the browser attempt before validating its receipt and assertions."""
+        timing['webReady'] = time.monotonic() - launch_time
+        inputs = host_run.inputs
+        scenario = inputs['Scenario']
+        tunnel = scenario == 'skoolit-tunnel'
+        data = Path(registration['RunDirectory'])
+        if host_run.seed_receipt is None:
+            host_run.seed_receipt = read_json_receipt(data/'state/seed-result.json')
+        subject = host_run.seed_receipt.value['expectedSubject']
+        if first_subject is None:
+            first_subject = subject
+        else:
+            check('persistent-subject-preserved', subject == first_subject)
+        public = json.loads((data / 'public/config.json').read_text())
+        public['CertificatePath'] = str(data / 'public/server.crt')
+        public['ExpectedSubject'] = subject
+        if tunnel:
+            theme_before = theme_container(registration, inputs)
+            css = Path(inputs['ThemeDirectory'])/'login/resources/css/acceptance.css'
+            public['ThemeCssPath'] = str(css)
+        (host_run.case / 'browser.json').write_text(json.dumps(public))
+        (host_run.case / 'browser-private.json').write_text(json.dumps({
+            'Username': 'seeded-user', 'UserPassword': fixture_secrets['user'],
+        }))
+        browser_evidence = a.evidence / (host_run.case.name + '-browser')
+        timing['browserStarted'] = time.monotonic() - launch_time
+        browser = host_run.browser_run = run_browser(closure / 'browser', host_run.case, browser_evidence)
+        check('browser-within-watchdog', not browser['timedOut'])
+        check('browser-exited-successfully', browser['exit'] == 0)
+        check('browser-artifacts-copied', browser['artifactsCopied'])
+        receipt = read_passing_browser_receipt(browser_evidence / 'receipt.json', cold=cold_login, tunnel=tunnel)
+        check('real-oidc-browser:' + scenario, receipt is not None)
+        timing['loginLogoutVerified'] = time.monotonic() - launch_time
+        if cold_login:
+            timing['loginVerified'] = timing['browserStarted'] + receipt['loginVerifiedSeconds']
+            check('verified-first-login-timing',
+                  0 < timing['workerCompleted'] <= timing['seedCompleted'] <= timing['webReady']
+                  <= timing['browserStarted'] < timing['loginVerified'] < timing['loginLogoutVerified'])
+            timing['firstLoginVerifiedUnix'] = driver_started_at + launch_time - driver_started + timing['loginVerified']
+        if tunnel:
+            theme_after = theme_container(registration, inputs)
+            check('theme-changed-without-keycloak-restart', theme_before == theme_after
+                  and css.read_text().strip() == '/* issue888-theme-second */')
+            check('two-exact-public-origins-routed-to-loopback',
+                  {route['origin'] for route in receipt['localRoutes'] if route['transport'] == 'CONNECT'}
+                  == {'https://app-dev.getskoolit.com', 'https://auth-dev.getskoolit.com'}
+                  and all(route['localAddress'] == '127.0.0.1' for route in receipt['localRoutes']))
+            (a.evidence/'theme-container.json').write_text(json.dumps(
+                {'before':theme_before,'after':theme_after,'readOnly':True}, indent=2)+'\n')
+        if acceptance:
+            browser['copiedProcessesAbsent'] = observe_copied_browser_processes(closure / 'browser')
+            check('copied-browser-processes-absent', browser['copiedProcessesAbsent'] is True)
+        return first_subject
+
     def discover_legacy(project, label, *, keep_import):
         host_run = launch('legacy-name', project=project, label=label)
         host_run.process.wait(timeout=15)
@@ -868,51 +923,7 @@ def main():
                 if not web:
                     finish(host_run,1)
                 check('real-web-started:'+scenario,web)
-                timing['webReady'] = time.monotonic() - launch_time
-                data=Path(registration['RunDirectory'])
-                if host_run.seed_receipt is None:
-                    host_run.seed_receipt = read_json_receipt(data/'state/seed-result.json')
-                subject = host_run.seed_receipt.value['expectedSubject']
-                if first_subject is None:first_subject=subject
-                else:check('persistent-subject-preserved',subject==first_subject)
-                public=json.loads((data/'public/config.json').read_text());public['CertificatePath']=str(data/'public/server.crt');public['ExpectedSubject']=subject
-                if scenario == 'skoolit-tunnel':
-                    theme_before = theme_container(registration, inputs)
-                    css = Path(inputs['ThemeDirectory'])/'login/resources/css/acceptance.css'
-                    public['ThemeCssPath'] = str(css)
-                (case / 'browser.json').write_text(json.dumps(public))
-                (case / 'browser-private.json').write_text(json.dumps({
-                    'Username': 'seeded-user', 'UserPassword': fixture_secrets['user'],
-                }))
-                browser_evidence = a.evidence / (case.name + '-browser')
-                timing['browserStarted'] = time.monotonic() - launch_time
-                browser = host_run.browser_run = run_browser(closure / 'browser', case, browser_evidence)
-                check('browser-within-watchdog', not browser['timedOut'])
-                check('browser-exited-successfully', browser['exit'] == 0)
-                check('browser-artifacts-copied', browser['artifactsCopied'])
-                br = read_passing_browser_receipt(browser_evidence / 'receipt.json',
-                                                  cold=cold_login, tunnel=scenario == 'skoolit-tunnel')
-                check('real-oidc-browser:'+scenario, br is not None)
-                timing['loginLogoutVerified'] = time.monotonic() - launch_time
-                if cold_login:
-                    timing['loginVerified'] = timing['browserStarted'] + br['loginVerifiedSeconds']
-                    check('verified-first-login-timing',
-                          0 < timing['workerCompleted'] <= timing['seedCompleted'] <= timing['webReady']
-                          <= timing['browserStarted'] < timing['loginVerified'] < timing['loginLogoutVerified'])
-                    timing['firstLoginVerifiedUnix'] = driver_started_at + launch_time - driver_started + timing['loginVerified']
-                if scenario == 'skoolit-tunnel':
-                    theme_after = theme_container(registration, inputs)
-                    check('theme-changed-without-keycloak-restart', theme_before == theme_after
-                          and css.read_text().strip() == '/* issue888-theme-second */')
-                    check('two-exact-public-origins-routed-to-loopback',
-                          {route['origin'] for route in br['localRoutes'] if route['transport'] == 'CONNECT'}
-                          == {'https://app-dev.getskoolit.com', 'https://auth-dev.getskoolit.com'}
-                          and all(route['localAddress'] == '127.0.0.1' for route in br['localRoutes']))
-                    (a.evidence/'theme-container.json').write_text(json.dumps(
-                        {'before':theme_before,'after':theme_after,'readOnly':True}, indent=2)+'\n')
-                if acceptance:
-                    browser['copiedProcessesAbsent'] = observe_copied_browser_processes(closure / 'browser')
-                    check('copied-browser-processes-absent', browser['copiedProcessesAbsent'] is True)
+                first_subject = run_browser_proof(host_run, registration, timing, launch_time, first_subject)
                 if scenario in ('legacy-repeat', 'legacy-explicit'):
                     opposite = 'legacy-explicit' if scenario == 'legacy-repeat' else 'legacy-repeat'
                     active = lease_directory/'active.json'

@@ -8,7 +8,8 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from replay_environment import (SDK_VERSION, dotnet_host, prepared_file_manifest, render_msbuild_project,
+from replay_environment import (SDK_VERSION, SUPERVISED_FIXTURE_SHARED_SOURCES, dotnet_host,
+                                prepared_file_manifest, render_msbuild_project,
                                 render_msbuild_references, run_offline_build, stage_source_file,
                                 stage_and_verify_sdk_pin)
 from worker_payload import (PURE_LIBRARY, PURE_LIBRARY_MEMBER, composition_reference_hashes, open_package_snapshot,
@@ -101,16 +102,18 @@ def main():
     reference_hashes = composition_reference_hashes(payload, worker_manifest)
     web_refs = render_msbuild_references(root / 'code' / name for name in reference_hashes)
     outcomes=[]
-    receipt_source = Path(__file__).with_name('SeedReceipt.cs')
-    receipt_bytes = receipt_source.read_bytes()
-    source_hashes = {receipt_source.name: hashlib.sha256(receipt_bytes).hexdigest()}
+    shared_sources = {
+        name: Path(__file__).with_name(name).read_bytes() for name in SUPERVISED_FIXTURE_SHARED_SOURCES
+    }
+    source_hashes = {name: hashlib.sha256(contents).hexdigest() for name, contents in shared_sources.items()}
     for folder, references in (('supervised-web', web_refs), ('supervised-seed', '')):
         source=root/'source'/folder
         source.mkdir()
         source_hashes[folder] = stage_source_file(
             Path(__file__).with_name(folder) / 'Program.cs', source / 'Program.cs'
         )
-        (source / receipt_source.name).write_bytes(receipt_bytes)
+        for name, contents in shared_sources.items():
+            (source / name).write_bytes(contents)
         template = Path(__file__).with_name(folder) / 'Fixture.csproj.template'
         project = source/'Fixture.csproj'
         project.write_text(render_msbuild_project(template, references=references))

@@ -8,9 +8,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from replay_environment import (is_successful_preparation, publish_offline_fixture, read_json_receipt,
-                                render_msbuild_project, render_msbuild_references, require_fixture_rejection,
-                                stage_and_verify_sdk_pin, stage_source_file)
+from replay_environment import (SUPERVISED_FIXTURE_SHARED_SOURCES, is_successful_preparation,
+                                publish_offline_fixture, read_json_receipt, render_msbuild_project,
+                                render_msbuild_references, require_fixture_rejection, stage_and_verify_sdk_pin,
+                                stage_source_file)
 from worker_payload import composition_reference_hashes
 
 
@@ -36,7 +37,8 @@ def verify_reference_boundary(dotnet: Path, composition: dict, root: Path) -> No
     fixtures = Path(__file__).resolve().parent
     web_assembly = 'SupervisedWeb.dll'
     stage_source_file(fixtures / 'supervised-web' / 'Program.cs', root / 'Program.cs')
-    stage_source_file(fixtures / 'SeedReceipt.cs', root / 'SeedReceipt.cs')
+    for name in SUPERVISED_FIXTURE_SHARED_SOURCES:
+        stage_source_file(fixtures / name, root / name)
     references = render_msbuild_references(stage_composition_references(composition, root / 'assemblies'))
     template = fixtures / 'supervised-web' / 'Fixture.csproj.template'
     project = root / 'SupervisedWeb.csproj'

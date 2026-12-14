@@ -8,8 +8,8 @@ import subprocess
 import tempfile
 from typing import Optional
 
-from replay_environment import (publish_offline_fixture, render_msbuild_project, require_fixture_rejection,
-                                stage_and_verify_sdk_pin, stage_source_file)
+from replay_environment import (SUPERVISED_FIXTURE_SHARED_SOURCES, publish_offline_fixture, render_msbuild_project,
+                                require_fixture_rejection, stage_and_verify_sdk_pin, stage_source_file)
 
 
 def verify_worker_receipt(dotnet: Path, root: Path) -> None:
@@ -17,7 +17,8 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
     sdk_pin_bytes = (fixtures.parents[1] / 'global.json').read_bytes()
     stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes)
     stage_source_file(fixtures / 'supervised-seed' / 'Program.cs', root / 'Program.cs')
-    stage_source_file(fixtures / 'SeedReceipt.cs', root / 'SeedReceipt.cs')
+    for name in SUPERVISED_FIXTURE_SHARED_SOURCES:
+        stage_source_file(fixtures / name, root / name)
     template = fixtures / 'supervised-seed' / 'Fixture.csproj.template'
     project = root / 'SupervisedSeed.csproj'
     project.write_text(render_msbuild_project(template, references=''))

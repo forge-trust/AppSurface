@@ -16,6 +16,8 @@ from xml.sax.saxutils import quoteattr
 
 
 SDK_VERSION = '10.0.402'  # Qualified SDK for the retained replay fixtures.
+# Sources compiled into both supervised composition fixtures.
+SUPERVISED_FIXTURE_SHARED_SOURCES = ('SeedReceipt.cs', 'SupervisedFixtureTransport.cs')
 NORMAL_REPLAY_APPHOST_ASSEMBLY = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests'
 NORMAL_REPLAY_APPHOST_DLL = f'{NORMAL_REPLAY_APPHOST_ASSEMBLY}.dll'
 NORMAL_REPLAY_CLOSURE_DIRECTORIES = ('host', 'payload', 'browser', 'dcp', 'dashboard')

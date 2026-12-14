@@ -1,10 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Security;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -87,48 +83,10 @@ try
     }
 
     stage = "certificate-pin";
-    using var expectedCertificate = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(certificatePath, stop.Token));
-    var certificatePin = expectedCertificate.GetCertHash(HashAlgorithmName.SHA256);
     var authorityUri = new Uri($"https://localhost:{keycloakPort}/", UriKind.Absolute);
-
-    using var handler = new SocketsHttpHandler
-    {
-        UseProxy = false,
-        AllowAutoRedirect = false,
-        ConnectCallback = async (connection, cancellationToken) =>
-        {
-            if (!string.Equals(connection.DnsEndPoint.Host, authorityUri.Host, StringComparison.OrdinalIgnoreCase)
-                || connection.DnsEndPoint.Port != authorityUri.Port)
-                throw new IOException("Admin API target rejected.");
-
-            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
-            try
-            {
-                await socket.ConnectAsync(IPAddress.Loopback, keycloakPort, cancellationToken);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch
-            {
-                socket.Dispose();
-                throw;
-            }
-        },
-        SslOptions = new SslClientAuthenticationOptions
-        {
-            RemoteCertificateValidationCallback = (_, certificate, _, errors) => certificate is X509Certificate2 leaf
-                && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0
-                && DateTime.UtcNow >= leaf.NotBefore.ToUniversalTime()
-                && DateTime.UtcNow <= leaf.NotAfter.ToUniversalTime()
-                && CryptographicOperations.FixedTimeEquals(
-                    certificate.GetCertHash(HashAlgorithmName.SHA256), certificatePin)
-        }
-    };
-    using var http = new HttpClient(handler)
-    {
-        BaseAddress = new Uri(authorityUri.GetLeftPart(UriPartial.Authority) + "/", UriKind.Absolute),
-        Timeout = TimeSpan.FromSeconds(8),
-        MaxResponseContentBufferSize = 1024 * 1024
-    };
+    using var http = SupervisedFixtureTransport.CreateClient(
+        authorityUri, keycloakPort, await File.ReadAllTextAsync(certificatePath, stop.Token), "Admin API target rejected.");
+    http.BaseAddress = authorityUri;
 
     stage = "admin-token";
     using var tokenResponse = await http.PostAsync("realms/master/protocol/openid-connect/token",
