@@ -153,7 +153,7 @@ public sealed class AppSurfaceKeycloakResource
 
             if (_realmReadyConfiguration is null)
             {
-                throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
+                throw AppSurfaceKeycloakException.WorkerUnavailable();
             }
 
             _realmReady = _realmReadyConfiguration.Create(Resource);

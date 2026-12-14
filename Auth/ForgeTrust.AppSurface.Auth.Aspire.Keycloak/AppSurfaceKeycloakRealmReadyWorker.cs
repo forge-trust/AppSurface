@@ -35,7 +35,7 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
         var assemblyDirectory = Path.GetDirectoryName(assemblyPath);
         if (string.IsNullOrWhiteSpace(assemblyPath) || string.IsNullOrWhiteSpace(assemblyDirectory))
         {
-            throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
+            throw AppSurfaceKeycloakException.WorkerUnavailable();
         }
 
         var packageRootDirectory = new DirectoryInfo(assemblyDirectory);
@@ -66,7 +66,7 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
             return ResolveBundledFromAppHost(processPath, Environment.GetCommandLineArgs().FirstOrDefault());
         }
 
-        throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
+        throw AppSurfaceKeycloakException.WorkerUnavailable();
     }
 
     /// <summary>Resolves the external worker directory beside a bundled AppHost.</summary>
@@ -75,7 +75,7 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
     /// <exception cref="AppSurfaceKeycloakException">A required worker file is missing.</exception>
     internal static AppSurfaceKeycloakRealmReadyWorkerPayload ResolveBundled(string appDirectory) =>
         FindConsumerOutputPayload(appDirectory)
-        ?? throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
+        ?? throw AppSurfaceKeycloakException.WorkerUnavailable();
 
     private static bool IsSharedMuxerInvocation(string processPath, string? managedEntryPath)
     {
@@ -100,7 +100,7 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
     {
         if (IsSharedMuxerInvocation(processPath, managedEntryPath)
             || Path.GetDirectoryName(processPath) is not { } executableDirectory)
-            throw AppSurfaceKeycloakRealmReadyConfiguration.WorkerUnavailable();
+            throw AppSurfaceKeycloakException.WorkerUnavailable();
 
         return ResolveBundled(executableDirectory);
     }

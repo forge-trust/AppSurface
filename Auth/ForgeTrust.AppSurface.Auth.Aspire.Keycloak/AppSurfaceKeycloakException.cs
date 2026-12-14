@@ -24,4 +24,10 @@ public sealed class AppSurfaceKeycloakException : InvalidOperationException
     /// <summary>Creates a supervised-execution diagnostic from a fixed code without exposing runtime input.</summary>
     internal static AppSurfaceKeycloakException ForSupervisedExecution(string code) => new(code,
         "Local supervised Keycloak execution could not establish its required ownership/readiness proof. Inspect the safe code and expected-owner record; use guarded recovery only after stopped verification. Docs: docs/supervised-keycloak-execution.md.");
+
+    /// <summary>Creates the shared diagnostic when the realm-ready worker is unavailable.</summary>
+    internal static AppSurfaceKeycloakException WorkerUnavailable() =>
+        new(
+            AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable,
+            $"Problem: the AppSurface Keycloak realm-ready worker is unavailable. Cause: the AppHost cannot resolve the package-owned local verification payload. Fix: restore the AppHost package and run it with the supported .NET SDK. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable}.");
 }

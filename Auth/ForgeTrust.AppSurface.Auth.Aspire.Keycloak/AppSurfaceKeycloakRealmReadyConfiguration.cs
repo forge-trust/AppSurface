@@ -35,7 +35,7 @@ internal sealed class AppSurfaceKeycloakRealmReadyConfiguration
         _callbackPath = projection.CallbackPath;
         _signedOutCallbackPath = projection.SignedOutCallbackPath;
         _realmImportDirectory = Path.GetDirectoryName(realmImportFile)
-            ?? throw WorkerUnavailable();
+            ?? throw AppSurfaceKeycloakException.WorkerUnavailable();
         _redirectUris = JsonSerializer.Serialize(snapshot.RedirectUris.Select(uri => uri.ToString()));
         _postLogoutRedirectUris = JsonSerializer.Serialize(snapshot.PostLogoutRedirectUris.Select(uri => uri.ToString()));
         _seededUserNames = string.Join(';', snapshot.SeededUsers.Select(user => user.Username));
@@ -74,9 +74,4 @@ internal sealed class AppSurfaceKeycloakRealmReadyConfiguration
 
         return new AppSurfaceKeycloakRealmReady(gate);
     }
-
-    internal static AppSurfaceKeycloakException WorkerUnavailable() =>
-        new(
-            AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable,
-            $"Problem: the AppSurface Keycloak realm-ready worker is unavailable. Cause: the AppHost cannot resolve the package-owned local verification payload. Fix: restore the AppHost package and run it with the supported .NET SDK. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable}.");
 }
