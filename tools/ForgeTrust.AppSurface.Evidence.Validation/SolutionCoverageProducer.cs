@@ -120,7 +120,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 stage = "native-fan-in";
                 var fanInOutput = Path.Join(output, "coverage-fanin");
                 var run = selectedRun ?? ResolveWorkflowRun();
-                run.RequireComplete();
                 var dogfoodArgs = new List<string>
                 {
                     "run", "--project", Path.Join(root, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "ForgeTrust.AppSurface.Coverage.Dogfood.csproj"),
@@ -232,7 +231,6 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
         var run = ResolveWorkflowRun();
-        run.RequireComplete();
         var proof = new List<CommandProof>();
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         identity.Validate();
@@ -262,12 +260,13 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         List<string> runArgs = installedCli is null
             ? [
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--", "coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2",
+                "--configuration", "Release", "--",
             ]
-            : ["coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
-        runArgs.AddRange(["--schedule", "longest-first"]);
+            : [];
+        runArgs.AddRange([
+            "coverage", "run", "--solution", PathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
+            "--output", coverage, "--configuration", "Release", "--parallelism", "2",
+            "--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
         runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, ExclusiveProjectPolicyPath)]);
@@ -570,7 +569,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     private static bool IsContained(string root, string path) => path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal);
 
     /// <summary>
-    /// Resolves the workflow run and selected evidence attempt. An explicit attempt must belong to this run
+    /// Resolves a complete workflow run and selected evidence attempt. An explicit attempt must belong to this run
     /// and be no later than the live attempt. With no selection, retain the live attempt text.
     /// </summary>
     private SolutionCoverageRun ResolveWorkflowRun()
@@ -585,10 +584,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             evidenceAttempt = selected.ToString(CultureInfo.InvariantCulture);
         }
 
-        return new SolutionCoverageRun(
+        var run = new SolutionCoverageRun(
             Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? string.Empty,
             Environment.GetEnvironmentVariable("GITHUB_RUN_ID") ?? string.Empty,
             evidenceAttempt);
+        run.RequireComplete();
+        return run;
     }
 
     private static EvidenceProducerResult Failed(string message) => new(ProducerId, EvidenceProducerOutcome.Failed, [], message);
