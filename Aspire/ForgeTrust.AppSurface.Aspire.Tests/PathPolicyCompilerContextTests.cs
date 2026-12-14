@@ -558,6 +558,59 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal("LateCompilerInput", GetDeclaredTypeName(context));
     }
 
+    [Fact]
+    public void ReconcileReferences_UsesPlatformPathIdentityAndKeepsInnerBuildsSeparate()
+    {
+        using var scratch = new ScratchDirectory();
+        var direct = TestPathUtils.PathUnder(scratch.Root, "Direct.csproj");
+        var alternateCase = TestPathUtils.PathUnder(scratch.Root, "direct.csproj");
+        var dependency = TestPathUtils.PathUnder(scratch.Root, "Dependency.csproj");
+        var context = new ProjectEvaluationContext("net10.0", [], [direct]);
+        string[] initial = [direct, alternateCase, dependency];
+
+        var single = context.ReconcileReferences(initial, singleTarget: true);
+        var inner = context.ReconcileReferences(initial, singleTarget: false);
+
+        string[] expected = OperatingSystem.IsWindows() ? [direct, dependency] : [direct, alternateCase, dependency];
+        Assert.Equal(expected, single.ProjectReferences);
+        Assert.Equal([direct], inner.ProjectReferences);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_ExpandsConsumersWithAReferenceVisibleOnlyDuringDiscovery(bool responseFile)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        const string project = "Library/Library.csproj";
+        WriteFile(snapshot, project, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Library.cs", "public class Library { }");
+        WriteFile(snapshot, "Consumer/Consumer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <IncludeLibrary Condition="'$(TargetFramework)' == ''">true</IncludeLibrary>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup Condition="'$(IncludeLibrary)' == 'true'">
+                <ProjectReference Include="../Library/Library.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Consumer/Consumer.cs", "public class Consumer { }");
+        if (responseFile)
+            WriteFile(snapshot, "Consumer/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
+            TestPathUtils.PathUnder(scratch.Root, "compiler"), CancellationToken.None, expandOwners: [project]);
+
+        Assert.Equal(["Consumer", "Library"], contexts.Select(GetDeclaredTypeName));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

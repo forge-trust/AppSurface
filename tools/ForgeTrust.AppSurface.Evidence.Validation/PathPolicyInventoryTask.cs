@@ -14,7 +14,17 @@ internal sealed record PathPolicyInventoryRequest(string Root, string Configurat
 /// <param name="TargetFramework">Framework used for compiler capture.</param>
 /// <param name="CompilePaths">Absolute paths of the evaluated Compile items, including links.</param>
 /// <param name="ProjectReferences">Dependencies visible when built directly or as a single-target project reference.</param>
-internal sealed record ProjectEvaluationContext(string TargetFramework, string[] CompilePaths, string[] ProjectReferences);
+internal sealed record ProjectEvaluationContext(string TargetFramework, string[] CompilePaths, string[] ProjectReferences)
+{
+    /// <summary>Preserves dependencies that MSBuild sees only when it drops the explicit framework on a reference.</summary>
+    /// <param name="initialReferences">References from discovery before setting TargetFramework.</param>
+    /// <param name="singleTarget">Whether the project declares only TargetFramework, as determined by <see cref="ProjectInventory.SelectFrameworks"/>.</param>
+    /// <returns>The explicit framework's sources and references, including initial dependencies only for single-target builds.</returns>
+    internal ProjectEvaluationContext ReconcileReferences(IEnumerable<string> initialReferences, bool singleTarget) =>
+        singleTarget
+            ? this with { ProjectReferences = ProjectReferences.Union(initialReferences, PathPolicyCompilation.PathComparer).ToArray() }
+            : this;
+}
 
 /// <summary>All evaluated frameworks of a project, including an empty list for a project with no framework.</summary>
 /// <param name="ProjectPath">Absolute project path.</param>
@@ -90,8 +100,6 @@ public sealed class PathPolicyInventoryTask : ITask
         var initial = collection.LoadProject(project, settings.CaptureProperties(), toolsVersion: null);
         var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(
             initial.GetPropertyValue("TargetFramework"), initial.GetPropertyValue("TargetFrameworks"));
-        // Early imports see TargetFramework when we capture an owner directly. MSBuild can
-        // drop it when building the same project as a reference. Preserve both graphs.
         var canBatch = singleTarget && SupportsCaptureImport(initial);
         var contexts = new List<ProjectEvaluationContext>();
         foreach (var framework in frameworks)
@@ -99,10 +107,9 @@ public sealed class PathPolicyInventoryTask : ITask
             var inner = settings with { TargetFramework = framework };
             var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
             canBatch = canBatch && SupportsCaptureImport(effective);
-            var references = Paths(effective, "ProjectReference");
-            if (singleTarget)
-                references = references.Union(Paths(initial, "ProjectReference"), StringComparer.Ordinal);
-            contexts.Add(new(framework, Paths(effective, "Compile").ToArray(), references.ToArray()));
+            var context = new ProjectEvaluationContext(framework, Paths(effective, "Compile").ToArray(),
+                Paths(effective, "ProjectReference").ToArray());
+            contexts.Add(context.ReconcileReferences(Paths(initial, "ProjectReference"), singleTarget));
         }
 
         return new(project, canBatch, contexts);

@@ -221,44 +221,23 @@ internal static partial class PathPolicyVerifier
         var partialTypes = new HashSet<string>(StringComparer.Ordinal);
         var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
             ? new[] { change.Path, previous } : new[] { change.Path }).ToHashSet(StringComparer.Ordinal);
-        // An automatic response file can include another .rsp by @file, even outside its directory.
-        // Let the SDK resolve those includes. Revisit automatic inputs in HEAD as well as deleted/renamed paths.
-        if (changed.Any(path => path.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase)))
-            changed.UnionWith(headFiles.Keys.Where(path => IsAutomaticResponseFile(Path.GetFileName(path))));
+        await AddIndirectResponseInputsAsync(repository, headTree, changed, cancellationToken);
         foreach (var path in changed)
         {
-            var fileName = Path.GetFileName(path);
-            var extension = Path.GetExtension(path);
-            var directoryBuildInput = fileName is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props";
-            var responseFile = IsAutomaticResponseFile(fileName);
-            if (extension == ".csproj") owners.Add(path);
-            if (IsRepositoryWideCompilerInput(path, extension, directoryBuildInput))
+            var (sourceScope, ownerScope) = ClassifyBuildInput(path);
+            if (sourceScope != BuildScope.None)
             {
-                sources.UnionWith(headFiles.Keys.Where(IsSource));
-                continue;
+                sources.UnionWith(FilesInScope(headFiles.Keys, path, sourceScope).Where(IsSource));
+                owners.UnionWith(FilesInScope(headFiles.Keys, path, ownerScope).Where(candidate =>
+                    IsSource(candidate) || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
             }
-            if (directoryBuildInput || responseFile || fileName is "global.json" or ".editorconfig"
-                || extension is ".csproj" or ".slnx" or ".sln"
-                || fileName.Equals("nuget.config", StringComparison.OrdinalIgnoreCase)
-                || fileName == "packages.lock.json")
-            {
-                var separator = path.LastIndexOf('/');
-                var prefix = separator < 0 ? "" : path[..(separator + 1)];
-                var scopedFiles = headFiles.Keys.Where(candidate => candidate.StartsWith(prefix, StringComparison.Ordinal));
-                if (fileName.Equals(PathPolicyBuildSettings.ProjectResponseFile, StringComparison.OrdinalIgnoreCase))
-                    scopedFiles = scopedFiles.Where(candidate => !candidate.AsSpan(prefix.Length).Contains('/'));
-                sources.UnionWith(scopedFiles.Where(IsSource));
-                // Props and targets may be imported explicitly from outside the directory.
-                if (directoryBuildInput)
-                    sources.UnionWith(headFiles.Keys.Where(IsSource));
-                // Expand affected owners to include linked files and file-based includes outside the directory.
-                if (directoryBuildInput || responseFile)
-                    owners.UnionWith(scopedFiles.Where(candidate => IsSource(candidate)
-                        || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
-                continue;
-            }
+            else if (IsSource(path))
+                await AddDeclarationChangesAsync(path);
+        }
+        return (sources, owners, partialTypes);
 
-            if (!IsSource(path)) continue;
+        async Task AddDeclarationChangesAsync(string path)
+        {
             var before = baseTree.Files.ContainsKey(path)
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, baseTree.Commit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
@@ -275,17 +254,71 @@ internal static partial class PathPolicyVerifier
                     partialTypes.Add(scope);
             }
         }
-        return (sources, owners, partialTypes);
     }
 
-    private static bool IsAutomaticResponseFile(string fileName) =>
-        fileName.Equals(PathPolicyBuildSettings.DirectoryResponseFile, StringComparison.OrdinalIgnoreCase)
-        || fileName.Equals(PathPolicyBuildSettings.ProjectResponseFile, StringComparison.OrdinalIgnoreCase);
+    private static async Task AddIndirectResponseInputsAsync(string repository, RepositoryTreeSnapshot headTree,
+        HashSet<string> changed, CancellationToken cancellationToken)
+    {
+        if (changed.Count == 0)
+            return;
 
-    private static bool IsRepositoryWideCompilerInput(string path, string extension, bool directoryBuildInput) =>
-        extension is ".proj" or ".projitems" or ".razor" or ".cshtml" or ".globalconfig"
-        || extension is ".props" or ".targets" && !directoryBuildInput
-        || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
+        // An @include can have any extension, nest further includes, or point outside its owner's directory.
+        // Revisit only automatic files that could include others. Let the SDK resolve quoting and paths.
+        foreach (var path in headTree.Files.Keys)
+        {
+            if (ResponseFileScope(Path.GetFileName(path.AsSpan())) == BuildScope.None || changed.Contains(path))
+                continue;
+            var content = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, headTree.Commit, path, cancellationToken);
+            if (content.Contains('@'))
+                changed.Add(path);
+        }
+    }
+
+    private enum BuildScope { None, File, DirectoryOnly, Subtree, Repository }
+
+    private static BuildScope ResponseFileScope(ReadOnlySpan<char> fileName)
+    {
+        if (fileName.Equals(PathPolicyBuildSettings.DirectoryResponseFile, StringComparison.OrdinalIgnoreCase))
+            return BuildScope.Subtree;
+        if (fileName.Equals(PathPolicyBuildSettings.ProjectResponseFile, StringComparison.OrdinalIgnoreCase))
+            return BuildScope.DirectoryOnly;
+        return BuildScope.None;
+    }
+
+    // Owners also bring in linked sources and file-based includes outside the source scope.
+    private static (BuildScope Sources, BuildScope Owners) ClassifyBuildInput(string path)
+    {
+        var fileName = Path.GetFileName(path);
+        var response = ResponseFileScope(fileName);
+        if (response != BuildScope.None)
+            return (response, response);
+
+        // Projects can explicitly import directory build files from outside the conventional subtree.
+        if (fileName is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props")
+            return (BuildScope.Repository, BuildScope.Subtree);
+
+        var extension = Path.GetExtension(path);
+        if (extension is ".proj" or ".projitems" or ".razor" or ".cshtml" or ".globalconfig" or ".props" or ".targets"
+            || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal))
+            return (BuildScope.Repository, BuildScope.None);
+        if (extension == ".csproj")
+            return (BuildScope.Subtree, BuildScope.File);
+        if (fileName is "global.json" or ".editorconfig" or "packages.lock.json" || extension is ".slnx" or ".sln"
+            || fileName.Equals("nuget.config", StringComparison.OrdinalIgnoreCase))
+            return (BuildScope.Subtree, BuildScope.None);
+        return (BuildScope.None, BuildScope.None);
+    }
+
+    private static IEnumerable<string> FilesInScope(IEnumerable<string> files, string input, BuildScope scope)
+    {
+        if (scope == BuildScope.None) return [];
+        if (scope == BuildScope.File) return [input];
+        if (scope == BuildScope.Repository) return files;
+
+        var prefix = input[..(input.LastIndexOf('/') + 1)];
+        return files.Where(path => path.StartsWith(prefix, StringComparison.Ordinal)
+            && (scope == BuildScope.Subtree || !path.AsSpan(prefix.Length).Contains('/')));
+    }
 
     private static async Task MaterializeSnapshotsAsync(string repository, RepositoryTreeSnapshot snapshot,
         string root, string scratch, CancellationToken cancellationToken)

@@ -14,7 +14,9 @@ internal static partial class PathPolicyCompilation
     private const string DefaultConfiguration = "Release";
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromMinutes(5);
-    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+
+    /// <summary>Compares absolute SDK paths during inventory and capture. Git paths remain ordinal.</summary>
+    internal static StringComparer PathComparer { get; } = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
@@ -243,14 +245,7 @@ internal static partial class PathPolicyCompilation
         foreach (var framework in frameworks)
         {
             var (effective, _) = await QueryAsync(settings with { TargetFramework = framework }).ConfigureAwait(false);
-            if (singleTarget)
-            {
-                effective = effective with
-                {
-                    ProjectReferences = effective.ProjectReferences.Union(initial.ProjectReferences, PathComparer).ToArray(),
-                };
-            }
-            contexts.Add(effective);
+            contexts.Add(effective.ReconcileReferences(initial.ProjectReferences, singleTarget));
         }
         return new(project, CanBatch: false, contexts);
 

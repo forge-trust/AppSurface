@@ -1004,6 +1004,8 @@ public sealed class RepositoryPathPolicyTests
     [InlineData("rename", "owner/Directory.Build.rsp")]
     [InlineData("addition", "owner/nested/MSBuild.rsp")]
     [InlineData("include", "settings.rsp")]
+    [InlineData("include", "settings.args")]
+    [InlineData("nested-include", "settings")]
     public async Task Operation_ReportsExistingPathCombineWhenOnlyResponseFileChanges(string change, string responseFile)
     {
         const string sourcePath = "shared/ResponseFilePaths.cs";
@@ -1037,6 +1039,11 @@ public sealed class RepositoryPathPolicyTests
             baseFiles[responseFile] = change is "deletion" or "rename" ? enabledResponse : disabledResponse;
         if (change == "include")
             baseFiles["owner/Directory.Build.rsp"] = "@" + responseFile;
+        if (change == "nested-include")
+        {
+            baseFiles["owner/Directory.Build.rsp"] = "@settings.rsp";
+            baseFiles["settings.rsp"] = "@" + responseFile;
+        }
 
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: baseFiles);
         var branch = "response-file-" + change;
@@ -1045,6 +1052,7 @@ public sealed class RepositoryPathPolicyTests
             case "addition":
             case "modification":
             case "include":
+            case "nested-include":
                 await repository.CreateBranchAsync(branch, new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     [responseFile] = enabledResponse,
@@ -1068,6 +1076,55 @@ public sealed class RepositoryPathPolicyTests
         Assert.Contains($"{sourcePath}:6:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
         Assert.Contains($"Owner: {ownerPath}|", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Operation_ReportsTheOwnerWhenAnIncludedFileDisappears(bool rename)
+    {
+        const string includedPath = "settings.args";
+        const string branch = "missing-response-include";
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["tests/MSBuild.rsp"] = "@" + includedPath,
+                [includedPath] = "-p:DefineConstants=FROM_INCLUDE",
+            });
+        if (rename)
+            await repository.RenameFileBranchAsync(branch, includedPath, "renamed.args");
+        else
+            await repository.DeleteFileBranchAsync(branch, includedPath);
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 2);
+        Assert.Contains("MSBuild item evaluation failed for 'tests/ForgeTrust.Tests.csproj'", result.StandardError,
+            StringComparison.Ordinal);
+        Assert.Contains("MSB1022", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("docs/README.md", "Updated documentation.")]
+    [InlineData("docs/.editorconfig", "root = true")]
+    [InlineData("MSBuild.rsp", "-p:DefineConstants=ROOT_ONLY")]
+    public async Task Operation_SkipsCompilationForChangesOutsideTheSourceScope(string input, string content)
+    {
+        // All fixture projects are below the root. Only Directory.Build.rsp applies recursively.
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/Directory.Build.rsp"] = "-p:DefineConstants=UNRELATED_RESPONSE",
+            });
+        await repository.CreateBranchAsync("unrelated-change", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [input] = content,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("no affected source or exception entries", result.StandardOutput, StringComparison.Ordinal);
     }
 
     [Theory]
