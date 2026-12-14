@@ -59,7 +59,7 @@ def main():
     publish = root / "fixture-publish"
     publish_log = args.evidence / "1.log"
     result = run_offline_build(dotnet, project, cache_root=root, publish_to=publish,
-                               logs=(args.evidence / "0.log", publish_log))
+                               restore_log=args.evidence / "0.log", output_log=publish_log)
     outcomes = [{"command": step.command, "exitCode": step.exit_code, "seconds": step.seconds}
                 for step in result.commands]
     verification_failure = result.verification_failure

@@ -116,7 +116,8 @@ def main():
         project.write_text(render_msbuild_project(template, references=references))
         cache = source/'build-cache'
         result = run_offline_build(dotnet, project, cache_root=cache, publish_to=source/'publish',
-                                   logs=(a.evidence/(folder+'-restore.log'), a.evidence/(folder+'-publish.log')))
+                                   restore_log=a.evidence/(folder+'-restore.log'),
+                                   output_log=a.evidence/(folder+'-publish.log'))
         if result.failed_stage is not None:
             raise RuntimeError(folder+' '+result.failed_stage+' failed; inspect saved log')
         outcomes.extend({'command': step.command, 'exitCode': step.exit_code} for step in result.commands)

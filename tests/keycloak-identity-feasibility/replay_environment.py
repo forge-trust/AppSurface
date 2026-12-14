@@ -418,7 +418,7 @@ def prepare_offline_nuget(dotnet: Path, directory: Path, packages: Path, *,
     return OfflineNuGetConfiguration(config, env, packages, feed)
 
 
-def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, logs: tuple[Path, Path],
+def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, restore_log: Path, output_log: Path,
                       publish_to: Path | None = None) -> OfflineBuildResult:
     """Verify private restore assets before building or publishing, then verify the final state.
 
@@ -426,9 +426,8 @@ def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, logs: tu
     SDK exit codes are recorded as returned. A verification rejection stops preparation, records
     its stage separately in the result, and saves the reason in the preceding command's log.
     """
-    if len(logs) != 2 or any(not isinstance(path, Path) for path in logs):
+    if not isinstance(restore_log, Path) or not isinstance(output_log, Path):
         raise ValueError('provide both the restore log path and the build or publish log path')
-    restore_log, output_log = logs
     nuget = prepare_offline_nuget(dotnet, project.parent, cache_root / 'nuget')
     assets = project.parent / 'obj/project.assets.json'
     stage = 'build' if publish_to is None else 'publish'
@@ -461,10 +460,12 @@ def publish_offline_fixture(dotnet: Path, project: Path, *, fixture_name: str) -
     """Publish a staged fixture with private caches and report the failed SDK or verification stage with its logs."""
     root = project.parent
     published = root / 'publish'
-    logs = (root / 'restore.log', root / 'publish.log')
-    build = run_offline_build(dotnet, project, cache_root=root / 'cache', logs=logs, publish_to=published)
+    restore_log = root / 'restore.log'
+    publish_log = root / 'publish.log'
+    build = run_offline_build(dotnet, project, cache_root=root / 'cache', restore_log=restore_log,
+                              output_log=publish_log, publish_to=published)
     if (failed_stage := build.failed_stage) is not None:
-        diagnostics = '\n'.join(log.read_text() for log in logs if log.exists())
+        diagnostics = '\n'.join(log.read_text() for log in (restore_log, publish_log) if log.exists())
         raise RuntimeError(f'{fixture_name} {failed_stage} failed:\n{diagnostics}')
     return published
 

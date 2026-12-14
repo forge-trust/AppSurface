@@ -1370,11 +1370,17 @@ class ReplayEnvironmentTests(unittest.TestCase):
         restore_log = self.root / "restore.log"
         output_log = self.root / "build.log"
 
-        for logs in ((restore_log,), (restore_log, None), (restore_log, output_log, self.root / "extra.log")):
-            with self.subTest(logs=logs):
+        invalid_log_arguments = (
+            ({"output_log": output_log}, TypeError, "restore_log"),
+            ({"restore_log": restore_log}, TypeError, "output_log"),
+            ({"restore_log": None, "output_log": output_log}, ValueError, "provide both the restore log path"),
+            ({"restore_log": restore_log, "output_log": None}, ValueError, "provide both the restore log path"),
+        )
+        for log_arguments, error, message in invalid_log_arguments:
+            with self.subTest(log_arguments=log_arguments):
                 with patch("replay_environment.subprocess.run") as run:
-                    with self.assertRaisesRegex(ValueError, "provide both the restore log path"):
-                        run_offline_build(self.root / "dotnet", project, cache_root=cache, logs=logs)
+                    with self.assertRaisesRegex(error, message):
+                        run_offline_build(self.root / "dotnet", project, cache_root=cache, **log_arguments)
                 run.assert_not_called()
                 self.assertFalse(cache.exists())
                 self.assertFalse(project.with_name("NuGet.Config").exists())
@@ -1388,7 +1394,7 @@ class ReplayEnvironmentTests(unittest.TestCase):
         publish_log = self.root / "1.log"
         with patch("replay_environment.subprocess.run", return_value=CompletedProcess([], 1)) as run:
             result = run_offline_build(self.root / "dotnet", project, cache_root=cache,
-                                       logs=(restore_log, publish_log), publish_to=self.root / "publish")
+                                       restore_log=restore_log, output_log=publish_log, publish_to=self.root / "publish")
         run.assert_called_once()
         self.assertEqual([("restore", 1)], [(step.stage, step.exit_code) for step in result.commands])
         self.assertEqual("restore", result.failed_stage)
@@ -1413,7 +1419,7 @@ class ReplayEnvironmentTests(unittest.TestCase):
                 with patch("replay_environment.subprocess.run", return_value=CompletedProcess([], 0)) as run:
                     result = run_offline_build(
                         self.root / "dotnet", directory / "Fixture.csproj", cache_root=directory / "cache",
-                        logs=(restore_log, output_log),
+                        restore_log=restore_log, output_log=output_log,
                         publish_to=directory / "published" if stage == "publish" else None,
                     )
 
@@ -1440,7 +1446,7 @@ class ReplayEnvironmentTests(unittest.TestCase):
                 with patch("replay_environment.subprocess.run", return_value=CompletedProcess([], 0)) as run:
                     result = run_offline_build(
                         self.root / "dotnet", directory / "Fixture.csproj", cache_root=cache,
-                        logs=(restore_log, output_log),
+                        restore_log=restore_log, output_log=output_log,
                         publish_to=directory / "published" if stage == "publish" else None,
                     )
                 run.assert_called_once()
@@ -1466,7 +1472,7 @@ class ReplayEnvironmentTests(unittest.TestCase):
         with patch("replay_environment.subprocess.run", side_effect=run):
             result = run_offline_build(
                 self.root / "dotnet", self.root / "Fixture.csproj", cache_root=cache,
-                logs=(restore_log, publish_log), publish_to=self.root / "published",
+                restore_log=restore_log, output_log=publish_log, publish_to=self.root / "published",
             )
         self.assertEqual([("restore", 0), ("publish", 0)], [(step.stage, step.exit_code) for step in result.commands])
         self.assertEqual("verify-publish", result.verification_failure)

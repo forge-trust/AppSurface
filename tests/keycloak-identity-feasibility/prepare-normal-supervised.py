@@ -147,7 +147,7 @@ def main():
     )
     apphost_cache = root/'apphost-build'
     result = run_offline_build(dotnet, project, cache_root=apphost_cache,
-                               logs=(a.evidence/'restore.log', a.evidence/'build.log'))
+                               restore_log=a.evidence/'restore.log', output_log=a.evidence/'build.log')
     if result.failed_stage is not None:
         raise RuntimeError(result.failed_stage + ' failed')
     commands = [{'stage': step.stage, 'exit': step.exit_code} for step in result.commands]
@@ -161,7 +161,8 @@ def main():
     probe_project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType><AssemblyName>LifecycleProbe</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><UseAppHost>false</UseAppHost><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>')
     probe_cache = root/'probe-build'
     probe_result = run_offline_build(dotnet, probe_project, cache_root=probe_cache,
-                                     logs=(a.evidence/'lifecycle-probe-restore.log', a.evidence/'lifecycle-probe-build.log'))
+                                     restore_log=a.evidence/'lifecycle-probe-restore.log',
+                                     output_log=a.evidence/'lifecycle-probe-build.log')
     if probe_result.failed_stage is not None:
         raise RuntimeError('lifecycle probe ' + probe_result.failed_stage + ' failed')
     probe_commands = [{'stage': step.stage, 'exit': step.exit_code} for step in probe_result.commands]
