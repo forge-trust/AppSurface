@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import Optional
 
 from replay_environment import (publish_offline_fixture, render_msbuild_project, require_fixture_rejection,
                                 stage_and_verify_sdk_pin, stage_source_file)
@@ -39,6 +40,21 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
         'expectedRunId': run_id, 'username': 'seeded-user', 'clientId': 'sample-web', 'realm': 'sample',
         'issuer': authority, 'roles': [], 'expectedAppSubject': None,
     }
+
+    def run_case(name: str, expected: Optional[dict], *, rejection_stage: str) -> None:
+        receipt = root / f'{name}.json'
+        result = subprocess.run([dotnet, published / 'SupervisedSeed.dll', config, private_input, receipt],
+                                cwd=root, capture_output=True, text=True, timeout=30)
+        if expected is None:
+            if receipt.exists():
+                raise RuntimeError(f'{name}: rejection at {rejection_stage} produced a seed receipt')
+            require_fixture_rejection(name, result, exit_code=32, stage=rejection_stage,
+                                      error_type='InvalidDataException')
+        elif (result.returncode != 31 or not receipt.is_file()
+              or json.loads(receipt.read_text()) != expected):
+            raise RuntimeError(f'{name}: expected the injected seed failure receipt, '
+                               f'got exit {result.returncode}: {result.stderr}')
+
     cases = (
         ('canonical', {'result': {'Ready': True}}, True),
         ('top-level-only', {'Ready': True}, False),
@@ -50,18 +66,7 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
     )
     for name, envelope, ready in cases:
         worker.write_text(json.dumps(envelope))
-        receipt = root / f'{name}.json'
-        result = subprocess.run([dotnet, published / 'SupervisedSeed.dll', config, private_input, receipt],
-                                cwd=root, capture_output=True, text=True, timeout=30)
-        if ready:
-            if (result.returncode != 31 or not receipt.is_file()
-                    or json.loads(receipt.read_text()) != expected_receipt):
-                raise RuntimeError(f'{name}: expected the injected seed failure, got {result.returncode}: {result.stderr}')
-        else:
-            if receipt.exists():
-                raise RuntimeError(f'{name}: rejected worker input produced a seed receipt')
-            require_fixture_rejection(name, result, exit_code=32, stage='required-worker-readiness',
-                                      error_type='InvalidDataException')
+        run_case(name, expected_receipt if ready else None, rejection_stage='required-worker-readiness')
     print(f'Passed {len(cases)} supervised seed worker receipt cases.')
 
     worker.write_text(json.dumps({'result': {'Ready': True}}))
@@ -83,9 +88,7 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
     for name, overrides, accepted in identity_cases:
         identity_configuration = {**seed_configuration, **overrides}
         config.write_text(json.dumps(identity_configuration))
-        receipt = root / f'{name}.json'
-        result = subprocess.run([dotnet, published / 'SupervisedSeed.dll', config, private_input, receipt],
-                                cwd=root, capture_output=True, text=True, timeout=30)
+        expected = None
         if accepted:
             expected = {
                 **expected_receipt,
@@ -93,15 +96,7 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
                 'realm': identity_configuration['realm'],
                 'issuer': identity_configuration['authority'],
             }
-            if (result.returncode != 31 or not receipt.is_file()
-                    or json.loads(receipt.read_text()) != expected):
-                raise RuntimeError(f'{name}: expected the injected seed failure receipt, '
-                                   f'got exit {result.returncode}: {result.stderr}')
-        else:
-            if receipt.exists():
-                raise RuntimeError(f'{name}: rejected configuration produced a seed receipt')
-            require_fixture_rejection(name, result, exit_code=32, stage='configuration',
-                                      error_type='InvalidDataException')
+        run_case(name, expected, rejection_stage='configuration')
     print(f'Passed {len(identity_cases)} supervised seed issuer and fixture identity cases.')
 
 

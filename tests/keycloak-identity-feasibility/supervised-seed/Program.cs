@@ -73,8 +73,16 @@ try
     if (seedMode == "fail")
     {
         stage = "injected-required-seed-failure";
-        await WriteReceiptAsync(receiptPath, new SeedReceipt(false, null, "InjectedRequiredSeedFailure",
-            runId, username, clientId, realm, authority, null), stop.Token);
+        await WriteReceiptAsync(receiptPath, new SeedReceipt(
+            CreatedOrPreserved: false,
+            ExpectedSubject: null,
+            Code: "InjectedRequiredSeedFailure",
+            ExpectedRunId: runId,
+            Username: username,
+            ClientId: clientId,
+            Realm: realm,
+            Issuer: authority,
+            ExpectedAppSubject: null), stop.Token);
         return 31;
     }
 
@@ -235,8 +243,16 @@ try
     }
 
     stage = "receipt";
-    await WriteReceiptAsync(receiptPath, new SeedReceipt(true, subject, seedMode == "success" ? "Seeded" : "FixtureDriftWritten", runId,
-        username, clientId, realm, authority, expectedAppSubject)
+    await WriteReceiptAsync(receiptPath, new SeedReceipt(
+        CreatedOrPreserved: true,
+        ExpectedSubject: subject,
+        Code: seedMode == "success" ? "Seeded" : "FixtureDriftWritten",
+        ExpectedRunId: runId,
+        Username: username,
+        ClientId: clientId,
+        Realm: realm,
+        Issuer: authority,
+        ExpectedAppSubject: expectedAppSubject)
     { Roles = [roleName] }, stop.Token);
     return 0;
 }
