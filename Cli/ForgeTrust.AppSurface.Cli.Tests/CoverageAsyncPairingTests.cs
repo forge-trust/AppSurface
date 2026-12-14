@@ -17,10 +17,9 @@ public sealed class CoverageFanInAsyncPairingTests
         var confirmations = Method();
         var primary = Report(SourceType, "WorkAsync", primaryCovered ? 7 : 0, primaryCovered ? 2 : 0, 2);
         var native = Report(StateMachine, "MoveNext", primaryCovered ? 0 : 5, primaryCovered ? 0 : 2, 2);
-        (XDocument Document, string SourceRoot)[] inputs = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[confirmations], [confirmations]];
+        CoverageFanInCompositionInput[] inputs = [new(primary, Root, [confirmations]), new(native, Root, [confirmations])];
 
-        var projected = CoverageAsyncPairing.Project(inputs, symbols);
+        var projected = CoverageAsyncPairing.Project(inputs);
         var composed = CoverageFanInComposer.Compose(projected);
         Assert.All(composed.Descendants("line"), line =>
         {
@@ -28,9 +27,9 @@ public sealed class CoverageFanInAsyncPairingTests
             Assert.Equal("100% (2/2)", Branches(line));
         });
         var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(primary), Root);
-        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primaryPaths, symbols);
+        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primaryPaths);
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primaryPaths));
+            CoverageFanInIndependentVerifier.VerifyComposition([(primary, Root), (native, Root)], composed, primaryPaths));
 
         var previouslyUncovered = primaryCovered ? native : primary;
         Assert.All(previouslyUncovered.Descendants("line"), line => Assert.Equal("0% (0/2)", Branches(line)));
@@ -41,30 +40,27 @@ public sealed class CoverageFanInAsyncPairingTests
 
     [Theory]
     [InlineData("single-report")]
-    [InlineData("metadata-count-mismatch")]
+    [InlineData("empty-native-metadata")]
     [InlineData("empty-primary-metadata")]
     public void Incomplete_async_provenance_keeps_original_reports(string shape)
     {
         var method = Method();
         var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
         var native = Report(StateMachine, "MoveNext", 5, 2, 2);
-        (XDocument Document, string SourceRoot)[] inputs = shape == "single-report"
-            ? [(primary, Root)]
-            : [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = shape switch
+        CoverageFanInCompositionInput[] inputs = shape switch
         {
-            "single-report" => [[method]],
-            "metadata-count-mismatch" => [[method]],
-            _ => [[], [method]]
+            "single-report" => [new(primary, Root, [method])],
+            "empty-native-metadata" => [new(primary, Root, [method]), new(native, Root, [])],
+            _ => [new(primary, Root, []), new(native, Root, [method])]
         };
 
-        var projected = CoverageAsyncPairing.Project(inputs, symbols);
+        var projected = CoverageAsyncPairing.Project(inputs);
 
-        Assert.Same(inputs, projected);
+        Assert.Equal(inputs.Select(input => (input.Document, input.SourceRoot)), projected);
         Assert.Equal("0", SingleMethodLine(primary).Attribute("hits")!.Value);
         if (inputs.Length == 2)
             Assert.Equal("5", SingleMethodLine(native).Attribute("hits")!.Value);
-        VerifyProjection(inputs, symbols, projected);
+        VerifyProjection(inputs, projected);
     }
 
     [Fact]
@@ -73,19 +69,18 @@ public sealed class CoverageFanInAsyncPairingTests
         var method = Method();
         var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
         var native = Report(StateMachine, "MoveNext", 5, 2, 2);
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[method, method], [method]];
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method, method]), new(native, Root, [method])];
 
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        var projected = CoverageAsyncPairing.Project(originals);
 
         Assert.Equal("0", SingleMethodLine(projected[0].Document).Attribute("hits")!.Value);
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
 
         var promotedPrimary = Report(SourceType, "WorkAsync", 5, 2, 2);
         var forged = CoverageFanInComposer.Compose([(promotedPrimary, Root), (native, Root)]);
         var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(primary), Root);
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInIndependentVerifier.VerifyComposition(originals, forged, primaryPaths, symbols));
+            CoverageFanInIndependentVerifier.VerifyComposition(originals, forged, primaryPaths));
     }
 
     [Fact]
@@ -95,13 +90,12 @@ public sealed class CoverageFanInAsyncPairingTests
         var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
         primary.Descendants("class").Single().SetAttributeValue("filename", "src/Other.cs");
         var native = Report(StateMachine, "MoveNext", 5, 2, 2);
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[method], [method]];
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method]), new(native, Root, [method])];
 
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        var projected = CoverageAsyncPairing.Project(originals);
 
         Assert.Equal("0", SingleMethodLine(projected[0].Document).Attribute("hits")!.Value);
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
     }
 
     [Theory]
@@ -175,7 +169,7 @@ public sealed class CoverageFanInAsyncPairingTests
         IReadOnlyList<CoverageAsyncMethod> primarySymbols =
             defect == "no-sequence-point" ? [confirmed with { Lines = [99] }] : [confirmed];
 
-        var projected = CoverageAsyncPairing.Project([(primary, Root), (native, Root)], [primarySymbols, nativeSymbols]);
+        var projected = CoverageAsyncPairing.Project([new(primary, Root, primarySymbols), new(native, Root, nativeSymbols)]);
 
         Assert.All(projected[0].Document.Descendants("line"), line => Assert.Equal("0% (0/2)", Branches(line)));
     }
@@ -206,13 +200,12 @@ public sealed class CoverageFanInAsyncPairingTests
             _ => [nested]
         };
 
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [primarySymbols, [nested]];
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, primarySymbols), new(native, Root, [nested])];
+        var projected = CoverageAsyncPairing.Project(originals);
 
         Assert.All(projected[0].Document.Descendants("line"),
             line => Assert.Equal(shape == "unique" ? "100% (2/2)" : "0% (0/2)", Branches(line)));
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
     }
 
     [Fact]
@@ -230,10 +223,9 @@ public sealed class CoverageFanInAsyncPairingTests
         var secondNative = new XDocument(native);
         foreach (var line in secondNative.Descendants("line")) line.SetAttributeValue("hits", "3");
 
-        (XDocument Document, string SourceRoot)[] originals =
-            [(primary, Root), (baseline, Root), (native, Root), (secondNative, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[method], [], [method], [method]];
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        CoverageFanInCompositionInput[] originals =
+            [new(primary, Root, [method]), new(baseline, Root, []), new(native, Root, [method]), new(secondNative, Root, [method])];
+        var projected = CoverageAsyncPairing.Project(originals);
 
         Assert.All(projected[0].Document.Descendants("line"), line =>
         {
@@ -242,7 +234,7 @@ public sealed class CoverageFanInAsyncPairingTests
         });
         Assert.Same(baseline, projected[1].Document);
         Assert.All(primary.Descendants("line"), line => Assert.Equal("0", line.Attribute("hits")!.Value));
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
     }
 
     [Fact]
@@ -254,13 +246,12 @@ public sealed class CoverageFanInAsyncPairingTests
         var nativeClass = native.Descendants("class").Single();
         nativeClass.Element("lines")!.Element("line")!.SetAttributeValue("condition-coverage", "50% (1/2)");
 
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[method], [method]];
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method]), new(native, Root, [method])];
+        var projected = CoverageAsyncPairing.Project(originals);
         var primaryClass = projected[0].Document.Descendants("class").Single();
         Assert.Equal("0% (0/2)", Branches(SingleClassLine(primaryClass)));
         Assert.Equal("100% (2/2)", Branches(SingleMethodLine(primaryClass)));
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
     }
 
     [Theory]
@@ -282,7 +273,7 @@ public sealed class CoverageFanInAsyncPairingTests
                 new XElement("line", new XAttribute("number", 10), new XAttribute("hits", 7),
                     new XAttribute("branch", "true"), new XAttribute("condition-coverage", "100% (2/2)")))));
 
-        var projected = CoverageAsyncPairing.Project([(primary, Root), (native, Root)], [[method], [method]]);
+        var projected = CoverageAsyncPairing.Project([new(primary, Root, [method]), new(native, Root, [method])]);
 
         Assert.Equal("0", projected[0].Document.Descendants("method").First().Descendants("line").Single().Attribute("hits")!.Value);
         Assert.Equal("5", projected[1].Document.Descendants("method").First().Descendants("line").Single().Attribute("hits")!.Value);
@@ -312,13 +303,12 @@ public sealed class CoverageFanInAsyncPairingTests
                     new XElement("line", new XAttribute("number", 10), new XAttribute("hits", 4),
                         new XAttribute("branch", "true"), new XAttribute("condition-coverage", "100% (2/2)")))));
         }
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[method], [method]];
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method]), new(native, Root, [method])];
 
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        var projected = CoverageAsyncPairing.Project(originals);
 
         Assert.Equal("0", SingleMethodLine(projected[0].Document).Attribute("hits")!.Value);
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
     }
 
     [Theory]
@@ -331,17 +321,16 @@ public sealed class CoverageFanInAsyncPairingTests
         var native = Report(StateMachine, "MoveNext", 5, 2, 2);
         var changedClass = changedSide == "source" ? primary.Descendants("class").Single() : native.Descendants("class").Single();
         changedClass.Element("lines")!.Element("line")!.SetAttributeValue("number", 11);
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[method], [method]];
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method]), new(native, Root, [method])];
 
-        var projected = CoverageAsyncPairing.Project(originals, symbols);
+        var projected = CoverageAsyncPairing.Project(originals);
         var primaryClassLine = SingleClassLine(projected[0].Document.Descendants("class").Single());
 
         Assert.Equal("5", SingleMethodLine(projected[0].Document).Attribute("hits")!.Value);
         Assert.Equal("0", primaryClassLine.Attribute("hits")!.Value);
         Assert.Equal("100% (2/2)", Branches(SingleMethodLine(projected[0].Document)));
         Assert.Equal("0% (0/2)", Branches(primaryClassLine));
-        VerifyProjection(originals, symbols, projected);
+        VerifyProjection(originals, projected);
     }
 
     [Theory]
@@ -354,7 +343,6 @@ public sealed class CoverageFanInAsyncPairingTests
         var sourceSymbol = Method();
         var nativeSymbol = reason == "different-fingerprint"
             ? sourceSymbol with { Fingerprint = "other-compilation" } : sourceSymbol;
-        IReadOnlyList<CoverageAsyncMethod>[] symbols = [[sourceSymbol], [nativeSymbol]];
         var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
         var native = Report(StateMachine, "MoveNext", 5, reason == "partial-branches" ? 1 : 2,
             reason == "unequal-denominators" ? 3 : 2);
@@ -366,17 +354,17 @@ public sealed class CoverageFanInAsyncPairingTests
             method.Parent!.Add(sibling);
         }
 
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [sourceSymbol]), new(native, Root, [nativeSymbol])];
         var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(primary), Root);
         var allowedPrimary = reason == "partial-branches" ? Report(SourceType, "WorkAsync", 5, 0, 2) : primary;
         var allowed = CoverageFanInComposer.Compose([(allowedPrimary, Root), (native, Root)]);
-        CoverageFanInIndependentVerifier.VerifyComposition(originals, allowed, primaryPaths, symbols);
+        CoverageFanInIndependentVerifier.VerifyComposition(originals, allowed, primaryPaths);
 
         // Supply a promoted report directly, with internally consistent totals, without the async projector.
         var unsupportedPrimary = Report(SourceType, "WorkAsync", 5, 2, 2);
         var unsupported = CoverageFanInComposer.Compose([(unsupportedPrimary, Root), (native, Root)]);
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInIndependentVerifier.VerifyComposition(originals, unsupported, primaryPaths, symbols));
+            CoverageFanInIndependentVerifier.VerifyComposition(originals, unsupported, primaryPaths));
     }
 
     [Theory]
@@ -387,8 +375,8 @@ public sealed class CoverageFanInAsyncPairingTests
         var method = Method();
         var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
         var native = Report(StateMachine, "MoveNext", 5, 2, 2);
-        (XDocument Document, string SourceRoot)[] originals = [(primary, Root), (native, Root)];
-        var validComposition = CoverageFanInComposer.Compose(originals);
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method]), new(native, Root, [method])];
+        var validComposition = CoverageFanInComposer.Compose([(primary, Root), (native, Root)]);
         var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(primary), Root);
         var nativeLine = SingleMethodLine(native);
         if (defect == "unparseable-hits")
@@ -401,7 +389,7 @@ public sealed class CoverageFanInAsyncPairingTests
             : validComposition;
 
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInIndependentVerifier.VerifyComposition(originals, composition, primaryPaths, [[method], [method]]));
+            CoverageFanInIndependentVerifier.VerifyComposition(originals, composition, primaryPaths));
     }
 
     [Fact]
@@ -414,7 +402,7 @@ public sealed class CoverageFanInAsyncPairingTests
         sharedMethods.Add(new XElement(sharedMethods.Element("method")!));
         sharedMethods.Elements("method").Last().SetAttributeValue("name", "Other");
 
-        var projected = CoverageAsyncPairing.Project([(primary, Root), (native, Root)], [[method], [method]]);
+        var projected = CoverageAsyncPairing.Project([new(primary, Root, [method]), new(native, Root, [method])]);
         var primaryClass = projected[0].Document.Descendants("class").Single();
         var primaryMethod = primaryClass.Descendants("method").First();
         Assert.Equal("0", SingleClassLine(primaryClass).Attribute("hits")!.Value);
@@ -430,7 +418,7 @@ public sealed class CoverageFanInAsyncPairingTests
         var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
         var native = Report(StateMachine, "MoveNext", 7, 1, 2);
 
-        var projected = CoverageAsyncPairing.Project([(primary, Root), (native, Root)], [[method], [method]]);
+        var projected = CoverageAsyncPairing.Project([new(primary, Root, [method]), new(native, Root, [method])]);
 
         var primaryClass = projected[0].Document.Descendants("class").Single();
         Assert.Equal("7", SingleClassLine(primaryClass).Attribute("hits")!.Value);
@@ -440,12 +428,11 @@ public sealed class CoverageFanInAsyncPairingTests
         Assert.Equal("50% (1/2)", Branches(SingleMethodLine(projected[1].Document)));
     }
 
-    private static void VerifyProjection(IReadOnlyList<(XDocument Document, string SourceRoot)> originals,
-        IReadOnlyList<IReadOnlyList<CoverageAsyncMethod>> symbols,
+    private static void VerifyProjection(IReadOnlyList<CoverageFanInCompositionInput> originals,
         IReadOnlyList<(XDocument Document, string SourceRoot)> projected)
     {
         var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(originals[0].Document), originals[0].SourceRoot);
-        CoverageFanInIndependentVerifier.VerifyComposition(originals, CoverageFanInComposer.Compose(projected), primaryPaths, symbols);
+        CoverageFanInIndependentVerifier.VerifyComposition(originals, CoverageFanInComposer.Compose(projected), primaryPaths);
     }
 
     private static CoverageAsyncMethod Method() => new("FixtureAssembly", SourceType, "WorkAsync",

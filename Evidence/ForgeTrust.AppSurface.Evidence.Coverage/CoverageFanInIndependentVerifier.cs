@@ -53,22 +53,30 @@ internal static partial class CoverageFanInIndependentVerifier
         catch (Exception exception) when (IsMalformedInput(exception)) { throw new InvalidDataException(CompositionError); }
     }
 
-    /// <summary>Re-derives composition and the primary-path projection from original reports.</summary>
-    /// <remarks>Derives permitted async promotions from the original observations and retained compiler metadata
-    /// independently of the composer. Primary parity is checked against the original unpromoted report.</remarks>
+    /// <summary>Verifies composition for original reports without retained compiler evidence.</summary>
     internal static void VerifyComposition(
         IReadOnlyList<(XDocument Document, string SourceRoot)> inputs,
         XDocument composed,
-        XDocument primaryPaths,
-        IReadOnlyList<IReadOnlyList<CoverageAsyncMethod>>? compilerMethods = null)
+        XDocument primaryPaths) =>
+        VerifyComposition(inputs?.Select(input => new CoverageFanInCompositionInput(input.Document, input.SourceRoot, []))
+            .ToArray() ?? [], composed, primaryPaths);
+
+    /// <summary>Re-derives composition and the primary-path projection from original reports.</summary>
+    /// <remarks>Supply the primary report first. The verifier derives permitted async promotions from each original
+    /// report and its own retained compiler evidence independently of the composer. Primary parity uses the original
+    /// unpromoted report.</remarks>
+    internal static void VerifyComposition(
+        IReadOnlyList<CoverageFanInCompositionInput> inputs,
+        XDocument composed,
+        XDocument primaryPaths)
     {
         try
         {
             Require(inputs is { Count: > 0 } && inputs.All(x => x.Document is not null && !string.IsNullOrWhiteSpace(x.SourceRoot)), CompositionError);
             var expected = new SortedDictionary<ClassId, ClassFacts>(ClassIdComparer.Instance);
-            var promotions = compilerMethods is null ? null : DeriveAsyncPromotions(inputs, compilerMethods);
+            var promotions = DeriveAsyncPromotions(inputs);
             for (var index = 0; index < inputs.Count; index++)
-                Merge(expected, ReadSnapshot(inputs[index].Document, inputs[index].SourceRoot, promotions: promotions?[index]));
+                Merge(expected, ReadSnapshot(inputs[index].Document, inputs[index].SourceRoot, promotions: promotions[index]));
 
             var actual = ReadSnapshot(composed, null);
             Require(SnapshotsEqual(expected, actual.Classes), CompositionError);

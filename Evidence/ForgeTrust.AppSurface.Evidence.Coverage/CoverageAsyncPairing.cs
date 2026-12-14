@@ -8,25 +8,27 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// </summary>
 internal static class CoverageAsyncPairing
 {
+    /// <summary>Projects eligible async observations for composition. The primary report is first.</summary>
+    /// <remarks>Unpaired reports keep their original documents. Paired reports are copied before promotion.
+    /// Pass the original inputs to independent verification.</remarks>
     internal static IReadOnlyList<(XDocument Document, string SourceRoot)> Project(
-        IReadOnlyList<(XDocument Document, string SourceRoot)> inputs,
-        IReadOnlyList<IReadOnlyList<CoverageAsyncMethod>> metadata)
+        IReadOnlyList<CoverageFanInCompositionInput> inputs)
     {
         ArgumentNullException.ThrowIfNull(inputs);
-        ArgumentNullException.ThrowIfNull(metadata);
+        var result = inputs.Select(input => (input.Document, input.SourceRoot)).ToArray();
 
-        if (inputs.Count < 2 || metadata.Count != inputs.Count || metadata[0].Count == 0)
+        if (inputs.Count < 2 || inputs[0].CompilerMethods.Count == 0)
         {
-            return inputs;
+            return result;
         }
 
-        var primaryMethods = GetUniqueMethods(metadata[0]);
-        var result = inputs.ToArray();
+        var primarySymbols = inputs[0].CompilerMethods;
+        var primaryMethods = GetUniqueMethods(primarySymbols);
         var promotions = new Dictionary<XElement, LinePromotion>();
         ProjectedReport? primaryReport = null;
         for (var index = 1; index < inputs.Count; index++)
         {
-            var nativeMethods = GetUniqueMethods(metadata[index]);
+            var nativeMethods = GetUniqueMethods(inputs[index].CompilerMethods);
             var pairs = primaryMethods.Select(entry => (Primary: entry.Value, Native: nativeMethods.GetValueOrDefault(entry.Key)))
                 .Where(pair => pair.Native is not null && pair.Primary.Fingerprint == pair.Native.Fingerprint)
                 .ToArray();
@@ -36,9 +38,9 @@ internal static class CoverageAsyncPairing
             var nativeReport = new ProjectedReport(inputs[index]);
             result[index] = (nativeReport.Document, inputs[index].SourceRoot);
             foreach (var pair in pairs)
-                AddObservations(primaryReport, pair.Primary, metadata[0], nativeReport, pair.Native!, promotions);
+                AddObservations(primaryReport, pair.Primary, primarySymbols, nativeReport, pair.Native!, promotions);
         }
-        if (primaryReport is null) return inputs;
+        if (primaryReport is null) return result;
         result[0] = (primaryReport.Document, inputs[0].SourceRoot);
 
         foreach (var (line, promotion) in promotions)
@@ -293,7 +295,7 @@ internal static class CoverageAsyncPairing
     }
 
     /// <summary>Owns the normalized copy and indexes each inspected class once, before promotions are applied.</summary>
-    private sealed class ProjectedReport((XDocument Document, string SourceRoot) input)
+    private sealed class ProjectedReport(CoverageFanInCompositionInput input)
     {
         private readonly Dictionary<XElement, Dictionary<int, XElement?>> methodRows = new();
 

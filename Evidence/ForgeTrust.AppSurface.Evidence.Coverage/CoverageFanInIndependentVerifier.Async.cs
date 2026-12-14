@@ -9,20 +9,19 @@ internal static partial class CoverageFanInIndependentVerifier
     /// <remarks>Each report has its own promotion table. Pairing always reads the original points so a promoted hit
     /// cannot become evidence for another report. Original XML and branch denominators are preserved.</remarks>
     private static Dictionary<XElement, Point>?[] DeriveAsyncPromotions(
-        IReadOnlyList<(XDocument Document, string SourceRoot)> inputs,
-        IReadOnlyList<IReadOnlyList<CoverageAsyncMethod>> metadata)
+        IReadOnlyList<CoverageFanInCompositionInput> inputs)
     {
         var promotions = new Dictionary<XElement, Point>?[inputs.Count];
-        if (inputs.Count < 2 || metadata.Count != inputs.Count || metadata[0].Count == 0)
+        if (inputs.Count < 2 || inputs[0].CompilerMethods.Count == 0)
             return promotions;
 
-        var sourceSymbols = metadata[0];
+        var sourceSymbols = inputs[0].CompilerMethods;
         var sourceIdentities = sourceSymbols.ToLookup(SymbolIdentity);
         AsyncReport? sourceReport = null;
         for (var index = 1; index < inputs.Count; index++)
         {
             var pairs = (
-                from candidates in metadata[index].GroupBy(SymbolIdentity)
+                from candidates in inputs[index].CompilerMethods.GroupBy(SymbolIdentity)
                 let generated = Unique(candidates)
                 let source = Unique(sourceIdentities[candidates.Key])
                 where source is not null && generated is not null && source.Fingerprint == generated.Fingerprint
@@ -141,7 +140,7 @@ internal static partial class CoverageFanInIndependentVerifier
         return slash > 0 && slash < type.Length - 1 ? type[..slash] : type;
     }
 
-    private sealed class AsyncReport((XDocument Document, string SourceRoot) input)
+    private sealed class AsyncReport(CoverageFanInCompositionInput input)
     {
         internal ILookup<(string Package, string Name, string File), XElement> Classes { get; } =
             Root(input.Document, CompositionError).Elements("packages").Elements("package")

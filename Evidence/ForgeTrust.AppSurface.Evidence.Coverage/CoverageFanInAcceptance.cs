@@ -9,12 +9,11 @@ internal static partial class CoverageFanInEngine
     private static Dictionary<string, byte[]> Compose(CoverageFanInEngineRequest r, CoverageFanInIO io,
         IReadOnlyList<CoverageFanInBundle> bundles)
     {
-        var inputs = bundles.Select(x => (x.Document, x.Manifest.GetProperty("sourceRoot").GetString()!)).ToArray();
-        var compilerMethods = bundles.Select(bundle => bundle.CompilerMethods).ToArray();
-        var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs, compilerMethods));
-        var primary = new XDocument(bundles[0].Document);
-        CoverageFanInComposer.NormalizePaths(primary, inputs[0].Item2);
-        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primary, compilerMethods);
+        var inputs = bundles.Select(bundle => bundle.CompositionInput).ToArray();
+        var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs));
+        var primary = new XDocument(inputs[0].Document);
+        CoverageFanInComposer.NormalizePaths(primary, inputs[0].SourceRoot);
+        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primary);
         var coverage = io.EncodeXml(composed); var primaryBytes = io.EncodeXml(primary);
         return new(StringComparer.Ordinal)
         {
@@ -54,9 +53,8 @@ internal static partial class CoverageFanInEngine
                 || inputList[i].GetProperty("producerId").GetString() != bundles[i].Manifest.GetProperty("producerId").GetString())
                 throw new InvalidDataException("Composition capture identity differs.");
         var document = io.Xml(coverage); var primaryDocument = io.Xml(primary);
-        CoverageFanInIndependentVerifier.VerifyComposition(bundles.Select(x =>
-            (x.Document, x.Manifest.GetProperty("sourceRoot").GetString()!)).ToArray(), document, primaryDocument,
-            bundles.Select(bundle => bundle.CompilerMethods).ToArray());
+        var inputs = bundles.Select(bundle => bundle.CompositionInput).ToArray();
+        CoverageFanInIndependentVerifier.VerifyComposition(inputs, document, primaryDocument);
         return (coverage, primary, document, primaryDocument, receipt);
     }
 

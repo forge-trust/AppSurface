@@ -184,15 +184,15 @@ public sealed class CoverageFanInAsyncMethodMetadataTests
 
         var primary = Observation(firstMethod, generated: false, hits: 1);
         var native = Observation(secondMethod, generated: true, hits: 0);
-        (XDocument Document, string SourceRoot)[] inputs = [(primary, sourceRoot), (native, sourceRoot)];
-        var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs, [[firstMethod], [secondMethod]]));
+        CoverageFanInCompositionInput[] inputs = [new(primary, sourceRoot, [firstMethod]), new(native, sourceRoot, [secondMethod])];
+        var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs));
         var primaryPaths = CoverageFanInComposer.NormalizePaths(new XDocument(primary), sourceRoot);
-        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primaryPaths, [[firstMethod], [secondMethod]]);
+        CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primaryPaths);
 
-        var projectedWithIncorrectWitness = CoverageAsyncPairing.Project(inputs, [[firstMethod], [firstMethod]]);
+        var projectedWithIncorrectWitness = CoverageAsyncPairing.Project([inputs[0], inputs[1] with { CompilerMethods = [firstMethod] }]);
         var incorrectlyPromoted = CoverageFanInComposer.Compose(projectedWithIncorrectWitness);
         Assert.Throws<InvalidDataException>(() => CoverageFanInIndependentVerifier.VerifyComposition(
-            inputs, incorrectlyPromoted, primaryPaths, [[firstMethod], [secondMethod]]));
+            inputs, incorrectlyPromoted, primaryPaths));
     }
 
     private static XDocument Observation(CoverageAsyncMethod method, bool generated, int hits)

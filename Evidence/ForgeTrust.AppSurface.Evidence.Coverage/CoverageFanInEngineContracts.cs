@@ -98,10 +98,21 @@ internal sealed record CoverageFanInEngineResult(string Operation, string Outcom
     /// <summary>V3 logical invocation accounting for installed proof; null for legacy operations.</summary>
     internal CoverageFanInBudgetSnapshot? Accounting { get; init; }
 }
+/// <summary>An original coverage report and the compiler methods derived from its retained symbols.</summary>
+/// <param name="Document">The original collector XML, before paths or observations are projected.</param>
+/// <param name="SourceRoot">The source root from the same capture's manifest.</param>
+/// <param name="CompilerMethods">The methods from the same capture, empty when no symbol evidence is available.</param>
+internal readonly record struct CoverageFanInCompositionInput(XDocument Document, string SourceRoot,
+    IReadOnlyList<CoverageAsyncMethod> CompilerMethods);
+
 /// <summary>Validated retained capture bytes. No semantic oracle is shared by composer and verifier.</summary>
 internal sealed record CoverageFanInBundle(string Directory, JsonElement Manifest, string ManifestHash,
     XDocument Document, byte[] CoverageBytes, IReadOnlyDictionary<string, byte[]> AuxiliaryFiles)
 {
     /// <summary>Methods derived from manifest-verified retained compiler symbol pairs.</summary>
     internal IReadOnlyList<CoverageAsyncMethod> CompilerMethods { get; init; } = Array.Empty<CoverageAsyncMethod>();
+
+    /// <summary>Keeps the original report, its source root, and its compiler evidence together for composition.</summary>
+    internal CoverageFanInCompositionInput CompositionInput =>
+        new(Document, Manifest.GetProperty("sourceRoot").GetString()!, CompilerMethods);
 }
