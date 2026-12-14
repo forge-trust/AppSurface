@@ -32,7 +32,9 @@ public sealed class EvidenceNamedPlanTests
         };
 
         var named = _planner.ResolveProfile(policy, "full");
-        Assert.Same(full, named.Profile);
+        var frozenFull = Assert.Single(named.PolicySnapshot!.Profiles, profile => profile.Id == "full");
+        Assert.Equal(EvidenceCanonicalJson.Serialize(full), EvidenceCanonicalJson.Serialize(named.Profile));
+        Assert.Same(frozenFull, named.Profile);
         Assert.Equal("1.2", named.ContractVersion);
         Assert.Equal("full", named.RequestedProfileId);
         Assert.Empty(named.ChangedPaths);
@@ -44,11 +46,11 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal(named.PlanDigest, _planner.ResolveProfile(policy, "full").PlanDigest);
 
         var path = _planner.Resolve(policy, [new NormalizedDiffPath("src/Program.cs")]);
-        Assert.Same(scoped, path.Profile);
+        Assert.Equal(EvidenceCanonicalJson.Serialize(scoped), EvidenceCanonicalJson.Serialize(path.Profile));
         Assert.Null(path.RequestedProfileId);
         Assert.Equal("source", Assert.Single(path.MatchedRuleIds));
         var docsPlan = _planner.ResolveProfile(policy, "docs");
-        Assert.Same(docs, docsPlan.Profile);
+        Assert.Equal(EvidenceCanonicalJson.Serialize(docs), EvidenceCanonicalJson.Serialize(docsPlan.Profile));
         Assert.Equal(EvidenceClaimKind.NoEvidenceRequired, EvidenceManifestBuilder.Build(docsPlan, []).ClaimKind);
         Assert.NotEqual(path.PlanDigest, _planner.ResolveProfile(policy, "scoped").PlanDigest);
 
@@ -59,6 +61,43 @@ public sealed class EvidenceNamedPlanTests
             _planner.ResolveProfile(policy with { Version = "2" }, "full"), fullManifest));
         Assert.False(EvidenceManifestBuilder.VerifyForGate(named,
             EvidenceManifestBuilder.Build(_planner.Resolve(policy, [new NormalizedDiffPath("unmatched.txt")]), [PassingResult()])));
+    }
+
+    [Fact]
+    public void ResolvedPlansRemainStableWhenCallerOwnedCollectionsAreMutated()
+    {
+        var resourceDependencies = new List<string>();
+        var includedPaths = new List<string> { "src/**" };
+        var producer = new EvidenceProducerDeclaration("runner", "custom", "1", ["database"], ["complete"], [], 30)
+        {
+            Inputs = new EvidenceProducerInputs(includedPaths, []),
+        };
+        var profile = new EvidenceProfile("full", EvidenceProfileScope.Targeted,
+            [new EvidenceResourceDeclaration("database", "completion", 30, resourceDependencies)],
+            [producer],
+            [new EvidenceObligation("tests", "suite", "Run the selected suite.", ["runner"], "complete")]);
+        var profiles = new List<EvidenceProfile> { profile };
+        var policy = new EvidencePolicy("mutable", "1", profile.Id, profiles,
+            [new EvidencePolicyRule("source", "src/**", profile.Id)]);
+        var changedPaths = new List<NormalizedDiffPath> { new("src/Program.cs") };
+
+        var namedPlan = _planner.ResolveProfile(policy, profile.Id);
+        var changedPathPlan = _planner.Resolve(policy, changedPaths);
+        var namedPlanBytes = EvidenceCanonicalJson.Serialize(namedPlan);
+        var changedPathPlanBytes = EvidenceCanonicalJson.Serialize(changedPathPlan);
+
+        profiles.Add(new EvidenceProfile("late-profile", EvidenceProfileScope.Targeted, [], [], []));
+        resourceDependencies.Add("late-resource");
+        includedPaths.Add("tests/**");
+        changedPaths.Add(new NormalizedDiffPath("tests/Runner.cs"));
+
+        Assert.Equal("1.2", namedPlan.ContractVersion);
+        Assert.Equal("1.1", changedPathPlan.ContractVersion);
+        Assert.Same(Assert.Single(namedPlan.PolicySnapshot!.Profiles), namedPlan.Profile);
+        Assert.Equal(namedPlanBytes, EvidenceCanonicalJson.Serialize(namedPlan));
+        Assert.Equal(changedPathPlanBytes, EvidenceCanonicalJson.Serialize(changedPathPlan));
+        Assert.True(EvidenceManifestBuilder.VerifyPlanIntegrity(namedPlan));
+        Assert.True(EvidenceManifestBuilder.VerifyPlanIntegrity(changedPathPlan));
     }
 
     [Theory]

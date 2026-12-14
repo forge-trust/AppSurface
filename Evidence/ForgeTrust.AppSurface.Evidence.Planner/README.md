@@ -24,6 +24,8 @@ var plan = planner.Resolve(policy, [new NormalizedDiffPath("src/Orders/SubmitOrd
 
 `Resolve` normalizes and sorts paths, applies the most-specific matching rules, and falls back to `ConservativeProfileId` for a path that has no rule. If equally specific rules choose different profiles, it throws `EvidencePlanningException` instead of silently taking a lower-risk route. `EvidenceUnifiedDiffReader.Read(...)` accepts a CI-provided Git-formatted unified diff when callers do not want to depend on a local Git checkout. Hunked diffs must include `diff --git` file headers; use explicit paths when only a non-Git diff is available.
 
+Each [plan](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#contract-shape) owns read-only snapshots of its policy, selected declaration, and normalized paths. Call the planner again to capture edits to those inputs after resolution.
+
 ### Named profile selection
 
 Use `EvidencePlanner.ResolveProfile(EvidencePolicy policy, string profileId)` when a trusted caller already knows which declared profile must run, such as a protected scheduled or manually dispatched workflow. The method validates the whole policy and selects the declaration whose ID exactly and case-sensitively matches `profileId`. It accepts the declared conservative profile when explicitly named. It does not evaluate path rules, apply conservative fallback, or combine profiles.

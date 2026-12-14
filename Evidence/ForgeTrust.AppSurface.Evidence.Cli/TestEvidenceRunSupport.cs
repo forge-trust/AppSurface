@@ -17,7 +17,7 @@ internal sealed record TestReceiptRow(string Project, int Discovered, int Execut
 
 /// <summary>
 /// The parts of <c>appsurface evidence run</c> and <c>explain</c> that exist for the preview <c>test</c> producer:
-/// selection checks, retiring earlier outputs, the artifact check before a manifest is written, and operator output.
+/// selection checks, the artifact check before a manifest is written, and operator output.
 /// </summary>
 /// <remarks>
 /// Nothing here prints a test name: the table is read back from the receipt, and the per-project lines come from
@@ -69,73 +69,6 @@ internal static class TestEvidenceRunSupport
                 "ASEVD215",
                 $"Producers {string.Join(" and ", collision.Select(static producer => $"'{producer.Id}'"))} write artifacts and have ids that differ only by case.",
                 "Rename one producer; each artifact-writing producer needs its own artifact directory on every file system.");
-        }
-    }
-
-    /// <summary>
-    /// Deletes the manifest, the summary and the selected <c>test</c> and scoped coverage producers' artifact directories of an earlier run.
-    /// </summary>
-    /// <param name="outputDirectory">The evidence output directory.</param>
-    /// <param name="plan">The plan about to run.</param>
-    /// <remarks>
-    /// <para>
-    /// Without this, a rerun that is cancelled after the plan is rewritten would leave the earlier passing manifest in
-    /// place, still bound to an identical plan. After a cancelled rerun, <c>verify</c> now reports a missing manifest.
-    /// </para>
-    /// <para>
-    /// Only <c>test</c> producers and scoped coverage producers have artifact directories retired: they are the only
-    /// producers the CLI gives an artifact writer, and the planner guarantees their ids are one safe path segment
-    /// (<c>ASEVD149</c>, <c>ASEVD151</c>). A producer of another kind may have an id such as <c>../../x</c>, so its id
-    /// is never joined into a path that is deleted.
-    /// </para>
-    /// </remarks>
-    /// <exception cref="EvidenceCliException">
-    /// <c>ASEVD216</c>: the <c>artifacts</c> directory or a producer directory to retire is a symbolic link or other
-    /// reparse point, so deleting through it could remove files outside the output directory. Nothing is deleted
-    /// when this is thrown.
-    /// </exception>
-    public static void RetireOutputs(string outputDirectory, EvidencePlan plan)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
-        ArgumentNullException.ThrowIfNull(plan);
-        if (!Directory.Exists(outputDirectory))
-        {
-            return;
-        }
-
-        // Every link check runs before anything is deleted, so a rejected run leaves the earlier outputs as they were.
-        var artifactRoot = Path.Join(outputDirectory, "artifacts");
-        string[] retired = [];
-        if (Directory.Exists(artifactRoot))
-        {
-            RejectLinkedDirectory(artifactRoot);
-            retired = plan.Profile.Producers
-                .Where(static producer => IsTestProducer(producer) || CoverageEvidenceProducer.IsScopedProducer(producer))
-                .Select(producer => Path.Join(artifactRoot, producer.Id))
-                .Where(Directory.Exists)
-                .ToArray();
-            foreach (var directory in retired)
-            {
-                RejectLinkedDirectory(directory);
-            }
-        }
-
-        File.Delete(Path.Join(outputDirectory, "evidence-manifest.json"));
-        File.Delete(Path.Join(outputDirectory, "evidence-summary.json"));
-        foreach (var directory in retired)
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
-
-    private static void RejectLinkedDirectory(string directory)
-    {
-        if (File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint))
-        {
-            throw new EvidenceCliException(
-                "ASEVD216",
-                $"Evidence artifact directory '{directory}' is a symbolic link or other reparse point.",
-                "Replace it with an ordinary directory inside the evidence output directory, or choose another --output; run never deletes through a link.");
         }
     }
 

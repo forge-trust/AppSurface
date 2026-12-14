@@ -47,7 +47,7 @@ appsurface evidence explain --policy .github/evidence.policy.json --profile full
 appsurface evidence run --policy .github/evidence.policy.json --profile full-suite --solution ForgeTrust.AppSurface.slnx --output "$RUN_DIR"
 ```
 
-`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD222` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Supply `--profile` once. Repeated options use `ASEVD221`, including when one occurrence has no value. Option names are case-insensitive and profile IDs are exact and case-sensitive. Blank or malformed IDs use `ASEVD121`. An unknown exact ID uses `ASEVD162`. A selected profile that requires patch-bound coverage, including [scoped patch coverage](#scoped-patch-coverage), fails as `ASEVD163` during planning. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
+`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD222` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Supply `--profile` once. Repeated options use `ASEVD221`, including when one occurrence has no value or the command route is supplied as one argument. Option names are case-insensitive and profile IDs are exact and case-sensitive. Blank or malformed IDs use `ASEVD121`. An unknown exact ID uses `ASEVD162`. A selected profile that requires patch-bound coverage, including [scoped patch coverage](#scoped-patch-coverage), fails as `ASEVD163` during planning. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
 
 Named planning validates the built-in `coverage` kind case-insensitively in every profile. Invalid execution options report `ASEVD129` through `ASEVD131`, and invalid artifact retention reports `ASEVD132`. A built-in coverage declaration with neither a gate nor a scope reports `ASEVD164`. Correct the policy before generating the expected plan or starting a run.
 
@@ -60,6 +60,12 @@ Upgrade the producer CLI, standalone verifiers, and prepared hosts to the same c
 Policy, plan, and manifest inputs use the shared [bounded JSON reader](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#bounded-json-input). The CLI counts up to 20 MiB per input before parsing and rejects malformed or ambiguous documents. Invalid or unreadable policy input reports `ASEVD205`. Invalid or unreadable plan and manifest input reports `ASEVD209`. These errors omit JSON content and raw reader messages. Missing or invalid input paths report `ASEVD204` for policy and `ASEVD208` for plans and manifests.
 
 The CLI also checks generated plans and manifests against the same 20 MiB verification limit before writing them. A plan can be larger than its policy because it contains both the selected profile and the policy snapshot. `explain` and `run` report `ASEVD217` if the plan exceeds the limit. `run` rejects an oversized plan before retiring earlier output or starting producers. It reports the same code if the resulting manifest exceeds the limit. Shorten descriptive policy text, changed-path inputs, or diagnostics and rerun.
+
+### Reusing a run output directory
+
+After validating the new plan, `run` retires the earlier manifest and summary before publishing the plan or starting producers. The same step removes output under `artifacts/` for the selected [test](#test-producer-preview) and [scoped coverage](#scoped-patch-coverage) producers. Until a replacement manifest is written, `verify` reports a missing manifest (`ASEVD208`). Use a separate `--output` directory to retain an earlier run.
+
+The CLI checks `artifacts/` and every selected producer directory before deleting any output. If one is a symbolic link or reparse point, the run exits with `ASEVD216` and preserves the earlier output. These link checks cover the artifact directories. Choose a trusted `--output` directory and trusted parent directories.
 
 ## Doctor preflight
 
@@ -347,9 +353,8 @@ Tested on 2026-11-22 with released CLI 0.2.0-preview.14 against a CLI that knows
 - Identity is the printed name, so two different tests that swap one name between the listing and the run are not detected.
 - A property supplied only by a restored package's build files is not seen by the evaluation step. A package that switches the runner still fails closed at the listing; a package that supplies a run-settings file would not be detected.
 - `run` builds and executes repository code with the caller's environment, and writes build output into the working tree. Do not run it beside another build of the same project. Producers run one at a time.
-- `run` deletes the earlier manifest, summary and the selected `test` producers' artifact directories before it starts. After a cancelled rerun, `verify` reports a missing manifest (`ASEVD208`).
+- See [reusing a run output directory](#reusing-a-run-output-directory) for artifact cleanup before reruns.
 - A resource-backed profile that selects a `test` producer is rejected with `ASEVD214`. Two artifact-writing producers whose ids differ only by case are rejected with `ASEVD215`.
-- `run` refuses to start with `ASEVD216` when the `artifacts` directory or a `test` producer's directory under it is a symbolic link, because retiring earlier outputs would delete through the link. It checks every such directory before it deletes anything. It does not check the `--output` directory itself or its parents. Only `test` producers' artifact directories are retired.
 - The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path. The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
 
 Profiles that select the preview test producer require a fresh CLI run (`ASEVD219`). Omit `--reuse` for these profiles.
@@ -448,13 +453,13 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json [--plan <
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--plan` | `evidence-plan.json` beside the manifest | The resolved plan the manifest must bind to. |
+| `--plan` | `evidence-plan.json` beside the manifest when omitted | The resolved plan the manifest must bind to. A supplied option requires a nonblank path. |
 | `--artifact-root` | the `artifacts` directory beside the manifest for the preview test producer | Explicit directory holding one subdirectory per producer id. |
 | `--for-gate` | off | Require a gate-eligible claim in addition to checking integrity. |
 
 `verify` re-resolves the policy snapshot inside the plan, compares digests, and then runs the shared [artifact file check](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#retained-artifact-check) for every artifact a producer result lists. For a CLI coverage run with receipt custody, the default uses the [coverage custody layout](../../guides/evidence-reuse.md#coverage-report-custody) beside the manifest. Keep the whole run directory together when moving it. A manifest that lists no artifacts never touches the artifact root.
 
-In a protected named-profile gate, generate the expected plan independently from the producer output using the same captured trusted checkout, policy, and configured profile ID. Run `verify` with that plan and `--for-gate`. The expected plan binds the selected obligations. CI must separately bind the checkout SHA, workflow run, attempt, and exact uploaded artifact ID. A valid manifest for another profile, policy, or path-selected run does not satisfy that expected plan.
+In a [protected named-profile gate](../../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main), generate the expected plan independently from the producer output using the same captured trusted checkout, policy, and configured profile ID. Run `verify` with that plan and `--for-gate`. A blank `--plan` fails with `ASEVD208` before any bundle files are opened. The expected plan binds the selected obligations. CI must separately bind the checkout SHA, workflow run, attempt, and exact uploaded artifact ID. A valid manifest for another profile, policy, or path-selected run does not satisfy that expected plan.
 
 | Code | Meaning | Next action |
 | --- | --- | --- |

@@ -47,6 +47,10 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.Contains("Overall coverage thresholds for \"coverage\": line 95.125%, branch 85.375%", result.AllText, StringComparison.Ordinal);
         Assert.Contains("Obligations: full-coverage", result.AllText, StringComparison.Ordinal);
         Assert.Equal(1, inputAccess.OpenCount);
+        Assert.Contains(
+            $"Artifacts: {TestPathUtils.PathUnder(outputPath, "evidence-plan.json")}, {TestPathUtils.PathUnder(outputPath, "evidence-summary.json")}",
+            result.AllText,
+            StringComparison.Ordinal);
 
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
             await File.ReadAllBytesAsync(TestPathUtils.PathUnder(outputPath, "evidence-plan.json")));
@@ -89,6 +93,10 @@ public sealed class EvidenceNamedProfileCliTests
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("ASEVD211", result.AllText, StringComparison.Ordinal);
+        Assert.Contains(
+            $"Artifacts: {TestPathUtils.PathUnder(outputPath, "evidence-plan.json")}, {TestPathUtils.PathUnder(outputPath, "evidence-manifest.json")}, {TestPathUtils.PathUnder(outputPath, "evidence-summary.json")}",
+            result.AllText,
+            StringComparison.Ordinal);
 
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
             await File.ReadAllBytesAsync(TestPathUtils.PathUnder(outputPath, "evidence-plan.json")));
@@ -118,15 +126,18 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.False(Directory.Exists(output));
     }
 
-    [Fact]
-    public async Task Run_ShouldAttributeNoEvidenceToTheSelectedProfile()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Run_ShouldAttributeNoEvidenceToTheSelectedProfile(bool singleRouteArgument)
     {
         using var directory = TestDirectory.Create();
         var policyPath = await WritePolicyAsync(directory.Path);
         var outputPath = TestPathUtils.PathUnder(directory.Path, "run-output");
 
+        string[] route = singleRouteArgument ? ["evidence run"] : ["evidence", "run"];
         var result = await InvokeCliAsync(
-            ["evidence", "run", "--policy", policyPath, "--profile", "no-evidence", "--output", outputPath]);
+            [.. route, "--policy", policyPath, "--profile", "no-evidence", "--output", outputPath]);
 
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("No evidence is required by the selected profile.", result.Output, StringComparison.Ordinal);
@@ -158,13 +169,18 @@ public sealed class EvidenceNamedProfileCliTests
     }
 
     [Theory]
-    [InlineData("explain", "--profile", "full")]
-    [InlineData("explain", "--PROFILE", null)]
-    [InlineData("run", "--profile", null)]
-    public async Task RepeatedProfileOptions_ShouldBeRejectedBeforeReadingInputs(string command, string secondOption, string? secondValue)
+    [InlineData("explain", false, "--profile", "full")]
+    [InlineData("explain", false, "--PROFILE", null)]
+    [InlineData("run", false, "--profile", null)]
+    [InlineData("explain", true, "--profile", "full")]
+    [InlineData("explain", true, "--PROFILE", null)]
+    [InlineData("run", true, "--profile", null)]
+    public async Task RepeatedProfileOptions_ShouldBeRejectedBeforeReadingInputs(string command, bool singleRouteArgument,
+        string secondOption, string? secondValue)
     {
+        string[] route = singleRouteArgument ? [$"evidence {command}"] : ["evidence", command];
         string[] second = secondValue is null ? [secondOption] : [secondOption, secondValue];
-        await AssertSelectorRejectedAsync(command, "ASEVD221", ["--profile", "full", .. second]);
+        await AssertSelectorRejectedAsync(route, "ASEVD221", ["--profile", "full", .. second]);
     }
 
     [Fact]
@@ -338,6 +354,78 @@ public sealed class EvidenceNamedProfileCliTests
         Assert.DoesNotContain("Expected plan digest", result.AllText, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("", true)]
+    [InlineData(" \t ", true)]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    public async Task Verify_ShouldRejectBlankExplicitPlanBeforeReadingInputs(string? planValue, bool forGate)
+    {
+        using var directory = TestDirectory.Create();
+        var runOutput = TestPathUtils.PathUnder(directory.Path, "no-evidence-run");
+        await WriteNoEvidenceRunAsync(runOutput, writeAdjacentPlan: true);
+        var manifestPath = TestPathUtils.PathUnder(runOutput, "evidence-manifest.json");
+        var inputAccess = new TrackingEvidenceInputFileAccess();
+        var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
+        string[] planOption = planValue is null ? ["--plan"] : ["--plan", planValue];
+        string[] gateOption = forGate ? ["--for-gate"] : [];
+
+        var result = await InvokeCliAsync(
+            ["evidence", "verify", manifestPath, .. planOption, .. gateOption],
+            workflow);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("ASEVD208", result.AllText, StringComparison.Ordinal);
+        Assert.Equal(0, inputAccess.OpenCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VerifyWithoutExplicitPlan_ShouldUseThePlanBesideTheManifest(bool forGate)
+    {
+        using var directory = TestDirectory.Create();
+        var runOutput = TestPathUtils.PathUnder(directory.Path, "no-evidence-run");
+        await WriteNoEvidenceRunAsync(runOutput, writeAdjacentPlan: true);
+        var manifestPath = TestPathUtils.PathUnder(runOutput, "evidence-manifest.json");
+        var inputAccess = new TrackingEvidenceInputFileAccess();
+        var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
+        string[] gateOption = forGate ? ["--for-gate"] : [];
+
+        var result = await InvokeCliAsync(
+            ["evidence", "verify", manifestPath, .. gateOption],
+            workflow);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("Evidence manifest verified: NoEvidenceRequired", result.AllText, StringComparison.Ordinal);
+        Assert.Equal(2, inputAccess.OpenCount);
+    }
+
+    [Fact]
+    public async Task VerifyWithExplicitPlan_ShouldVerifyTheSuppliedPlan()
+    {
+        using var directory = TestDirectory.Create();
+        var runOutput = TestPathUtils.PathUnder(directory.Path, "no-evidence-run");
+        var plan = await WriteNoEvidenceRunAsync(runOutput, writeAdjacentPlan: false);
+        var explicitPlanOutput = TestPathUtils.PathUnder(directory.Path, "explicit-plan");
+        var writer = new EvidenceCliWorkflow(new EvidencePlanner());
+        await writer.WritePlanAsync(plan, explicitPlanOutput, CancellationToken.None);
+        var manifestPath = TestPathUtils.PathUnder(runOutput, "evidence-manifest.json");
+        var explicitPlanPath = TestPathUtils.PathUnder(explicitPlanOutput, "evidence-plan.json");
+        var inputAccess = new TrackingEvidenceInputFileAccess();
+        var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
+
+        var result = await InvokeCliAsync(
+            ["evidence", "verify", manifestPath, "--plan", explicitPlanPath],
+            workflow);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("Evidence manifest verified: NoEvidenceRequired", result.AllText, StringComparison.Ordinal);
+        Assert.Equal(2, inputAccess.OpenCount);
+    }
+
     [Fact]
     public void FormatSummary_ShouldEscapeNamedProfileHeaderAndPreserveDecimalThresholds()
     {
@@ -411,7 +499,24 @@ public sealed class EvidenceNamedProfileCliTests
             [new EvidencePolicyRule("documentation-only", "docs/**", "no-evidence")]);
     }
 
-    private static async Task AssertSelectorRejectedAsync(string command, string diagnostic, params string[] selectors)
+    private static async Task<EvidencePlan> WriteNoEvidenceRunAsync(string outputDirectory, bool writeAdjacentPlan)
+    {
+        var plan = new EvidencePlanner().ResolveProfile(CreatePolicy(), "no-evidence");
+        var manifest = EvidenceManifestBuilder.Build(plan, []);
+        var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
+        if (writeAdjacentPlan)
+        {
+            await workflow.WritePlanAsync(plan, outputDirectory, CancellationToken.None);
+        }
+
+        await workflow.WriteManifestAsync(manifest, outputDirectory, CancellationToken.None, plan: plan);
+        return plan;
+    }
+
+    private static Task AssertSelectorRejectedAsync(string command, string diagnostic, params string[] selectors) =>
+        AssertSelectorRejectedAsync(["evidence", command], diagnostic, selectors);
+
+    private static async Task AssertSelectorRejectedAsync(string[] route, string diagnostic, params string[] selectors)
     {
         using var directory = TestDirectory.Create();
         var missingPolicy = TestPathUtils.PathUnder(directory.Path, "missing-policy.json");
@@ -419,7 +524,7 @@ public sealed class EvidenceNamedProfileCliTests
         var inputAccess = new TrackingEvidenceInputFileAccess();
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner(), inputAccess);
 
-        var result = await InvokeCliAsync(["evidence", command, "--policy", missingPolicy, "--output", output, .. selectors], workflow);
+        var result = await InvokeCliAsync([.. route, "--policy", missingPolicy, "--output", output, .. selectors], workflow);
 
         Assert.Equal(2, result.ExitCode);
         Assert.Contains(diagnostic, result.AllText, StringComparison.Ordinal);

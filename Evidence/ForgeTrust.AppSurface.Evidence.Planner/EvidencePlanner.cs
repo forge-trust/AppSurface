@@ -6,6 +6,10 @@ namespace ForgeTrust.AppSurface.Evidence.Planner;
 /// <summary>
 /// Resolves a checked-in policy by exact profile ID or normalized diff into one closed evidence plan.
 /// </summary>
+/// <remarks>
+/// Each resolved plan owns read-only snapshots of the policy, selected declaration, and normalized paths.
+/// Resolve again to capture any changes made to the input collections after planning.
+/// </remarks>
 public sealed class EvidencePlanner
 {
     /// <summary>
@@ -141,28 +145,34 @@ public sealed class EvidencePlanner
         return BuildPlan(policy, profile, normalizedPaths, matchedRuleIds, patchSha256);
     }
 
-    /// <summary>Builds the canonical plan from a validated policy and resolved selection.</summary>
+    /// <summary>Builds the canonical plan by snapshotting the validated policy and resolved selection before hashing.</summary>
     private static EvidencePlan BuildPlan(EvidencePolicy policy, EvidenceProfile profile,
         IReadOnlyList<NormalizedDiffPath> normalizedPaths, IEnumerable<string> matchedRuleIds,
         string? patchSha256, string? requestedProfileId = null)
     {
+        var policySnapshot = policy.SnapshotCollections();
+        var profileSnapshot = requestedProfileId is { } profileId
+            ? policySnapshot.Profiles.Single(candidate => string.Equals(candidate.Id, profileId, StringComparison.Ordinal))
+            : profile.SnapshotCollections();
+        var changedPathsSnapshot = Array.AsReadOnly(normalizedPaths.ToArray());
+        var matchedRuleIdsSnapshot = Array.AsReadOnly(matchedRuleIds
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(static id => id, StringComparer.Ordinal)
+            .ToArray());
         var contractVersion = requestedProfileId is not null ? EvidenceContractVersions.V12
-            : EvidenceContractVersions.RequiresVersion11(policy, profile) ? EvidenceContractVersions.V11
+            : EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V11
             : EvidencePlan.CurrentContractVersion;
 
         var draft = new EvidencePlan(
             ContractVersion: contractVersion,
-            PolicyId: policy.Id,
-            PolicyDigest: EvidenceDigest.CanonicalSha256(policy),
-            DiffDigest: EvidenceDigest.CanonicalSha256(normalizedPaths),
-            Profile: profile,
-            ChangedPaths: normalizedPaths,
-            MatchedRuleIds: matchedRuleIds
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(static id => id, StringComparer.Ordinal)
-                .ToArray(),
+            PolicyId: policySnapshot.Id,
+            PolicyDigest: EvidenceDigest.CanonicalSha256(policySnapshot),
+            DiffDigest: EvidenceDigest.CanonicalSha256(changedPathsSnapshot),
+            Profile: profileSnapshot,
+            ChangedPaths: changedPathsSnapshot,
+            MatchedRuleIds: matchedRuleIdsSnapshot,
             PlanDigest: string.Empty,
-            PolicySnapshot: policy)
+            PolicySnapshot: policySnapshot)
         { PatchSha256 = patchSha256, RequestedProfileId = requestedProfileId };
 
         return draft with { PlanDigest = EvidenceDigest.CanonicalSha256(draft) };

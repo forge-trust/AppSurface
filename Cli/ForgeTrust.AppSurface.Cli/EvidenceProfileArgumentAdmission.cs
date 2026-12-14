@@ -5,15 +5,18 @@ namespace ForgeTrust.AppSurface.Cli;
 /// <summary>Rejects ambiguous evidence selectors before CliFx merges option occurrences.</summary>
 internal static class EvidenceProfileArgumentAdmission
 {
+    private const string ProfileOption = "--" + EvidenceNamedPlanningCommandBase.ProfileOptionName;
+    private const string JoinedProfileOptionPrefix = ProfileOption + "=";
+
     /// <summary>Returns a stable diagnostic for a mixed, repeated, or empty named selection, if present.</summary>
+    /// <param name="arguments">Raw CLI arguments, with the command route either split or in one argument.</param>
+    /// <returns>A diagnostic before input handling, or null when CliFx should continue.</returns>
     internal static string? Inspect(string[] arguments)
     {
         ArgumentNullException.ThrowIfNull(arguments);
-        if (arguments.Length < 2
-            || !string.Equals(arguments[0], "evidence", StringComparison.OrdinalIgnoreCase)
-            || !(string.Equals(arguments[1], "explain", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(arguments[1], "run", StringComparison.OrdinalIgnoreCase))
-            || arguments.Skip(2).Any(static argument => argument == "-h"
+        var routeLength = FindRouteLength(arguments);
+        if (routeLength == 0
+            || arguments.Skip(routeLength).Any(static argument => argument == "-h"
                 || string.Equals(argument, "--help", StringComparison.OrdinalIgnoreCase)))
         {
             return null;
@@ -23,10 +26,10 @@ internal static class EvidenceProfileArgumentAdmission
         var blankProfileSupplied = false;
         var pathSupplied = false;
         var diffFileSupplied = false;
-        for (var index = 2; index < arguments.Length; index++)
+        for (var index = routeLength; index < arguments.Length; index++)
         {
             var argument = arguments[index];
-            if (string.Equals(argument, "--profile", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(argument, ProfileOption, StringComparison.OrdinalIgnoreCase))
             {
                 profileOptionCount++;
                 var value = index + 1 < arguments.Length && !IsOptionIdentifier(arguments[index + 1])
@@ -34,14 +37,14 @@ internal static class EvidenceProfileArgumentAdmission
                     : string.Empty;
                 blankProfileSupplied |= string.IsNullOrWhiteSpace(value);
             }
-            else if (argument.StartsWith("--profile=", StringComparison.OrdinalIgnoreCase))
+            else if (argument.StartsWith(JoinedProfileOptionPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 profileOptionCount++;
-                blankProfileSupplied |= string.IsNullOrWhiteSpace(argument["--profile=".Length..]);
+                blankProfileSupplied |= string.IsNullOrWhiteSpace(argument[JoinedProfileOptionPrefix.Length..]);
             }
 
-            pathSupplied |= IsOption(argument, "--path");
-            diffFileSupplied |= IsOption(argument, "--diff-file");
+            pathSupplied |= IsOption(argument, "--" + EvidencePlanningCommandBase.PathOptionName);
+            diffFileSupplied |= IsOption(argument, "--" + EvidencePlanningCommandBase.DiffFileOptionName);
         }
 
         if (EvidencePlanningRequest.CheckMixedSelectors(profileOptionCount > 0, pathSupplied, diffFileSupplied) is { } conflict)
@@ -51,7 +54,7 @@ internal static class EvidenceProfileArgumentAdmission
 
         if (profileOptionCount > 1)
         {
-            return "ASEVD221: Evidence profile was supplied more than once. Fix: Pass --profile exactly once.";
+            return $"ASEVD221: Evidence profile was supplied more than once. Fix: Pass {ProfileOption} exactly once.";
         }
 
         if (blankProfileSupplied)
@@ -62,6 +65,20 @@ internal static class EvidenceProfileArgumentAdmission
 
         return null;
     }
+
+    private static int FindRouteLength(string[] arguments)
+    {
+        if (arguments.Length > 0 && IsNamedPlanningCommand(arguments[0]))
+        {
+            return 1;
+        }
+
+        return arguments.Length > 1 && IsNamedPlanningCommand(string.Concat(arguments[0], " ", arguments[1])) ? 2 : 0;
+    }
+
+    private static bool IsNamedPlanningCommand(string name) =>
+        string.Equals(name, EvidenceExplainCommand.CommandName, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, EvidenceRunCommand.CommandName, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsOption(string argument, string option) =>
         string.Equals(argument, option, StringComparison.OrdinalIgnoreCase)

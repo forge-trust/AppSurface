@@ -219,12 +219,12 @@ internal sealed class EvidenceCliWorkflow
         var json = SerializeBoundedOutput(plan, "plan");
         if (retirePreviousRun)
         {
-            TestEvidenceRunSupport.RetireOutputs(outputDirectory, plan);
+            EvidenceRunOutput.RetirePrevious(outputDirectory, plan);
         }
 
         await WriteOutputAsync(
             outputDirectory,
-            Path.Join(outputDirectory, "evidence-plan.json"),
+            PathUtils.PathUnder(outputDirectory, EvidenceRunOutput.PlanFileName),
             json,
             () => EvidenceSummaryFormatter.FormatPlanJson(plan, reuseDecisions),
             cancellationToken).ConfigureAwait(false);
@@ -254,7 +254,7 @@ internal sealed class EvidenceCliWorkflow
         ArgumentNullException.ThrowIfNull(manifest);
         await WriteOutputAsync(
             outputDirectory,
-            Path.Join(outputDirectory, "evidence-manifest.json"),
+            PathUtils.PathUnder(outputDirectory, EvidenceRunOutput.ManifestFileName),
             SerializeBoundedOutput(manifest, "manifest"),
             () => EvidenceSummaryFormatter.FormatManifestJson(manifest, reuseDecisions, plan),
             cancellationToken).ConfigureAwait(false);
@@ -536,7 +536,7 @@ internal sealed class EvidenceCliWorkflow
         Directory.CreateDirectory(outputDirectory);
         await File.WriteAllBytesAsync(canonicalPath, canonicalJson, cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(
-            PathUtils.PathUnder(outputDirectory, "evidence-summary.json"),
+            PathUtils.PathUnder(outputDirectory, EvidenceRunOutput.SummaryFileName),
             formatSummary(),
             new UTF8Encoding(false),
             cancellationToken).ConfigureAwait(false);

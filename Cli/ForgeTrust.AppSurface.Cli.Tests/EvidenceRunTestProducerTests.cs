@@ -314,25 +314,25 @@ public sealed class EvidenceRunTestProducerTests
     {
         using var directory = TestDirectory.Create();
         var plan = Fixture.Plan(Fixture.Policy());
-        var output = Path.Join(directory.Path, "evidence");
-        Directory.CreateDirectory(Path.Join(output, "artifacts", ProducerId, "test"));
-        Directory.CreateDirectory(Path.Join(output, "artifacts", "other-producer"));
-        Directory.CreateDirectory(Path.Join(output, "coverage"));
+        var output = TestPathUtils.PathUnder(directory.Path, "evidence");
+        Directory.CreateDirectory(TestPathUtils.PathUnder(output, "artifacts", ProducerId, "test"));
+        Directory.CreateDirectory(TestPathUtils.PathUnder(output, "artifacts", "other-producer"));
+        Directory.CreateDirectory(TestPathUtils.PathUnder(output, "coverage"));
         foreach (var name in new[] { "evidence-manifest.json", "evidence-summary.json", "evidence-plan.json" })
         {
-            File.WriteAllText(Path.Join(output, name), "{}");
+            File.WriteAllText(TestPathUtils.PathUnder(output, name), "{}");
         }
 
-        TestEvidenceRunSupport.RetireOutputs(Path.Join(directory.Path, "never-created"), plan);
-        TestEvidenceRunSupport.RetireOutputs(output, plan);
-        TestEvidenceRunSupport.RetireOutputs(output, plan);
+        EvidenceRunOutput.RetirePrevious(TestPathUtils.PathUnder(directory.Path, "never-created"), plan);
+        EvidenceRunOutput.RetirePrevious(output, plan);
+        EvidenceRunOutput.RetirePrevious(output, plan);
 
-        Assert.False(File.Exists(Path.Join(output, "evidence-manifest.json")));
-        Assert.False(File.Exists(Path.Join(output, "evidence-summary.json")));
-        Assert.True(File.Exists(Path.Join(output, "evidence-plan.json")));
-        Assert.False(Directory.Exists(Path.Join(output, "artifacts", ProducerId)));
-        Assert.True(Directory.Exists(Path.Join(output, "artifacts", "other-producer")));
-        Assert.True(Directory.Exists(Path.Join(output, "coverage")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output, "evidence-manifest.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output, "evidence-summary.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output, "evidence-plan.json")));
+        Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "artifacts", ProducerId)));
+        Assert.True(Directory.Exists(TestPathUtils.PathUnder(output, "artifacts", "other-producer")));
+        Assert.True(Directory.Exists(TestPathUtils.PathUnder(output, "coverage")));
     }
 
     /// <summary>
@@ -343,11 +343,11 @@ public sealed class EvidenceRunTestProducerTests
     public void RetireOutputs_ShouldNeverDeleteThroughAnUnvalidatedProducerId()
     {
         using var directory = TestDirectory.Create();
-        var output = Path.Join(directory.Path, "nested", "evidence");
-        Directory.CreateDirectory(Path.Join(output, "artifacts"));
-        var victim = Path.Join(directory.Path, "victim");
+        var output = TestPathUtils.PathUnder(directory.Path, "nested", "evidence");
+        Directory.CreateDirectory(TestPathUtils.PathUnder(output, "artifacts"));
+        var victim = TestPathUtils.PathUnder(directory.Path, "victim");
         Directory.CreateDirectory(victim);
-        File.WriteAllText(Path.Join(victim, "keep.txt"), "keep");
+        File.WriteAllText(TestPathUtils.PathUnder(victim, "keep.txt"), "keep");
         var slot = new EvidenceArtifactSlot("report", "r", "text/plain", false, 10);
         var profile = new EvidenceProfile(
             "p",
@@ -357,9 +357,9 @@ public sealed class EvidenceRunTestProducerTests
             [new EvidenceObligation("o", "r", "why", ["../../../victim"], "a@1")]);
         var plan = new EvidencePlanner().Resolve(new EvidencePolicy("s", "1", "p", [profile], []), [new NormalizedDiffPath("x")]);
 
-        TestEvidenceRunSupport.RetireOutputs(output, plan);
+        EvidenceRunOutput.RetirePrevious(output, plan);
 
-        Assert.True(File.Exists(Path.Join(victim, "keep.txt")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(victim, "keep.txt")));
     }
 
     [Theory]
@@ -374,25 +374,25 @@ public sealed class EvidenceRunTestProducerTests
 
         using var directory = TestDirectory.Create();
         var plan = Fixture.Plan(Fixture.Policy());
-        var output = Path.Join(directory.Path, "evidence");
-        var saved = Path.Join(directory.Path, "saved");
-        Directory.CreateDirectory(Path.Join(saved, ProducerId));
-        File.WriteAllText(Path.Join(saved, ProducerId, "keep.txt"), "keep");
+        var output = TestPathUtils.PathUnder(directory.Path, "evidence");
+        var saved = TestPathUtils.PathUnder(directory.Path, "saved");
+        Directory.CreateDirectory(TestPathUtils.PathUnder(saved, ProducerId));
+        File.WriteAllText(TestPathUtils.PathUnder(saved, ProducerId, "keep.txt"), "keep");
         Directory.CreateDirectory(output);
         if (linked == "artifacts")
         {
-            Directory.CreateSymbolicLink(Path.Join(output, "artifacts"), saved);
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(output, "artifacts"), saved);
         }
         else
         {
-            Directory.CreateDirectory(Path.Join(output, "artifacts"));
-            Directory.CreateSymbolicLink(Path.Join(output, "artifacts", ProducerId), Path.Join(saved, ProducerId));
+            Directory.CreateDirectory(TestPathUtils.PathUnder(output, "artifacts"));
+            Directory.CreateSymbolicLink(TestPathUtils.PathUnder(output, "artifacts", ProducerId), TestPathUtils.PathUnder(saved, ProducerId));
         }
 
-        var exception = Assert.Throws<EvidenceCliException>(() => TestEvidenceRunSupport.RetireOutputs(output, plan));
+        var exception = Assert.Throws<EvidenceCliException>(() => EvidenceRunOutput.RetirePrevious(output, plan));
 
         Assert.Equal("ASEVD216", exception.Code);
-        Assert.True(File.Exists(Path.Join(saved, ProducerId, "keep.txt")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(saved, ProducerId, "keep.txt")));
     }
 
     /// <summary>
@@ -411,21 +411,21 @@ public sealed class EvidenceRunTestProducerTests
         var plan = Fixture.Plan(Fixture.Policy());
         var first = plan.Profile.Producers[0];
         plan = plan with { Profile = plan.Profile with { Producers = [first, first with { Id = "second-tests" }] } };
-        var output = Path.Join(directory.Path, "evidence");
-        var saved = Path.Join(directory.Path, "saved");
+        var output = TestPathUtils.PathUnder(directory.Path, "evidence");
+        var saved = TestPathUtils.PathUnder(directory.Path, "saved");
         Directory.CreateDirectory(saved);
-        Directory.CreateDirectory(Path.Join(output, "artifacts", ProducerId));
-        File.WriteAllText(Path.Join(output, "artifacts", ProducerId, "receipt.json"), "{}");
-        File.WriteAllText(Path.Join(output, "evidence-manifest.json"), "{}");
-        File.WriteAllText(Path.Join(output, "evidence-summary.json"), "{}");
-        Directory.CreateSymbolicLink(Path.Join(output, "artifacts", "second-tests"), saved);
+        Directory.CreateDirectory(TestPathUtils.PathUnder(output, "artifacts", ProducerId));
+        File.WriteAllText(TestPathUtils.PathUnder(output, "artifacts", ProducerId, "receipt.json"), "{}");
+        File.WriteAllText(TestPathUtils.PathUnder(output, "evidence-manifest.json"), "{}");
+        File.WriteAllText(TestPathUtils.PathUnder(output, "evidence-summary.json"), "{}");
+        Directory.CreateSymbolicLink(TestPathUtils.PathUnder(output, "artifacts", "second-tests"), saved);
 
-        var exception = Assert.Throws<EvidenceCliException>(() => TestEvidenceRunSupport.RetireOutputs(output, plan));
+        var exception = Assert.Throws<EvidenceCliException>(() => EvidenceRunOutput.RetirePrevious(output, plan));
 
         Assert.Equal("ASEVD216", exception.Code);
-        Assert.True(File.Exists(Path.Join(output, "artifacts", ProducerId, "receipt.json")));
-        Assert.True(File.Exists(Path.Join(output, "evidence-manifest.json")));
-        Assert.True(File.Exists(Path.Join(output, "evidence-summary.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output, "artifacts", ProducerId, "receipt.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output, "evidence-manifest.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output, "evidence-summary.json")));
     }
 
     [Fact]

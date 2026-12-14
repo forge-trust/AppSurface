@@ -199,19 +199,14 @@ public sealed class EvidenceReusePackageProofTests
         var artifact = new EvidenceArtifactResult("report", "reports/result.txt", "text/plain", bytes.Length, EvidenceDigest.Sha256(bytes));
         var manifest = EvidenceManifestBuilder.Build(plan, [new EvidenceProducerResult("http", EvidenceProducerOutcome.Passed, ["ok"], Artifacts: [artifact])],
             observationOnly: variation == "observation");
-        using var proof = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(new
+        var namedHostProof = new PackedHostProof(plan, manifest, variation switch
         {
-            firstPlan = plan,
-            firstManifest = manifest,
-            firstArtifactDirectory = variation switch
-            {
-                "wrong-layout" => "../outside",
-                "null-layout" => null,
-                _ => string.Join('/', custodyPath),
-            },
-            secondVersion = variation == "wrong-version" ? "1.2" : "1.1",
-            secondOriginManifestDigest = variation == "wrong-origin" ? new string('a', 64) : manifest.ManifestDigest,
-        }));
+            "wrong-layout" => "../outside",
+            "null-layout" => null,
+            _ => string.Join('/', custodyPath),
+        }, variation == "wrong-version" ? "1.2" : "1.1",
+            variation == "wrong-origin" ? new string('a', 64) : manifest.ManifestDigest);
+        using var proof = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(namedHostProof));
         if (error is null)
         {
             await EvidenceReusePackageProof.VerifyNamedHostRunAsync(proof.RootElement, scratch.Root, CancellationToken.None);
@@ -1312,6 +1307,40 @@ public sealed class EvidenceReusePackageProofTests
     }
 
     private sealed record ProgressRecord(string Boundary, int? ExitCode);
+
+    [Theory]
+    [InlineData(true, 0L)]
+    [InlineData(false, 0L)]
+    [InlineData(false, TimeSpan.TicksPerMillisecond - 1)]
+    [InlineData(false, 1 - TimeSpan.TicksPerMillisecond)]
+    public async Task ZeroMillisecondStageDeadlineLeavesThePreviousTranscriptAndDoesNotLaunch(
+        bool hasLogPath, long timeoutTicks)
+    {
+        using var fixture = new ProofScratch();
+        var logPath = TestPathUtils.PathUnder(fixture.Root, "sdk.log");
+        await File.WriteAllTextAsync(logPath, "previous transcript");
+        var start = PackedProofProcess.CreateStartInfo(
+            TestPathUtils.PathUnder(fixture.Root, "missing-dotnet"), ["--version"], fixture.Root);
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PackedProofProcess.RunAsync(
+            "sdk", start, hasLogPath ? logPath : string.Empty, CancellationToken.None, TimeSpan.FromTicks(timeoutTicks)));
+
+        Assert.True(failure.CancellationToken.IsCancellationRequested);
+        Assert.Equal("previous transcript", await File.ReadAllTextAsync(logPath));
+    }
+
+    [Fact]
+    public async Task AlreadyCancelledStageCancelsBeforeAccessingTheLog()
+    {
+        using var fixture = new ProofScratch();
+        var start = PackedProofProcess.CreateStartInfo(
+            TestPathUtils.PathUnder(fixture.Root, "missing-dotnet"), ["--version"], fixture.Root);
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PackedProofProcess.RunAsync(
+            "sdk", start, string.Empty, new CancellationToken(canceled: true)));
+
+        Assert.True(failure.CancellationToken.IsCancellationRequested);
+    }
 
     [Fact]
     public async Task NonzeroProbeExitIsReturnedWhenFinalStageLogCannotBeWritten()

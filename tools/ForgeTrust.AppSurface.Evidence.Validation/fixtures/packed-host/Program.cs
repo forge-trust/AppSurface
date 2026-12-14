@@ -2,10 +2,12 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Readiness;
+using ForgeTrust.AppSurface.Evidence.Validation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
@@ -118,18 +120,20 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(pathPlan, r
     Check(artifact.Sha256 == Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(restored))), "restored artifact digest");
 }
 Check(firstFactoryCount == 1 && secondFactoryCount == 0 && secondProducer.Runs == 0 && state.Cleaned == 1, "selective Kestrel startup");
-using var firstPlanDocument = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(namedPlan));
-using var firstManifestDocument = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(first));
-await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"), JsonSerializer.Serialize(new
+var namedHostProof = new PackedHostProof(namedPlan, first, firstArtifactDirectory,
+    second.ContractVersion, second.ProducerResults.Single().OriginManifestDigest);
+var hostProof = JsonSerializer.SerializeToNode(new
 {
     passed = true, firstFactoryCount, secondFactoryCount, firstProducerRuns = firstProducer.Runs,
     secondProducerRuns = secondProducer.Runs, cleanedApplications = state.Cleaned,
     firstOutcome = first.ProducerResults.Single().Outcome.ToString(), secondOutcome = second.ProducerResults.Single().Outcome.ToString(),
     claim = second.ClaimKind.ToString(), eligibility = second.Eligibility.ToString(), restoredArtifact = restored, assemblies,
-    firstPlan = firstPlanDocument.RootElement, firstManifest = firstManifestDocument.RootElement,
-    firstArtifactDirectory,
-    secondVersion = second.ContractVersion, secondOriginManifestDigest = second.ProducerResults.Single().OriginManifestDigest
-}, new JsonSerializerOptions { WriteIndented = true }));
+}, new JsonSerializerOptions { WriteIndented = true })!.AsObject();
+var namedHostProofJson = JsonNode.Parse(EvidenceCanonicalJson.Serialize(namedHostProof))!.AsObject();
+foreach (var property in namedHostProofJson)
+    hostProof.Add(property.Key, property.Value?.DeepClone());
+await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"),
+    hostProof.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
 static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }
 static void CheckPreparedRun(bool condition, string assertion, EvidencePreparedRun prepared, EvidenceManifest? manifest = null)
