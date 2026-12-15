@@ -269,13 +269,19 @@ public sealed class VerifierContractTests
         Assert.Contains("[stage=CLEANUP reason=TERM_ESCALATED_TO_KILL]", result.CombinedOutput, StringComparison.Ordinal);
         fixture.AssertStageSummaryReason(expectedReason);
         fixture.AssertNoChildrenRemain();
+        if (mode == "resistant-child-delayed-readiness")
+        {
+            fixture.AssertReadinessDelayReaped();
+        }
         fixture.AssertFailureEvidenceIsSafe();
     }
 
-    [Fact]
-    public async Task RepeatedSignal_CleanupHandlerTimeout_ReapsTheVerifierAndChild()
+    [Theory]
+    [InlineData("resistant-child")]
+    [InlineData("resistant-child-delayed-readiness")]
+    public async Task RepeatedSignal_CleanupHandlerTimeout_ReapsTheVerifierAndChild(string mode)
     {
-        await using var fixture = await VerifierFixture.CreateAsync("resistant-child");
+        await using var fixture = await VerifierFixture.CreateAsync(mode);
 
         var exception = await Assert.ThrowsAsync<TimeoutException>(
             () => fixture.RunAndSignalTwiceWithSimulatedCleanupHandlerTimeoutAsync(
@@ -359,6 +365,7 @@ public sealed class VerifierContractTests
     private sealed class VerifierFixture : IAsyncDisposable
     {
         internal const string CleanupSignalHandlerStartedMarker = "[stage=CLEANUP] Received ";
+        private const string ReadinessDelayEventPrefix = "readiness-delay ";
         private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 
         private VerifierFixture(string root, string mode)
@@ -531,18 +538,29 @@ public sealed class VerifierContractTests
         {
             foreach (var pid in ChildProcessIds)
             {
-                using var probe = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "/bin/kill",
-                    ArgumentList = { "-0", pid.ToString(CultureInfo.InvariantCulture) },
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                });
-                Assert.NotNull(probe);
-                probe.WaitForExit();
-                Assert.NotEqual(0, probe.ExitCode);
+                AssertProcessExited(pid);
             }
+        }
+
+        internal void AssertReadinessDelayReaped()
+        {
+            var delay = Assert.Single(ReadEventLines(), line => line.StartsWith(ReadinessDelayEventPrefix, StringComparison.Ordinal));
+            AssertProcessExited(int.Parse(delay.AsSpan(ReadinessDelayEventPrefix.Length), CultureInfo.InvariantCulture));
+        }
+
+        private static void AssertProcessExited(int pid)
+        {
+            using var probe = Process.Start(new ProcessStartInfo
+            {
+                FileName = "/bin/kill",
+                ArgumentList = { "-0", pid.ToString(CultureInfo.InvariantCulture) },
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            });
+            Assert.NotNull(probe);
+            probe.WaitForExit();
+            Assert.NotEqual(0, probe.ExitCode);
         }
 
         internal void AssertFailureEvidenceIsSafe()
@@ -596,6 +614,13 @@ public sealed class VerifierContractTests
             startInfo.Environment["TMPDIR"] = TemporaryDirectory;
             startInfo.Environment["VERIFIER_FIXTURE_MODE"] = Mode;
             startInfo.Environment["VERIFIER_FIXTURE_EVENTS"] = EventsPath;
+            var readinessDelayRelease = Mode == "resistant-child-delayed-readiness"
+                ? TestPathUtils.PathUnder(Root, "release-readiness-delay")
+                : null;
+            if (readinessDelayRelease is not null)
+            {
+                startInfo.Environment["VERIFIER_FIXTURE_RELEASE_DELAY"] = readinessDelayRelease;
+            }
             if (signal is not null)
             {
                 startInfo.Environment["VERIFIER_FIXTURE_SIGNAL"] = signal;
@@ -626,13 +651,17 @@ public sealed class VerifierContractTests
             {
                 if (signal is not null)
                 {
-                    await WaitForChildSignalReadinessAsync(processTimeout);
+                    await WaitForChildSignalReadinessAsync(processTimeout, readinessDelayRelease is not null);
                     await SendSignalAsync(process.Id, signal);
                     if (sendSecondSignal)
                     {
                         await (secondSignalReadinessOverride ?? cleanupSignalHandlerStarted!.Task)
                             .WaitAsync(cleanupSignalHandlerTimeout ?? processTimeout);
                         await SendSignalAsync(process.Id, signal, requireSuccess: false);
+                    }
+                    if (readinessDelayRelease is not null)
+                    {
+                        await File.WriteAllTextAsync(readinessDelayRelease, string.Empty);
                     }
                 }
 
@@ -931,14 +960,15 @@ public sealed class VerifierContractTests
             return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
 
-        private async Task WaitForChildSignalReadinessAsync(TimeSpan timeout)
+        private async Task WaitForChildSignalReadinessAsync(TimeSpan timeout, bool waitForReadinessDelay)
         {
             var deadline = DateTime.UtcNow + timeout;
             while (DateTime.UtcNow < deadline)
             {
                 // Recording a PID precedes installing the shim's signal handlers.
                 var events = ReadEventLines();
-                if (ChildProcessIds.Any(pid => events.Contains($"signal-ready {pid}", StringComparer.Ordinal)))
+                if (ChildProcessIds.Any(pid => events.Contains($"signal-ready {pid}", StringComparer.Ordinal))
+                    && (!waitForReadinessDelay || events.Any(line => line.StartsWith(ReadinessDelayEventPrefix, StringComparison.Ordinal))))
                 {
                     return;
                 }
@@ -1101,6 +1131,24 @@ public sealed class VerifierContractTests
               -TERM|-KILL) return 1 ;;
               *) builtin kill "$@" ;;
             esac
+          }
+        fi
+
+        if [[ -n "${VERIFIER_FIXTURE_RELEASE_DELAY:-}" ]]; then
+          sleep() {
+            if [[ "${FUNCNAME[1]:-}" != wait_for_readiness_delay ]]; then
+              command sleep "$@"
+              return
+            fi
+
+            # Hold one external command open until the test observes the cleanup handler.
+            bash -c '
+              printf "readiness-delay %s\n" "$$" >> "$VERIFIER_FIXTURE_EVENTS"
+              limit=$((SECONDS + 20))
+              while [[ ! -f "$VERIFIER_FIXTURE_RELEASE_DELAY" && "$SECONDS" -lt "$limit" ]]; do
+                command sleep 0.02
+              done
+            '
           }
         fi
 

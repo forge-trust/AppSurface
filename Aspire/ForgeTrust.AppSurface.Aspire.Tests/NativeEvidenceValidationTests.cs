@@ -8,6 +8,14 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+/// <summary>Serializes candidate packaging that uses the checkout's shared package build outputs.</summary>
+[CollectionDefinition(Name)]
+public sealed class CandidatePackagingCollection
+{
+    internal const string Name = "Candidate packaging";
+}
+
+[Collection(CandidatePackagingCollection.Name)]
 public sealed class NativeEvidenceValidationTests
 {
     [Theory]

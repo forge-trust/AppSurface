@@ -24,8 +24,8 @@ internal static class EvidenceReusePackageAdmission
     internal static IReadOnlyList<string> CandidateMinimumPackageIds { get; } =
         Array.AsReadOnly(RequiredArchives.Select(package => package.Id).ToArray());
 
-    /// <summary>Gets the bundled tool package identities attested by the reuse proof.</summary>
-    internal static IReadOnlyList<string> BundledToolPackageIds { get; } = Array.AsReadOnly(new[]
+    /// <summary>Gets the bundled tool package identities attested even if optional archives are absent.</summary>
+    private static IReadOnlyList<string> BundledToolPackageIds { get; } = Array.AsReadOnly(new[]
     {
         ToolId, EvidenceCliId, ContractsId, PlannerId, SupportId, CoverageId
     });
@@ -118,7 +118,9 @@ internal static class EvidenceReusePackageAdmission
         var toolLibrary = libraries.Single(library => library.Entry.Name.StartsWith(ToolId + "/", StringComparison.Ordinal));
         var buildVersion = toolLibrary.Version;
         Require(buildVersion is not null, "tool-build-version");
-        var bundledLibraries = libraries.Where(library => BundledToolPackageIds.Contains(
+        IReadOnlyList<string> expectedBundle = candidatePackageIds.Contains(CoreId, StringComparer.Ordinal)
+            ? [.. BundledToolPackageIds, CoreId] : BundledToolPackageIds;
+        var bundledLibraries = libraries.Where(library => expectedBundle.Contains(
             library.Id, StringComparer.Ordinal)).ToArray();
         var bundledIds = bundledLibraries.Select(library => library.Id).ToHashSet(StringComparer.Ordinal);
         var candidateComponentIds = candidatePackageIds.Append(EvidenceCliId);
@@ -130,13 +132,13 @@ internal static class EvidenceReusePackageAdmission
             ToolBundleVersionContract);
         foreach (var library in componentLibraries)
             Require(candidateComponentIds.Contains(library.Id, StringComparer.Ordinal), ToolBundleVersionContract);
-        foreach (var required in BundledToolPackageIds)
+        foreach (var required in expectedBundle)
             Require(libraries.Any(library => library.Matches(required, required == ToolId ? buildVersion : componentVersions[0])),
                 "tool-required-bundled-graph");
-        Require(bundledLibraries.Length == BundledToolPackageIds.Count && bundledIds.SetEquals(BundledToolPackageIds),
+        Require(bundledLibraries.Length == expectedBundle.Count && bundledIds.SetEquals(expectedBundle),
             "tool-exact-bundled-graph");
         var bundledAssemblyHashes = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var bundledId in BundledToolPackageIds.Where(id => id != ToolId))
+        foreach (var bundledId in expectedBundle.Where(id => id != ToolId))
         {
             var bundled = archive.Entries.Single(entry => entry.FullName.StartsWith("tools/", StringComparison.Ordinal)
                 && Path.GetFileName(entry.FullName) == bundledId + ".dll");

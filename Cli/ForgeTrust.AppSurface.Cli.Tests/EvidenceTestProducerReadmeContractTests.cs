@@ -40,7 +40,7 @@ public sealed class EvidenceTestProducerReadmeContractTests
         Assert.Equal("tests/REPLACE-ME.Tests/REPLACE-ME.Tests.csproj", Assert.Single(producer.Test!.Projects).Path);
         Assert.Equal(["tooling-tests-complete"], plan.Profile.Obligations.Select(static obligation => obligation.Id));
         Assert.Single(profileText.Split('\n'), static line => line.Contains("REPLACE-ME", StringComparison.Ordinal));
-        Assert.Contains("tests/REPLACE-ME.Tests/REPLACE-ME.Tests.csproj | filter: (none, every test) | minimumTests: 1", EvidenceCliWorkflow.FormatSummary(plan), StringComparison.Ordinal);
+        Assert.Contains("tests/REPLACE-ME.Tests/REPLACE-ME.Tests.csproj | filter: (none, every test) | minimumTests: 1", EvidenceSummaryFormatter.FormatSummary(plan), StringComparison.Ordinal);
     }
 
     [Fact]

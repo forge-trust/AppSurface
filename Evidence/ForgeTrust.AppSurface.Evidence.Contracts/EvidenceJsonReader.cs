@@ -74,7 +74,7 @@ internal static class EvidenceJsonReader
                 typeInfo.OnDeserialized = static value =>
                 {
                     ValidateCollectionItems(value);
-                    ValidateContractVersion(value);
+                    ValidatePlanAndManifest(value);
                 };
 
                 if (typeInfo.Type == typeof(EvidenceManifest))
@@ -206,11 +206,11 @@ internal static class EvidenceJsonReader
         }
     }
 
-    private static void ValidateContractVersion<TValue>(TValue value)
+    private static void ValidatePlanAndManifest(object value)
     {
-        if (value is EvidencePlan plan && !EvidenceContractVersions.IsSupported(plan.ContractVersion))
+        if (value is EvidencePlan plan && !plan.HasSupportedSelection())
         {
-            throw new JsonException("Evidence plan contract version is missing or unsupported.");
+            throw new JsonException("Evidence plan contract version or selection is unsupported.");
         }
 
         if (value is EvidenceManifest manifest && !EvidenceContractVersions.IsSupported(manifest.ContractVersion))

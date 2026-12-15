@@ -74,14 +74,18 @@ public sealed class EvidenceCommandRunner
 {
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(2);
     private readonly Func<Stream, Stream> _captureStream;
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>Creates a runner that captures the child process's output streams.</summary>
     public EvidenceCommandRunner() : this(static stream => stream) { }
 
-    /// <summary>Creates a runner with a stream adapter for deterministic capture-failure verification.</summary>
-    internal EvidenceCommandRunner(Func<Stream, Stream> captureStream)
+    /// <summary>Creates a runner with test controls for capture failures and command deadlines.</summary>
+    /// <param name="captureStream">Adapter applied to each redirected output stream.</param>
+    /// <param name="timeProvider">Optional command deadline clock. Cleanup still uses real time.</param>
+    internal EvidenceCommandRunner(Func<Stream, Stream> captureStream, TimeProvider? timeProvider = null)
     {
         _captureStream = captureStream;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>Runs the requested command without invoking a shell.</summary>
@@ -164,8 +168,8 @@ public sealed class EvidenceCommandRunner
         Task[] readers = [CaptureAsync(stdout, output, isError: false, captureLifetime.Token),
             CaptureAsync(stderr, output, isError: true, captureLifetime.Token)];
         var capture = Task.WhenAll(readers);
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        lifetime.CancelAfter(request.Timeout);
+        using var deadline = new CancellationTokenSource(request.Timeout, _timeProvider);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         var budgetFailure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
         var budgetMonitor = Task.Run(() => MonitorBudgetAsync(request.CheckBudget, lifetime.Token, budgetFailure, lifetime.Cancel));
 

@@ -156,12 +156,12 @@ public sealed class DotnetCliTestRunSourceTests
         using var directory = TestDirectory.Create();
         var project = Project(directory.Path);
 
-        Assert.Equal(TestRunReason.ToolchainUnavailable, (await Evaluate(project, new ChildProcessResult(false, -1, "", "", false))).Failure);
+        Assert.Equal(TestRunReason.ToolchainUnavailable, (await Evaluate(project, new ChildProcessResult(false, -1, "", ""))).Failure);
         Assert.Equal(
             TestRunReason.ToolchainUnavailable,
-            (await Evaluate(project, new ChildProcessResult(true, 145, "", "A compatible .NET SDK was not found.", false))).Failure);
-        Assert.Equal(TestRunReason.ToolchainUnavailable, (await Evaluate(project, new ChildProcessResult(true, 1, "No .NET SDKs were found.", "", false))).Failure);
-        Assert.Equal(TestRunReason.BuildFailed, (await Evaluate(project, new ChildProcessResult(true, 1, "error MSB4025", "", false))).Failure);
+            (await Evaluate(project, new ChildProcessResult(true, 145, "", "A compatible .NET SDK was not found."))).Failure);
+        Assert.Equal(TestRunReason.ToolchainUnavailable, (await Evaluate(project, new ChildProcessResult(true, 1, "No .NET SDKs were found.", ""))).Failure);
+        Assert.Equal(TestRunReason.BuildFailed, (await Evaluate(project, new ChildProcessResult(true, 1, "error MSB4025", ""))).Failure);
         Assert.Equal(TestRunReason.BuildFailed, (await Evaluate(project, Ok("not json"))).Failure);
         Assert.Equal(TestRunReason.BuildFailed, (await Evaluate(project, Ok("[]"))).Failure);
         Assert.Equal(TestRunReason.BuildFailed, (await Evaluate(project, Ok("""{ "Properties": 1 }"""))).Failure);
@@ -183,7 +183,12 @@ public sealed class DotnetCliTestRunSourceTests
         Assert.Null(supported.Failure);
         Assert.Equal("evaluate", supported.Phase);
         Assert.Equal(
-            ["dotnet-x", "msbuild", "A.Tests.csproj", "-property:Configuration=Debug", "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath", "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport", "-nologo"],
+            [
+                "dotnet-x", "msbuild", "A.Tests.csproj", "-property:Configuration=Debug",
+                "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath",
+                "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport",
+                "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo",
+            ],
             supported.Command);
 
         File.WriteAllText(Path.Join(project.Directory, "global.json"), """{ "test": { "runner": "Microsoft.Testing.Platform" } }""");
@@ -193,13 +198,42 @@ public sealed class DotnetCliTestRunSourceTests
     }
 
     [Theory]
+    [InlineData(true, false, "OutputTooLarge", "Child output exceeded the capture limit.")]
+    [InlineData(false, true, "OutputDrainTimedOut", "The post-exit output drain timed out.")]
+    [InlineData(true, true, "OutputTooLargeAndDrainTimedOut", "Child output exceeded the capture limit and the post-exit output drain timed out.")]
+    public async Task EvaluateAndDiscover_ShouldRejectUsableLookingOutputWhenTheCaptureIsIncomplete(
+        bool outputLimitExceeded, bool outputDrainTimedOut, string subReason, string detail)
+    {
+        using var directory = TestDirectory.Create();
+        var project = Project(directory.Path);
+        var evaluation = Ok("""{ "Properties": { "TargetFramework": "net10.0" } }""") with
+        {
+            OutputLimitExceeded = outputLimitExceeded,
+            OutputDrainTimedOut = outputDrainTimedOut,
+        };
+        var listing = evaluation with { StandardOutput = $"{Marker}\n    A.One\n" };
+        var source = new DotnetCliTestRunSource(new ScriptedRunner(evaluation, listing), "dotnet", "Debug");
+
+        var evaluated = await source.EvaluateAsync(project, CancellationToken.None);
+        Assert.Equal(TestRunReason.BuildFailed, evaluated.Failure);
+        Assert.Equal(subReason, evaluated.SubReason);
+        Assert.Equal(detail, evaluated.Detail);
+
+        var discovered = await source.DiscoverAsync(project, CancellationToken.None);
+        Assert.Equal(TestRunReason.DiscoveryFailed, discovered.Step.Failure);
+        Assert.Equal(subReason, discovered.Step.SubReason);
+        Assert.Null(discovered.Step.Detail);
+        Assert.Empty(discovered.Identities);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RestoreAndBuild_ShouldApplyLockedModeOnlyToRestore(bool lockedMode)
     {
         using var directory = TestDirectory.Create();
         var project = Project(directory.Path);
-        var runner = new ScriptedRunner(Ok(""), new ChildProcessResult(true, 1, "", "", false), Ok(""), new ChildProcessResult(false, -1, "", "", false));
+        var runner = new ScriptedRunner(Ok(""), new ChildProcessResult(true, 1, "", ""), Ok(""), new ChildProcessResult(false, -1, "", ""));
         var source = new DotnetCliTestRunSource(runner, "dotnet-x", "Release", lockedMode);
 
         Assert.Null((await source.RestoreAsync(project, CancellationToken.None)).Failure);
@@ -222,9 +256,8 @@ public sealed class DotnetCliTestRunSourceTests
         var project = Project(directory.Path) with { Filter = "Name=a b|Name=c&d" };
         var runner = new ScriptedRunner(
             Ok($"{Marker}\n    A.One\n"),
-            new ChildProcessResult(true, 1, "", "", false),
-            new ChildProcessResult(false, -1, "", "", false),
-            new ChildProcessResult(true, 0, $"{Marker}\n    A.One\n", "", true),
+            new ChildProcessResult(true, 1, "", ""),
+            new ChildProcessResult(false, -1, "", ""),
             Ok("unexpected"));
         var source = new DotnetCliTestRunSource(runner, "dotnet", "Debug");
 
@@ -232,11 +265,10 @@ public sealed class DotnetCliTestRunSourceTests
         Assert.Null(listed.Step.Failure);
         Assert.Equal(["A.One"], listed.Identities);
         Assert.Equal(
-            ["test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--nologo", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--filter", "Name=a b|Name=c&d", "--list-tests"],
+            ["test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo", "--filter", "Name=a b|Name=c&d", "--list-tests"],
             runner.Requests[0].Arguments);
         Assert.Equal("ExitCode", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
         Assert.Equal("ExitCode", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
-        Assert.Equal("OutputTooLarge", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
         var unrecognized = await source.DiscoverAsync(project, CancellationToken.None);
         Assert.Equal(TestRunReason.DiscoveryFailed, unrecognized.Step.Failure);
         Assert.Equal("ListingShapeUnrecognized", unrecognized.Step.SubReason);
@@ -254,7 +286,7 @@ public sealed class DotnetCliTestRunSourceTests
         var ok = await Run(project, Path.Join(directory.Path, "r1"), 0, Trx(1, passed));
         Assert.Null(ok.Step.Failure);
         Assert.Equal([new TestCaseResult("A.One", TestCaseOutcome.Passed)], ok.Results);
-        Assert.Equal(["dotnet", "test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--nologo", "--disable-build-servers", "-nodeReuse:false", "-tl:off"], ok.Step.Command);
+        Assert.Equal(["dotnet", "test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], ok.Step.Command);
 
         Assert.Null((await Run(project, Path.Join(directory.Path, "r2"), 1, Trx(1, failed))).Step.Failure);
         Assert.Equal(TestRunReason.RunAborted, (await Run(project, Path.Join(directory.Path, "r3"), 1, Trx(1, passed))).Step.Failure);
@@ -282,7 +314,7 @@ public sealed class DotnetCliTestRunSourceTests
 
     private static Task<TestRunResults> Run(TestRunProject project, string resultsDirectory, int exitCode, string? trx)
     {
-        var runner = new ScriptedRunner(new ChildProcessResult(true, exitCode, "", "", false))
+        var runner = new ScriptedRunner(new ChildProcessResult(true, exitCode, "", ""))
         {
             OnRun = request =>
             {
@@ -304,7 +336,7 @@ public sealed class DotnetCliTestRunSourceTests
         return new TestRunProject("tests/A.Tests/A.Tests.csproj", path, null);
     }
 
-    private static ChildProcessResult Ok(string standardOutput) => new(true, 0, standardOutput, "", false);
+    private static ChildProcessResult Ok(string standardOutput) => new(true, 0, standardOutput, "");
 
     private static MemoryStream Stream(string text) => new(Encoding.UTF8.GetBytes(text));
 
