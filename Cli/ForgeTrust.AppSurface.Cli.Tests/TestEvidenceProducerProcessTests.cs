@@ -34,7 +34,7 @@ public sealed class TestEvidenceProducerProcessTests
         Assert.StartsWith("out", result.StandardOutput, StringComparison.Ordinal);
         Assert.EndsWith(Path.GetFileName(directory.Path) + "\n", result.StandardOutput, StringComparison.Ordinal);
         Assert.Equal("err", result.StandardError);
-        Assert.False(result.OutputTruncated);
+        Assert.False(result.OutputIncomplete);
     }
 
     [Fact]
@@ -100,7 +100,8 @@ public sealed class TestEvidenceProducerProcessTests
 
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("first", result.StandardOutput, StringComparison.Ordinal);
-        Assert.True(result.OutputTruncated);
+        Assert.True(result.OutputDrainTimedOut);
+        Assert.False(result.OutputLimitExceeded);
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20));
     }
 
@@ -140,8 +141,10 @@ public sealed class TestEvidenceProducerProcessTests
             cancellation.Token));
     }
 
-    [Fact]
-    public async Task Runner_ShouldTruncateOutputAtTheCap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Runner_ShouldTruncateOutputAtTheCap(bool standardError)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -150,12 +153,14 @@ public sealed class TestEvidenceProducerProcessTests
 
         using var directory = TestDirectory.Create();
 
+        const string command = "head -c 9000000 /dev/zero | tr '\\0' 'a'";
         var result = await new BoundedChildProcessRunner().RunAsync(
-            Shell(directory.Path, "head -c 9000000 /dev/zero | tr '\\0' 'a'"),
-            CancellationToken.None);
+            Shell(directory.Path, standardError ? command + " >&2" : command), CancellationToken.None);
 
-        Assert.True(result.OutputTruncated);
-        Assert.Equal(BoundedChildProcessRunner.MaximumCapturedBytesPerStream, result.StandardOutput.Length);
+        Assert.True(result.OutputLimitExceeded);
+        Assert.False(result.OutputDrainTimedOut);
+        var captured = standardError ? result.StandardError : result.StandardOutput;
+        Assert.Equal(BoundedChildProcessRunner.MaximumCapturedBytesPerStream, captured.Length);
     }
 
     [Fact]
@@ -429,8 +434,9 @@ public sealed class TestEvidenceProducerProcessTests
 
                 var status = result.Started ? $"exit {result.ExitCode}" : "did not start";
                 var code = error.Success ? $" ({error.Groups[1].Value})" : string.Empty;
-                var truncated = result.OutputTruncated ? " (output truncated)" : string.Empty;
-                _steps.Add($"dotnet {command} {status}{code}{truncated}");
+                var limited = result.OutputLimitExceeded ? " (output capture limit exceeded)" : string.Empty;
+                var undrained = result.OutputDrainTimedOut ? " (post-exit output drain timed out)" : string.Empty;
+                _steps.Add($"dotnet {command} {status}{code}{limited}{undrained}");
             }
 
             return result;

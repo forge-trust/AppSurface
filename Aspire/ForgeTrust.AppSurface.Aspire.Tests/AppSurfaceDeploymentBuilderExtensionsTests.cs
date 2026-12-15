@@ -11,17 +11,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 #pragma warning disable ASPIREPIPELINES001 // Tests pin the adapter to the repository-supported Aspire 13.6.5 API.
 #pragma warning disable ASPIREPIPELINES004 // Tests pin the adapter output service to Aspire 13.6.5.
 
-[Collection(AspireDeploymentBuilderCollection.Name)]
+[Collection(AspireApplicationBuilderCollection.Name)]
 public sealed class AppSurfaceDeploymentBuilderExtensionsTests
 {
     private const string Image = "us-docker.pkg.dev/example/releases/migrations@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private const string Revision = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    static AppSurfaceDeploymentBuilderExtensionsTests()
-    {
-        Environment.SetEnvironmentVariable("ASPIRE_DCP_PATH", "dummy");
-        Environment.SetEnvironmentVariable("ASPIRE_DASHBOARD_PATH", "dummy");
-    }
 
     [Fact]
     public void AddTarget_RegistersPublishAndNamedVerifySteps()
@@ -822,12 +816,35 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     }
 }
 
-/// <summary>Serializes tests that construct Aspire application builders because Aspire mutates process-wide host state.</summary>
+/// <summary>Isolates tests that construct application builders with synthetic Aspire paths.</summary>
 [CollectionDefinition(Name, DisableParallelization = true)]
-public sealed class AspireDeploymentBuilderCollection
+public sealed class AspireApplicationBuilderCollection : ICollectionFixture<AspireApplicationBuilderEnvironment>
 {
     /// <summary>Gets the xUnit collection name.</summary>
-    public const string Name = "Aspire deployment application builder";
+    public const string Name = "Aspire application builders";
+}
+
+/// <summary>Provides the collection with synthetic Aspire paths and restores the original process environment.</summary>
+public sealed class AspireApplicationBuilderEnvironment : IDisposable
+{
+    private const string DcpPath = "ASPIRE_DCP_PATH";
+    private const string DashboardPath = "ASPIRE_DASHBOARD_PATH";
+    private readonly string? _originalDcpPath = Environment.GetEnvironmentVariable(DcpPath);
+    private readonly string? _originalDashboardPath = Environment.GetEnvironmentVariable(DashboardPath);
+
+    /// <summary>Sets the paths needed to construct a test application builder in this collection.</summary>
+    public AspireApplicationBuilderEnvironment()
+    {
+        Environment.SetEnvironmentVariable(DcpPath, "dummy");
+        Environment.SetEnvironmentVariable(DashboardPath, "dummy");
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable(DcpPath, _originalDcpPath);
+        Environment.SetEnvironmentVariable(DashboardPath, _originalDashboardPath);
+    }
 }
 
 #pragma warning restore ASPIREPIPELINES001

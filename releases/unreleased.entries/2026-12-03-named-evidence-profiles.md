@@ -1,0 +1,4 @@
+<!-- appsurface:unreleased-entry section="included" -->
+### Named EvidenceHost profiles
+
+The AppSurface evidence planner and CLI can select one exact, policy-declared profile for a protected scheduled or manually dispatched run. Named plans use contract 1.2 and record `RequestedProfileId`. Existing path-selected 1.0 and 1.1 plan bytes and constructor shape remain compatible. Upgrade readers, verifiers, and prepared hosts before enabling 1.2 writers. See the [EvidenceHost start page](../../start-here/evidencehost.md), [protected workflow recipe](../../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main), [planner reference](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection), and [contract reference](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#named-profile-plans-in-contract-12).

@@ -9,6 +9,7 @@ using ValidationProgram = ForgeTrust.AppSurface.Evidence.Validation.Program;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Collection(CandidatePackagingCollection.Name)]
 public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
 {
     private const string DiagnosticsParentVariable = "APPSURFACE_PACKED_JOURNEY_DIAGNOSTICS";
@@ -232,7 +233,13 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var proof = document.RootElement;
         Assert.True(proof.GetProperty("passed").GetBoolean());
         Assert.Equal(expectedCommit, proof.GetProperty("expectedSourceCommit").GetString());
-        Assert.Equal(8, proof.GetProperty("packages").GetArrayLength());
+        var packages = proof.GetProperty("packages");
+        Assert.Equal(9, packages.GetArrayLength());
+        var core = Assert.Single(packages.EnumerateArray(),
+            package => package.GetProperty("Id").GetString() == PackedCandidatePackages.CoreId);
+        var installedCore = Assert.Single(proof.GetProperty("installedTool").GetProperty("assemblies").EnumerateArray(),
+            assembly => assembly.GetProperty("Name").GetString() == PackedCandidatePackages.CoreId);
+        Assert.Equal(core.GetProperty("AssemblySha256").GetString(), installedCore.GetProperty("Sha256").GetString());
         Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit"],
             proof.GetProperty("stages").EnumerateArray()
                 .Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Planner;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -138,14 +139,16 @@ public sealed class EvidenceReuseContractTests
         Assert.False(EvidenceArtifactValidation.AreValid(producer, sorted.Append(sorted[0]).ToArray()));
     }
 
-    [Fact]
-    public void ReusedResultClosesCurrentObligationButIsInformationalAndCannotPassGateAdmission()
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("1.2")]
+    public void ReusedResultClosesCurrentObligationButIsInformationalAndCannotPassGateAdmission(string version)
     {
         var producer = new EvidenceProducerDeclaration("p", "kind", "1", [], ["assert"], [], 30);
         var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [
             new EvidenceResourceDeclaration("unused", "completion", 10, [])], [producer], [
             new EvidenceObligation("obligation", "risk", "reason", ["p"], "assert")]);
-        var plan = CreatePlan(profile, "1.1");
+        var plan = CreatePlan(profile, version);
         var reused = new EvidenceProducerResult("p", EvidenceProducerOutcome.Reused, ["assert"], Artifacts: [], ElapsedMilliseconds: 0)
         {
             ProducerKey = new string('c', 64),
@@ -172,15 +175,17 @@ public sealed class EvidenceReuseContractTests
         Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, forgedGateClaim));
     }
 
-    [Fact]
-    public void ReusedResultRequiresProvenanceAndCannotSkipResourceNeededByFreshProducer()
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("1.2")]
+    public void ReusedResultRequiresProvenanceAndCannotSkipResourceNeededByFreshProducer(string version)
     {
         var reused = new EvidenceProducerResult("p", EvidenceProducerOutcome.Reused, ["assert"]);
         var plan = CreatePlan(new EvidenceProfile("targeted", EvidenceProfileScope.Targeted,
             [new EvidenceResourceDeclaration("r", "completion", 10, [])],
             [new EvidenceProducerDeclaration("p", "kind", "1", [], ["assert"], [], 30),
              new EvidenceProducerDeclaration("fresh", "kind", "1", ["r"], [], [], 30)],
-            [new EvidenceObligation("o", "risk", "reason", ["p"], "assert")]), "1.1");
+            [new EvidenceObligation("o", "risk", "reason", ["p"], "assert")]), version);
 
         var invalidReuse = EvidenceManifestBuilder.Build(plan, [reused], resourceResults: [new EvidenceResourceResult("r", EvidenceResourceOutcome.Ready, 1)]);
         Assert.Equal(EvidenceExecutionVerdict.Invalid, invalidReuse.ExecutionVerdict);
@@ -575,12 +580,14 @@ public sealed class EvidenceReuseContractTests
         Assert.True(await writer.VerifyWrittenArtifactsAsync());
     }
 
-    [Fact]
-    public void Version11ManifestSortsArtifactInventoryAndRejectsCaseCollidingDestinations()
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("1.2")]
+    public void ExtendedManifestSortsArtifactInventoryAndRejectsCaseCollidingDestinations(string version)
     {
         var profile = ReusePlan().Profile;
         var producer = profile.Producers[0] with { ArtifactSlots = [new EvidenceArtifactSlot("report", "reports", "text/plain", true, 10) { MaximumFiles = 2 }] };
-        var plan = CreatePlan(profile with { Producers = [producer] }, "1.1");
+        var plan = CreatePlan(profile with { Producers = [producer] }, version);
         var a = new EvidenceArtifactResult("report", "reports/a", "text/plain", 1, new string('a', 64));
         var b = a with { RelativePath = "reports/b" };
         var result = new EvidenceProducerResult("p", EvidenceProducerOutcome.Passed, ["assert"], Artifacts: [b, a]);
@@ -592,14 +599,16 @@ public sealed class EvidenceReuseContractTests
         Assert.False(EvidenceArtifactValidation.AreValid(producer, [a, a with { RelativePath = "reports/A" }]));
     }
 
-    [Fact]
-    public void Version11IncompleteProducerMayOmitRequiredArtifacts()
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("1.2")]
+    public void IncompleteProducerMayOmitRequiredArtifactsInExtendedManifest(string version)
     {
         var profile = ReusePlan().Profile;
         var slot = new EvidenceArtifactSlot("report", "reports", "text/plain", true, 10);
         var producer = profile.Producers[0] with { ArtifactSlots = [slot] };
         profile = profile with { Producers = [producer] };
-        var plan = CreatePlan(profile, "1.1");
+        var plan = CreatePlan(profile, version);
         var unavailable = new EvidenceProducerResult("p", EvidenceProducerOutcome.Unavailable, []);
         var oversized = new EvidenceArtifactResult("report", "reports/result.txt", slot.MediaType, slot.MaximumBytes + 1, new string('a', 64));
 
@@ -610,6 +619,7 @@ public sealed class EvidenceReuseContractTests
         Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, incomplete));
         Assert.Equal(EvidenceExecutionVerdict.Invalid, EvidenceManifestBuilder.Build(plan, [unavailable with { Artifacts = [oversized] }]).ExecutionVerdict);
         Assert.Equal(EvidenceExecutionVerdict.Invalid, EvidenceManifestBuilder.Build(plan, [new("p", EvidenceProducerOutcome.Passed, ["assert"])]).ExecutionVerdict);
+        Assert.Equal(EvidenceExecutionVerdict.Invalid, EvidenceManifestBuilder.Build(plan, [new("p", EvidenceProducerOutcome.Invalid, [])]).ExecutionVerdict);
         Assert.Equal(EvidenceExecutionVerdict.Invalid, EvidenceManifestBuilder.Build(plan, [ValidReusedResult()]).ExecutionVerdict);
         Assert.Equal(EvidenceExecutionVerdict.Invalid, EvidenceManifestBuilder.Build(CreatePlan(profile, "1.0"), [unavailable]).ExecutionVerdict);
     }
@@ -652,6 +662,11 @@ public sealed class EvidenceReuseContractTests
     private static EvidencePlan CreatePlan(EvidenceProfile profile, string version)
     {
         var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
+        if (version == "1.2")
+        {
+            return new EvidencePlanner().ResolveProfile(policy, profile.Id);
+        }
+
         var policyDigest = EvidenceDigest.CanonicalSha256(policy);
         var paths = Array.Empty<NormalizedDiffPath>();
         var plan = new EvidencePlan(version, policy.Id, policyDigest, EvidenceDigest.CanonicalSha256(paths), profile, paths, [], string.Empty, policy);
