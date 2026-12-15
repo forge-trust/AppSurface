@@ -57,6 +57,13 @@ before and after.
 
 - Put all classes that share a non-parallel collection in as few hosts as the timing needs. Every
   host pays test discovery and start-up once.
+- Split a collection across hosts only when it guards state inside one process: static fields,
+  environment variables or the current directory. A collection that guards files, ports or other
+  machine-wide resources must keep all of its classes in one host, because hosts run at the same
+  time. Each project's `TestHostContractTests` names its process-local collections, and
+  [`TestHostContract.FindCollectionProblems`](../tests/ForgeTrust.AppSurface.Testing/README.md#keep-test-hosts-and-traits-in-step)
+  fails for any other split. `Candidate packaging` in Aspire.Tests is the example of a collection
+  that must stay whole: its classes share the checkout's package build outputs.
 - Prefer a class-level trait. Use method-level traits only to split one long class, and then remove
   the class-level trait: a test that carries two listed host names runs in both hosts.
 - Hosts of one project run at the same time, so tests in different hosts must not share fixed
@@ -113,4 +120,4 @@ lists by class name under the same set name. The inventory is still what CI read
 | Project | Hosts |
 | --- | --- |
 | [`ForgeTrust.AppSurface.Cli.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj) | `coverage-workflow`, `coverage-native`, `coverage-state`, `evidence-reuse` |
-| [`ForgeTrust.AppSurface.Aspire.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj) | `path-policy-a`, `path-policy-b`, `native-consumer`, `packed-reuse` |
+| [`ForgeTrust.AppSurface.Aspire.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj) | `path-policy-a`, `path-policy-b`, `native-consumer`, `packed-reuse`, `candidate-packaging` |

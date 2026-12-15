@@ -50,6 +50,39 @@ public sealed class TestHostContractTests : IDisposable
         Assert.Throws<ArgumentNullException>(() => TestHostContract.FindProblems([], null!));
         Assert.Throws<ArgumentNullException>(() => TestHostContract.FindProblems(null!, "project.csproj"));
         Assert.Throws<ArgumentNullException>(() => TestHostContract.ReadTestHosts(null!));
+        Assert.Throws<ArgumentNullException>(() => TestHostContract.FindCollectionProblems(null!, []));
+        Assert.Throws<ArgumentNullException>(() => TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, null!));
+    }
+
+    [Fact]
+    public void FindCollectionProblems_ShouldReportASplitCollectionThatIsNotNamed()
+    {
+        var problems = TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, []);
+
+        Assert.Equal(
+            ["Collection 'sample-split' is split across hosts (default, sample-base) but is not named as process-local; its tests would run at the same time in separate processes."],
+            problems);
+    }
+
+    [Fact]
+    public void FindCollectionProblems_ShouldAcceptANamedSplitCollection()
+    {
+        Assert.Empty(TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, ["sample-split"]));
+    }
+
+    [Fact]
+    public void FindCollectionProblems_ShouldReportNamedCollectionsThatAreNotSplit()
+    {
+        var problems = TestHostContract.FindCollectionProblems(
+            typeof(TestHostContractTests).Assembly,
+            ["sample-whole", "sample-split", "sample-absent"]);
+
+        Assert.Equal(
+            [
+                "Collection 'sample-absent' is named as process-local but is not split across hosts.",
+                "Collection 'sample-whole' is named as process-local but is not split across hosts.",
+            ],
+            problems);
     }
 
     [Fact]
@@ -156,4 +189,41 @@ public sealed class TestHostSampleTests : TestHostSampleBase
 public static class TestHostSampleHelper
 {
     public static int Value() => 1;
+}
+
+/// <summary>Half of a sample collection that is split: this class is assigned to a host.</summary>
+[Collection("sample-split")]
+public sealed class TestHostSampleSplitTaggedTests : TestHostSampleBase
+{
+    [Fact]
+    public void InAHost() => Assert.True(true);
+}
+
+/// <summary>The other half of the split sample collection: untagged, so it counts as the default host.</summary>
+[Collection("sample-split")]
+public sealed class TestHostSampleSplitUntaggedTests
+{
+    [Fact]
+    public void InTheDefaultHost() => Assert.True(true);
+}
+
+/// <summary>Carries the collection for a derived sample class, so the reader must follow base classes.</summary>
+[Collection("sample-whole")]
+public abstract class TestHostSampleWholeBase : TestHostSampleBase
+{
+}
+
+/// <summary>A sample collection kept in one host, declared directly on the class.</summary>
+[Collection("sample-whole")]
+public sealed class TestHostSampleWholeDirectTests : TestHostSampleBase
+{
+    [Fact]
+    public void InAHost() => Assert.True(true);
+}
+
+/// <summary>A sample collection kept in one host, declared on the base class.</summary>
+public sealed class TestHostSampleWholeInheritedTests : TestHostSampleWholeBase
+{
+    [Fact]
+    public void InAHost() => Assert.True(true);
 }

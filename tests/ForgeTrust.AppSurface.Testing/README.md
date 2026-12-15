@@ -110,6 +110,20 @@ two hosts. Each sharded project asserts that the result is empty in one test.
 Assert.Empty(TestHostContract.FindProblems(typeof(TestHostContractTests).Assembly, projectFile));
 ```
 
-The check reads xUnit attributes by type name, so this helper project still has no package references. It does
+`TestHostContract.FindCollectionProblems(assembly, processLocalCollections)` is a second check for xUnit test
+collections. A collection stops its tests from running at the same time, but hosts are separate processes that run
+at once. Splitting a collection across hosts is safe only when it guards state inside one process, such as static
+fields, environment variables or the current directory. The check reports every split collection the project has
+not named as process-local, and every named collection that is no longer split. Untagged classes count as the
+`default` host.
+
+```csharp
+Assert.Empty(TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, ["CoverageGate process state"]));
+```
+
+Do not name a collection that guards files, ports or other machine-wide resources. Keep all of its classes in one
+host instead.
+
+The checks read xUnit attributes by type name, so this helper project still has no package references. They do
 not decide how tests should be grouped; the guide covers when a host is worth adding.
 [Contract implementation](TestHostContract.cs)
