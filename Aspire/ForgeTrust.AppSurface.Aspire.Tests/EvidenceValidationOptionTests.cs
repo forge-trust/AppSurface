@@ -93,6 +93,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["local --dotnet"] = "{missing}",
         ["local --scope"] = "typo",
         ["local --full-coverage"] = "yes",
+        ["local --fresh"] = "yes",
         ["local-plan --repository"] = "{root}",
         ["local-plan --base"] = "main\nHEAD",
         ["local-plan --policy"] = AnyNonblank,

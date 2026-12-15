@@ -1,4 +1,6 @@
 using System.Text;
+using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.RepositoryTooling;
 
 namespace ForgeTrust.AppSurface.PackageIndex;
 
@@ -337,7 +339,7 @@ internal sealed class PackageArtifactWorkflow
         {
             var templateReceipt = await _templateProof(
                 new DurableTemplateConsumerProofRequest(request.RepositoryRoot, request.ArtifactsOutputPath,
-                    request.PackageVersion, Path.Join(request.ArtifactsOutputPath, "durable-template-consumer-proof.json"),
+                    request.PackageVersion, PathUtils.PathUnder(request.ArtifactsOutputPath, PackageEvidenceFileNames.DurableTemplateConsumerReceipt),
                     request.Source, request.SourceCommit, RunFirstWork: OperatingSystem.IsLinux()), report.Entries,
                 cancellationToken);
             if (!templateReceipt.Succeeded)

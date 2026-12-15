@@ -5,7 +5,7 @@ public sealed class CoverageWindowsFactAttribute : FactAttribute
 {
     public CoverageWindowsFactAttribute()
     {
-        if (!OperatingSystem.IsWindows()) Skip = "Requires native Windows file ownership and ACL APIs.";
+        if (!OperatingSystem.IsWindows()) Skip = "Requires native Windows filesystem APIs.";
     }
 }
 

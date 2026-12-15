@@ -2379,7 +2379,7 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
     private static string PublishPidAtomically(string pidPath, string pidExpression)
     {
         var pendingPath = TestPathUtils.PathUnder(Path.GetDirectoryName(pidPath)!, Path.GetFileName(pidPath) + ".tmp");
-        return $"printf '%s\\n' \"{pidExpression}\" > {QuotePath(pendingPath)} && mv {QuotePath(pendingPath)} {QuotePath(pidPath)}\n";
+        return $"printf '%s\\n' \"{pidExpression}\" > {QuotePath(pendingPath)} && mv {QuotePath(pendingPath)} {QuotePath(pidPath)} || exit 1\n";
 
         static string QuotePath(string path) => "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
     }
