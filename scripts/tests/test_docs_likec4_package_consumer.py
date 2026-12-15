@@ -1,0 +1,190 @@
+"""Focused validation tests for the packed LikeC4 consumer proof."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import verify_docs_likec4_package_consumer as verifier
+
+
+PRERELEASE_VERSION = "2.4.6-rc.1"
+REQUIRED_VIEW_IDS = (
+    "index",
+    "sidebar",
+    "counter",
+    "chat",
+    "package_overview",
+    "package_deployment",
+)
+
+
+def write_generated_output(root: Path) -> dict[str, object]:
+    generation_root = root / "generated"
+    generation_root.mkdir(parents=True)
+    (generation_root / "viewer.mjs").write_bytes(b"viewer bundle")
+    manifest = {
+        "schemaVersion": 1,
+        "packageId": "ForgeTrust.AppSurface.Docs.LikeC4",
+        "packageVersion": PRERELEASE_VERSION,
+        "generationDirectory": "generated",
+        "files": [{"path": "viewer.mjs"}],
+        "projects": [
+            {
+                "name": "razorwire",
+                "views": [{"id": view_id} for view_id in REQUIRED_VIEW_IDS],
+            }
+        ],
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def write_static_export(root: Path, prefix: str, viewer_prefix: str | None = None) -> str:
+    (root / ".appsurface-docs-route-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "appsurface-docs-route-manifest-v1",
+                "entries": [
+                    {
+                        "sourcePath": "architecture.md",
+                        "canonicalArtifactPath": "routes/architecture.html",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    page_path = root / "routes" / "architecture.html"
+    page_path.parent.mkdir(parents=True)
+    viewer_path = f"{viewer_prefix or prefix}/docs/_fence-assets/likec4/viewer.mjs"
+    mounts = "".join(
+        '<div data-appsurfacedocs-fence-provider="likec4" '
+        'data-appsurfacedocs-fence-payload="payload"></div>'
+        for _ in range(7)
+    )
+    page_path.write_text(
+        f'{mounts}<script src="{viewer_path}"></script>',
+        encoding="utf-8",
+    )
+    asset_path = root.joinpath(*viewer_path.lstrip("/").split("/"))
+    asset_path.parent.mkdir(parents=True, exist_ok=True)
+    asset_path.write_bytes(b"viewer bundle")
+    return viewer_path
+
+
+class GeneratedManifestTests(unittest.TestCase):
+    def test_valid_output_matches_published_asset_and_returns_receipt(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-generated-") as directory:
+            output_root = Path(directory) / "generated-output"
+            output_root.mkdir()
+            write_generated_output(output_root)
+            published_root = Path(directory) / "published-output"
+            published_root.mkdir()
+            (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
+            (published_root / "viewer.mjs").write_bytes((output_root / "generated" / "viewer.mjs").read_bytes())
+
+            receipt = verifier.verify_generated_output(
+                output_root,
+                PRERELEASE_VERSION,
+                published_root,
+            )
+
+            digest, file_count, bundles = receipt.split("\t")
+            self.assertEqual(64, len(digest))
+            self.assertEqual("1", file_count)
+            self.assertEqual("viewer.mjs", bundles)
+
+    def test_rejects_mismatched_package_version_with_existing_diagnostic(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-version-") as directory:
+            output_root = Path(directory)
+            write_generated_output(output_root)
+
+            with self.assertRaisesRegex(SystemExit, "does not match candidate"):
+                verifier.verify_generated_output(output_root, "2.4.6-rc.2")
+
+    def test_rejects_generation_directory_escape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-generation-") as directory:
+            output_root = Path(directory)
+            manifest = write_generated_output(output_root)
+            manifest["generationDirectory"] = "../outside"
+            (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            with self.assertRaisesRegex(SystemExit, "generation directory escapes its output root"):
+                verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
+
+    def test_rejects_manifest_file_include_escape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-include-") as directory:
+            output_root = Path(directory)
+            manifest = write_generated_output(output_root)
+            manifest["files"][0]["path"] = "../outside.mjs"
+            (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            with self.assertRaisesRegex(SystemExit, "manifest path escapes its generation directory"):
+                verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
+
+    def test_rejects_symlinked_manifest_file_include_escape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-symlink-") as directory:
+            output_root = Path(directory)
+            manifest = write_generated_output(output_root)
+            outside_path = output_root / "outside.mjs"
+            outside_path.write_bytes(b"outside")
+            (output_root / "generated" / "linked.mjs").symlink_to(outside_path)
+            manifest["files"][0]["path"] = "linked.mjs"
+            (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            with self.assertRaisesRegex(SystemExit, "manifest path escapes its generation directory"):
+                verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
+
+
+class StaticExportTests(unittest.TestCase):
+    def test_valid_prefixed_static_export_returns_existing_receipt_shape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-") as directory:
+            export_root = Path(directory)
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            viewer_path = write_static_export(export_root, prefix)
+
+            receipt = verifier.verify_static_export(export_root, prefix)
+
+            document_path, document_url, mount_count, viewer_paths = receipt.split("\t", 3)
+            self.assertEqual(str(export_root.resolve() / "routes" / "architecture.html"), document_path)
+            self.assertEqual("/routes/architecture.html", document_url)
+            self.assertEqual("7", mount_count)
+            self.assertEqual(viewer_path, viewer_paths)
+
+    def test_rejects_viewer_reference_outside_release_prefix(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-prefix-") as directory:
+            export_root = Path(directory)
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            write_static_export(export_root, prefix, viewer_prefix="/product/docs/releases/2.4.5")
+
+            with self.assertRaisesRegex(SystemExit, "escaped its release prefix"):
+                verifier.verify_static_export(export_root, prefix)
+
+
+class CliDisplayVersionTests(unittest.TestCase):
+    def test_accepts_exact_stable_display_version(self):
+        verifier.verify_cli_display_version("1.2.3", "1.2.3")
+
+    def test_accepts_exact_prerelease_display_version(self):
+        verifier.verify_cli_display_version(PRERELEASE_VERSION, PRERELEASE_VERSION)
+
+    def test_rejects_prefixed_or_mismatched_versions(self):
+        for display_version, expected_version in (
+            ("AppSurface CLI 1.2.3", "1.2.3"),
+            ("1.2.30", "1.2.3"),
+            ("2.4.6", PRERELEASE_VERSION),
+            (f"AppSurface CLI {PRERELEASE_VERSION}", PRERELEASE_VERSION),
+        ):
+            with self.subTest(display_version=display_version, expected_version=expected_version):
+                with self.assertRaisesRegex(SystemExit, "did not report package version"):
+                    verifier.verify_cli_display_version(display_version, expected_version)
+
+
+if __name__ == "__main__":
+    unittest.main()

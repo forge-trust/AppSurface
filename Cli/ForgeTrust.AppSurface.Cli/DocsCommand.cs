@@ -558,7 +558,7 @@ internal sealed partial class DocsVerifyHealthCommand : AppSurfaceDocsRepository
     /// <returns>The health verification runner arguments.</returns>
     internal AppSurfaceDocsHealthVerifyArgs BuildVerifyArgs()
     {
-        var hostArgs = BuildHostArgs(defaultEnvironmentName: Environments.Production, allowProjectSelection: false);
+        var hostArgs = BuildHostArgs(defaultEnvironmentName: Environments.Production);
         var forwardedArgs = hostArgs.Args.ToList();
         forwardedArgs.Add("--AppSurfaceDocs:Harvest:StartupMode");
         forwardedArgs.Add(nameof(AppSurfaceDocsHarvestStartupMode.Disabled));
@@ -791,27 +791,6 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     public string? RepositoryRoot { get; set; }
 
     /// <summary>
-    /// Gets the consuming project to publish and launch for project-backed preview or export.
-    /// </summary>
-    [CommandOption("project", Description = "Consuming .csproj to publish and launch instead of the in-process repository host.")]
-    public string? ProjectPath { get; set; }
-
-    /// <summary>
-    /// Gets the target framework selected when publishing a multi-target consuming project.
-    /// </summary>
-    [CommandOption("framework", Description = "Target framework to publish from the consuming project.")]
-    public string? TargetFramework { get; set; }
-
-    /// <summary>
-    /// Gets the Docs instance selected for project-backed preview or export.
-    /// </summary>
-    /// <remarks>
-    /// Omit this for a host's default Docs runtime. Named multi-instance hosts should pass the exact instance name.
-    /// </remarks>
-    [CommandOption("instance", Description = "Docs instance to preview or export from the consuming project.")]
-    public string? InstanceName { get; set; }
-
-    /// <summary>
     /// Gets a value indicating whether startup should fail when every configured AppSurface Docs harvester fails.
     /// </summary>
     protected virtual bool StrictHarvest => false;
@@ -873,11 +852,10 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// Translates shared CLI options into standalone AppSurface Docs host arguments.
     /// </summary>
     /// <param name="defaultEnvironmentName">Environment to use when <see cref="EnvironmentName"/> is blank.</param>
-    /// <param name="allowProjectSelection">Whether this command accepts consuming-project selection options.</param>
     /// <returns>The repository root, forwarded host arguments, startup timeout, and resolved environment.</returns>
-    internal AppSurfaceDocsHostArgs BuildHostArgs(string? defaultEnvironmentName, bool allowProjectSelection = true)
+    internal AppSurfaceDocsHostArgs BuildHostArgs(string? defaultEnvironmentName)
     {
-        return BuildHostArgs(urls: null, port: null, allHosts: false, defaultEnvironmentName, allowProjectSelection);
+        return BuildHostArgs(urls: null, port: null, allHosts: false, defaultEnvironmentName: defaultEnvironmentName);
     }
 
     /// <summary>
@@ -887,24 +865,16 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// <param name="port">Optional preview port shortcut.</param>
     /// <param name="allHosts">Whether the preview port shortcut should bind all hosts instead of localhost only.</param>
     /// <param name="defaultEnvironmentName">Environment to use when <see cref="EnvironmentName"/> is blank.</param>
-    /// <param name="allowProjectSelection">Whether this command accepts consuming-project selection options.</param>
     /// <returns>The repository root, forwarded host arguments, startup timeout, and resolved environment.</returns>
     internal AppSurfaceDocsHostArgs BuildHostArgs(
         string? urls,
         int? port,
         bool allHosts,
-        string? defaultEnvironmentName,
-        bool allowProjectSelection = true)
+        string? defaultEnvironmentName)
     {
         if (RepositoryRoot is not null && string.IsNullOrWhiteSpace(RepositoryRoot))
         {
             throw new CommandException("The --repo value must point to a repository directory.");
-        }
-
-        if (!allowProjectSelection
-            && (ProjectPath is not null || TargetFramework is not null || InstanceName is not null))
-        {
-            throw new CommandException("The --project, --framework, and --instance options are not supported by docs verify-health.");
         }
 
         var projectLaunch = ResolveProjectLaunch();
@@ -984,44 +954,11 @@ internal abstract class AppSurfaceDocsRepositoryCommand
         };
     }
 
-    private AppSurfaceDocsProjectLaunch? ResolveProjectLaunch()
-    {
-        if (string.IsNullOrWhiteSpace(ProjectPath))
-        {
-            if (!string.IsNullOrWhiteSpace(TargetFramework) || !string.IsNullOrWhiteSpace(InstanceName))
-            {
-                throw new CommandException("--framework and --instance require --project.");
-            }
-
-            return null;
-        }
-
-        var projectPath = Path.GetFullPath(ProjectPath);
-        if (!string.Equals(Path.GetExtension(projectPath), ".csproj", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new CommandException("The --project value must point to a .csproj file.");
-        }
-
-        if (!File.Exists(projectPath))
-        {
-            throw new CommandException($"The consuming project does not exist: {projectPath}");
-        }
-
-        if (TargetFramework is not null && string.IsNullOrWhiteSpace(TargetFramework))
-        {
-            throw new CommandException("The --framework value cannot be blank.");
-        }
-
-        if (InstanceName is not null && string.IsNullOrWhiteSpace(InstanceName))
-        {
-            throw new CommandException("The --instance value cannot be blank when specified.");
-        }
-
-        return new AppSurfaceDocsProjectLaunch(
-            projectPath,
-            string.IsNullOrWhiteSpace(TargetFramework) ? null : TargetFramework.Trim(),
-            string.IsNullOrWhiteSpace(InstanceName) ? null : InstanceName.Trim());
-    }
+    /// <summary>
+    /// Selects a consuming project when the command supports project-backed Docs execution.
+    /// </summary>
+    /// <returns>The consuming project launch, or <see langword="null"/> for repository-backed execution.</returns>
+    protected virtual AppSurfaceDocsProjectLaunch? ResolveProjectLaunch() => null;
 
     private static string? ResolveProjectPreviewUrls(string? urls, int? port)
     {
@@ -1138,10 +1075,31 @@ internal abstract class AppSurfaceDocsRepositoryCommand
 }
 
 /// <summary>
-/// Shared repository command options for AppSurface docs commands that expose strict harvest startup behavior.
+/// Shared repository command options for AppSurface Docs preview and export.
 /// </summary>
 internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRepositoryCommand
 {
+    /// <summary>
+    /// Gets the consuming project to publish and launch for project-backed preview or export.
+    /// </summary>
+    [CommandOption("project", Description = "Consuming .csproj to publish and launch instead of the in-process repository host.")]
+    public string? ProjectPath { get; set; }
+
+    /// <summary>
+    /// Gets the target framework selected when publishing a multi-target consuming project.
+    /// </summary>
+    [CommandOption("framework", Description = "Target framework to publish from the consuming project.")]
+    public string? TargetFramework { get; set; }
+
+    /// <summary>
+    /// Gets the Docs instance selected for project-backed preview or export.
+    /// </summary>
+    /// <remarks>
+    /// Omit this for a host's default Docs runtime. Named multi-instance hosts should pass the exact instance name.
+    /// </remarks>
+    [CommandOption("instance", Description = "Docs instance to preview or export from the consuming project.")]
+    public string? InstanceName { get; set; }
+
     /// <summary>
     /// Gets or sets a value indicating whether startup should fail when every configured AppSurface Docs harvester fails.
     /// </summary>
@@ -1155,6 +1113,46 @@ internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRe
 
     /// <inheritdoc />
     protected override bool StrictHarvest => StrictHarvestEnabled;
+
+    /// <inheritdoc />
+    protected override AppSurfaceDocsProjectLaunch? ResolveProjectLaunch()
+    {
+        if (string.IsNullOrWhiteSpace(ProjectPath))
+        {
+            if (!string.IsNullOrWhiteSpace(TargetFramework) || !string.IsNullOrWhiteSpace(InstanceName))
+            {
+                throw new CommandException("--framework and --instance require --project.");
+            }
+
+            return null;
+        }
+
+        var projectPath = Path.GetFullPath(ProjectPath);
+        if (!string.Equals(Path.GetExtension(projectPath), ".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CommandException("The --project value must point to a .csproj file.");
+        }
+
+        if (!File.Exists(projectPath))
+        {
+            throw new CommandException($"The consuming project does not exist: {projectPath}");
+        }
+
+        if (TargetFramework is not null && string.IsNullOrWhiteSpace(TargetFramework))
+        {
+            throw new CommandException("The --framework value cannot be blank.");
+        }
+
+        if (InstanceName is not null && string.IsNullOrWhiteSpace(InstanceName))
+        {
+            throw new CommandException("The --instance value cannot be blank when specified.");
+        }
+
+        return new AppSurfaceDocsProjectLaunch(
+            projectPath,
+            string.IsNullOrWhiteSpace(TargetFramework) ? null : TargetFramework.Trim(),
+            string.IsNullOrWhiteSpace(InstanceName) ? null : InstanceName.Trim());
+    }
 }
 
 /// <summary>

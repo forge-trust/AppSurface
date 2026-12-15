@@ -181,7 +181,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
     internal static string NormalizeDirectiveFences(string markdown)
     {
         ArgumentNullException.ThrowIfNull(markdown);
-        if (!markdown.Contains(":::", StringComparison.Ordinal))
+        if (!markdown.Contains(AppSurfaceDocsMarkdownDirectiveSyntax.Delimiter, StringComparison.Ordinal))
         {
             return markdown;
         }
@@ -199,7 +199,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 continue;
             }
 
-            if (TryParseDirectiveOpening(line, out var indent, out var directive, out var arguments))
+            if (TryParseBuiltInOpening(line, out var indentLength, out var directive, out var arguments))
             {
                 if (literalOverflowDepth > 0 || richFenceDepth >= MaximumNormalizedDirectiveNestingDepth)
                 {
@@ -207,10 +207,10 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                     continue;
                 }
 
-                lines[index] = $"{indent}{new string(':', 3 + richFenceDepth)} {{.appsurface-rich-{directive} data-appsurface-rich-argument=\"{EncodeArgument(arguments)}\"}}";
+                lines[index] = $"{line[..indentLength]}{new string(':', 3 + richFenceDepth)} {{.appsurface-rich-{directive} data-appsurface-rich-argument=\"{EncodeArgument(arguments)}\"}}";
                 richFenceDepth++;
             }
-            else if ((richFenceDepth > 0 || literalOverflowDepth > 0) && TryParseRichClosing(line, out indent))
+            else if ((richFenceDepth > 0 || literalOverflowDepth > 0) && AppSurfaceDocsMarkdownDirectiveSyntax.TryParseClosing(line, out indentLength))
             {
                 if (literalOverflowDepth > 0)
                 {
@@ -219,7 +219,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 }
 
                 richFenceDepth--;
-                lines[index] = indent + new string(':', 3 + richFenceDepth);
+                lines[index] = line[..indentLength] + new string(':', 3 + richFenceDepth);
             }
         }
 
@@ -270,7 +270,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 continue;
             }
 
-            if (TryParseDirectiveOpening(line, out _, out var directive, out var prompt))
+            if (TryParseBuiltInOpening(line, out _, out var directive, out var prompt))
             {
                 if (directive.Equals("tabs", StringComparison.OrdinalIgnoreCase)
                     && !openSourceDirectives.Contains("tabs", StringComparer.OrdinalIgnoreCase)
@@ -303,7 +303,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 continue;
             }
 
-            if (TryParseRichClosing(line, out _))
+            if (AppSurfaceDocsMarkdownDirectiveSyntax.TryParseClosing(line, out _))
             {
                 if (openSourceDirectives.Count > 0)
                 {
@@ -481,7 +481,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 continue;
             }
 
-            if (TryParseDirectiveOpening(line, out _, out var directive, out var arguments))
+            if (TryParseBuiltInOpening(line, out _, out var directive, out var arguments))
             {
                 if (directive.Equals("callout", StringComparison.OrdinalIgnoreCase) && panelLines is not null)
                 {
@@ -505,7 +505,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 return false;
             }
 
-            if (TryParseRichClosing(line, out _))
+            if (AppSurfaceDocsMarkdownDirectiveSyntax.TryParseClosing(line, out _))
             {
                 if (calloutDepth > 0)
                 {
@@ -595,61 +595,14 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         return unescaped.IsEmpty ? fallback ?? string.Empty : unescaped.ToString();
     }
 
-    private static bool TryParseDirectiveOpening(
+    private static bool TryParseBuiltInOpening(
         string line,
-        out string indent,
+        out int indentLength,
         out string directive,
         out string arguments)
     {
-        indent = string.Empty;
-        directive = string.Empty;
-        arguments = string.Empty;
-        var cursor = 0;
-        while (cursor < line.Length && cursor < 3 && (line[cursor] == ' ' || line[cursor] == '\t'))
-        {
-            cursor++;
-        }
-
-        if (cursor + 3 > line.Length || !line.AsSpan(cursor).StartsWith(":::", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        cursor += 3;
-        var directiveStart = cursor;
-        while (cursor < line.Length && char.IsLetter(line[cursor]))
-        {
-            cursor++;
-        }
-
-        directive = line[directiveStart..cursor].ToLowerInvariant();
-        if (!IsBuiltInDirectiveName(directive)
-            || (cursor < line.Length && !char.IsWhiteSpace(line[cursor])))
-        {
-            return false;
-        }
-
-        indent = line[..directiveStart][..^3];
-        arguments = line[cursor..].Trim();
-        return true;
-    }
-
-    private static bool TryParseRichClosing(string line, out string indent)
-    {
-        indent = string.Empty;
-        var cursor = 0;
-        while (cursor < line.Length && cursor < 3 && (line[cursor] == ' ' || line[cursor] == '\t'))
-        {
-            cursor++;
-        }
-
-        if (cursor + 3 != line.TrimEnd().Length || !line.AsSpan(cursor).StartsWith(":::", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        indent = line[..cursor];
-        return true;
+        return AppSurfaceDocsMarkdownDirectiveSyntax.TryParseOpening(line, out indentLength, out directive, out arguments)
+               && IsBuiltInDirectiveName(directive);
     }
 
     private static string EncodeArgument(string value)

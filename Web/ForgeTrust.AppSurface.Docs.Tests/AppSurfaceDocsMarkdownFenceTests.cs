@@ -590,6 +590,23 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Equal(string.Empty, renderedContext!.Arguments);
     }
 
+    [Theory]
+    [InlineData("", "", true)]
+    [InlineData(" \t ", " \t\r", true)]
+    [InlineData("    ", "", false)]
+    [InlineData("", ":", false)]
+    [InlineData("", " comment", false)]
+    public void MarkdownDirectiveSyntax_ShouldKeepIndentationAndClosingRules(
+        string indent,
+        string trailing,
+        bool expectedClosing)
+    {
+        Assert.Equal(expectedClosing, AppSurfaceDocsMarkdownDirectiveSyntax.TryParseClosing(
+            indent + ":::" + trailing,
+            out var indentLength));
+        Assert.Equal(expectedClosing ? indent.Length : 0, indentLength);
+    }
+
     private async Task<IReadOnlyList<DocNode>> HarvestPublishedAsync(params IAppSurfaceDocsMarkdownFenceProvider[] providers)
     {
         var (aggregator, cache) = CreateAggregator(providers);

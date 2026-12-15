@@ -28,11 +28,11 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
         var result = Render(provider);
         Assert.Empty(result.Diagnostics);
         Assert.Equal("public-viewer", result.ModuleAsset?.AssetId);
-        var payload = JsonNode.Parse(Assert.IsType<string>(result.Payload));
-        Assert.Equal("model", payload?["projectName"]?.GetValue<string>());
-        Assert.Equal("walkthrough", payload?["viewId"]?.GetValue<string>());
-        Assert.Equal("dynamic", payload?["viewType"]?.GetValue<string>());
-        Assert.Equal("sequence", payload?["dynamicViewVariant"]?.GetValue<string>());
+        var payload = Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(result.Payload)));
+        Assert.Equal(3, payload.Count);
+        Assert.Equal(1, payload["schemaVersion"]?.GetValue<int>());
+        Assert.Equal("model", payload["projectName"]?.GetValue<string>());
+        Assert.Equal("walkthrough", payload["viewId"]?.GetValue<string>());
         var asset = await provider.GetAssetAsync(DefaultInstance, "public-viewer", CancellationToken.None);
         Assert.NotNull(asset);
         Assert.Equal("text/javascript", asset.ContentType);

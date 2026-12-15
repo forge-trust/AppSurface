@@ -50,7 +50,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
                     "Check the configured AppSurfaceDocsLikeC4Project name, then rebuild the consuming project.");
             }
 
-            if (!project.Views.TryGetValue(viewId, out var view))
+            if (!project.Views.ContainsKey(viewId))
             {
                 return Error("unknown_view",
                     $"The LikeC4 view '{viewId}' is unavailable in project '{projectName}'.",
@@ -68,7 +68,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
 
             _publishedAssets[(manifestPath, asset.Id)] = asset;
             var payload = JsonSerializer.Serialize(
-                new ViewerPayload(SchemaVersion, projectName, viewId, view.Type, view.Variant), ManifestJson);
+                new ViewerPayload(SchemaVersion, projectName, viewId), ManifestJson);
             return new AppSurfaceDocsMarkdownFenceRenderResult(payload, new(asset.Id), []);
         }
         catch (IncompatibleManifestException exception)
@@ -242,5 +242,5 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
     private sealed record ViewerAsset(string Id, string Path, string Sha256);
     private sealed record ViewerProject(ViewerAsset Asset, IReadOnlyDictionary<string, GeneratedView> Views);
     private sealed record ViewerSnapshot(IReadOnlyDictionary<string, ViewerProject> Projects);
-    private sealed record ViewerPayload(int SchemaVersion, string ProjectName, string ViewId, string? ViewType, string? DynamicViewVariant);
+    private sealed record ViewerPayload(int SchemaVersion, string ProjectName, string ViewId);
 }

@@ -16,7 +16,7 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
     {
         var projectPath = TestPathUtils.PathUnder(_root.FullName, "Consumer.csproj");
         File.WriteAllText(projectPath, "<Project />");
-        var command = new RepositoryCommand
+        var command = new StrictRepositoryCommand
         {
             ProjectPath = projectPath,
             InstanceName = " architecture ",
@@ -129,15 +129,6 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
         Assert.Null(args.StartupTimeout);
     }
 
-    [Fact]
-    public void HealthVerificationRejectsConsumingProjectOptions()
-    {
-        var command = CreateProjectCommand();
-        var error = Assert.Throws<CommandException>(() => command.BuildHostArgs("Production", allowProjectSelection: false));
-
-        Assert.Contains("not supported by docs verify-health", error.Message, StringComparison.Ordinal);
-    }
-
     [Theory]
     [InlineData("relative")]
     [InlineData("//example.test/manuals")]
@@ -152,14 +143,14 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
         Assert.Equal("docsRootPath", error.ParamName);
     }
 
-    private RepositoryCommand CreateProjectCommand()
+    private StrictRepositoryCommand CreateProjectCommand()
     {
         var projectPath = TestPathUtils.PathUnder(_root.FullName, "Consumer.csproj");
         File.WriteAllText(projectPath, "<Project />");
-        return new RepositoryCommand { ProjectPath = projectPath };
+        return new StrictRepositoryCommand { ProjectPath = projectPath };
     }
 
     public void Dispose() => _root.Delete(recursive: true);
 
-    private sealed class RepositoryCommand : AppSurfaceDocsRepositoryCommand;
+    private sealed class StrictRepositoryCommand : AppSurfaceDocsStrictRepositoryCommand;
 }

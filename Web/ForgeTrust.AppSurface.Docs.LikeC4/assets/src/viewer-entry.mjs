@@ -120,16 +120,14 @@ function labelStartControl(viewer, mountRecord) {
 function LikeC4Mount({ navigationState, layoutGroupId }) {
   const { Model, payload } = navigationState
   const [viewId, setViewId] = useState(payload.viewId)
-  const [viewVariant, setViewVariant] = useState(payload.dynamicViewVariant)
   const viewInfo = Model.views.get(viewId)
   const viewType = viewInfo?.type
+  const viewVariant = viewInfo?.variant
 
   function onNavigateTo(nextViewId) {
-    const nextView = Model.views.get(nextViewId)
-    if (!nextView) return
+    if (!Model.views.has(nextViewId)) return
 
     setViewId(nextViewId)
-    setViewVariant(nextView.type === 'dynamic' ? nextView.variant : undefined)
   }
 
   const likeC4 = React.createElement(Model.ReactLikeC4, {

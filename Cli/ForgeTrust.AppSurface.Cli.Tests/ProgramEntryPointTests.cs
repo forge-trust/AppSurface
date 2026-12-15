@@ -981,6 +981,9 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("docs export", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--repo", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--strict", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--project", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--framework", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--instance", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--public-origin", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--all-hosts", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--startup-timeout-seconds", result.AllText, StringComparison.Ordinal);
@@ -1025,6 +1028,34 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("--environment", runner.Args);
         Assert.Contains("Development", runner.Args);
         Assert.Equal(TimeSpan.FromSeconds(10), runner.StartupTimeout);
+    }
+
+    [Fact]
+    public async Task DocsCommand_Should_Forward_Project_Framework_And_Instance()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-project-repo-");
+        var projectPath = TestPathUtils.PathUnder(repository.Path, "src", "Site.csproj");
+        Directory.CreateDirectory(Path.GetDirectoryName(projectPath)!);
+        await File.WriteAllTextAsync(projectPath, "<Project />");
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs",
+                "--repo", repository.Path,
+                "--project", projectPath,
+                "--framework", "net10.0",
+                "--instance", "public-docs",
+                "--strict"
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.NotNull(runner.ProjectHostArgs);
+        Assert.Equal(
+            new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
+            runner.ProjectHostArgs.Value.ProjectLaunch);
+        Assert.True(runner.ProjectHostArgs.Value.StrictHarvest);
     }
 
     [Fact]
@@ -1137,12 +1168,11 @@ public sealed class ProgramEntryPointTests
     public async Task DocsVerifyHealth_Should_Reject_Project_Selection_Options()
     {
         using var repository = TempDirectory.Create("appsurface-docs-health-repo-");
-        var projectPath = TestPathUtils.PathUnder(repository.Path, "Site.csproj");
-        await File.WriteAllTextAsync(projectPath, "<Project />");
+        var runner = new CapturingAppSurfaceDocsHealthVerifyRunner();
 
         foreach (var option in new[]
                  {
-                     new[] { "--project", projectPath },
+                     new[] { "--project", "Site.csproj" },
                      new[] { "--framework", "net10.0" },
                      new[] { "--instance", "public-docs" }
                  })
@@ -1150,13 +1180,11 @@ public sealed class ProgramEntryPointTests
             var args = new[] { "docs", "verify-health", "--repo", repository.Path }
                 .Concat(option)
                 .ToArray();
-            var result = await InvokeProgramEntryPointAsync(args);
+            var result = await InvokeProgramEntryPointAsync(args, options => RegisterRunner(options, runner));
 
             Assert.NotEqual(0, result.ExitCode);
-            Assert.Contains(
-                "The --project, --framework, and --instance options are not supported by docs verify-health.",
-                result.AllText,
-                StringComparison.Ordinal);
+            Assert.Contains(option[0], result.AllText, StringComparison.Ordinal);
+            Assert.Null(runner.Args);
         }
     }
 
@@ -1425,6 +1453,9 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("netlify", result.AllText, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("--seeds", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--strict", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--project", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--framework", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--instance", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--publish-root-extras", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--port", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--urls", result.AllText, StringComparison.Ordinal);
@@ -1448,6 +1479,9 @@ public sealed class ProgramEntryPointTests
         Assert.DoesNotContain("--port", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--urls", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--all-hosts", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--project", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--framework", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--instance", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("Application started", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("Run Exited - Shutting down", result.AllText, StringComparison.Ordinal);
     }

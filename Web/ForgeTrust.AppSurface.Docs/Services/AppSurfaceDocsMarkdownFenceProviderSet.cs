@@ -81,7 +81,7 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
         ArgumentNullException.ThrowIfNull(markdown);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentOutOfRangeException.ThrowIfNegative(sourceLineOffset);
-        if (_providersByDirective.Count == 0 || !markdown.Contains(":::", StringComparison.Ordinal))
+        if (_providersByDirective.Count == 0 || !markdown.Contains(AppSurfaceDocsMarkdownDirectiveSyntax.Delimiter, StringComparison.Ordinal))
         {
             return AppSurfaceDocsMarkdownFenceRenderPlan.Unchanged(markdown);
         }
@@ -98,14 +98,13 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
         for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
         {
             var line = lines[lineIndex];
-            var parseLine = line.TrimEnd('\r');
-            var trimmed = parseLine.TrimStart(' ', '\t');
+            var trimmed = line.TrimStart(' ', '\t');
             if (codeFenceTracker.IsCodeLine(trimmed))
             {
                 continue;
             }
 
-            if (TryParseDirectiveOpening(parseLine, out var directive, out var arguments))
+            if (AppSurfaceDocsMarkdownDirectiveSyntax.TryParseOpening(line, out _, out var directive, out var arguments))
             {
                 if (overflowDepth > 0 || frames.Count >= MaximumDirectiveNestingDepth)
                 {
@@ -120,7 +119,7 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 continue;
             }
 
-            if (!TryParseDirectiveClosing(parseLine))
+            if (!AppSurfaceDocsMarkdownDirectiveSyntax.TryParseClosing(line, out _))
             {
                 continue;
             }
@@ -435,54 +434,6 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                && value.Length <= 64
                && char.IsAsciiLetter(value[0])
                && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
-    }
-
-    private static bool TryParseDirectiveOpening(string line, out string directive, out string arguments)
-    {
-        directive = string.Empty;
-        arguments = string.Empty;
-        var cursor = 0;
-        while (cursor < line.Length && cursor < 3 && (line[cursor] == ' ' || line[cursor] == '\t'))
-        {
-            cursor++;
-        }
-
-        if (cursor + 3 >= line.Length || !line.AsSpan(cursor).StartsWith(":::", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        cursor += 3;
-        var directiveStart = cursor;
-        while (cursor < line.Length && (char.IsAsciiLetterOrDigit(line[cursor]) || line[cursor] is '-' or '_'))
-        {
-            cursor++;
-        }
-
-        if (cursor == directiveStart || (cursor < line.Length && !char.IsWhiteSpace(line[cursor])))
-        {
-            return false;
-        }
-
-        directive = line[directiveStart..cursor].ToLowerInvariant();
-        arguments = line[cursor..].Trim();
-        return true;
-    }
-
-    private static bool TryParseDirectiveClosing(string line)
-    {
-        var cursor = 0;
-        while (cursor < line.Length && cursor < 3 && (line[cursor] == ' ' || line[cursor] == '\t'))
-        {
-            cursor++;
-        }
-
-        if (cursor + 3 > line.Length || !line.AsSpan(cursor).StartsWith(":::", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return line[(cursor + 3)..].Trim().Length == 0;
     }
 
     private sealed record FenceFrame(

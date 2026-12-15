@@ -190,108 +190,13 @@ export npm_config_cache="$npm_cache_directory"
 export XDG_CACHE_HOME="$work_directory/cache-home"
 
 verify_generated_output() {
-  python3 - "$@" <<'PY'
-import hashlib
-import json
-import pathlib
+  python3 -B - "$repository_root/scripts" "$@" <<'PY'
 import sys
 
-output_root = pathlib.Path(sys.argv[1]).resolve()
-expected_version = sys.argv[2]
-published_root = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
+sys.path.insert(0, sys.argv.pop(1))
+from verify_docs_likec4_package_consumer import verify_generated_output
 
-def verify(root, use_generation_directory):
-    manifest_path = root / "manifest.json"
-    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
-        raise SystemExit(f"The packaged LikeC4 build did not produce a nonempty manifest at {manifest_path}")
-    manifest_bytes = manifest_path.read_bytes()
-    manifest = json.loads(manifest_bytes)
-    if manifest.get("schemaVersion") != 1:
-        raise SystemExit(f"The LikeC4 manifest has an unsupported schema at {manifest_path}")
-    if manifest.get("packageId") != "ForgeTrust.AppSurface.Docs.LikeC4":
-        raise SystemExit(f"The LikeC4 manifest does not identify its generator package at {manifest_path}")
-    if manifest.get("packageVersion") != expected_version:
-        raise SystemExit(
-            f"The LikeC4 manifest version {manifest.get('packageVersion')!r} does not match candidate {expected_version!r}"
-        )
-    generation_directory = manifest.get("generationDirectory", "")
-    if not isinstance(generation_directory, str) or not generation_directory.strip() or "\\" in generation_directory:
-        raise SystemExit(f"The LikeC4 manifest contains an invalid generation directory: {generation_directory!r}")
-    generation_segments = pathlib.PurePosixPath(generation_directory)
-    if generation_segments.is_absolute() or not generation_segments.parts or ".." in generation_segments.parts:
-        raise SystemExit(f"The LikeC4 generation directory escapes its output root: {generation_directory}")
-    if use_generation_directory:
-        generation_root = (root.joinpath(*generation_segments.parts)).resolve()
-        try:
-            generation_root.relative_to(root)
-        except ValueError:
-            raise SystemExit(f"The LikeC4 generation directory escapes its output root: {generation_directory}") from None
-    else:
-        generation_root = root
-    files = manifest.get("files")
-    if not isinstance(files, list) or not files:
-        raise SystemExit(f"The LikeC4 manifest contains no generated files: {manifest_path}")
-    projects = manifest.get("projects")
-    if not isinstance(projects, list) or not projects:
-        raise SystemExit(f"The LikeC4 manifest contains no configured model projects: {manifest_path}")
-    razorwire_project = next(
-        (project for project in projects if isinstance(project, dict) and project.get("name") == "razorwire"),
-        None,
-    )
-    if razorwire_project is None:
-        raise SystemExit(f"The LikeC4 manifest does not contain the configured razorwire project: {manifest_path}")
-    views = razorwire_project.get("views")
-    if not isinstance(views, list):
-        raise SystemExit(f"The LikeC4 manifest has no views for its razorwire project: {manifest_path}")
-    view_ids = {view.get("id") for view in views if isinstance(view, dict)}
-    required_views = {"index", "sidebar", "counter", "chat", "package_overview", "package_deployment"}
-    if not required_views.issubset(view_ids):
-        raise SystemExit(f"The LikeC4 manifest is missing configured pilot or extension views: {sorted(required_views - view_ids)}")
-    digest = hashlib.sha256()
-    digest.update(manifest_bytes)
-    bundles = []
-    for entry in files:
-        relative = entry.get("path") if isinstance(entry, dict) else None
-        if not isinstance(relative, str) or not relative or "\\" in relative:
-            raise SystemExit(f"The LikeC4 manifest contains an invalid file path: {entry!r}")
-        relative_segments = pathlib.PurePosixPath(relative)
-        if relative_segments.is_absolute() or ".." in relative_segments.parts:
-            raise SystemExit(f"The LikeC4 manifest path escapes its generation directory: {relative}")
-        asset_path = generation_root.joinpath(*relative_segments.parts).resolve()
-        try:
-            asset_path.relative_to(generation_root)
-        except ValueError:
-            raise SystemExit(f"The LikeC4 manifest path escapes its generation directory: {relative}") from None
-        if not asset_path.is_file():
-            raise SystemExit(f"The LikeC4 manifest references a missing generated file: {asset_path}")
-        content = asset_path.read_bytes()
-        digest.update(relative.encode("utf-8"))
-        digest.update(content)
-        if asset_path.suffix.lower() in {".js", ".mjs"} and content:
-            bundles.append(relative)
-    if not bundles:
-        raise SystemExit(f"The LikeC4 manifest contains no nonempty JavaScript viewer bundle: {manifest_path}")
-    return digest.hexdigest(), len(files), ",".join(bundles)
-
-current = verify(output_root, use_generation_directory=True)
-if published_root is not None:
-    published_matches = []
-    published_errors = []
-    for use_generation_directory in (False, True):
-        try:
-            published = verify(published_root, use_generation_directory=use_generation_directory)
-        except SystemExit as error:
-            published_errors.append(str(error))
-            continue
-        if current[0] == published[0]:
-            published_matches.append(published)
-    if not published_matches:
-        details = "; ".join(published_errors)
-        raise SystemExit(
-            "The built consumer output does not contain the current LikeC4 manifest and bundles "
-            f"at the manifest-relative or generation-relative paths: {details}"
-        )
-print("\t".join((current[0], str(current[1]), current[2])))
+print(verify_generated_output(*sys.argv[1:]))
 PY
 }
 
@@ -393,76 +298,27 @@ Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_
   --strict \
   --startup-timeout-seconds 300
 
-static_export_receipt="$(python3 - "$static_export_directory" "$static_export_prefix" <<'PY'
-from html.parser import HTMLParser
-from pathlib import Path
+verify_static_export() {
+  python3 -B - "$repository_root/scripts" "$@" <<'PY'
 import sys
 
-export_root = Path(sys.argv[1]).resolve()
-prefix = sys.argv[2].rstrip("/")
-route_manifest_path = export_root / ".appsurface-docs-route-manifest.json"
-if not route_manifest_path.is_file() or route_manifest_path.stat().st_size == 0:
-    raise SystemExit(f"The strict package CLI export did not write its frozen route manifest: {route_manifest_path}")
-route_manifest = __import__("json").loads(route_manifest_path.read_text(encoding="utf-8"))
-if route_manifest.get("schema") != "appsurface-docs-route-manifest-v1":
-    raise SystemExit(f"The strict package CLI export wrote an unsupported route manifest: {route_manifest_path}")
-entries = route_manifest.get("entries")
-page_entry = next(
-    (entry for entry in entries if isinstance(entry, dict) and entry.get("sourcePath") == "architecture.md"),
-    None,
-) if isinstance(entries, list) else None
-if page_entry is None:
-    raise SystemExit("The frozen route manifest does not identify architecture.md as a canonical page")
-canonical_artifact = page_entry.get("canonicalArtifactPath")
-if not isinstance(canonical_artifact, str) or not canonical_artifact.strip() or "\\" in canonical_artifact:
-    raise SystemExit(f"The architecture page has no safe canonical artifact mapping: {page_entry!r}")
-artifact_parts = Path(canonical_artifact)
-if artifact_parts.is_absolute() or ".." in artifact_parts.parts:
-    raise SystemExit(f"The architecture page canonical artifact escapes the export tree: {canonical_artifact}")
-document_path = export_root.joinpath(*artifact_parts.parts).resolve()
-try:
-    document_path.relative_to(export_root)
-except ValueError:
-    raise SystemExit(f"The architecture page canonical artifact escapes the export tree: {canonical_artifact}") from None
-if not document_path.is_file() or document_path.stat().st_size == 0:
-    raise SystemExit(f"The strict package CLI export did not write the canonical architecture page: {document_path}")
-static_document_url = "/" + artifact_parts.as_posix().lstrip("/")
+sys.path.insert(0, sys.argv.pop(1))
+from verify_docs_likec4_package_consumer import verify_static_export
 
-class ExportMarkup(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.mount_count = 0
-        self.viewer_paths = []
-
-    def handle_starttag(self, tag, attrs):
-        values = dict(attrs)
-        if values.get("data-appsurfacedocs-fence-provider") == "likec4" and values.get("data-appsurfacedocs-fence-payload"):
-            self.mount_count += 1
-        source = values.get("src", "")
-        if tag == "script" and "/_fence-assets/likec4/" in source:
-            self.viewer_paths.append(source)
-
-markup = ExportMarkup()
-markup.feed(document_path.read_text(encoding="utf-8"))
-if markup.mount_count < 7:
-    raise SystemExit(f"The prefixed static guide exported only {markup.mount_count} nonempty LikeC4 payload mounts")
-if not markup.viewer_paths:
-    raise SystemExit("The prefixed static guide contains no LikeC4 viewer module reference")
-for viewer_path in markup.viewer_paths:
-    if not viewer_path.startswith(f"{prefix}/docs/_fence-assets/likec4/"):
-        raise SystemExit(f"The static viewer reference escaped its release prefix: {viewer_path}")
-    asset_path = export_root.joinpath(*viewer_path.lstrip("/").split("?", 1)[0].split("/"))
-    if not asset_path.is_file() or asset_path.stat().st_size == 0:
-        raise SystemExit(f"The static viewer reference has no nonempty exported bundle: {asset_path}")
-print(f"{document_path}\t{static_document_url}\t{markup.mount_count}\t{','.join(markup.viewer_paths)}")
+print(verify_static_export(*sys.argv[1:]))
 PY
-)"
+}
 
-python3 - "$assets_file_path" "$package_version" "$docs_package" "$likec4_package" "$cli_package" "$report_path" "$work_directory/appsurface-version.txt" "$normal_generation_receipt" "$explicit_generation_receipt" "$toolchain_ready_marker" "$static_export_receipt" <<'PY'
+static_export_receipt="$(verify_static_export "$static_export_directory" "$static_export_prefix")"
+
+python3 -B - "$repository_root/scripts" "$assets_file_path" "$package_version" "$docs_package" "$likec4_package" "$cli_package" "$report_path" "$work_directory/appsurface-version.txt" "$normal_generation_receipt" "$explicit_generation_receipt" "$toolchain_ready_marker" "$static_export_receipt" <<'PY'
 import hashlib
 import json
 import os
 import sys
+
+sys.path.insert(0, sys.argv.pop(1))
+from verify_docs_likec4_package_consumer import verify_cli_display_version
 
 assets_path, version, docs_path, likec4_path, cli_path, report_path, cli_version_path, normal_receipt, explicit_receipt, toolchain_marker, static_receipt = sys.argv[1:]
 with open(assets_path, encoding="utf-8") as source:
@@ -486,8 +342,7 @@ def sha512(path):
 
 with open(cli_version_path, encoding="utf-8") as source:
     cli_version = source.read().strip()
-if version not in cli_version:
-    raise SystemExit(f"The installed candidate CLI did not report package version {version}: {cli_version}")
+verify_cli_display_version(cli_version, version)
 normal_digest, normal_file_count, normal_bundles = normal_receipt.split("\t", 2)
 explicit_digest, explicit_file_count, explicit_bundles = explicit_receipt.split("\t", 2)
 static_document, static_document_url, static_mount_count, static_viewer_paths = static_receipt.split("\t", 3)
