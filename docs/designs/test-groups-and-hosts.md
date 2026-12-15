@@ -857,8 +857,24 @@ One run per arm, on a machine with a load average above 55 from other sessions.
 - **New guard.** `TestHostContract.FindCollectionProblems` fails for any collection split across hosts unless the project names it as process-local. Named today: `CoverageGate process state` (Cli.Tests), `Evidence coverage fan-in producer` and `Native evidence program` (Aspire.Tests). Each was judged by reading what its tests change (environment variables, static seams, current directory); that judgement is a reading of the code, not a proof.
 - The group lists 171 names, identical to the three selector rows; with the shared rows it matches CI's `lifecycle-cli` filter (1,992 names each).
 - The readiness notes above still hold, but the line numbers moved: #982 put producer registration in `RepositoryEvidenceWorkflow.cs:273` and `EvidenceProducerCatalog.cs:67`, and `ResolveScope` at `RepositoryEvidenceWorkflow.cs:475`.
-- Not rerun after this merge: the full executed-count check with hosts, including the new `candidate-packaging` host's effect on Aspire.Tests wall time.
+- The full executed-count check was rerun after this merge; see the next section.
 - Builds needed `-p:UseSharedCompilation=false`: a compiler server left by another session could not write this worktree's `obj` files.
+
+### Executed counts after the second merge (2026-12-15)
+
+One run per arm, `dotnet test --no-build`, the four arms one after another. Load average was 17 at the start and 36 at the end, from other sessions, so the times are indicative only.
+
+| Project | Arm | Summaries | Tests | Failed | Wall time |
+| --- | --- | --- | --- | --- | --- |
+| Aspire.Tests | hosts | 6 | 1,974 | 0 | 487 s |
+| Aspire.Tests | single host | 1 | 1,974 | 0 | 733 s |
+| Cli.Tests | hosts | 5 | 7,315 | 0 | 769 s |
+| Cli.Tests | single host | 1 | 7,315 | 0 | 2,098 s |
+
+- Counts match between arms in both projects, including the 8 skipped tests in Cli.Tests.
+- The two timing failures from the 2026-12-12 Cli.Tests host run did not recur. One clean run does not show they are gone; their cause is still not established.
+- `candidate-packaging` did not become the slowest Aspire.Tests host. Host durations ran from 2 m 54 s to 8 m 4 s; the log does not name hosts, so by test count the 34-test host is the slowest.
+- Aspire.Tests was 1.5 times faster with hosts here (3 times on 2026-12-12, when its single-host arm took 1,557 s under heavier load). Cli.Tests was 2.7 times faster (3.1 times before). Single trials on a loaded machine; T2 is still open.
 
 ## GSTACK REVIEW REPORT
 
