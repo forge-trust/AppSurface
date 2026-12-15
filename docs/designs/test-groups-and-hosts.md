@@ -841,6 +841,15 @@ One run per arm, on a machine with a load average above 55 from other sessions.
 - The two Cli.Tests failures were in the `default` host and both are timing assertions: `CoverageEvidenceProducerTests.RunAsync_ShouldForwardConfiguredExecutionWithoutChangingCoverageScope(kind: "coverage")` and `EvidenceReceiptQuotaCapacityTests.StoreAcquisitionPassesCumulativeBudgetAndCancellationToRootIndexWait` (a wait deadline exceeded). Both passed three times out of three when rerun alone.
 - Cause not established. Five hosts running at once raise contention, so hosts may make timing-sensitive tests fail more often; one run cannot separate that from the machine's load. T2 must count failures per arm, not only time.
 
+### Contract version for `Group` (2026-12-13)
+
+[#967](https://github.com/forge-trust/AppSurface/pull/967) (named profile selection, open) introduces Evidence contract 1.2. The user decided `Group` may share 1.2 instead of taking its own version, on one condition: **no release is published between #967 and `Group`.** This refines D3; older readers must still reject a `Group` policy.
+
+- Releases are published only from a pushed version tag (`nuget-prerelease-publish.yml`, `nuget-stable-publish.yml`), so merging #967 to main does not publish. The condition covers preview tags too: the latest is `v0.2.0-preview.15`.
+- Why the condition matters: a published 1.2 reader without `Group` would ignore the field (T5 showed unknown properties are ignored) and run the unfiltered project while claiming to satisfy the policy.
+- If a release must go out in between, `Group` takes the next version after 1.2.
+- T6 is built on top of #967, which also changes `EvidencePlanner.cs`.
+
 ## GSTACK REVIEW REPORT
 
 | Review | Trigger | Why | Runs | Status | Findings |
