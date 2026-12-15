@@ -1387,6 +1387,36 @@ public sealed class CoverageRunTests
         Assert.Contains("[log truncated; see full log on disk]", console.ReadOutputString(), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(2_000, 2_000)]
+    [InlineData(4_000, 0)]
+    public async Task RunAsync_ShouldShowFailedTestWhenReplayedLogIsTruncated(int passedBefore, int passedAfter)
+    {
+        using var repo = TempDirectory.Create("appsurface-coverage-run-");
+        var project = repo.WriteFile("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+        using var current = PushCurrentDirectory(repo.Path);
+        static string Passed(int count) => string.Concat(Enumerable.Range(0, count).Select(index => $"  Passed Sample.Tests.Passing{index} [1 ms]\n"));
+        var runner = new RecordingCoverageRunProcessRunner
+        {
+            TestExitCode = 1,
+            TestOutput = Passed(passedBefore)
+                + "  Failed Sample.Tests.Broken [12 ms]\n  Error Message:\n   Expected 1 but found 2\n  Stack Trace:\n     at Sample.Tests.Broken()\n"
+                + Passed(passedAfter)
+                + "Test Run Failed.\n",
+        };
+        using var console = new FakeInMemoryConsole();
+
+        var result = await CreateWorkflow(runner, new RecordingReportGenerator()).RunAsync(
+            CreateRequest(TestProjects: [project]), console, CancellationToken.None);
+
+        Assert.False(result.Success);
+        var output = console.ReadOutputString();
+        Assert.Contains("[log truncated; see full log on disk]", output, StringComparison.Ordinal);
+        Assert.Contains("  Failed Sample.Tests.Broken [12 ms]", output, StringComparison.Ordinal);
+        Assert.Contains("Expected 1 but found 2", output, StringComparison.Ordinal);
+        Assert.Contains("at Sample.Tests.Broken()", output, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task RunAsync_Build_ShouldBuildExplicitProjectsBeforeTests()
     {
@@ -2904,7 +2934,7 @@ public sealed class CoverageRunTests
         using var repo = TempDirectory.Create("appsurface-coverage-run-");
         var project = repo.WriteFile("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
         using var current = PushCurrentDirectory(repo.Path);
-        var timeProvider = new ManualTimeProvider();
+        var timeProvider = new ManualTimestampProvider();
         var reportGenerator = new RecordingReportGenerator
         {
             BeforeCompletion = () => timeProvider.Advance(TimeSpan.FromSeconds(7)),
@@ -6265,18 +6295,6 @@ public sealed class CoverageRunTests
 
             return new CoverageRunMergeResult(ExitCode, cobertura, summary);
         }
-    }
-
-    private sealed class ManualTimeProvider : TimeProvider
-    {
-        private long _timestamp;
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
-
-        public void Advance(TimeSpan elapsed)
-            => Interlocked.Add(ref _timestamp, elapsed.Ticks);
     }
 
     private sealed class FreezableTimeProvider : TimeProvider

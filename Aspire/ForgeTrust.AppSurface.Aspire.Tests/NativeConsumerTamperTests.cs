@@ -8,7 +8,8 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
-[Trait("TestHost", "native-consumer")]
+[Trait("TestHost", "candidate-packaging")]
+[Collection(CandidatePackagingCollection.Name)]
 public sealed class NativeConsumerTamperTests
 {
     // Value: protects=Consumer identity, artifact inventory and final source checks reject real journey tampering;

@@ -36,8 +36,8 @@ internal static class RazorWireCliApp
             ConsoleOutputMode = options.OutputMode
         };
 
-        var commandTypes = GetCommandTypes(context.EntryPointAssembly).ToArray();
         var services = new ServiceCollection();
+        var commandTypes = services.AddCommands(context.EntryPointAssembly);
         services.AddSingleton(context);
         services.AddSingleton(context.EnvironmentProvider);
         services.AddSingleton<IOptionSuggester, LevenshteinOptionSuggester>();
@@ -46,12 +46,6 @@ internal static class RazorWireCliApp
             builder.AddConsole();
             builder.SetMinimumLevel(LogLevel.Information);
         });
-
-        foreach (var commandType in commandTypes)
-        {
-            services.AddTransient(typeof(ICommand), commandType);
-            services.AddTransient(commandType);
-        }
 
         module.ConfigureServices(context, services);
         foreach (var customRegistration in options.CustomRegistrations)
@@ -77,9 +71,4 @@ internal static class RazorWireCliApp
             CommandService.PrimaryServiceProvider = previousServiceProvider;
         }
     }
-
-    private static IEnumerable<Type> GetCommandTypes(System.Reflection.Assembly assembly) =>
-        assembly
-            .GetTypes()
-            .Where(type => !type.IsAbstract && typeof(ICommand).IsAssignableFrom(type));
 }

@@ -37,7 +37,7 @@ internal sealed class RepositoryGitChanges
     /// </summary>
     internal async Task<RepositoryChangeSet> CollectLocalAsync(string repository, string baseRevision, CancellationToken ct)
     {
-        ValidateBaseRevision(baseRevision);
+        ValidationInputs.Revision(baseRevision, "--base");
         var root = Path.GetFullPath(repository);
         // These flags can make diff/status omit tracked bytes that a local build still reads.
         var indexEntries = ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z"));
@@ -112,7 +112,7 @@ internal sealed class RepositoryGitChanges
     /// <summary>Collects the same committed comparison used by PR path policy against a local target ref.</summary>
     internal async Task<RepositoryChangeSet> CollectCommittedPathPolicyAsync(string repository, string targetRevision, CancellationToken ct)
     {
-        ValidateBaseRevision(targetRevision);
+        ValidationInputs.Revision(targetRevision, "--base");
         var root = Path.GetFullPath(repository);
         var head = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"));
         var target = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
@@ -182,10 +182,14 @@ internal sealed class RepositoryGitChanges
         return new(pinnedCommit, result);
     }
 
+    /// <summary>Reads a committed blob exactly as a materialized snapshot contains it.</summary>
+    internal static Task<byte[]> ReadPathPolicyBlobBytesAsync(string repository, string commit, string path, CancellationToken ct) =>
+        GitBytes(repository, ct, "--no-replace-objects", "cat-file", "blob", Commit(commit) + ":" + ValidatePath(path));
+
     /// <summary>Reads a committed text blob as UTF-8 or a BOM-marked Unicode encoding.</summary>
     internal static async Task<string> ReadPathPolicyBlobAsync(string repository, string commit, string path, CancellationToken ct)
     {
-        var bytes = await GitBytes(repository, ct, "--no-replace-objects", "cat-file", "blob", Commit(commit) + ":" + ValidatePath(path));
+        var bytes = await ReadPathPolicyBlobBytesAsync(repository, commit, path, ct);
         var (encoding, offset) = bytes switch
         {
             [0xff, 0xfe, 0, 0, ..] => (new UTF32Encoding(false, true, true), 4),
@@ -573,11 +577,6 @@ internal sealed class RepositoryGitChanges
         : throw new FormatException("Event commit SHA must contain exactly 40 or 64 hexadecimal characters.");
     private static bool IsZero(string sha) => sha.All(c => c == '0');
     private static string ResolveFallbackHead(string head, string? workflowSha) => IsZero(head) ? Commit(workflowSha) : head;
-    private static void ValidateBaseRevision(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.StartsWith("-", StringComparison.Ordinal) || value.Any(char.IsControl))
-            throw new ArgumentException("Base revision is invalid.", nameof(value));
-    }
     private static Task<string> EmptyTree(string root, CancellationToken ct) => GitText(root, ct, "hash-object", "-t", "tree", "--stdin");
     private static string ValidatePath(string path)
     {

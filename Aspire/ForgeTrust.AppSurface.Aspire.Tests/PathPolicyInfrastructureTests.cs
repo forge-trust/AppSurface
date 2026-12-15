@@ -28,14 +28,52 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Theory]
-    [InlineData("--unexpected", "value", "Unknown or duplicate validation option")]
+    [InlineData("null")]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("""{"sdk":{"version":"SDK"},"test":{"runner":"VSTest"}}""")]
+    [InlineData("""{"sdk":{"version":"SDK","paths":["sdks"]}}""")]
+    [InlineData("""{"sdk":{"version":"99.0.100","rollForward":"disable"}}""")]
+    public async Task SdkSelection_KeepsTheFullScanWhenEquivalenceIsNotProven(string other)
+    {
+        var dotnet = TestDotnetHost.ResolveExisting();
+        var version = await Cli.Wrap(dotnet).WithArguments(["--version"])
+            .WithWorkingDirectory(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory)).ExecuteBufferedAsync();
+        var selected = version.StandardOutput.Trim();
+        var text = JsonSerializer.Serialize(new { sdk = new { version = selected, rollForward = "disable" } });
+        var configuration = Encoding.UTF8.GetBytes(text);
+        var rejected = Encoding.UTF8.GetBytes(other.Replace("SDK", selected, StringComparison.Ordinal));
+
+        Assert.True(await IsUnchangedAsync(configuration, Encoding.UTF8.GetBytes(
+            "// Comments are valid here.\n" + text.Replace("disable", "patch", StringComparison.Ordinal))));
+        Assert.False(await IsUnchangedAsync(configuration, Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes(text)).ToArray()));
+        Assert.False(await IsUnchangedAsync(configuration, configuration, TimeSpan.Zero));
+        Assert.False(await IsUnchangedAsync(configuration, rejected));
+        Assert.False(await IsUnchangedAsync(rejected, configuration));
+
+        Task<bool> IsUnchangedAsync(byte[] before, byte[] after, TimeSpan? timeout = null) =>
+            PathPolicySdkSelection.IsUnchangedAsync(before, after, dotnet, CancellationToken.None, timeout);
+    }
+
+    [Fact]
+    public async Task SdkSelection_TreatsANestedDuplicatePropertyAsUnproven()
+    {
+        var configuration = Encoding.UTF8.GetBytes(
+            """{"sdk":{"version":"10.0.402"},"test":{"runner":"first","runner":"second"}}""");
+
+        Assert.False(await PathPolicySdkSelection.IsUnchangedAsync(
+            configuration, configuration, TestDotnetHost.ResolveExisting(), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("--unexpected", "value", "Unrecognized option(s)")]
     [InlineData("--event-name", "workflow_dispatch", "Choose --base")]
     [InlineData("--event-file", "unneeded.json", "Choose --base")]
     public async Task Operation_RejectsUnsupportedOrConflictingOptions(string option, string value, string diagnostic)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var result = await Cli.Wrap(TestDotnetHost.ResolveExisting())
-            .WithArguments([typeof(Program).Assembly.Location, "--operation", "path-policy", "--repository", _root,
+            .WithArguments([typeof(Program).Assembly.Location, "path-policy", "--repository", _root,
                 "--base", "main", option, value])
             .WithWorkingDirectory(_root)
             .WithValidation(CommandResultValidation.None)
@@ -49,7 +87,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     public async Task Operation_RequiresARepositoryAndAcceptsADocsOnlyComparison()
     {
         Assert.Equal(2, await Program.RunAsync(
-            ["--operation", "path-policy", "--base", "main"], CancellationToken.None));
+            ["path-policy", "--base", "main"], CancellationToken.None));
 
         await InitializeRepositoryAsync();
         Write(PathPolicyExceptions.RepositoryPath, "entries: []\n");
@@ -59,7 +97,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         await CommitAllAsync("docs only");
 
         var exit = await Program.RunAsync(
-            ["--operation", "path-policy", "--repository", _root, "--base", baseline,
+            ["path-policy", "--repository", _root, "--base", baseline,
                 "--dotnet", TestDotnetHost.ResolveExisting()],
             CancellationToken.None);
 
@@ -808,13 +846,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         });
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyVerifier.RunAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["--repository"] = _root,
-                ["--event-file"] = eventFile,
-                ["--event-name"] = "pull_request",
-                ["--dotnet"] = Environment.ProcessPath!,
-            }, CancellationToken.None));
+            new PathPolicyRequest(_root, EventFile: eventFile, EventName: "pull_request", Dotnet: Environment.ProcessPath!), CancellationToken.None));
 
         Assert.Contains("missing C# source 'src/Missing.cs'", exception.Message, StringComparison.Ordinal);
     }
@@ -855,12 +887,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var head = await CommitAllAsync("duplicate an exception identity");
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyVerifier.RunAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["--repository"] = _root,
-                ["--base"] = baseCommit,
-                ["--dotnet"] = TestDotnetHost.ResolveExisting(),
-            }, CancellationToken.None));
+            new PathPolicyRequest(_root, Base: baseCommit, Dotnet: TestDotnetHost.ResolveExisting()), CancellationToken.None));
 
         Assert.NotEqual(baseCommit, head);
         Assert.Contains($"exception '{key}' is ambiguous", exception.Message, StringComparison.Ordinal);

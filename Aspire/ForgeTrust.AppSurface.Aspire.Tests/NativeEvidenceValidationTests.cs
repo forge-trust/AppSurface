@@ -8,6 +8,15 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+/// <summary>Serializes candidate packaging that uses the checkout's shared package build outputs.</summary>
+[CollectionDefinition(Name)]
+public sealed class CandidatePackagingCollection
+{
+    internal const string Name = "Candidate packaging";
+}
+
+[Trait("TestHost", "candidate-packaging")]
+[Collection(CandidatePackagingCollection.Name)]
 public sealed class NativeEvidenceValidationTests
 {
     [Theory]
@@ -47,7 +56,7 @@ public sealed class NativeEvidenceValidationTests
             var hostPath = await runner.RunAsync(new EvidenceCommandRequest(dotnet, ["--list-sdks"], repository, TimeSpan.FromSeconds(30)));
             Assert.Equal(0, hostPath.ExitCode);
             var resolvedHost = Path.IsPathFullyQualified(dotnet) ? dotnet : TestDotnetHost.Resolve();
-            var arguments = new List<string> { "--package", Path.Join(feed, "ForgeTrust.AppSurface.Cli.0.0.0-native-evidence-tests.nupkg"),
+            var arguments = new List<string> { "package-recipe", "--package", TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli.0.0.0-native-evidence-tests.nupkg"),
                 "--version", "0.0.0-native-evidence-tests", "--source-commit", identity.StandardOutput.Trim(), "--dotnet", resolvedHost,
                 "--repository", repository, "--scratch-parent", parent, "--output", output };
             if (external)
@@ -229,7 +238,7 @@ public sealed class NativeEvidenceValidationTests
                     ? runProbe()
                     : new EvidenceCommandResult(0, "", "", 1));
             });
-            var declaration = RepositoryEvidenceWorkflow.Declaration(producer.Id);
+            var declaration = EvidenceProducerCatalog.Declaration(producer.Id);
             var obligations = declaration.AssertionIds.Select((assertion, index) =>
                 new EvidenceObligation($"storage-{index}", "native-acceptance", "Verify packed storage.", [declaration.Id], assertion)).ToArray();
             var profile = new EvidenceProfile("packed-storage-test", EvidenceProfileScope.Targeted, [], [declaration], obligations);

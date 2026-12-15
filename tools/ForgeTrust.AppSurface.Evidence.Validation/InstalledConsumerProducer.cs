@@ -13,7 +13,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the supplied CLI package against an isolated, source-integrity-checked consumer.</summary>
 internal sealed class InstalledConsumerProducer : IEvidenceProducer, IAsyncDisposable
 {
-    private const string ProducerId = "installed-consumer";
+    private const string ProducerId = EvidenceProducerCatalog.InstalledConsumerId;
     private const string PackageId = "ForgeTrust.AppSurface.Cli";
     private const string CliAssembly = "ForgeTrust.AppSurface.Cli.dll";
     private static readonly EvidenceCoverageGateRequirements GateRequirements = new(95, 85, 95, 85, TolerancePercent: 0);

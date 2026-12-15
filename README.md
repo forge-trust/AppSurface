@@ -59,7 +59,7 @@ need the same behavior. A web API and a console worker, for example, can share t
 A web module can also add routes of its own.
 
 To see a module in a running app, clone this repository and install the .NET SDK version pinned in
-[global.json](https://github.com/forge-trust/AppSurface/blob/main/global.json). From the repository root, run the
+[global.json](https://github.com/forge-trust/AppSurface/blob/main/global.json), or a newer .NET 10 SDK. From the repository root, run the
 [web example](./examples/web-app/README.md).
 
 ```bash

@@ -1,0 +1,143 @@
+[
+  {
+    "op": "replace",
+    "path": "/$id",
+    "value": "urn:forgetrust:appsurface:evidence-contracts:1.2"
+  },
+  {
+    "op": "replace",
+    "path": "/title",
+    "value": "AppSurface Evidence canonical plan or manifest 1.2"
+  },
+  {
+    "op": "replace",
+    "path": "/description",
+    "value": "Canonical emitted JSON for a named policy profile. Runtime validation checks the exact profile ID, plan and manifest binding, and policy replay."
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/NormalizedDiffPath"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/CoverageExecution/properties/Parallelism/minimum"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/CoverageExecution/properties/Parallelism/maximum"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Producer/properties/CoverageArtifactRetention/enum"
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Producer/allOf",
+    "value": [
+      {
+        "if": {
+          "properties": {
+            "Kind": {
+              "type": "string",
+              "pattern": "^[cC][oO][vV][eE][rR][aA][gG][eE]$"
+            }
+          },
+          "required": [
+            "Kind"
+          ]
+        },
+        "then": {
+          "properties": {
+            "CoverageExecution": {
+              "properties": {
+                "Parallelism": {
+                  "minimum": 1,
+                  "maximum": 32
+                }
+              }
+            },
+            "CoverageArtifactRetention": {
+              "enum": [
+                "managed",
+                "full"
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Plan/properties/ContractVersion/const",
+    "value": "1.2"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Plan/properties/DiffDigest/type"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Plan/properties/DiffDigest/pattern"
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/DiffDigest/const",
+    "value": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Plan/properties/ChangedPaths/items"
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/ChangedPaths/maxItems",
+    "value": 0
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Plan/properties/MatchedRuleIds/items"
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/MatchedRuleIds/maxItems",
+    "value": 0
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Plan/properties/PolicySnapshot",
+    "value": {
+      "$ref": "#/$defs/Policy"
+    }
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Plan/properties/PatchSha256"
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/RequestedProfileId",
+    "value": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028-\\u2029\\u202F\\u205F\\u3000]",
+      "description": "Exact, case-sensitive profile identifier. The planner enforces a 128 UTF-16 code-unit limit. JSON Schema maxLength counts Unicode code points and is intentionally looser for supplementary-plane characters."
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/required/-",
+    "value": "RequestedProfileId"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/ArtifactResult/properties/Sha256/pattern",
+    "value": "^[0-9A-Fa-f]{64}$"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Manifest/properties/ContractVersion/const",
+    "value": "1.2"
+  }
+]

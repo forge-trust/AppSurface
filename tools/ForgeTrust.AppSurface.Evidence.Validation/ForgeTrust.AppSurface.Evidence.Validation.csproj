@@ -7,7 +7,9 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="CliFx" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <ProjectReference Include="../../Console/ForgeTrust.AppSurface.Console/ForgeTrust.AppSurface.Console.csproj" />
     <ProjectReference Include="../../ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj" />
     <ProjectReference Include="../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/ForgeTrust.AppSurface.Evidence.Aspire.csproj" />
     <ProjectReference Include="../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/ForgeTrust.AppSurface.Evidence.Planner.csproj" />
@@ -17,6 +19,7 @@
     <EmbeddedResource Include="../../tests/config-key-compatibility/baseline-commit.txt"
                       LogicalName="ForgeTrust.AppSurface.Evidence.Validation.ConfigBaselineCommit.txt" />
     <Compile Remove="fixtures/**/*.cs" />
+    <Compile Include="fixtures/packed-host/PackedHostProof.cs" />
     <None Include="fixtures/**/*" Exclude="fixtures/**/bin/**;fixtures/**/obj/**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

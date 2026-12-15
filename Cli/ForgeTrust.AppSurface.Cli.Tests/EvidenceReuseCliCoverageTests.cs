@@ -189,7 +189,7 @@ public sealed class EvidenceReuseCliCoverageTests
         var plan = CreatePlan(profile);
         var manifest = EvidenceManifestBuilder.Build(plan, [], observationOnly: true);
         const string observationGuidance = "Observation recorded as informational evidence. Run fresh evidence without --observation-only for gate admission.";
-        Assert.Contains("Observation recorded; it is not gate eligible.", EvidenceCliWorkflow.FormatSummary(manifest), StringComparison.Ordinal);
+        Assert.Contains("Observation recorded; it is not gate eligible.", EvidenceSummaryFormatter.FormatSummary(manifest), StringComparison.Ordinal);
         var decision = new EvidenceReuseSummaryDecision("coverage", "Miss", "reuse.receipt_missing",
             "No matching receipt exists.", null, null, null, "not-published");
 
@@ -264,7 +264,7 @@ public sealed class EvidenceReuseCliCoverageTests
                 "suppressed", ArtifactRoot: "producers/fresh", ExecutionRoot: "execution/fresh"),
         ];
 
-        var summary = EvidenceCliWorkflow.FormatSummary(manifest, rows);
+        var summary = EvidenceSummaryFormatter.FormatSummary(manifest, rows);
 
         Assert.Contains("invocation restore", summary, StringComparison.Ordinal);
         Assert.Contains("origin 0s ago", summary, StringComparison.Ordinal);

@@ -18,14 +18,16 @@ Avoid broad requests such as "improve the docs" without a concrete page, task, o
 
 ## Local setup
 
-Install **.NET SDK 10.0.402**, selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. SDK roll-forward and prerelease selection are disabled: a newer installed SDK does not replace this version. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
+Install **.NET SDK 10.0.402 or a newer .NET 10 SDK**, as selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. The `latestFeature` roll-forward policy picks the newest installed stable 10.0 SDK at or above the pin, so routine SDK updates need no repository change. It does not accept .NET 11: moving to a new major version is a deliberate change to CI, tests and docs. Prerelease SDKs are not selected. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
 
 ```bash
 dotnet restore
 dotnet build
 ```
 
-Every [CI workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) installs that pin in a job-owned SDK directory under the runner's temporary directory. This also keeps isolated package consumers outside the checkout on the same SDK through `PATH` and `DOTNET_ROOT`, even when the hosted image contains a newer major SDK. Keep the setup inputs, coverage SDK constant and root pin coordinated when advancing the toolchain; workflow contracts check their agreement. Package caches retain their existing independent policy. The pin selects build tooling and does not change consumer target frameworks or coverage thresholds.
+Every [CI workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) installs exactly the pinned version, 10.0.402, in a job-owned SDK directory under the runner's temporary directory. This also keeps isolated package consumers outside the checkout on the same SDK through `PATH` and `DOTNET_ROOT`, even when the hosted image contains a newer major SDK. Keep the setup inputs, coverage SDK constant and root pin coordinated when advancing the toolchain; workflow contracts check their agreement. Package caches retain their existing independent policy. The pin selects build tooling and does not change consumer target frameworks or coverage thresholds.
+
+A newer local SDK can report analyzer or formatting differences that CI does not. Reproduce CI with exactly 10.0.402. Some evidence scripts, such as [`verify-cloudtasks-activation.sh`](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-cloudtasks-activation.sh), reject any other version. If a newer 10.0 SDK is installed beside it, run them with a .NET host directory whose only 10.0 SDK at or above the pin is 10.0.402, because roll-forward otherwise selects the newer one.
 
 Run the sample or package-specific command you changed, and include that command in your pull request notes. For broad changes, also run the full test suite and coverage command listed in [Local verification](#local-verification).
 
@@ -95,7 +97,7 @@ The hand-built string rule permits strings used only as URLs, display text, or f
 Run this committed-head comparison from the repository root before opening a pull request.
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation path-policy --repository . --base origin/main
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- path-policy --repository . --base origin/main
 ```
 
 This command compares committed `HEAD` with the unique merge base of `origin/main` and `HEAD`. Staged, unstaged, and untracked edits do not enter the comparison. Commit the intended changes first, and fetch `origin/main` if its history is missing.
@@ -103,6 +105,18 @@ This command compares committed `HEAD` with the unique merge base of `origin/mai
 Exit code `0` means the policy passes. Exit code `1` reports a path-policy violation. Exit code `2` means the check could not establish a trustworthy comparison or source context, or an exception is invalid, stale, expired, or ambiguous. Exit code `130` means the run was cancelled. For a violation, use the reported helper guidance and rerun the command. For a check error, follow the diagnostic to restore required Git history or source context, resolve an ambiguous edit, or update/remove the exact exception through review. Do not add an exception to hide a missing comparison or analysis input. Rerun after cancellation.
 
 For full fixture paths, use `TestPathUtils.PathUnder`. Use `TestPathUtils.RelativePath` for a validated relative fixture string. In production, use `PathUtils.PathUnder`. Preserve the root and every child segment, including array entries and named arguments. When a suggestion cannot safely unpack spans, side effects, or a complex expression, rewrite the expression into explicit segments before constructing the path. See the [test path helper guidance](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#policy-failures) and the [validator reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#repository-filesystem-path-policy).
+
+## Command-line tools
+
+Build first-party command-line tools, including executables under `tools/`, on [`ForgeTrust.AppSurface.Console`](./Console/ForgeTrust.AppSurface.Console/README.md). Do not parse `args` by hand. The shared runtime supplies command help, required-option and type checks, and typo suggestions, so each tool does not need its own version of them.
+
+- Give each task a named command with typed options. Do not select behavior with an `--operation` option or infer it from which options are present.
+- Keep commands thin. Bind options, pass a typed request to a workflow type, and test that type directly.
+- When a tool builds its own command runtime instead of using `ConsoleApp`, register commands with the shared `services.AddCommands(assembly)` helper rather than copying the discovery loop. It is internal, so the console package must grant the tool `InternalsVisibleTo`.
+- Document exit codes in the tool README. CliFx returns `1` for usage errors; when callers need to tell those apart from a domain failure, map them at the runner as the [validation tool](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#commands-and-exit-codes) does.
+- When renaming commands, update workflows, scripts and docs in the same change. Leave callers that check out a pinned older commit on that commit's syntax.
+
+This rule covers executables that a person or workflow runs. MSBuild tasks, file-based example programs and test fixtures may use what fits. Put the reason for any other exception in the tool README. Existing tools that still need migration: [PackageIndex](https://github.com/forge-trust/AppSurface/issues/977), [Coverage.Dogfood](https://github.com/forge-trust/AppSurface/issues/978), [MarkdownSnippets](https://github.com/forge-trust/AppSurface/issues/979), [Durable.AdoptionMetrics](https://github.com/forge-trust/AppSurface/issues/980).
 
 ## Testing child processes
 
@@ -150,15 +164,15 @@ For routine edit and review cycles, run the build and focused tests for the affe
 Before pushing substantive changes, run the repository-selected final evidence after the last relevant edit. Run a separate full-solution build or test pass when needed to cover an obligation outside that selection.
 
 ```bash
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local-plan
-dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- --operation local
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local-plan
+dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local
 ```
 
 The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. Give `--output` a fresh path when you need all raw outputs from a particular run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.
 
 The separate [repository path-policy check](#git-aware-pull-request-check) compares committed `HEAD` with a target ref and does not include working-tree edits. Run it after committing the intended source changes when you need the same changed-source comparison used by PR CI.
 
-The C# repository evidence tool uses the shared [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) and compares the working tree with `origin/main` by default. `local-plan` prints the selected profile, producers, and obligations; `local` executes and verifies the selected evidence on the current OS. Add `--base <revision>` to select another comparison base, or `--scope all|native|coverage|packages` to plan or run one lane. Use `all` for the complete local policy selection; a scoped pass closes only its selected lane. `selection.json` exposes `requiresNativeCoverage` from the root policy selection. Changes confined to a mapped leaf package or one test project take a [scoped patch coverage route](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes) that runs only the affected test projects, usually in about a minute instead of a full-solution pass. Project files and `packages*.lock.json` files in those directories are the exception: changing one runs full-solution coverage. Add `--scope coverage --full-coverage true` to run the repository-wide gate that every push to `main` runs. After adding a project or a project reference, regenerate the routes with `--operation scoped-routes --mode write`. Other test-only changes use the direct patch gate; source-code changes combine coverage and package checks, with native fan-in on PRs. Package checks may still be affected by ignored local artifacts in inspected paths; ignore status does not skip a package failure. See the [coverage fan-in guide](./guides/coverage-fan-in.md) and the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md) for coverage gates, evidence output, and CI behavior. The standalone `coverage-solution.sh` remains an unconditional compatibility command; it is not the current `build.yml` evidence path.
+The C# repository evidence tool uses the shared [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) and compares the working tree with `origin/main` by default. `local-plan` prints the selected profile, producers, and obligations; `local` executes and verifies the selected evidence on the current OS. Add `--base <revision>` to select another comparison base, or `--scope all|native|coverage|packages` to plan or run one lane. Use `all` for the complete local policy selection; a scoped pass closes only its selected lane. `selection.json` exposes `requiresNativeCoverage` from the root policy selection. Changes confined to a mapped leaf package or one test project take a [scoped patch coverage route](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes) that runs only the affected test projects, usually in about a minute instead of a full-solution pass. Project files and `packages*.lock.json` files in those directories are the exception: changing one runs full-solution coverage. Add `--scope coverage --full-coverage true` to run the repository-wide gate that every push to `main` runs. After adding a project or a project reference, regenerate the routes with `scoped-routes --mode write`. Other test-only changes use the direct patch gate; source-code changes combine coverage and package checks, with native fan-in on PRs. Package checks may still be affected by ignored local artifacts in inspected paths; ignore status does not skip a package failure. See the [coverage fan-in guide](./guides/coverage-fan-in.md) and the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md) for coverage gates, evidence output, and CI behavior. The standalone `coverage-solution.sh` remains an unconditional compatibility command; it is not the current `build.yml` evidence path.
 
 ### Documentation publishing and recovery
 

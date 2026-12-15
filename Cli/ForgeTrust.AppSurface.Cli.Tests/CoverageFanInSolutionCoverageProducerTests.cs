@@ -1415,7 +1415,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "scripts"));
             ExclusiveProjectList = TestPathUtils.PathUnder(_root, "scripts", "coverage-exclusive-projects.txt");
             File.WriteAllText(ExclusiveProjectList, string.Join("\r\n\r\n", ExclusiveProjects));
-            _declaration = RepositoryEvidenceWorkflow.Declaration("solution-coverage");
+            _declaration = EvidenceProducerCatalog.Declaration("solution-coverage");
             Writer = new EvidenceArtifactWriter(_declaration, TestPathUtils.PathUnder(_root, "artifacts"));
             var plan = new EvidencePlan("1", "policy", "digest", "diff", new("profile", EvidenceProfileScope.Targeted, [], [_declaration], []), [], [], "input");
             Context = new EvidenceProducerContext(plan, _declaration, TimeProvider.System, Writer);

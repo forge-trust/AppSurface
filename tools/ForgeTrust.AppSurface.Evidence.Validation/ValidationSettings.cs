@@ -19,6 +19,13 @@ internal sealed record ValidationSettings(
     string DotnetPath,
     string ScratchParent,
     string EvidenceDirectory,
-    long MaximumScratchBytes = 2L * 1024 * 1024 * 1024,
-    long MinimumFreeBytes = 1024L * 1024 * 1024,
-    ConsumerValidationOptions? Consumer = null);
+    long MaximumScratchBytes = ValidationSettings.DefaultMaximumScratchBytes,
+    long MinimumFreeBytes = ValidationSettings.DefaultMinimumFreeBytes,
+    ConsumerValidationOptions? Consumer = null)
+{
+    /// <summary>Default per-producer scratch budget: 2 GiB.</summary>
+    internal const long DefaultMaximumScratchBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>Default free-space floor: 1 GiB.</summary>
+    internal const long DefaultMinimumFreeBytes = 1024L * 1024 * 1024;
+}

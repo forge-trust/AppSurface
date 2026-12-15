@@ -29,22 +29,14 @@ internal static class ReleaseCliApp
             ConsoleOutputMode = options.OutputMode
         };
 
-        var commandTypes = context.EntryPointAssembly.GetTypes()
-            .Where(type => !type.IsAbstract && typeof(ICommand).IsAssignableFrom(type))
-            .ToArray();
+        var services = new ServiceCollection();
+        var commandTypes = services.AddCommands(context.EntryPointAssembly);
         var commandDescriptors = commandTypes
             .Select(CommandDescriptorResolver.GetRequiredDescriptor)
             .ToArray();
-        var services = new ServiceCollection();
         services.AddSingleton(context);
         services.AddSingleton(context.EnvironmentProvider);
         services.AddSingleton<IOptionSuggester, LevenshteinOptionSuggester>();
-
-        foreach (var commandType in commandTypes)
-        {
-            services.AddTransient(typeof(ICommand), commandType);
-            services.AddTransient(commandType);
-        }
 
         module.ConfigureServices(context, services);
         foreach (var customRegistration in options.CustomRegistrations)

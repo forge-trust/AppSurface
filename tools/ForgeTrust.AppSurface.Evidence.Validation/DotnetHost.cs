@@ -8,14 +8,14 @@ internal static class DotnetHost
     /// <summary>Resolves the explicit host or discovers one from <c>DOTNET_HOST_PATH</c> and then <c>PATH</c>.</summary>
     /// <param name="selected">An explicit absolute host path, or null to search the environment.</param>
     /// <returns>An absolute path to an existing host.</returns>
-    /// <exception cref="ArgumentException">The explicit path is invalid or no existing host can be found.</exception>
+    /// <exception cref="ValidationUsageException">The explicit path is invalid or no existing host can be found.</exception>
     /// <remarks>Relative and empty search entries use the invoking directory so the host stays valid in child working directories.</remarks>
     internal static string Resolve(string? selected)
     {
         if (selected is not null)
         {
             if (!Path.IsPathFullyQualified(selected) || !File.Exists(selected))
-                throw new ArgumentException("Select an absolute existing dotnet host.");
+                throw new ValidationUsageException("--dotnet must name an absolute existing dotnet host.");
             return selected;
         }
 
@@ -36,6 +36,6 @@ internal static class DotnetHost
                 return candidate;
         }
 
-        throw new ArgumentException("Could not locate dotnet; supply --dotnet with an absolute host path.");
+        throw new ValidationUsageException("Could not locate dotnet; supply --dotnet with an absolute host path.");
     }
 }

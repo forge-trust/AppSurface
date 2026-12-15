@@ -31,13 +31,19 @@ internal static class PackedProofProcess
     /// <param name="stage">Stage identifier used for the log's name and startup marker.</param>
     /// <param name="start">Command and caller-selected child environment from <see cref="CreateStartInfo"/>.</param>
     /// <param name="logPath">Path to the stage log within caller-owned output.</param>
-    /// <param name="cancellationToken">Cancels the owned command and joins cleanup before propagating.</param>
-    /// <param name="stageTimeout">Optional deadline in addition to the caller's cancellation.</param>
+    /// <param name="cancellationToken">
+    /// Prevents startup when already cancelled. For a running command, joins cleanup before propagating cancellation.
+    /// </param>
+    /// <param name="stageTimeout">
+    /// Optional deadline in addition to caller cancellation. Durations that truncate to zero milliseconds
+    /// cancel before writing a log or launching a process.
+    /// </param>
     /// <param name="recordExit">Optional callback for the process exit and any interrupted wait.</param>
     /// <param name="progress">Optional journal for the individually observed process and stream boundaries.</param>
     /// <param name="terminateProcess">Optional test override for termination, with the tree scope passed explicitly.</param>
     /// <param name="maximumCharactersPerStream">Maximum captured characters for each output stream.</param>
     /// <returns>The exit code, standard output and retained redacted log path, when available, after settlement.</returns>
+    /// <exception cref="OperationCanceledException">The caller cancels or the stage deadline elapses.</exception>
     /// <remarks>
     /// The retained redacted transcript is capped at the combined capture budget.
     /// A diagnostic I/O failure after a command failure preserves the original exception or exit code.
@@ -49,7 +55,14 @@ internal static class PackedProofProcess
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumCharactersPerStream);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (stageTimeout is { } limit) timeout.CancelAfter(limit);
+        if (stageTimeout is { } limit)
+        {
+            // CancelAfter truncates to whole milliseconds and queues even a zero-millisecond callback.
+            if ((long)limit.TotalMilliseconds == 0) timeout.Cancel();
+            else timeout.CancelAfter(limit);
+        }
+        timeout.Token.ThrowIfCancellationRequested();
+
         await File.WriteAllTextAsync(logPath, JsonSerializer.Serialize(new
         {
             stage,
