@@ -375,18 +375,22 @@ internal static class EvidenceReusePackageProof
 
         async Task<JsonElement> RunHostVariantAsync(string assemblyRoot, string fixtureStage, string runStage)
         {
-            var proofRoot = Path.Join(output, fixtureStage + "-proof");
+            var proofRoot = PathUtils.PathUnder(output, fixtureStage + "-proof");
             await PrepareGitAsync(proofRoot, runner, fixtureStage, token).ConfigureAwait(false);
-            await runner.RunSyntheticLocalAsync(runStage, runner.Dotnet, [Path.Join(assemblyRoot, "PackedHost.dll"), proofRoot, .. PreparedHostPackageIds],
+            var proofOutputPath = PathUtils.PathUnder(proofRoot, "host-proof.json");
+            await runner.RunSyntheticLocalAsync(runStage, runner.Dotnet,
+                [PathUtils.PathUnder(assemblyRoot, "PackedHost.dll"), proofOutputPath, .. PreparedHostPackageIds],
                 output, token, stageTimeout: HostRunTimeout).ConfigureAwait(false);
-            return await VerifyHostRunAsync(assemblyRoot, proofRoot, packages, token).ConfigureAwait(false);
+            return await VerifyHostRunAsync(assemblyRoot, proofOutputPath, packages, token).ConfigureAwait(false);
         }
     }
 
-    private static async Task<JsonElement> VerifyHostRunAsync(string assemblyRoot, string proofRoot,
+    private static async Task<JsonElement> VerifyHostRunAsync(string assemblyRoot, string proofOutputPath,
         IReadOnlyDictionary<string, PackageProof> packages, CancellationToken token)
     {
-        using var proof = ValidationProof.ReadJsonFile(PathUtils.PathUnder(proofRoot, "host-proof.json"), MaximumProofDocumentBytes, token);
+        var proofRoot = Path.GetDirectoryName(Path.GetFullPath(proofOutputPath))
+            ?? throw new ArgumentException("Host proof output must have a parent directory.", nameof(proofOutputPath));
+        using var proof = ValidationProof.ReadJsonFile(proofOutputPath, MaximumProofDocumentBytes, token);
         var data = proof.RootElement;
         Require(data.GetProperty("passed").GetBoolean() && data.GetProperty("firstFactoryCount").GetInt32() == 1
             && data.GetProperty("secondFactoryCount").GetInt32() == 0 && data.GetProperty("firstProducerRuns").GetInt32() == 1

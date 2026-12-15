@@ -13,8 +13,10 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 
-Check(args.Length > 1, "proof root and assembly IDs required");
-var root = Path.GetFullPath(args[0]);
+Check(args.Length > 1, "proof output path and assembly IDs required");
+var proofOutputPath = Path.GetFullPath(args[0]);
+var root = Path.GetDirectoryName(proofOutputPath)
+    ?? throw new ArgumentException("Proof output path must have a parent directory.", nameof(args));
 Check(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") is null, "synthetic local child only");
 var ids = args.Skip(1).ToArray();
 var assemblies = ids.Select(id => Assembly.Load(id)).Select(assembly => new
@@ -132,7 +134,7 @@ var hostProof = JsonSerializer.SerializeToNode(new
 var namedHostProofJson = JsonNode.Parse(EvidenceCanonicalJson.Serialize(namedHostProof))!.AsObject();
 foreach (var property in namedHostProofJson)
     hostProof.Add(property.Key, property.Value?.DeepClone());
-await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"),
+await File.WriteAllTextAsync(proofOutputPath,
     hostProof.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
 static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }

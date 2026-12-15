@@ -238,7 +238,9 @@ For every declared project, in declaration order:
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
 
-Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed, build servers off and English output.
+Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed and English output. Evaluation, restore, build, discovery, and execution use the same `--disable-build-servers`, `-nodeReuse:false`, `-tl:off`, and `--nologo` flags. Disabling build servers and node reuse reduces the chance that a child holds a redirected pipe open after the command exits.
+
+Evaluation and discovery require a complete output capture, even when the captured prefix is valid. Each stream has an 8 MiB limit. After the process exits, the runner waits up to 5 seconds for both pipes to close. An incomplete capture reports which limit was exceeded, or both when applicable, using fixed metadata. Child output from these failures stays out of receipts and diagnostics.
 
 ### Reasons
 
@@ -252,8 +254,8 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates `RunSettingsFilePath` or `VSTestSetting`. | Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
 | <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
-| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. | Run the printed command and fix the build errors. Rerunning unchanged cannot help. |
-| <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing exited non-zero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or exceeded 8 MiB (`OutputTooLarge`). | Run the printed listing command and compare its output with the documented shape. Rerunning unchanged can help only for a transient exit code. |
+| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
+| <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing failed to start or exited nonzero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or returned an incomplete capture. | Run the printed listing command and check the reported sub-reason. Rerunning unchanged can help after a transient exit failure or drain timeout. |
 | <a id="reason-runaborted"></a>`RunAborted` | `Failed` | The test host stopped, or the run exited non-zero without reporting a failed test. | The test host stopped without reporting a failed test; run the printed command to see why. Rerunning unchanged can help. |
 | <a id="reason-resultsmissingorstale"></a>`ResultsMissingOrStale` | `Unavailable` | The results file was missing, malformed, too large, or disagreed with its own counters. | The results file was missing, malformed or inconsistent. Rerunning unchanged can help. |
 | <a id="reason-emptydiscovery"></a>`EmptyDiscovery` | `Failed` | The project and filter select no test. | The project and filter select no test; correct the filter. Rerunning unchanged cannot help. |
@@ -282,7 +284,7 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | `projects[].executed` | Results that passed or failed. |
 | `projects[].passed`, `failed`, `skipped` | Results by outcome. Zero where a step never ran. |
 | `projects[].reason` | One of `ProjectNotFound`, `ToolchainUnavailable`, `MultiTargetUnsupported`, `RunSettingsUnsupported`, `UnsupportedRunner`, `RestoreFailed`, `BuildFailed`, `DiscoveryFailed`, `RunAborted`, `ResultsMissingOrStale`, `EmptyDiscovery`, `BelowMinimum`, `AmbiguousIdentity`, `MissingResult`, `UnexpectedResult`, `TestsFailed`, `TestsSkipped`, `Complete`, `DeadlineExceeded`, `NotRun`. |
-| `projects[].subReason` | `ExitCode`, `ListingShapeUnrecognized` or `OutputTooLarge` for `DiscoveryFailed`; otherwise `null`. |
+| `projects[].subReason` | A diagnostic code for incomplete evaluation output (`BuildFailed`) or a discovery failure (`DiscoveryFailed`). Incomplete captures use `OutputTooLarge` for a byte limit, `OutputDrainTimedOut` for a post-exit drain deadline, or `OutputTooLargeAndDrainTimedOut` for both. Other discovery failures use `ExitCode` or `ListingShapeUnrecognized`. Outcomes without a sub-reason use `null`. |
 
 A passing receipt:
 

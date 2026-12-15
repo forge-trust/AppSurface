@@ -15,8 +15,15 @@ internal sealed record ChildProcessRequest(string FileName, IReadOnlyList<string
 /// <param name="ExitCode">Process exit code.</param>
 /// <param name="StandardOutput">Captured standard output, at most the capture cap.</param>
 /// <param name="StandardError">Captured standard error, at most the capture cap.</param>
-/// <param name="OutputTruncated">True when either stream reached the capture cap or was abandoned at the drain bound.</param>
-internal sealed record ChildProcessResult(bool Started, int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated);
+/// <param name="OutputLimitExceeded">True when either captured stream exceeded the byte limit.</param>
+/// <param name="OutputDrainTimedOut">True when the output pipes did not finish draining within the post-exit deadline.</param>
+internal sealed record ChildProcessResult(
+    bool Started, int ExitCode, string StandardOutput, string StandardError,
+    bool OutputLimitExceeded = false, bool OutputDrainTimedOut = false)
+{
+    /// <summary>Gets whether either output stream may be incomplete.</summary>
+    public bool OutputIncomplete => OutputLimitExceeded || OutputDrainTimedOut;
+}
 
 /// <summary>Starts child processes for the preview <c>test</c> producer.</summary>
 internal interface IChildProcessRunner
@@ -46,7 +53,7 @@ internal interface IChildProcessRunner
 /// </remarks>
 internal sealed class BoundedChildProcessRunner : IChildProcessRunner
 {
-    /// <summary>Maximum bytes captured per stream, 8 MiB. Reaching it marks the result truncated.</summary>
+    /// <summary>Maximum bytes captured per stream, 8 MiB. Additional bytes mark the result incomplete.</summary>
     public const int MaximumCapturedBytesPerStream = 8 * 1024 * 1024;
 
     /// <summary>Environment applied to every child so output is English, quiet, and free of build servers.</summary>
@@ -106,7 +113,7 @@ internal sealed class BoundedChildProcessRunner : IChildProcessRunner
         }
         catch (Exception exception) when (exception is Win32Exception or FileNotFoundException or DirectoryNotFoundException)
         {
-            return new ChildProcessResult(false, -1, string.Empty, string.Empty, false);
+            return new ChildProcessResult(false, -1, string.Empty, string.Empty);
         }
 
         process.StandardInput.Close();
@@ -131,12 +138,15 @@ internal sealed class BoundedChildProcessRunner : IChildProcessRunner
         // Cancellation can arrive after the child exits and during the drain; honor it so the caller never treats a
         // cancelled step as a completed one.
         cancellationToken.ThrowIfCancellationRequested();
+        var output = standardOutput.GetSnapshot();
+        var error = standardError.GetSnapshot();
         return new ChildProcessResult(
             true,
             process.ExitCode,
-            standardOutput.GetText(),
-            standardError.GetText(),
-            !drained || standardOutput.Truncated || standardError.Truncated);
+            output.Text,
+            error.Text,
+            OutputLimitExceeded: output.LimitExceeded || error.LimitExceeded,
+            OutputDrainTimedOut: !drained);
     }
 
     private async Task<bool> DrainAsync(Task drain)
@@ -162,7 +172,7 @@ internal sealed class BoundedChildProcessRunner : IChildProcessRunner
         private readonly MemoryStream _buffer = new();
         private readonly object _sync = new();
 
-        public bool Truncated { get; private set; }
+        private bool _limitExceeded;
 
         public async Task ReadAsync(Stream stream)
         {
@@ -177,7 +187,7 @@ internal sealed class BoundedChildProcessRunner : IChildProcessRunner
                         var room = MaximumCapturedBytesPerStream - (int)_buffer.Length;
                         if (read > room)
                         {
-                            Truncated = true;
+                            _limitExceeded = true;
                         }
 
                         if (room > 0)
@@ -193,11 +203,11 @@ internal sealed class BoundedChildProcessRunner : IChildProcessRunner
             }
         }
 
-        public string GetText()
+        public (string Text, bool LimitExceeded) GetSnapshot()
         {
             lock (_sync)
             {
-                return Encoding.UTF8.GetString(_buffer.GetBuffer(), 0, (int)_buffer.Length);
+                return (Encoding.UTF8.GetString(_buffer.GetBuffer(), 0, (int)_buffer.Length), _limitExceeded);
             }
         }
     }

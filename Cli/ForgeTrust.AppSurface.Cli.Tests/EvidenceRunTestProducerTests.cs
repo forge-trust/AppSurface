@@ -175,6 +175,32 @@ public sealed class EvidenceRunTestProducerTests
     }
 
     [Fact]
+    public async Task IncompleteEvaluation_ShouldRecordTheCaptureFailureInTheReceiptAndGitHubSummary()
+    {
+        using var fixture = Fixture.Create();
+        var summaryPath = TestPathUtils.PathUnder(fixture.Root, "step-summary.md");
+        fixture.StepSummaryPath = summaryPath;
+        var result = new ChildProcessResult(true, 0,
+            """{ "Properties": { "TargetFramework": "net10.0" } }""", HiddenTestName, OutputDrainTimedOut: true);
+        var source = new DotnetCliTestRunSource(new EvaluationRunner(result), "dotnet", "Release");
+
+        var exception = await Assert.ThrowsAsync<CommandException>(() => fixture.RunAsync(source: source));
+
+        Assert.StartsWith("ASEVD211", exception.Message, StringComparison.Ordinal);
+        var receiptPath = TestPathUtils.PathUnder(fixture.Output, "artifacts", ProducerId, TestEvidenceProducer.ReceiptRelativePath);
+        using var receipt = JsonDocument.Parse(await File.ReadAllBytesAsync(receiptPath));
+        Assert.Equal(1, receipt.RootElement.GetProperty("schemaVersion").GetInt32());
+        var project = Assert.Single(receipt.RootElement.GetProperty("projects").EnumerateArray());
+        Assert.Equal("BuildFailed", project.GetProperty("reason").GetString());
+        Assert.Equal("OutputDrainTimedOut", project.GetProperty("subReason").GetString());
+        var summary = await File.ReadAllTextAsync(summaryPath);
+        Assert.Contains("| tests/A/A.csproj | 0 | 0 | 0 | 0 | 0 | BuildFailed/OutputDrainTimedOut |", summary, StringComparison.Ordinal);
+        var error = fixture.Console.ReadErrorString();
+        Assert.Contains("The post-exit output drain timed out.", error, StringComparison.Ordinal);
+        fixture.AssertNoHiddenName(summary + error + fixture.Console.ReadOutputString());
+    }
+
+    [Fact]
     public async Task UnknownKind_ShouldStayUnavailableWithTheExistingMessage()
     {
         using var fixture = Fixture.Create(kind: "browser-e2e");
@@ -619,7 +645,7 @@ public sealed class EvidenceRunTestProducerTests
             return File.WriteAllBytesAsync(PolicyPath, json);
         }
 
-        public async Task RunAsync(string? configuration = null, bool lockedMode = false)
+        public async Task RunAsync(string? configuration = null, bool lockedMode = false, ITestRunSource? source = null)
         {
             var command = new EvidenceRunCommand(new EvidenceCliWorkflow(new EvidencePlanner()), CoverageEvidenceProducerTests.CreateUnusedProducer())
             {
@@ -633,7 +659,7 @@ public sealed class EvidenceRunTestProducerTests
                 TestProducerFactory = (id, options) =>
                 {
                     TestProducerOptions = options;
-                    return new TestEvidenceProducer(id, options with { ScratchRoot = TestPathUtils.PathUnder(Root, "scratch") }, Source);
+                    return new TestEvidenceProducer(id, options with { ScratchRoot = TestPathUtils.PathUnder(Root, "scratch") }, source ?? Source);
                 },
             };
             await command.ExecuteAsync(Console);
@@ -658,6 +684,15 @@ public sealed class EvidenceRunTestProducerTests
         {
             Console.Dispose();
             _directory.Dispose();
+        }
+    }
+
+    private sealed class EvaluationRunner(ChildProcessResult result) : IChildProcessRunner
+    {
+        public Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
+        {
+            Assert.Equal("msbuild", request.Arguments[0]);
+            return Task.FromResult(result);
         }
     }
 
