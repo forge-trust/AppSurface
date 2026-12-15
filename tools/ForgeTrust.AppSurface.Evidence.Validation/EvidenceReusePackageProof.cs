@@ -341,7 +341,7 @@ internal static class EvidenceReusePackageProof
         IReadOnlyDictionary<string, string> assemblyHashes, CancellationToken token)
     {
         var results = new List<AssemblyProof>(assemblyHashes.Count);
-        foreach (var id in EvidenceReusePackageAdmission.BundledToolPackageIds)
+        foreach (var id in assemblyHashes.Keys.Where(id => id != ToolId).Prepend(ToolId))
         {
             var actual = PathUtils.PathUnder(root, id + ".dll");
             var expected = assemblyHashes[id];
@@ -354,13 +354,14 @@ internal static class EvidenceReusePackageProof
     private static async Task<object> ProveHostAsync(string output, string version,
         IReadOnlyDictionary<string, PackageProof> packages, ProofRunner runner, CancellationToken token)
     {
-        var app = Path.Join(output, "host-app");
+        var app = PathUtils.PathUnder(output, "host-app");
         Directory.CreateDirectory(app);
-        var project = Path.Join(app, "PackedHost.csproj");
-        var fixture = Path.Join(AppContext.BaseDirectory, "fixtures", "packed-host");
-        var projectTemplate = await File.ReadAllTextAsync(Path.Join(fixture, "PackedHost.csproj.template"), token).ConfigureAwait(false);
+        var project = PathUtils.PathUnder(app, "PackedHost.csproj");
+        var fixture = PathUtils.PathUnder(AppContext.BaseDirectory, "fixtures", "packed-host");
+        var projectTemplate = await File.ReadAllTextAsync(PathUtils.PathUnder(fixture, "PackedHost.csproj.template"), token).ConfigureAwait(false);
         await File.WriteAllTextAsync(project, projectTemplate.Replace("CANDIDATE_VERSION", version, StringComparison.Ordinal), token).ConfigureAwait(false);
-        File.Copy(Path.Join(fixture, "Program.cs"), Path.Join(app, "Program.cs"));
+        File.Copy(PathUtils.PathUnder(fixture, "Program.cs"), PathUtils.PathUnder(app, "Program.cs"));
+        File.Copy(PathUtils.PathUnder(fixture, "PackedHostProof.cs"), PathUtils.PathUnder(app, "PackedHostProof.cs"));
         await runner.RunAsync("host-restore", runner.Dotnet, ["restore", project, "--configfile", Path.Join(output, "NuGet.Config"), "--use-lock-file"], output, token).ConfigureAwait(false);
         await VerifyAssetsAsync(Path.Join(app, "obj", "project.assets.json"), packages, runner.Packages, token).ConfigureAwait(false);
         await runner.RunAsync("host-build", runner.Dotnet, ["build", project, "--no-restore", "-c", "Release", "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false", "-warnaserror"], output, token).ConfigureAwait(false);
@@ -374,23 +375,28 @@ internal static class EvidenceReusePackageProof
 
         async Task<JsonElement> RunHostVariantAsync(string assemblyRoot, string fixtureStage, string runStage)
         {
-            var proofRoot = Path.Join(output, fixtureStage + "-proof");
+            var proofRoot = PathUtils.PathUnder(output, fixtureStage + "-proof");
             await PrepareGitAsync(proofRoot, runner, fixtureStage, token).ConfigureAwait(false);
-            await runner.RunSyntheticLocalAsync(runStage, runner.Dotnet, [Path.Join(assemblyRoot, "PackedHost.dll"), proofRoot, .. PreparedHostPackageIds],
+            var proofOutputPath = PathUtils.PathUnder(proofRoot, "host-proof.json");
+            await runner.RunSyntheticLocalAsync(runStage, runner.Dotnet,
+                [PathUtils.PathUnder(assemblyRoot, "PackedHost.dll"), proofOutputPath, .. PreparedHostPackageIds],
                 output, token, stageTimeout: HostRunTimeout).ConfigureAwait(false);
-            return await VerifyHostRunAsync(assemblyRoot, proofRoot, packages, token).ConfigureAwait(false);
+            return await VerifyHostRunAsync(assemblyRoot, proofOutputPath, packages, token).ConfigureAwait(false);
         }
     }
 
-    private static async Task<JsonElement> VerifyHostRunAsync(string assemblyRoot, string proofRoot,
+    private static async Task<JsonElement> VerifyHostRunAsync(string assemblyRoot, string proofOutputPath,
         IReadOnlyDictionary<string, PackageProof> packages, CancellationToken token)
     {
-        using var proof = ValidationProof.ReadJsonFile(PathUtils.PathUnder(proofRoot, "host-proof.json"), MaximumProofDocumentBytes, token);
+        var proofRoot = Path.GetDirectoryName(Path.GetFullPath(proofOutputPath))
+            ?? throw new ArgumentException("Host proof output must have a parent directory.", nameof(proofOutputPath));
+        using var proof = ValidationProof.ReadJsonFile(proofOutputPath, MaximumProofDocumentBytes, token);
         var data = proof.RootElement;
         Require(data.GetProperty("passed").GetBoolean() && data.GetProperty("firstFactoryCount").GetInt32() == 1
             && data.GetProperty("secondFactoryCount").GetInt32() == 0 && data.GetProperty("firstProducerRuns").GetInt32() == 1
             && data.GetProperty("secondProducerRuns").GetInt32() == 0 && data.GetProperty("cleanedApplications").GetInt32() == 1,
             "prepared-real-http-and-selective-startup");
+        await VerifyNamedHostRunAsync(data, proofRoot, token).ConfigureAwait(false);
         var assemblies = data.GetProperty("assemblies").EnumerateArray().ToArray();
         var assemblyIds = assemblies.Select(assembly => assembly.GetProperty("name").GetString()!).ToArray();
         Require(assemblies.Length == PreparedHostPackageIds.Count
@@ -408,6 +414,25 @@ internal static class EvidenceReusePackageProof
         _ = VerifyPackageClosure(deps.RootElement.GetProperty("libraries"), packages,
             "published-host-exact-package-closure", "published-host-package-only-deps");
         return data.Clone();
+    }
+
+    /// <summary>Checks the packed host's named claim, its retained artifact, and reuse in the path-selected run.</summary>
+    /// <param name="data">The bounded host proof document.</param>
+    /// <param name="proofRoot">The separately owned directory containing the host run outputs.</param>
+    /// <param name="token">Cancellation token for the retained artifact check.</param>
+    internal static async Task VerifyNamedHostRunAsync(JsonElement data, string proofRoot, CancellationToken token)
+    {
+        var packedProof = PackedHostProof.Read(data);
+        var named = packedProof.FirstPlan;
+        var fresh = packedProof.FirstManifest;
+        Require(named.ContractVersion == EvidenceContractVersions.V12 && named.RequestedProfileId == "local"
+            && EvidenceManifestBuilder.VerifyForGate(named, fresh), "prepared-named-plan-gate");
+        Require(packedProof.SecondVersion == EvidenceContractVersions.V11
+            && packedProof.SecondOriginManifestDigest == fresh.ManifestDigest, "prepared-cross-selection-reuse");
+        var producer = fresh.ProducerResults.Single();
+        var custodyPath = (packedProof.FirstArtifactDirectory ?? string.Empty).Split('/');
+        Require(await EvidenceArtifactFileValidation.CheckUnderRootAsync(PathUtils.PathUnder(proofRoot, "first"), custodyPath,
+            producer.Artifacts!.Single(), token).ConfigureAwait(false) == EvidenceArtifactFileStatus.Valid, "prepared-named-retained-artifact");
     }
 
     private static IReadOnlyList<PackageProof> VerifyPackageClosure(JsonElement libraries,
