@@ -32,9 +32,40 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json
 | `run` | Runs selected built-in `coverage`, [scoped coverage](#scoped-patch-coverage) and preview [`test`](#test-producer-preview) evidence one producer at a time, writes a canonical plan/manifest/summary, and writes a GitHub step summary when available. Once the new plan passes validation, the command deletes the earlier manifest, summary and the selected `test` and scoped coverage producers' artifact directories before starting producers, so a cancelled rerun cannot leave an old passing manifest or receipt behind. Consumer-owned browser/E2E or resource-backed producers run through the separate Aspire EvidenceHost package. |
 | `verify` | Recomputes binding and digest verification and checks every manifest-listed artifact on disk, without running any producer. See [Verifying evidence](#verifying-evidence). |
 
+The `explain` summary labels a profile as an `explicit no-evidence profile` only when it declares no resources, producers, or obligations. A profile with resources or producers and no obligations still lists those requirements and shows `Obligations: none`.
+
+Both `explain` and `run` write `evidence-summary.json` beneath the selected output directory using the [Core path helper](../../ForgeTrust.AppSurface.Core/README.md#path-utilities).
+
+For [changed-path planning](../ForgeTrust.AppSurface.Evidence.Planner/README.md#minimal-use), `--diff-file` captures the patch bytes and their digest once for planning and later coverage checks. CLI admission and plan resolution share one changed-path parse. Malformed UTF-8 reports `ASEVD136`, including when a diff is the only selector. An input with no changed paths reports `ASEVD207` when no explicit paths are supplied. With explicit paths, an empty or whitespace-only diff reports `ASEVD101`. Omit `--diff-file` to plan from explicit paths alone.
+
+### Named profile selector
+
+`explain` and `run` accept `--profile <id>` to select one declaration directly from the supplied trusted policy. The ID match is exact and case-sensitive, and the selected declaration is used as written. The selector does not read or infer a diff, evaluate path rules, apply fallback, or combine profiles. If `--profile` is absent, existing changed-path selection remains in effect.
+
+```bash
+appsurface evidence explain --policy .github/evidence.policy.json --profile full-suite --output "$EXPECTED_DIR"
+appsurface evidence run --policy .github/evidence.policy.json --profile full-suite --solution ForgeTrust.AppSurface.slnx --output "$RUN_DIR"
+```
+
+`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD222` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Supply `--profile` once. Repeated options use `ASEVD221`, including when one occurrence has no value or the command route is supplied as one argument. Option names are case-insensitive and profile IDs are exact and case-sensitive. Blank or malformed IDs use `ASEVD121`. An unknown exact ID uses `ASEVD162`. A selected profile that requires patch-bound coverage, including [scoped patch coverage](#scoped-patch-coverage), fails as `ASEVD163` during planning. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
+
+Named planning validates the built-in `coverage` kind case-insensitively in every profile. Invalid execution options report `ASEVD129` through `ASEVD131`, and invalid artifact retention reports `ASEVD132`. A built-in coverage declaration with neither a gate nor a scope reports `ASEVD164`. Correct the policy before generating the expected plan or starting a run.
+
+The named `explain` summary shows overall thresholds for built-in `coverage` producers. Custom producers appear in the required producer list and a [consumer-owned EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) owns their execution.
+
+### Named-profile compatibility
+
+Upgrade the producer CLI, standalone verifiers, and prepared hosts to the same coordinated package version before enabling named runs. In the source CLI fixture, `0.2.0-preview.15` rejected a generated 1.2 bundle with `ASEVD203`, and the 1.1-capable verifier built at `48395083` rejected it with `ASEVD209`. Both exited nonzero with the adjacent plan and with an explicit `--plan`. The [packed compatibility proof](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof) exercises the same reader boundary with the installed candidate.
+
 Policy, plan, and manifest inputs use the shared [bounded JSON reader](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#bounded-json-input). The CLI counts up to 20 MiB per input before parsing and rejects malformed or ambiguous documents. Invalid or unreadable policy input reports `ASEVD205`. Invalid or unreadable plan and manifest input reports `ASEVD209`. These errors omit JSON content and raw reader messages. Missing or invalid input paths report `ASEVD204` for policy and `ASEVD208` for plans and manifests.
 
 The CLI also checks generated plans and manifests against the same 20 MiB verification limit before writing them. A plan can be larger than its policy because it contains both the selected profile and the policy snapshot. `explain` and `run` report `ASEVD217` if the plan exceeds the limit. `run` rejects an oversized plan before retiring earlier output or starting producers. It reports the same code if the resulting manifest exceeds the limit. Shorten descriptive policy text, changed-path inputs, or diagnostics and rerun.
+
+### Reusing a run output directory
+
+After validating the new plan, `run` retires the earlier manifest and summary before publishing the plan or starting producers. The same step removes output under `artifacts/` for the selected [test](#test-producer-preview) and [scoped coverage](#scoped-patch-coverage) producers. Until a replacement manifest is written, `verify` reports a missing manifest (`ASEVD208`). Use a separate `--output` directory to retain an earlier run.
+
+The CLI checks `artifacts/` and every selected producer directory before deleting any output. If one is a symbolic link or reparse point, the run exits with `ASEVD216` and preserves the earlier output. These link checks cover the artifact directories. Choose a trusted `--output` directory and trusted parent directories.
 
 ## Doctor preflight
 
@@ -207,7 +238,9 @@ For every declared project, in declaration order:
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
 
-Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed, build servers off and English output.
+Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed and English output. Evaluation, restore, build, discovery, and execution use the same `--disable-build-servers`, `-nodeReuse:false`, `-tl:off`, and `--nologo` flags. Disabling build servers and node reuse reduces the chance that a child holds a redirected pipe open after the command exits.
+
+Evaluation and discovery require a complete output capture, even when the captured prefix is valid. Each stream has an 8 MiB limit. After the process exits, the runner waits up to 5 seconds for both pipes to close. An incomplete capture reports which limit was exceeded, or both when applicable, using fixed metadata. Child output from these failures stays out of receipts and diagnostics.
 
 ### Reasons
 
@@ -221,8 +254,8 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates `RunSettingsFilePath` or `VSTestSetting`. | Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
 | <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
-| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. | Run the printed command and fix the build errors. Rerunning unchanged cannot help. |
-| <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing exited non-zero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or exceeded 8 MiB (`OutputTooLarge`). | Run the printed listing command and compare its output with the documented shape. Rerunning unchanged can help only for a transient exit code. |
+| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
+| <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing failed to start or exited nonzero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or returned an incomplete capture. | Run the printed listing command and check the reported sub-reason. Rerunning unchanged can help after a transient exit failure or drain timeout. |
 | <a id="reason-runaborted"></a>`RunAborted` | `Failed` | The test host stopped, or the run exited non-zero without reporting a failed test. | The test host stopped without reporting a failed test; run the printed command to see why. Rerunning unchanged can help. |
 | <a id="reason-resultsmissingorstale"></a>`ResultsMissingOrStale` | `Unavailable` | The results file was missing, malformed, too large, or disagreed with its own counters. | The results file was missing, malformed or inconsistent. Rerunning unchanged can help. |
 | <a id="reason-emptydiscovery"></a>`EmptyDiscovery` | `Failed` | The project and filter select no test. | The project and filter select no test; correct the filter. Rerunning unchanged cannot help. |
@@ -251,7 +284,7 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | `projects[].executed` | Results that passed or failed. |
 | `projects[].passed`, `failed`, `skipped` | Results by outcome. Zero where a step never ran. |
 | `projects[].reason` | One of `ProjectNotFound`, `ToolchainUnavailable`, `MultiTargetUnsupported`, `RunSettingsUnsupported`, `UnsupportedRunner`, `RestoreFailed`, `BuildFailed`, `DiscoveryFailed`, `RunAborted`, `ResultsMissingOrStale`, `EmptyDiscovery`, `BelowMinimum`, `AmbiguousIdentity`, `MissingResult`, `UnexpectedResult`, `TestsFailed`, `TestsSkipped`, `Complete`, `DeadlineExceeded`, `NotRun`. |
-| `projects[].subReason` | `ExitCode`, `ListingShapeUnrecognized` or `OutputTooLarge` for `DiscoveryFailed`; otherwise `null`. |
+| `projects[].subReason` | A diagnostic code for incomplete evaluation output (`BuildFailed`) or a discovery failure (`DiscoveryFailed`). Incomplete captures use `OutputTooLarge` for a byte limit, `OutputDrainTimedOut` for a post-exit drain deadline, or `OutputTooLargeAndDrainTimedOut` for both. Other discovery failures use `ExitCode` or `ListingShapeUnrecognized`. Outcomes without a sub-reason use `null`. |
 
 A passing receipt:
 
@@ -322,9 +355,8 @@ Tested on 2026-11-22 with released CLI 0.2.0-preview.14 against a CLI that knows
 - Identity is the printed name, so two different tests that swap one name between the listing and the run are not detected.
 - A property supplied only by a restored package's build files is not seen by the evaluation step. A package that switches the runner still fails closed at the listing; a package that supplies a run-settings file would not be detected.
 - `run` builds and executes repository code with the caller's environment, and writes build output into the working tree. Do not run it beside another build of the same project. Producers run one at a time.
-- `run` deletes the earlier manifest, summary and the selected `test` producers' artifact directories before it starts. After a cancelled rerun, `verify` reports a missing manifest (`ASEVD208`).
+- See [reusing a run output directory](#reusing-a-run-output-directory) for artifact cleanup before reruns.
 - A resource-backed profile that selects a `test` producer is rejected with `ASEVD214`. Two artifact-writing producers whose ids differ only by case are rejected with `ASEVD215`.
-- `run` refuses to start with `ASEVD216` when the `artifacts` directory or a `test` producer's directory under it is a symbolic link, because retiring earlier outputs would delete through the link. It checks every such directory before it deletes anything. It does not check the `--output` directory itself or its parents. Only `test` producers' artifact directories are retired.
 - The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path. The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
 
 Profiles that select the preview test producer require a fresh CLI run (`ASEVD219`). Omit `--reuse` for these profiles.
@@ -423,11 +455,13 @@ appsurface evidence verify TestResults/evidence/evidence-manifest.json [--plan <
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--plan` | `evidence-plan.json` beside the manifest | The resolved plan the manifest must bind to. |
+| `--plan` | `evidence-plan.json` beside the manifest when omitted | The resolved plan the manifest must bind to. A supplied option requires a nonblank path. |
 | `--artifact-root` | the `artifacts` directory beside the manifest for the preview test producer | Explicit directory holding one subdirectory per producer id. |
 | `--for-gate` | off | Require a gate-eligible claim in addition to checking integrity. |
 
 `verify` re-resolves the policy snapshot inside the plan, compares digests, and then runs the shared [artifact file check](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#retained-artifact-check) for every artifact a producer result lists. For a CLI coverage run with receipt custody, the default uses the [coverage custody layout](../../guides/evidence-reuse.md#coverage-report-custody) beside the manifest. Keep the whole run directory together when moving it. A manifest that lists no artifacts never touches the artifact root.
+
+In a [protected named-profile gate](../../guides/evidencehost-cookbook.md#named-full-runs-on-protected-main), generate the expected plan independently from the producer output using the same captured trusted checkout, policy, and configured profile ID. Run `verify` with that plan and `--for-gate`. A blank `--plan` fails with `ASEVD208` before any bundle files are opened. The expected plan binds the selected obligations. CI must separately bind the checkout SHA, workflow run, attempt, and exact uploaded artifact ID. A valid manifest for another profile, policy, or path-selected run does not satisfy that expected plan.
 
 | Code | Meaning | Next action |
 | --- | --- | --- |

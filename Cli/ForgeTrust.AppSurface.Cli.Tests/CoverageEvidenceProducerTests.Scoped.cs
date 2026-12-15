@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Cli;
@@ -122,7 +121,7 @@ public sealed partial class CoverageEvidenceProducerTests
         using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered);
         var bytes = Encoding.UTF8.GetBytes("@@ -0,0 +1 @@\n+no file header\n");
 
-        var result = await fixture.RunAsync(new EvidenceDiffSnapshot(bytes, "bad.diff", Convert.ToHexString(SHA256.HashData(bytes))));
+        var result = await fixture.RunAsync(new EvidenceDiffSnapshot(bytes, "bad.diff"));
 
         Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
         using var receipt = fixture.ReadReceipt();
@@ -308,7 +307,7 @@ public sealed partial class CoverageEvidenceProducerTests
     {
         var body = string.Concat(Enumerable.Range(1, addedLines).Select(static line => $"+line {line}\n"));
         var bytes = Encoding.UTF8.GetBytes($"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{addedLines} @@\n{body}");
-        return new EvidenceDiffSnapshot(bytes, "scoped.diff", Convert.ToHexString(SHA256.HashData(bytes)));
+        return new EvidenceDiffSnapshot(bytes, "scoped.diff");
     }
 
     private sealed class ScopedFixture : IDisposable

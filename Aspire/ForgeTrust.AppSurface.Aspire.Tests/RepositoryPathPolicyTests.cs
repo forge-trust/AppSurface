@@ -1081,6 +1081,38 @@ public sealed class RepositoryPathPolicyTests
         AssertExitCode(await repository.RunPullRequestAsync(), 0);
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 2)]
+    public async Task Operation_RescansForGlobalJsonOnlyWhenItCanChangeTheCompiler(bool changesOtherSettings, int expected)
+    {
+        var sdk = await RunProcessAsync(TestDotnetHost.ResolveExisting(), ["--version"],
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory));
+        AssertExitCode(sdk, 0);
+        var version = sdk.StandardOutput.Trim();
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            ["global.json"] = JsonSerializer.Serialize(new { sdk = new { version, rollForward = "disable" } }),
+            ["unrelated/Unrelated.csproj"] = CompilerContextMustNotBuild,
+            ["unrelated/Anchor.cs"] = "internal static class Anchor { }"
+        });
+        var selection = new { version, rollForward = "patch" };
+        await repository.CreateBranchAsync("sdk-roll-forward", new Dictionary<string, string>
+        {
+            ["global.json"] = changesOtherSettings
+                ? JsonSerializer.Serialize(new { sdk = selection, test = new { runner = "VSTest" } })
+                : JsonSerializer.Serialize(new { sdk = selection }),
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, expected);
+        Assert.Equal(!changesOtherSettings,
+            result.Output.Contains("SDK selection is unchanged by global.json", StringComparison.Ordinal));
+        Assert.Equal(changesOtherSettings,
+            result.Output.Contains("Path policy selected an unrelated project.", StringComparison.Ordinal));
+    }
+
     private const string CompilerContextMustNotBuild = """
         <Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -1231,6 +1263,7 @@ public sealed class RepositoryPathPolicyTests
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
+                ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
                 [path] = source,
                 ["tools/Fixture.Generators/Fixture.Generators.csproj"] = """
                     <Project Sdk="Microsoft.NET.Sdk">

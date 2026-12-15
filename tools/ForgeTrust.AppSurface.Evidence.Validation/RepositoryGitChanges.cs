@@ -182,10 +182,14 @@ internal sealed class RepositoryGitChanges
         return new(pinnedCommit, result);
     }
 
+    /// <summary>Reads a committed blob exactly as a materialized snapshot contains it.</summary>
+    internal static Task<byte[]> ReadPathPolicyBlobBytesAsync(string repository, string commit, string path, CancellationToken ct) =>
+        GitBytes(repository, ct, "--no-replace-objects", "cat-file", "blob", Commit(commit) + ":" + ValidatePath(path));
+
     /// <summary>Reads a committed text blob as UTF-8 or a BOM-marked Unicode encoding.</summary>
     internal static async Task<string> ReadPathPolicyBlobAsync(string repository, string commit, string path, CancellationToken ct)
     {
-        var bytes = await GitBytes(repository, ct, "--no-replace-objects", "cat-file", "blob", Commit(commit) + ":" + ValidatePath(path));
+        var bytes = await ReadPathPolicyBlobBytesAsync(repository, commit, path, ct);
         var (encoding, offset) = bytes switch
         {
             [0xff, 0xfe, 0, 0, ..] => (new UTF32Encoding(false, true, true), 4),

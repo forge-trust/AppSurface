@@ -199,7 +199,7 @@ public sealed class EvidenceReuseCommandTests
             await workflow.WriteManifestAsync(manifest, output, CancellationToken.None);
 
             const string informationalNextAction = "Local reused evidence is complete for this invocation, but it is informational and cannot satisfy a gate. Run fresh evidence for gate admission.";
-            Assert.Contains(informationalNextAction, EvidenceCliWorkflow.FormatSummary(manifest), StringComparison.Ordinal);
+            Assert.Contains(informationalNextAction, EvidenceSummaryFormatter.FormatSummary(manifest), StringComparison.Ordinal);
             using (var summary = JsonDocument.Parse(await File.ReadAllBytesAsync(Path.Combine(output, "evidence-summary.json"))))
                 Assert.Equal(informationalNextAction, summary.RootElement.GetProperty("next").GetString());
 

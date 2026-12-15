@@ -42,7 +42,7 @@ internal sealed record TestEvidenceProducerOptions(string RepositoryRoot)
 /// <param name="MinimumTests">The effective minimum.</param>
 /// <param name="Counts">Counts; zero where a step never ran.</param>
 /// <param name="Reason">The single reason.</param>
-/// <param name="SubReason">Detail for <see cref="TestRunReason.DiscoveryFailed"/>.</param>
+/// <param name="SubReason">Stable code for a discovery failure or incomplete evaluation output, when applicable. Included in the receipt.</param>
 /// <param name="Phase">The phase that decided the reason: <c>preflight</c>, a step phase, <c>reconcile</c> or <c>deadline</c>.</param>
 /// <param name="Command">The exact command of the deciding step, for the rerun hint; empty when no process decided it.</param>
 /// <param name="Detail">Short operator detail free of child output.</param>
