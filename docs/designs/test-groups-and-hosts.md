@@ -850,6 +850,16 @@ One run per arm, on a machine with a load average above 55 from other sessions.
 - If a release must go out in between, `Group` takes the next version after 1.2.
 - T6 is built on top of #967, which also changes `EvidencePlanner.cs`.
 
+### After merging main at 343d13ad (2026-12-15)
+
+- #967 is merged and no release has been tagged since `v0.2.0-preview.15`, so `Group` can still share contract 1.2.
+- **A collection was split across hosts.** Main added the `Candidate packaging` collection over three classes that share the checkout's package build outputs. Two were in different hosts and one was untagged. All three now run in one new host, `candidate-packaging`. Nothing in the earlier contract would have caught this.
+- **New guard.** `TestHostContract.FindCollectionProblems` fails for any collection split across hosts unless the project names it as process-local. Named today: `CoverageGate process state` (Cli.Tests), `Evidence coverage fan-in producer` and `Native evidence program` (Aspire.Tests). Each was judged by reading what its tests change (environment variables, static seams, current directory); that judgement is a reading of the code, not a proof.
+- The group lists 171 names, identical to the three selector rows; with the shared rows it matches CI's `lifecycle-cli` filter (1,992 names each).
+- The readiness notes above still hold, but the line numbers moved: #982 put producer registration in `RepositoryEvidenceWorkflow.cs:273` and `EvidenceProducerCatalog.cs:67`, and `ResolveScope` at `RepositoryEvidenceWorkflow.cs:475`.
+- Not rerun after this merge: the full executed-count check with hosts, including the new `candidate-packaging` host's effect on Aspire.Tests wall time.
+- Builds needed `-p:UseSharedCompilation=false`: a compiler server left by another session could not write this worktree's `obj` files.
+
 ## GSTACK REVIEW REPORT
 
 | Review | Trigger | Why | Runs | Status | Findings |
