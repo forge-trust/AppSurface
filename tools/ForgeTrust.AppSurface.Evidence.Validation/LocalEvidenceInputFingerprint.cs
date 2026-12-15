@@ -87,8 +87,11 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="inputs">The repository and selected validation inputs.</param>
     /// <param name="settlement">Tracks cleanup of the bounded SDK and Git probes.</param>
     /// <param name="cancellationToken">Cancels input discovery.</param>
+    /// <param name="probeCommand">Optional runner for the SDK and NuGet identity commands.</param>
     /// <returns>The captured execution inputs and any reason reuse is unavailable.</returns>
-    internal static async Task<Snapshot> CaptureAsync(Inputs inputs, RepositoryCommandSettlement settlement, CancellationToken cancellationToken)
+    internal static async Task<Snapshot> CaptureAsync(Inputs inputs, RepositoryCommandSettlement settlement,
+        CancellationToken cancellationToken,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? probeCommand = null)
     {
         var packageProjects = inputs.IncludesPackageChecks
             ? PackageProjectSnapshot.Unavailable(UnavailableReason.InputsUnavailable)
@@ -117,7 +120,7 @@ internal static class LocalEvidenceInputFingerprint
                 await RequirePlainVisibleInputsAsync(inputs.Repository, cancellationToken);
                 await CaptureIgnoredFilesAsync(inputs.Repository, files, ignoredBuildDirectories, cancellationToken);
                 CaptureInheritedConfig(inputs.Repository, files, cancellationToken);
-                var run = settlement.Track(new EvidenceCommandRunner().RunAsync);
+                var run = settlement.Track(probeCommand ?? new EvidenceCommandRunner().RunAsync);
                 var sdkProbe = new EvidenceCommandRequest(dotnet, ["--info"], inputs.Repository, TimeSpan.FromSeconds(15))
                 {
                     Environment = new Dictionary<string, string>(new RepositoryCheckSettings(inputs.Repository, dotnet, inputs.Repository).CommandEnvironment)

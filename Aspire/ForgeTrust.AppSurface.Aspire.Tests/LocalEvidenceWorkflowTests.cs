@@ -513,8 +513,9 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
             File.Move(replacement, archive, overwrite: true);
             return await ValidationProof.HashAsync(stream, token);
         });
-        var decision = await reuse.BeginAsync(inputs, forceFresh: false, new RepositoryCommandSettlement(),
-            _ => Task.CompletedTask, CancellationToken.None);
+        var settlement = new RepositoryCommandSettlement();
+        var decision = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
+            forceFresh: false, _ => Task.CompletedTask, CancellationToken.None);
 
         Assert.Equal(LocalEvidenceReuse.Decision.ProofUnusable, decision.Decision);
         Assert.Equal(1, replacements);
@@ -1348,14 +1349,25 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
             : Options(fixture, scope: "packages");
         var explicitOutput = options.Output;
 
+        var nugetConfig = TestPathUtils.PathUnder(fixture.Root, ".git", "fixture-nuget.config");
+        await File.WriteAllTextAsync(nugetConfig, "<configuration />");
+        var runner = new EvidenceCommandRunner();
         var changeAfterCollection = false;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
-        {
-            var manifest = await BuildCompleteProofAsync(runOptions, token);
-            if (changeAfterCollection)
-                await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
-            return manifest;
-        });
+        var workflow = new LocalEvidenceWorkflow(
+            workflow: async (runOptions, token, _) =>
+            {
+                var manifest = await BuildCompleteProofAsync(runOptions, token);
+                if (changeAfterCollection)
+                    await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
+                return manifest;
+            },
+            // Package drift and receipt invalidation are independent of the runner's NuGet configuration inventory.
+            probeCommand: (request, token) => request.Arguments switch
+            {
+                ["--info"] => runner.RunAsync(request, token),
+                ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, nugetConfig + "\n", string.Empty, 0)),
+                _ => throw new Xunit.Sdk.XunitException($"Unexpected package-drift probe arguments ({string.Join(" ", request.Arguments)})."),
+            });
 
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var archive = TestPathUtils.PathUnder(retained, "latest.zip");

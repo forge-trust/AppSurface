@@ -408,7 +408,8 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         });
         reuse.RecordSuccess(before.Digest, await ValidationProof.HashAsync(archive, CancellationToken.None));
 
-        var result = await reuse.BeginAsync(inputs, false, new RepositoryCommandSettlement(),
+        var settlement = new RepositoryCommandSettlement();
+        var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token), forceFresh: false,
             _ => Task.CompletedTask, CancellationToken.None);
 
         Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
@@ -522,7 +523,8 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(git, "sdk-probe-next"),
             changeReport(baseline).Replace("{frameworks}", frameworks, StringComparison.Ordinal));
 
-        var result = await reuse.BeginAsync(inputs, false, new RepositoryCommandSettlement(),
+        var settlement = new RepositoryCommandSettlement();
+        var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token), forceFresh: false,
             _ => throw new Xunit.Sdk.XunitException("A changed toolchain must prevent source admission."),
             CancellationToken.None);
 

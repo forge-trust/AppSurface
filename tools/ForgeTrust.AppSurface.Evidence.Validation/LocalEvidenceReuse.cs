@@ -1,6 +1,5 @@
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
-using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
@@ -35,16 +34,16 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
     }
 
     /// <summary>Admits the last verified pass or invalidates its receipt before a fresh execution.</summary>
-    /// <param name="inputs">The current repository and selected validation inputs.</param>
+    /// <param name="captureInputsAsync">Captures current validation inputs anew on each call.</param>
     /// <param name="forceFresh">Whether to execute the checks regardless of a matching prior pass.</param>
-    /// <param name="settlement">Tracks cleanup of identity probes.</param>
     /// <param name="verifySourceAsync">Checks the pinned source and policy before admitting the retained archive.</param>
     /// <param name="token">Cancels the reuse check.</param>
     /// <returns>The reuse decision and the latest input snapshot, which supplies the starting inputs for a fresh run on a miss.</returns>
-    internal async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> BeginAsync(LocalEvidenceInputFingerprint.Inputs inputs,
-        bool forceFresh, RepositoryCommandSettlement settlement, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token)
+    internal async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> BeginAsync(
+        Func<CancellationToken, Task<LocalEvidenceInputFingerprint.Snapshot>> captureInputsAsync,
+        bool forceFresh, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token)
     {
-        var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token);
+        var snapshot = await captureInputsAsync(token);
         Decision decision;
         if (forceFresh)
         {
@@ -77,7 +76,7 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
 
             async Task<(Decision? Miss, LocalEvidenceInputFingerprint.Snapshot Inputs)> RecheckInputsAsync(CancellationToken cancellationToken)
             {
-                var observed = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, cancellationToken);
+                var observed = await captureInputsAsync(cancellationToken);
                 if (observed.Digest is null)
                     return (ToDecision(observed.Reason), observed);
 

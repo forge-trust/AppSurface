@@ -60,20 +60,24 @@ internal sealed class LocalEvidenceWorkflow
 {
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
     private readonly Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> _workflow;
+    private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? _probeCommand;
 
     /// <summary>
-    /// Creates local orchestration. Tests may replace the package command or the execution operation while planning
+    /// Creates local orchestration. Tests may replace identity probes, the package command or the execution operation while planning
     /// and final manifest and artifact verification continue through the repository workflow.
     /// </summary>
     /// <param name="command">Optional bounded seam for creating the candidate package.</param>
     /// <param name="workflow">Optional replacement for repository execution. It receives the same local services as the default executor.</param>
+    /// <param name="probeCommand">Optional bounded runner for SDK and NuGet identity commands during reuse and final verification.</param>
     internal LocalEvidenceWorkflow(
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? command = null,
-        Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>>? workflow = null)
+        Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>>? workflow = null,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? probeCommand = null)
     {
         var runner = new EvidenceCommandRunner();
         _command = command ?? runner.RunAsync;
         _workflow = workflow ?? RepositoryEvidenceWorkflow.RunLocalAsync;
+        _probeCommand = probeCommand;
     }
 
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
@@ -157,7 +161,7 @@ internal sealed class LocalEvidenceWorkflow
         var packageProjects = PackageProjectSnapshot.NotSelected;
         if (managedRun.Reuse is { } reuse)
         {
-            var result = await reuse.BeginAsync(inputs, request.Fresh, managedRun.Settlement, execution.VerifySourceAsync, cancellationToken);
+            var result = await reuse.BeginAsync(CaptureInputsAsync, request.Fresh, execution.VerifySourceAsync, cancellationToken);
             if (result.Decision == LocalEvidenceReuse.Decision.Reused)
                 return LocalEvidenceOutput.RunOutcome.Reused;
 
@@ -220,13 +224,16 @@ internal sealed class LocalEvidenceWorkflow
             cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);
         return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, reusableInputDigest);
 
+        Task<LocalEvidenceInputFingerprint.Snapshot> CaptureInputsAsync(CancellationToken token) =>
+            LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token, _probeCommand);
+
         async Task<string?> VerifyFinalInputsAsync(CancellationToken token)
         {
             var currentPackageProjects = PackageProjectSnapshot.NotSelected;
             string? verifiedDigest = null;
             if (initialInputDigest is not null)
             {
-                var current = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token);
+                var current = await CaptureInputsAsync(token);
                 currentPackageProjects = current.PackageProjects;
                 if (initialInputDigest == current.Digest)
                     verifiedDigest = current.Digest;

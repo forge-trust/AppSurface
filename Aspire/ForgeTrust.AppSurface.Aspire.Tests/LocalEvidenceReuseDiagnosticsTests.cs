@@ -83,11 +83,15 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
 
             var sourceVerificationCalls = 0;
             var reuse = new LocalEvidenceReuse(controlDirectory, TestPathUtils.PathUnder(controlDirectory, "latest.zip"));
-            var result = await reuse.BeginAsync(inputs, forceFresh: false, new RepositoryCommandSettlement(), _ =>
+            var settlement = new RepositoryCommandSettlement();
+            var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
+                forceFresh: false, VerifySourceAsync, CancellationToken.None);
+
+            Task VerifySourceAsync(CancellationToken _)
             {
                 sourceVerificationCalls++;
                 return Task.CompletedTask;
-            }, CancellationToken.None);
+            }
 
             Assert.Equal(LocalEvidenceReuse.Decision.InputsUnavailable, result.Decision);
             Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.InputsUnavailable, result.Inputs.Reason);

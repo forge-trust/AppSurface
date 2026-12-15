@@ -18,7 +18,7 @@ public sealed class LocalEvidenceReuseTests
         var verifyCalls = 0;
 
         var admitted = await new LocalEvidenceReuse(fixture.Control, fixture.Archive).BeginAsync(
-            fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(), _ =>
+            fixture.BindInputCapture(), forceFresh: false, _ =>
             {
                 verifyCalls++;
                 return Task.CompletedTask;
@@ -36,7 +36,7 @@ public sealed class LocalEvidenceReuseTests
         var replacementReceipt = TestPathUtils.PathUnder(replacementControl, "latest-pass.json");
 
         var changed = await new LocalEvidenceReuse(fixture.Control, fixture.Archive).BeginAsync(
-            fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(), _ =>
+            fixture.BindInputCapture(), forceFresh: false, _ =>
             {
                 File.Copy(replacementReceipt, fixture.Receipt, overwrite: true);
                 return Task.CompletedTask;
@@ -47,7 +47,7 @@ public sealed class LocalEvidenceReuseTests
 
         await fixture.RecordCurrentPassAsync();
         var revoked = await new LocalEvidenceReuse(fixture.Control, fixture.Archive).BeginAsync(
-            fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(), _ =>
+            fixture.BindInputCapture(), forceFresh: false, _ =>
             {
                 File.WriteAllText(fixture.Revocation, "revoked during source verification");
                 return Task.CompletedTask;
@@ -71,7 +71,7 @@ public sealed class LocalEvidenceReuseTests
                 {
                     File.Delete(fixture.Archive);
                     return await ValidationProof.HashAsync(stream, token);
-                }).BeginAsync(fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(),
+                }).BeginAsync(fixture.BindInputCapture(), forceFresh: false,
                     _ => Task.CompletedTask, CancellationToken.None);
 
             Assert.Equal(LocalEvidenceReuse.Decision.ProofMissing, deleted.Decision);
@@ -84,7 +84,7 @@ public sealed class LocalEvidenceReuseTests
 
         var unreadable = await new LocalEvidenceReuse(fixture.Control, fixture.Archive,
             (_, _) => Task.FromException<string>(new IOException("Simulated archive read failure.")))
-            .BeginAsync(fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(),
+            .BeginAsync(fixture.BindInputCapture(), forceFresh: false,
                 _ => Task.CompletedTask, CancellationToken.None);
 
         Assert.Equal(LocalEvidenceReuse.Decision.ProofUnusable, unreadable.Decision);
@@ -101,7 +101,7 @@ public sealed class LocalEvidenceReuseTests
         var reuse = new LocalEvidenceReuse(fixture.Control, fixture.Archive);
 
         var exception = await Assert.ThrowsAsync<IOException>(() =>
-            reuse.BeginAsync(fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(),
+            reuse.BeginAsync(fixture.BindInputCapture(), forceFresh: false,
                 _ => Task.FromException(sourceFailure), CancellationToken.None));
 
         Assert.Same(sourceFailure, exception);
@@ -115,7 +115,7 @@ public sealed class LocalEvidenceReuseTests
         await fixture.RecordCurrentPassAsync();
         var reuse = new LocalEvidenceReuse(fixture.Control, fixture.Archive);
 
-        var result = await reuse.BeginAsync(fixture.Inputs, forceFresh: false, new RepositoryCommandSettlement(),
+        var result = await reuse.BeginAsync(fixture.BindInputCapture(), forceFresh: false,
             _ => RunGitAsync(fixture.Root, "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "move comparison"),
             CancellationToken.None);
 
@@ -131,18 +131,18 @@ public sealed class LocalEvidenceReuseTests
         using var fixture = await ReuseFixture.CreateAsync();
         var reuse = new LocalEvidenceReuse(fixture.Control, fixture.Archive);
 
-        var movedComparison = await reuse.BeginAsync(fixture.Inputs with { ComparisonCommit = new string('0', 40) },
-            forceFresh: false, new RepositoryCommandSettlement(), _ => Task.CompletedTask, CancellationToken.None);
+        var movedComparison = await reuse.BeginAsync(fixture.BindInputCapture(fixture.Inputs with { ComparisonCommit = new string('0', 40) }),
+            forceFresh: false, _ => Task.CompletedTask, CancellationToken.None);
         Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, movedComparison.Decision);
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged, movedComparison.Inputs.Reason);
 
-        var unavailableInputs = await reuse.BeginAsync(fixture.Inputs with { ComparisonRevision = string.Empty },
-            forceFresh: false, new RepositoryCommandSettlement(), _ => Task.CompletedTask, CancellationToken.None);
+        var unavailableInputs = await reuse.BeginAsync(fixture.BindInputCapture(fixture.Inputs with { ComparisonRevision = string.Empty }),
+            forceFresh: false, _ => Task.CompletedTask, CancellationToken.None);
         Assert.Equal(LocalEvidenceReuse.Decision.InputsUnavailable, unavailableInputs.Decision);
 
         var missingSdkPath = TestPathUtils.PathUnder(fixture.Root, "missing-dotnet");
-        var unavailableSdk = await reuse.BeginAsync(fixture.Inputs with { Dotnet = missingSdkPath },
-            forceFresh: false, new RepositoryCommandSettlement(), _ => Task.CompletedTask, CancellationToken.None);
+        var unavailableSdk = await reuse.BeginAsync(fixture.BindInputCapture(fixture.Inputs with { Dotnet = missingSdkPath }),
+            forceFresh: false, _ => Task.CompletedTask, CancellationToken.None);
         Assert.Equal(LocalEvidenceReuse.Decision.SdkUnavailable, unavailableSdk.Decision);
 
         Directory.CreateDirectory(fixture.Receipt);
@@ -212,6 +212,14 @@ public sealed class LocalEvidenceReuseTests
             using var archive = ZipFile.Open(Archive, ZipArchiveMode.Create);
             using var writer = new StreamWriter(archive.CreateEntry("evidence-summary.md").Open());
             writer.Write("# Verified local evidence\n");
+        }
+
+        internal Func<CancellationToken, Task<LocalEvidenceInputFingerprint.Snapshot>> BindInputCapture(
+            LocalEvidenceInputFingerprint.Inputs? inputs = null)
+        {
+            var selectedInputs = inputs ?? Inputs;
+            var settlement = new RepositoryCommandSettlement();
+            return token => LocalEvidenceInputFingerprint.CaptureAsync(selectedInputs, settlement, token);
         }
 
         internal async Task<string> RecordCurrentPassAsync()
