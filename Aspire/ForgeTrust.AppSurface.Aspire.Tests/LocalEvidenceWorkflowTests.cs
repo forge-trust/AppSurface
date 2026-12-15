@@ -455,7 +455,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
 
         var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
@@ -464,7 +464,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await ChangeAsync(fixture, "src/obj/ignored-generated-input", "ordinary build output");
         await ChangeAsync(fixture, "TestResults/repository-evidence/local/.scratch/package-restore/owned-output",
             "validator-owned restore output");
-        var cached = new LocalEvidenceWorkflow(workflow: (_, _, _) =>
+        var cached = fixture.CreateWorkflow((_, _, _) =>
             throw new Xunit.Sdk.XunitException("A matching verified pass must skip producer execution."));
         var result = await CaptureConsoleOutputAsync(() => cached.RunAsync(options, CancellationToken.None));
 
@@ -571,7 +571,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var options = ManagedOptions(fixture, scope: "coverage");
         options = options with { Dotnet = wrapper };
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -631,7 +631,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
 
         var options = ManagedOptions(fixture, scope: "coverage");
         var observedValues = new List<string>();
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             Assert.NotNull(runOptions.Dotnet);
             var evaluation = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(
@@ -675,7 +675,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "another-alias"), first);
 
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         Directory.Delete(alias);
@@ -717,7 +717,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var dependency = TestPathUtils.PathUnder(dependencyBin, "verify.js");
         await File.WriteAllTextAsync(dependency, "console.log('before');");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         await ChangeAsync(fixture, "src/web/bin/compiled.dll", "generated build output");
@@ -757,7 +757,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         Assert.Contains("src/web/Bin", ignored);
 
         var options = ManagedOptions(fixture, scope: "packages");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
         var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
         Assert.True(original.IsCaptured);
@@ -800,7 +800,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         Assert.DoesNotContain($"src/{decomposed}/Bin", ignored);
 
         var options = ManagedOptions(fixture, scope: "packages");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
         var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
         Assert.True(original.IsCaptured);
@@ -821,7 +821,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await GitAsync(fixture.Root, "config", "core.ignorecase", ignoreCase ? "true" : "false");
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "packages");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         var binProject = $"src/{bin}/Cli/Generated.csproj";
@@ -858,7 +858,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         Assert.True(original.IsCaptured);
 
         var options = ManagedOptions(fixture, scope: "packages");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
@@ -876,7 +876,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -908,7 +908,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await ChangeAsync(fixture, ".gstack/notes.txt", "Regular ignored input.");
         var options = ManagedOptions(fixture, scope: "coverage");
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -951,7 +951,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -1036,7 +1036,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
 
         var options = ManagedOptions(fixture, scope: "coverage");
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -1096,7 +1096,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await GitAsync(fixture.Root, "branch", "comparison");
         options = options with { Base = "comparison" };
         var runs = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             runs++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -1185,7 +1185,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         options = options with { Fresh = true };
@@ -1218,7 +1218,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var explicitOptions = Options(fixture, scope: "coverage");
         var managedOptions = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, managedOptions);
 
         await AssertFreshRunAsync(workflow, explicitOptions);
@@ -1241,7 +1241,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
 
         var options = ManagedOptions(fixture, scope: "packages");
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             producerRuns++;
             var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(runOptions.Plan!, token));
@@ -1299,7 +1299,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         }
 
         var options = ManagedOptions(fixture, scope: "packages");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         var initialInventory = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
@@ -1349,25 +1349,14 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
             : Options(fixture, scope: "packages");
         var explicitOutput = options.Output;
 
-        var nugetConfig = TestPathUtils.PathUnder(fixture.Root, ".git", "fixture-nuget.config");
-        await File.WriteAllTextAsync(nugetConfig, "<configuration />");
-        var runner = new EvidenceCommandRunner();
         var changeAfterCollection = false;
-        var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                var manifest = await BuildCompleteProofAsync(runOptions, token);
-                if (changeAfterCollection)
-                    await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
-                return manifest;
-            },
-            // Package drift and receipt invalidation are independent of the runner's NuGet configuration inventory.
-            probeCommand: (request, token) => request.Arguments switch
-            {
-                ["--info"] => runner.RunAsync(request, token),
-                ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, nugetConfig + "\n", string.Empty, 0)),
-                _ => throw new Xunit.Sdk.XunitException($"Unexpected package-drift probe arguments ({string.Join(" ", request.Arguments)})."),
-            });
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
+        {
+            var manifest = await BuildCompleteProofAsync(runOptions, token);
+            if (changeAfterCollection)
+                await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
+            return manifest;
+        });
 
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var archive = TestPathUtils.PathUnder(retained, "latest.zip");
@@ -1413,7 +1402,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var options = ManagedOptions(fixture, scope: "packages");
         var producerRuns = 0;
         var mutateAfterProducer = false;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             producerRuns++;
             var manifest = await BuildCompleteProofAsync(runOptions, token);
@@ -1506,7 +1495,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await VerifyInitialReuseAsync(workflow, options);
 
         var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
@@ -1540,7 +1529,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         var fail = false;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
             BuildCompleteProofAsync(runOptions, token, failed: fail));
         await VerifyInitialReuseAsync(workflow, options);
 
@@ -1575,7 +1564,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = new LocalEvidenceWorkflow(workflow: BuildCompleteFreshProofAsync);
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
         var marker = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "run.pending-cleanup");
         await File.WriteAllTextAsync(marker, "Previous run has not confirmed cleanup.");
@@ -1913,17 +1902,18 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
     public async Task LinkedWorktree_UsesItsOwnCleanupMarker()
     {
         var fixture = await CreateFixtureAsync();
-        var linked = new Fixture(TestPathUtils.PathUnder(_root, "linked"), fixture.Head);
+        var linked = new Fixture(TestPathUtils.PathUnder(_root, "linked"), fixture.Head, fixture.NuGetConfigPath);
         await GitAsync(fixture.Root, "worktree", "add", "--detach", "--quiet", linked.Root, fixture.Head);
         var policy = TestPathUtils.PathUnder(linked.Root, ".github", "evidence.policy.json");
         Assert.True(File.Exists(policy));
         var marker = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "run.pending-cleanup");
         Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
         await File.WriteAllTextAsync(marker, "primary worktree needs cleanup");
-        await ChangeAsync(linked, "docs/guide.md", "linked docs change");
-        var options = ManagedOptions(linked);
+        await ChangeAsync(linked, "src/feature.cs", "class Feature { }");
+        var options = ManagedOptions(linked, scope: "coverage");
+        var workflow = linked.CreateWorkflow(BuildCompleteFreshProofAsync);
 
-        Assert.Equal(0, await new LocalEvidenceWorkflow().RunAsync(options, CancellationToken.None));
+        await VerifyInitialReuseAsync(workflow, options);
 
         var retained = TestPathUtils.PathUnder(linked.Root, "TestResults", "repository-evidence", "local");
         Assert.NotNull(ReadArchive(retained, "latest.zip", "proof/evidence-manifest.json"));
@@ -2072,7 +2062,9 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         await GitAsync(root, "add", ".");
         await GitAsync(root, "commit", "-qm", "baseline");
         var head = await GitAsync(root, "rev-parse", "HEAD");
-        return new Fixture(root, head.Trim());
+        var nuGetConfigPath = TestPathUtils.PathUnder(root, ".git", "fixture-nuget.config");
+        await File.WriteAllTextAsync(nuGetConfigPath, "<configuration />");
+        return new Fixture(root, head.Trim(), nuGetConfigPath);
     }
 
     private async Task<bool> CreateExternalPackageDirectoryLinkAsync(Fixture fixture)
@@ -2165,7 +2157,21 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         return await stdout;
     }
 
-    private sealed record Fixture(string Root, string Head);
+    private sealed record Fixture(string Root, string Head, string NuGetConfigPath)
+    {
+        internal LocalEvidenceWorkflow CreateWorkflow(
+            Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> workflow)
+        {
+            var runner = new EvidenceCommandRunner();
+            // Exercise reuse decisions with a stable NuGet inventory while preserving the selected SDK and any host wrapper.
+            return new(workflow: workflow, probeCommand: (request, token) => request.Arguments switch
+            {
+                ["--info"] => runner.RunAsync(request, token),
+                ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, NuGetConfigPath + "\n", string.Empty, 0)),
+                _ => throw new Xunit.Sdk.XunitException($"Unexpected local evidence probe arguments ({string.Join(" ", request.Arguments)})."),
+            });
+        }
+    }
 
     private sealed record CapturedRun(int ExitCode, string Output, string Error);
 
