@@ -14,7 +14,7 @@ internal static class EvidenceContractVersions
     /// <summary>The contract that introduced producer reuse.</summary>
     internal const string V11 = "1.1";
 
-    /// <summary>The contract for plans selected by exact policy profile ID.</summary>
+    /// <summary>The contract for plans selected by exact policy profile ID and for plans whose policy selects a test group.</summary>
     internal const string V12 = "1.2";
 
     /// <summary>Checks whether a wire version is recognized. Missing versions are unsupported.</summary>
@@ -30,6 +30,14 @@ internal static class EvidenceContractVersions
     internal static bool RequiresVersion11(EvidencePolicy? policy, EvidenceProfile resolvedProfile) =>
         (policy?.Profiles ?? []).Append(resolvedProfile).Any(static profile =>
             profile.Producers.Any(static producer => producer.RequiresContractVersion11()));
+
+    /// <summary>Checks the policy snapshot and resolved profile for declarations that require version 1.2.</summary>
+    /// <param name="policy">The policy snapshot, including unselected profiles, when present.</param>
+    /// <param name="resolvedProfile">The resolved plan profile, which can combine multiple policy profiles.</param>
+    /// <returns>Whether any producer, selected or not, declares a test project with <see cref="EvidenceTestProject.Group"/>.</returns>
+    internal static bool RequiresVersion12(EvidencePolicy? policy, EvidenceProfile resolvedProfile) =>
+        (policy?.Profiles ?? []).Append(resolvedProfile).Any(static profile =>
+            profile.Producers.Any(static producer => producer.RequiresContractVersion12()));
 }
 
 /// <summary>
@@ -330,6 +338,11 @@ public sealed record EvidenceProducerDeclaration(
         Inputs is not null || CoverageExecution is { CooperativeChildLifetime: true }
         || ArtifactSlots.Any(static slot => slot.MaximumFiles is not null);
 
+    /// <summary>Determines whether this declaration uses a feature that requires an Evidence contract 1.2 plan.</summary>
+    /// <returns>True when a declared test project selects a test group.</returns>
+    internal bool RequiresContractVersion12() =>
+        Test is { Projects: { } projects } && projects.Any(static project => project?.Group is not null);
+
     /// <summary>Creates a read-only copy of this declaration's collections, including nested producer inputs.</summary>
     internal EvidenceProducerDeclaration SnapshotCollections() => this with
     {
@@ -367,23 +380,50 @@ public sealed record EvidenceProducerDeclaration(
 public sealed record EvidenceTestDeclaration(IReadOnlyList<EvidenceTestProject> Projects);
 
 /// <summary>
-/// Declares one test project, its optional VSTest filter, and its optional minimum discovered test count.
+/// Declares one test project, its optional selection (a VSTest filter or a test group), and its optional minimum
+/// discovered test count.
 /// </summary>
 /// <remarks>
-/// The filter is public plan data: it appears in the policy, the plan, <c>explain</c>, and rerun hints.
-/// A filter that matches fewer tests than expected can still pass if it matches at least
-/// <see cref="MinimumTests"/> tests (one when unset) and every selected test runs and passes. A filter that matches
-/// no test always fails.
+/// <para>
+/// The selection is public plan data: it appears in the policy, the plan, <c>explain</c>, and rerun hints.
+/// A selection that matches fewer tests than expected can still pass if it matches at least
+/// <see cref="MinimumTests"/> tests (one when unset) and every selected test runs and passes. A selection that
+/// matches no test always fails.
+/// </para>
+/// <para>
+/// Set at most one of <see cref="Filter"/> and <see cref="Group"/>; the planner rejects an entry with both
+/// (<c>ASEVD166</c>). Use <see cref="Group"/> for a set of tests that is named in the test code with a
+/// <c>TestGroup</c> trait, and <see cref="Filter"/> for anything else, such as a name pattern that should pick up new
+/// classes of a family automatically.
+/// </para>
+/// <para>
+/// Both selections are written under the one JSON property <c>Filter</c>: a string for a filter, and the object
+/// <c>{ "Group": "&lt;id&gt;" }</c> for a group. Readers that predate groups expect a string there and refuse to load
+/// the policy or plan. That is deliberate: a reader that ignored the group would run every test in the project and
+/// report it as the declared selection. An entry without a group keeps its existing canonical bytes.
+/// </para>
 /// </remarks>
 /// <param name="Path">
 /// Repository-relative, forward-slash project file path ending in <c>.csproj</c>, <c>.fsproj</c>, or <c>.vbproj</c>.
 /// </param>
+[JsonConverter(typeof(EvidenceTestProjectJsonConverter))]
 public sealed record EvidenceTestProject(string Path)
 {
     /// <summary>Gets the optional VSTest filter expression, passed to the test platform as one argument and never through a shell.</summary>
     /// <remarks>At most <see cref="EvidenceTestProducerContract.MaximumFilterLength"/> characters, with no control character or line break. Omit it to select every test.</remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Filter { get; init; }
+
+    /// <summary>Gets the optional test group ID: the tests of this project that carry the trait <c>TestGroup=&lt;id&gt;</c>.</summary>
+    /// <remarks>
+    /// 1 through <see cref="EvidenceTestProducerContract.MaximumGroupLength"/> characters from A-Z, a-z, 0-9,
+    /// <c>.</c>, <c>_</c> and <c>-</c>. The producer runs the group as the filter
+    /// <see cref="EvidenceTestProducerContract.GetGroupFilter"/> returns. Membership is decided by the traits in the
+    /// test code at run time, so a class joins a group only by carrying the trait. A policy that uses a group
+    /// plans as Evidence contract 1.2.
+    /// </remarks>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Group { get; init; }
 
     /// <summary>Gets the optional minimum number of discovered tests; <see langword="null"/> means 1, the non-empty rule.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -424,12 +464,59 @@ public static class EvidenceTestProducerContract
     /// <summary>The largest declared filter length, in characters.</summary>
     public const int MaximumFilterLength = 1024;
 
+    /// <summary>The largest declared test group ID length, in characters.</summary>
+    public const int MaximumGroupLength = 64;
+
+    /// <summary>The test trait name whose value is a test group ID, <c>TestGroup</c>.</summary>
+    public const string GroupTraitName = "TestGroup";
+
     /// <summary>The smallest <c>timeoutSeconds</c> a <c>test</c> producer may declare, so its internal deadline keeps a usable reserve.</summary>
     public const int MinimumTimeoutSeconds = 30;
 
+    /// <summary>Checks whether a value is a usable test group ID.</summary>
+    /// <remarks>
+    /// The character set is limited to characters that need no escaping in a VSTest filter, so the group ID can be
+    /// placed in the filter text unchanged.
+    /// </remarks>
+    /// <param name="group">The candidate ID.</param>
+    /// <returns>
+    /// True for 1 through <see cref="MaximumGroupLength"/> characters from A-Z, a-z, 0-9, <c>.</c>, <c>_</c> and <c>-</c>.
+    /// </returns>
+    public static bool IsValidGroup(string? group) =>
+        group is { Length: >= 1 and <= MaximumGroupLength }
+        && group.All(static character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-');
+
+    /// <summary>Returns the VSTest filter that selects a test group: <c>TestGroup=&lt;id&gt;</c>.</summary>
+    /// <param name="group">A group ID accepted by <see cref="IsValidGroup"/>.</param>
+    /// <returns>The filter text.</returns>
+    /// <exception cref="ArgumentException"><paramref name="group"/> is not a valid group ID.</exception>
+    public static string GetGroupFilter(string group)
+    {
+        if (!IsValidGroup(group))
+        {
+            throw new ArgumentException("The test group ID is not valid.", nameof(group));
+        }
+
+        return GroupTraitName + "=" + group;
+    }
+
+    /// <summary>Returns the filter text the test platform receives for a declared project.</summary>
+    /// <param name="project">The declared project.</param>
+    /// <returns>
+    /// The group filter when <see cref="EvidenceTestProject.Group"/> is set, otherwise
+    /// <see cref="EvidenceTestProject.Filter"/>, which is <see langword="null"/> when every test is selected.
+    /// </returns>
+    /// <exception cref="ArgumentException">The project declares a group ID that is not valid.</exception>
+    public static string? GetEffectiveFilter(EvidenceTestProject project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        return project.Group is { } group ? GetGroupFilter(group) : project.Filter;
+    }
+
     /// <summary>
     /// Computes the smallest <c>maximumBytes</c> the receipt slot may declare for a set of projects:
-    /// 4096 bytes, plus for each project 512 bytes and six bytes per character of its path.
+    /// 4096 bytes, plus for each project 512 bytes and six bytes per character of its path, plus 256 bytes for
+    /// each project that selects a group, whose receipt entry also records the group ID and a selection digest.
     /// </summary>
     /// <remarks>
     /// Six bytes per character is the worst case of the receipt's JSON encoding, which writes a non-ASCII or
@@ -444,7 +531,7 @@ public static class EvidenceTestProducerContract
         long total = 4096;
         foreach (var project in projects)
         {
-            total += 512 + (6L * (project?.Path?.Length ?? 0));
+            total += 512 + (6L * (project?.Path?.Length ?? 0)) + (project?.Group is null ? 0 : 256);
         }
 
         return total;
@@ -768,9 +855,9 @@ public sealed record EvidencePlan(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PatchSha256 { get; init; }
 
-    /// <summary>Exact, case-sensitive policy profile ID requested by the caller for a version 1.2 plan.</summary>
+    /// <summary>Exact, case-sensitive policy profile ID requested by the caller for a named version 1.2 plan.</summary>
     /// <remarks>
-    /// Changed-path plans omit this member. Named plans contain no changed paths, matched rules, or patch digest.
+    /// Changed-path plans omit this member, including a version 1.2 changed-path plan whose policy selects a test group. Named plans contain no changed paths, matched rules, or patch digest.
     /// The manifest binds the request through the plan digest.
     /// </remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -779,10 +866,12 @@ public sealed record EvidencePlan(
     /// <summary>Checks version-specific selection metadata independently of binding and replay.</summary>
     internal bool HasSupportedSelection() => ContractVersion switch
     {
-        EvidenceContractVersions.V10 or EvidenceContractVersions.V11 => RequestedProfileId is null,
-        EvidenceContractVersions.V12 => HasNamedSelection(),
+        EvidenceContractVersions.V10 or EvidenceContractVersions.V11 => RequestedProfileId is null && !UsesTestGroup(),
+        EvidenceContractVersions.V12 => RequestedProfileId is null ? UsesTestGroup() : HasNamedSelection(),
         _ => false,
     };
+
+    private bool UsesTestGroup() => EvidenceContractVersions.RequiresVersion12(PolicySnapshot, Profile);
 
     private bool HasNamedSelection()
     {

@@ -368,14 +368,65 @@ public sealed class EvidenceNamedPlanTests
         AssertEmittedShape(plan, planShape);
         AssertEmittedShape(EvidenceManifestBuilder.Build(plan, [PassingResult()]), manifestShape);
 
-        var planProperties = planShape.GetProperty("properties");
-        Assert.Contains(planShape.GetProperty("required").EnumerateArray(),
-            property => property.GetString() == "RequestedProfileId");
-        Assert.False(planProperties.TryGetProperty("PatchSha256", out _));
-        Assert.Equal(0, planProperties.GetProperty("ChangedPaths").GetProperty("maxItems").GetInt32());
-        Assert.Equal(0, planProperties.GetProperty("MatchedRuleIds").GetProperty("maxItems").GetInt32());
-        Assert.Equal(plan.DiffDigest, planProperties.GetProperty("DiffDigest").GetProperty("const").GetString());
+        // A plan that carries RequestedProfileId is a named plan and takes the named constraints.
+        Assert.Equal("RequestedProfileId", Assert.Single(planShape.GetProperty("if").GetProperty("required").EnumerateArray()).GetString());
+        var namedProperties = planShape.GetProperty("then").GetProperty("properties");
+        Assert.Equal(JsonValueKind.False, namedProperties.GetProperty("PatchSha256").ValueKind);
+        Assert.Equal(0, namedProperties.GetProperty("ChangedPaths").GetProperty("maxItems").GetInt32());
+        Assert.Equal(0, namedProperties.GetProperty("MatchedRuleIds").GetProperty("maxItems").GetInt32());
+        Assert.Equal(plan.DiffDigest, namedProperties.GetProperty("DiffDigest").GetProperty("const").GetString());
         Assert.False(manifestShape.GetProperty("properties").TryGetProperty("RequestedProfileId", out _));
+    }
+
+    [Fact]
+    public void Version12SchemaDescribesAChangedPathPlanWhosePolicySelectsATestGroup()
+    {
+        using var schema = ReadSchema("1.2");
+        var definitions = schema.RootElement.GetProperty("$defs");
+        var planShape = definitions.GetProperty("Plan");
+        var producer = new EvidenceProducerDeclaration(
+            "grouped",
+            EvidenceTestProducerContract.Kind,
+            "1",
+            [],
+            [EvidenceTestProducerContract.AssertionId],
+            [new EvidenceArtifactSlot(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, 65536)],
+            60)
+        {
+            Test = new EvidenceTestDeclaration([new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" }]),
+        };
+        var profile = new EvidenceProfile(
+            "grouped",
+            EvidenceProfileScope.Targeted,
+            [],
+            [producer],
+            [new EvidenceObligation("grouped-complete", "tests", "The group ran and passed.", [producer.Id], EvidenceTestProducerContract.AssertionId)]);
+        var plan = _planner.Resolve(CreatePolicy(profile), [new NormalizedDiffPath("src/Feature.cs")]);
+
+        Assert.Equal("1.2", plan.ContractVersion);
+        AssertEmittedShape(plan, planShape);
+        Assert.DoesNotContain(planShape.GetProperty("required").EnumerateArray(), property => property.GetString() == "RequestedProfileId");
+        var planProperties = planShape.GetProperty("properties");
+        Assert.Equal("#/$defs/NormalizedDiffPath", planProperties.GetProperty("ChangedPaths").GetProperty("items").GetProperty("$ref").GetString());
+        Assert.True(definitions.TryGetProperty("NormalizedDiffPath", out _));
+        Assert.Matches(planProperties.GetProperty("PatchSha256").GetProperty("pattern").GetString()!, new string('a', 64));
+        Assert.Equal(1, planShape.GetProperty("else").GetProperty("properties").GetProperty("ChangedPaths").GetProperty("minItems").GetInt32());
+
+        var selections = definitions.GetProperty("TestProject").GetProperty("properties").GetProperty("Filter").GetProperty("oneOf");
+        Assert.Equal(2, selections.GetArrayLength());
+        Assert.Equal("string", selections[0].GetProperty("type").GetString());
+        Assert.Equal(EvidenceTestProducerContract.MaximumFilterLength, selections[0].GetProperty("maxLength").GetInt32());
+        var groupShape = selections[1];
+        Assert.Equal("object", groupShape.GetProperty("type").GetString());
+        Assert.False(groupShape.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal("Group", Assert.Single(groupShape.GetProperty("required").EnumerateArray()).GetString());
+        var groupPattern = groupShape.GetProperty("properties").GetProperty("Group").GetProperty("pattern").GetString()!;
+        Assert.All(
+            new[] { "lifecycle-cli", "A.b_c-1", new string('a', 64), "", "a b", "a=b", new string('a', 65) },
+            candidate => Assert.Equal(EvidenceTestProducerContract.IsValidGroup(candidate), System.Text.RegularExpressions.Regex.IsMatch(candidate, groupPattern)));
+        using var emitted = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(plan));
+        var emittedFilter = emitted.RootElement.GetProperty("Profile").GetProperty("Producers")[0].GetProperty("Test").GetProperty("Projects")[0].GetProperty("Filter");
+        Assert.Equal("lifecycle-cli", Assert.Single(emittedFilter.EnumerateObject()).Value.GetString());
     }
 
     [Fact]
@@ -492,7 +543,9 @@ public sealed class EvidenceNamedPlanTests
             definitions.GetProperty("ProducerResult").GetProperty("properties").GetProperty("OriginManifestDigest").GetProperty("pattern").GetString(),
         };
         Assert.All(lowerCaseDigestPatterns, pattern => Assert.Equal("^[0-9a-f]{64}$", pattern));
-        Assert.Equal(EvidenceDigest.Sha256("[]"u8), definitions.GetProperty("Plan").GetProperty("properties")
+        Assert.Equal("^[0-9a-f]{64}$", definitions.GetProperty("Plan").GetProperty("properties")
+            .GetProperty("DiffDigest").GetProperty("pattern").GetString());
+        Assert.Equal(EvidenceDigest.Sha256("[]"u8), definitions.GetProperty("Plan").GetProperty("then").GetProperty("properties")
             .GetProperty("DiffDigest").GetProperty("const").GetString());
     }
 

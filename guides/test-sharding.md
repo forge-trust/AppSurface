@@ -93,14 +93,18 @@ dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests --filter "TestGroup=lifecycle-cl
 - A test has at most one host and may carry several groups.
 - Moving a class to another host never changes its groups, and the reverse.
 - A group is not listed in the project file and starts no host. A filtered run uses a single host.
+- An evidence policy can select a group by name with `"filter": { "group": "lifecycle-cli" }` on a
+  [test producer entry](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#selecting-a-test-group).
+  The group ID there is limited to `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, so keep trait values to those.
 - A new class joins a group only when it carries the trait. A selector that should pick up new classes by
   name, such as `FullyQualifiedName~CoverageFanIn`, stays a name filter.
 
 `lifecycle-cli` is the first group. It marks the three classes that the
 [native selector inventory](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-coverage-test-selectors.txt)
-lists by class name under the same set name. The inventory is still what CI reads; the
-[design note](../docs/designs/test-groups-and-hosts.md) covers the plan to select groups from
-[evidence policy](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md).
+lists by class name under the same set name. The inventory is still what CI reads. An
+[evidence policy](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#selecting-a-test-group) can
+select the group by name; the [design note](../docs/designs/test-groups-and-hosts.md) records why the
+repository's own policy does not do so yet.
 
 ## Pitfalls
 

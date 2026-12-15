@@ -7,7 +7,7 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// <summary>One declared test project resolved for execution.</summary>
 /// <param name="DeclaredPath">The repository-relative path from the policy.</param>
 /// <param name="FullPath">The absolute project file path.</param>
-/// <param name="Filter">The declared VSTest filter, or <see langword="null"/>.</param>
+/// <param name="Filter">The VSTest filter to run: the declared filter, the filter of the declared group, or <see langword="null"/>.</param>
 internal sealed record TestRunProject(string DeclaredPath, string FullPath, string? Filter)
 {
     /// <summary>Gets the directory every child process for this project runs in.</summary>

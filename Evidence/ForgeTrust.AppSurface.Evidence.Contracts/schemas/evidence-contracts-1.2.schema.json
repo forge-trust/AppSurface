@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:forgetrust:appsurface:evidence-contracts:1.2",
   "title": "AppSurface Evidence canonical plan or manifest 1.2",
-  "description": "Canonical emitted JSON for a named policy profile. Runtime validation checks the exact profile ID, plan and manifest binding, and policy replay.",
+  "description": "Canonical emitted JSON for a plan selected by named policy profile, for a changed-path plan whose policy selects a test group, and for the manifest of either. Runtime validation checks the exact profile ID, that a changed-path plan\u0027s policy selects a test group, plan and manifest binding, and policy replay.",
   "oneOf": [
     {
       "$ref": "#/$defs/Plan"
@@ -12,6 +12,29 @@
     }
   ],
   "$defs": {
+    "NormalizedDiffPath": {
+      "type": "object",
+      "properties": {
+        "Path": {
+          "type": "string"
+        },
+        "Kind": {
+          "type": "string"
+        },
+        "PreviousPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "Path",
+        "Kind",
+        "PreviousPath"
+      ],
+      "additionalProperties": false
+    },
     "ArtifactSlot": {
       "type": "object",
       "properties": {
@@ -171,9 +194,27 @@
           "maxLength": 512
         },
         "Filter": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 1024
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "object",
+              "properties": {
+                "Group": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                  "description": "Test group identifier. The producer runs the tests that carry the trait TestGroup with this value."
+                }
+              },
+              "required": [
+                "Group"
+              ],
+              "additionalProperties": false
+            }
+          ]
         },
         "MinimumTests": {
           "type": "integer",
@@ -544,18 +585,23 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "DiffDigest": {
-          "const": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
         "Profile": {
           "$ref": "#/$defs/Profile"
         },
         "ChangedPaths": {
           "type": "array",
-          "maxItems": 0
+          "items": {
+            "$ref": "#/$defs/NormalizedDiffPath"
+          }
         },
         "MatchedRuleIds": {
           "type": "array",
-          "maxItems": 0
+          "items": {
+            "type": "string"
+          }
         },
         "PlanDigest": {
           "type": "string",
@@ -563,6 +609,10 @@
         },
         "PolicySnapshot": {
           "$ref": "#/$defs/Policy"
+        },
+        "PatchSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
         "RequestedProfileId": {
           "type": "string",
@@ -581,10 +631,35 @@
         "ChangedPaths",
         "MatchedRuleIds",
         "PlanDigest",
-        "PolicySnapshot",
-        "RequestedProfileId"
+        "PolicySnapshot"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "RequestedProfileId"
+        ]
+      },
+      "then": {
+        "properties": {
+          "DiffDigest": {
+            "const": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          },
+          "ChangedPaths": {
+            "maxItems": 0
+          },
+          "MatchedRuleIds": {
+            "maxItems": 0
+          },
+          "PatchSha256": false
+        }
+      },
+      "else": {
+        "properties": {
+          "ChangedPaths": {
+            "minItems": 1
+          }
+        }
+      }
     },
     "ArtifactResult": {
       "type": "object",

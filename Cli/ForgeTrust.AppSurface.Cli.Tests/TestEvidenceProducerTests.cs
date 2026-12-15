@@ -150,6 +150,86 @@ public sealed class TestEvidenceProducerTests
     }
 
     [Fact]
+    public async Task GroupEntry_ShouldRunTheGroupFilterAndRecordTheGroupAndSelectionDigest()
+    {
+        using var fixture = Fixture.Create(
+            new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli", MinimumTests = 2 },
+            new EvidenceTestProject("tests/B/B.csproj"));
+        fixture.Source.Inventory["tests/A/A.csproj"] = ["A.Two", SecretTestName];
+        fixture.Source.Results["tests/A/A.csproj"] = [Pass("A.Two"), Pass(SecretTestName)];
+        fixture.Source.Inventory["tests/B/B.csproj"] = ["B.One"];
+        fixture.Source.Results["tests/B/B.csproj"] = [Pass("B.One")];
+
+        var result = await fixture.ProduceAsync();
+
+        Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+        Assert.Equal("TestGroup=lifecycle-cli", fixture.Source.Filters["tests/A/A.csproj"]);
+        Assert.Null(fixture.Source.Filters["tests/B/B.csproj"]);
+        using var receipt = fixture.ReadReceipt();
+        Assert.Equal(1, receipt.RootElement.GetProperty("schemaVersion").GetInt32());
+        var grouped = receipt.RootElement.GetProperty("projects")[0];
+        Assert.Equal(
+            ["path", "filterSha256", "group", "selectionSha256", "minimumTests", "discovered", "executed", "passed", "failed", "skipped", "reason", "subReason"],
+            grouped.EnumerateObject().Select(static property => property.Name));
+        Assert.Equal("lifecycle-cli", grouped.GetProperty("group").GetString());
+        Assert.Equal(Sha256("TestGroup=lifecycle-cli"), grouped.GetProperty("filterSha256").GetString());
+        Assert.Equal(Sha256("A.Two\n" + SecretTestName + "\n"), grouped.GetProperty("selectionSha256").GetString());
+        Assert.Equal("Complete", grouped.GetProperty("reason").GetString());
+        var plain = receipt.RootElement.GetProperty("projects")[1];
+        Assert.False(plain.TryGetProperty("group", out _));
+        Assert.False(plain.TryGetProperty("selectionSha256", out _));
+        Assert.Equal("lifecycle-cli", fixture.Producer.LastProjects[0].Group);
+        Assert.Null(fixture.Producer.LastProjects[1].Group);
+        Assert.Null(fixture.Producer.LastProjects[1].SelectionSha256);
+        fixture.AssertNoTestNameLeaked(result);
+    }
+
+    [Fact]
+    public async Task GroupEntry_ShouldRecordTheSelectionDigestOnlyOnceDiscoveryFinished()
+    {
+        using var fixture = Fixture.Create(
+            new EvidenceTestProject("tests/A/A.csproj") { Group = "empty" },
+            new EvidenceTestProject("tests/B/B.csproj") { Group = "aborted" },
+            new EvidenceTestProject("tests/C/C.csproj") { Group = "unlisted" },
+            new EvidenceTestProject("tests/D/D.csproj") { Group = "missing" });
+        File.Delete(Path.Join(fixture.Repository, "tests", "D", "D.csproj"));
+        fixture.Source.Inventory["tests/A/A.csproj"] = [];
+        fixture.Source.Inventory["tests/B/B.csproj"] = ["B.One"];
+        fixture.Source.Failures["run:tests/B/B.csproj"] = (TestRunReason.RunAborted, null);
+        fixture.Source.Failures["discover:tests/C/C.csproj"] = (TestRunReason.DiscoveryFailed, "ListingShapeUnrecognized");
+
+        var result = await fixture.ProduceAsync();
+
+        Assert.NotEqual(EvidenceProducerOutcome.Passed, result.Outcome);
+        using var receipt = fixture.ReadReceipt();
+        var projects = receipt.RootElement.GetProperty("projects");
+        Assert.Equal("EmptyDiscovery", projects[0].GetProperty("reason").GetString());
+        Assert.Equal(Sha256(string.Empty), projects[0].GetProperty("selectionSha256").GetString());
+        Assert.Equal("RunAborted", projects[1].GetProperty("reason").GetString());
+        Assert.Equal(Sha256("B.One\n"), projects[1].GetProperty("selectionSha256").GetString());
+        Assert.Equal("DiscoveryFailed", projects[2].GetProperty("reason").GetString());
+        Assert.Equal(JsonValueKind.Null, projects[2].GetProperty("selectionSha256").ValueKind);
+        Assert.Equal("ProjectNotFound", projects[3].GetProperty("reason").GetString());
+        Assert.Equal("missing", projects[3].GetProperty("group").GetString());
+        Assert.Equal(JsonValueKind.Null, projects[3].GetProperty("selectionSha256").ValueKind);
+    }
+
+    [Fact]
+    public void SelectionDigest_ShouldIgnoreOrderKeepDuplicatesAndSeparateNames()
+    {
+        var digest = TestEvidenceProducer.ComputeSelectionSha256(["B", "A", "B"]);
+
+        Assert.Equal(Sha256("A\nB\nB\n"), digest);
+        Assert.Equal(digest, TestEvidenceProducer.ComputeSelectionSha256(["B", "B", "A"]));
+        Assert.NotEqual(digest, TestEvidenceProducer.ComputeSelectionSha256(["A", "B"]));
+        Assert.NotEqual(TestEvidenceProducer.ComputeSelectionSha256(["AB"]), TestEvidenceProducer.ComputeSelectionSha256(["A", "B"]));
+        // Ordinal order puts upper case before lower case.
+        Assert.Equal(Sha256("B\na\n"), TestEvidenceProducer.ComputeSelectionSha256(["a", "B"]));
+        Assert.Equal(Sha256(string.Empty), TestEvidenceProducer.ComputeSelectionSha256([]));
+        Assert.Throws<ArgumentNullException>(() => TestEvidenceProducer.ComputeSelectionSha256(null!));
+    }
+
+    [Fact]
     public async Task InternalDeadline_ShouldMarkTheProjectInFlightAndTheRest_AndStillWriteTheReceipt()
     {
         using var fixture = Fixture.Create("tests/A/A.csproj", "tests/B/B.csproj", "tests/C/C.csproj");
@@ -530,9 +610,14 @@ public sealed class TestEvidenceProducerTests
         public void Dispose() => _directory.Dispose();
     }
 
+    private static string Sha256(string text) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+
     private sealed class FakeSource : ITestRunSource
     {
         public List<string> Calls { get; } = [];
+
+        public Dictionary<string, string?> Filters { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, (TestRunReason Reason, string? SubReason)> Failures { get; } = new(StringComparer.Ordinal);
 
@@ -571,6 +656,7 @@ public sealed class TestEvidenceProducerTests
         {
             var key = $"{phase}:{project.DeclaredPath}";
             Calls.Add(key);
+            Filters[project.DeclaredPath] = project.Filter;
             if (string.Equals(ThrowAt, key, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"boom while handling {SecretTestName}");

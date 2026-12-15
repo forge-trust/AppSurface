@@ -721,7 +721,7 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Surfaced by: Architecture — `EvidencePlanner.cs:115`; D3
   - Files: none committed; findings recorded in this doc
   - Verify: the released `appsurface evidence explain` and `verify` fail on a policy that uses the shape. If none exists, reopen D3
-- [ ] **T6 (P2, human: ~3d / CC: ~3h)** — evidence — Build Track 1: `Group` field, new contract version, receipt group ID and selection digest, validation
+- [x] **T6 (P2, human: ~3d / CC: ~3h)** — evidence — Build Track 1: `Group` field, new contract version, receipt group ID and selection digest, validation
   - Surfaced by: plan Track 1; depends on T3 and T5
   - Files: `Evidence/ForgeTrust.AppSurface.Evidence.Contracts/`, `Evidence/ForgeTrust.AppSurface.Evidence.Cli/`, `Evidence/ForgeTrust.AppSurface.Evidence.Planner/`, READMEs
   - Verify: Track 1 pass criteria in the plan, plus the tests in the test plan artifact
@@ -875,6 +875,20 @@ One run per arm, `dotnet test --no-build`, the four arms one after another. Load
 - The two timing failures from the 2026-12-12 Cli.Tests host run did not recur. One clean run does not show they are gone; their cause is still not established.
 - `candidate-packaging` did not become the slowest Aspire.Tests host. Host durations ran from 2 m 54 s to 8 m 4 s; the log does not name hosts, so by test count the 34-test host is the slowest.
 - Aspire.Tests was 1.5 times faster with hosts here (3 times on 2026-12-12, when its single-host arm took 1,557 s under heavier load). Cli.Tests was 2.7 times faster (3.1 times before). Single trials on a loaded machine; T2 is still open.
+
+### T6: the `Group` selection (2026-12-15)
+
+Built on merged main, uncommitted at the time of writing.
+
+- **Policy shape.** A group entry is `"filter": { "group": "<id>" }`. T5 showed the released reader rejects an object there (`ASEVD205`) and ignores a new sibling property. The sibling-list candidate was not taken: a producer could not mix filtered and grouped projects, and it needed an empty `projects` list. In code the entry has two properties, `Filter` and `Group`; one JSON converter maps both to the `filter` property. The object is strict: exactly `group`, a string.
+- **Group ID.** 1 to 64 characters from `A-Z a-z 0-9 . _ -` (`ASEVD167`), so it needs no escaping in the filter `TestGroup=<id>`. `Filter` beside `Group` is `ASEVD166`.
+- **Contract version, as decided on 2026-12-13.** A policy that selects a group in any profile plans as 1.2. This widened 1.2 from "named plans" to "named plans, or changed-path plans whose policy selects a group". The reader rejects a group plan labelled 1.0 or 1.1 and a changed-path 1.2 plan with no group. The 1.2 schema overlay now uses `if`/`then`/`else` on `RequestedProfileId` and restores the changed-path members that the named-only schema had removed.
+- **Receipt (answers R2-8).** Schema version stays 1. A group entry adds `group` and `selectionSha256` after `filterSha256`; other entries keep their bytes. `filterSha256` for a group entry is the digest of `TestGroup=<id>`. `selectionSha256` is over the listed names sorted by ordinal comparison, duplicates kept, each followed by a line feed; it is `null` when listing did not finish. The slot size floor adds 256 bytes per group entry.
+- **Unchanged.** Membership is still checked only at run time. A group entry runs as one host. `coverage run` and the coverage producers do not accept groups. `.github/evidence.policy.json` is unchanged, as decided under "Adopter gate decision".
+- **Checked.** Track 1 pass criteria: a policy entry selects a group; the receipt records the ID and digest; an entry with both is rejected; `verify` rejects a run whose plan names a different group. Each has a test in `Cli.Tests`.
+- **Pilot with the new field.** The T3 pilot policy with `"filter": { "group": "lifecycle-cli" }` and `minimumTests: 171`: `evidence run` ended `TargetedComplete`, 171 discovered, executed and passed, plan and manifest at contract 1.2, receipt with `group` and `selectionSha256`; `evidence verify` accepted it.
+- **Released reader.** `0.2.0-preview.15` on that run: `explain` on the policy fails with `ASEVD205`, `verify` on the manifest fails with `ASEVD209`. Both exit 1.
+- **Not checked.** The repository final evidence run. A prepared host given a group plan (the prepared-host tests cover named 1.2 plans only). The packed named-profile package proof was not rerun after 1.2 was widened.
 
 ## GSTACK REVIEW REPORT
 

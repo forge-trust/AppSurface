@@ -288,6 +288,78 @@ public sealed class EvidenceRunTestProducerTests
     }
 
     [Fact]
+    public async Task Explain_ShouldShowAGroupWithTheFilterItRunsAs()
+    {
+        using var fixture = Fixture.Create(group: "lifecycle-cli", minimumTests: 7);
+        var command = new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
+        {
+            PolicyPath = fixture.PolicyPath,
+            Paths = ["scripts/build.sh"],
+            OutputDirectory = fixture.Output,
+        };
+
+        await command.ExecuteAsync(fixture.Console);
+
+        Assert.Contains(
+            "  tests/A/A.csproj | group: lifecycle-cli (filter: TestGroup=lifecycle-cli) | minimumTests: 7",
+            fixture.Console.ReadOutputString(),
+            StringComparison.Ordinal);
+        using var summary = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "evidence-summary.json")));
+        var project = summary.RootElement.GetProperty("testProducers")[0].GetProperty("projects")[0];
+        Assert.Equal("lifecycle-cli", project.GetProperty("group").GetString());
+        Assert.Equal("TestGroup=lifecycle-cli", project.GetProperty("filter").GetString());
+        Assert.Empty(fixture.Source.Calls);
+    }
+
+    [Fact]
+    public async Task Explain_ShouldReportANullGroupForAFilteredEntry()
+    {
+        using var fixture = Fixture.Create(filter: "FullyQualifiedName~A");
+        var command = new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
+        {
+            PolicyPath = fixture.PolicyPath,
+            Paths = ["scripts/build.sh"],
+            OutputDirectory = fixture.Output,
+        };
+
+        await command.ExecuteAsync(fixture.Console);
+
+        using var summary = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "evidence-summary.json")));
+        var project = summary.RootElement.GetProperty("testProducers")[0].GetProperty("projects")[0];
+        Assert.Equal(JsonValueKind.Null, project.GetProperty("group").ValueKind);
+        Assert.Equal("FullyQualifiedName~A", project.GetProperty("filter").GetString());
+    }
+
+    [Fact]
+    public async Task GroupRun_ShouldCloseAsContractOnePointTwoAndVerify()
+    {
+        using var fixture = Fixture.Create(group: "lifecycle-cli");
+        fixture.Source.Inventory = ["A.One"];
+        fixture.Source.Results = [new TestCaseResult("A.One", TestCaseOutcome.Passed)];
+
+        await fixture.RunAsync();
+
+        var manifest = await fixture.VerifyAsync();
+        Assert.Equal("1.2", manifest.ContractVersion);
+        Assert.Equal(EvidenceClaimKind.TargetedComplete, manifest.ClaimKind);
+        using var receipt = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "artifacts", ProducerId, "test", "test-receipt.json")));
+        Assert.Equal("lifecycle-cli", receipt.RootElement.GetProperty("projects")[0].GetProperty("group").GetString());
+    }
+
+    [Fact]
+    public async Task Verify_ShouldRejectARunMadeWithADifferentGroup()
+    {
+        using var fixture = Fixture.Create(group: "lifecycle-cli");
+        fixture.Source.Inventory = ["A.One"];
+        fixture.Source.Results = [new TestCaseResult("A.One", TestCaseOutcome.Passed)];
+        await fixture.RunAsync();
+        var expectedPlan = Fixture.Plan(Fixture.Policy(group: "other-group"));
+        await File.WriteAllBytesAsync(Path.Join(fixture.Output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(expectedPlan));
+
+        await Assert.ThrowsAsync<EvidenceCliException>(fixture.VerifyAsync);
+    }
+
+    [Fact]
     public void FormatPlanAndSummary_ShouldOmitTestDetailsWithoutATestProducer()
     {
         var plan = Fixture.Plan(Fixture.Policy(kind: "coverage"));
@@ -598,10 +670,10 @@ public sealed class EvidenceRunTestProducerTests
 
         public FakeInMemoryConsole Console { get; } = new();
 
-        public static Fixture Create(string kind = "test", string? filter = null, int? minimumTests = null, bool withResource = false) =>
-            new(TestDirectory.Create(), Policy(kind, filter, minimumTests, withResource));
+        public static Fixture Create(string kind = "test", string? filter = null, int? minimumTests = null, bool withResource = false, string? group = null) =>
+            new(TestDirectory.Create(), Policy(kind, filter, minimumTests, withResource, group));
 
-        public static EvidencePolicy Policy(string kind = "test", string? filter = null, int? minimumTests = null, bool withResource = false)
+        public static EvidencePolicy Policy(string kind = "test", string? filter = null, int? minimumTests = null, bool withResource = false, string? group = null)
         {
             var isTest = kind == EvidenceTestProducerContract.Kind;
             var declaration = new EvidenceProducerDeclaration(
@@ -613,7 +685,7 @@ public sealed class EvidenceRunTestProducerTests
                 isTest ? [new EvidenceArtifactSlot(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, 65536)] : [],
                 900)
             {
-                Test = isTest ? new EvidenceTestDeclaration([new EvidenceTestProject(ProjectPath) { Filter = filter, MinimumTests = minimumTests }]) : null,
+                Test = isTest ? new EvidenceTestDeclaration([new EvidenceTestProject(ProjectPath) { Filter = filter, Group = group, MinimumTests = minimumTests }]) : null,
             };
             return new EvidencePolicy(
                 "sample",
