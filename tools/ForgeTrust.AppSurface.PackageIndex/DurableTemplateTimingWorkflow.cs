@@ -233,7 +233,9 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
                 cleanup = true;
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
-            { failure = "sample-cleanup-failed"; }
+            {
+                if (failure.Length == 0) failure = "sample-cleanup-failed";
+            }
         }
         var ended = Stopwatch.GetTimestamp();
         return new(ordinal, Guid.NewGuid().ToString("N"), series, mode, DurableTemplateTimingFeedKind.CandidateLocal,

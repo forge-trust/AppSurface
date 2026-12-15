@@ -59,6 +59,14 @@ internal sealed class NoRestoreConverter() : SwitchConverter("--no-restore");
 /// <summary>Converts the repository-wide coverage switch.</summary>
 internal sealed class FullCoverageConverter() : SwitchConverter("--full-coverage");
 
+/// <summary>Converts the local reuse override, which requires an explicit value.</summary>
+internal sealed class FreshConverter : ScalarInputConverter<bool>
+{
+    /// <inheritdoc />
+    public override bool Convert(string? rawValue) => bool.TryParse(rawValue, out var value) ? value
+        : throw new CommandException("--fresh must be true or false.");
+}
+
 /// <summary>Rejects an option that was supplied without a value or with a blank one.</summary>
 /// <remarks>
 /// Put this on every string option. CliFx binds a bare <c>--option</c> as null, which is indistinguishable from an

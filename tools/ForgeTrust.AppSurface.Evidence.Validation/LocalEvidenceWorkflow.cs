@@ -30,11 +30,16 @@ internal sealed record LocalEvidenceRequest(bool PlanOnly)
     /// <summary>Gets whether to force the repository-wide coverage gate. Requires the coverage lane.</summary>
     internal bool FullCoverage { get; init; }
 
+    /// <summary>Gets whether execution must replace the retained pass with a fresh run.</summary>
+    internal bool Fresh { get; init; }
+
     /// <summary>Rejects invalid option values before the worktree is inspected.</summary>
     /// <remarks>Every supplied value is checked because planning and an empty inventory never reach the code that uses some of them.</remarks>
     /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
     internal void Validate()
     {
+        if (PlanOnly && Fresh)
+            throw new ValidationUsageException("--fresh is only supported by local.");
         ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
         ValidationInputs.Revision(Base, "--base");
         if (ValidationInputs.OptionalPath(Output, "--output") is { } output) ValidationInputs.FreshOutput(output);
@@ -47,28 +52,32 @@ internal sealed record LocalEvidenceRequest(bool PlanOnly)
 /// planning selects native producers. Uses the same host and manifest verifier as CI on the current OS.
 /// </summary>
 /// <remarks>
-/// No results are reused. The merge-base diff, index, working tree and untracked files are collected by
-/// <see cref="RepositoryGitChanges"/>. Source drift prevents gate success. Output belongs outside the
-/// source inventory. The default local output retains a compact result under ignored TestResults.
+/// The merge-base diff, index, working tree and untracked files are collected by <see cref="RepositoryGitChanges"/>.
+/// Source drift prevents gate success. Managed execution can reuse the worktree's verified pass when its
+/// archive and input identity still match. Explicit output executes fresh and belongs outside the source inventory.
 /// </remarks>
 internal sealed class LocalEvidenceWorkflow
 {
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
     private readonly Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> _workflow;
+    private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? _probeCommand;
 
     /// <summary>
-    /// Creates local orchestration. Tests may replace the package command or the execution operation while planning
+    /// Creates local orchestration. Tests may replace identity probes, the package command or the execution operation while planning
     /// and final manifest and artifact verification continue through the repository workflow.
     /// </summary>
     /// <param name="command">Optional bounded seam for creating the candidate package.</param>
     /// <param name="workflow">Optional replacement for repository execution. It receives the same local services as the default executor.</param>
+    /// <param name="probeCommand">Optional bounded runner for SDK and NuGet identity commands during reuse and final verification.</param>
     internal LocalEvidenceWorkflow(
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? command = null,
-        Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>>? workflow = null)
+        Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>>? workflow = null,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? probeCommand = null)
     {
         var runner = new EvidenceCommandRunner();
         _command = command ?? runner.RunAsync;
         _workflow = workflow ?? RepositoryEvidenceWorkflow.RunLocalAsync;
+        _probeCommand = probeCommand;
     }
 
     /// <summary>Plans or executes current local changes and returns zero only for successful verification or an empty inventory.</summary>
@@ -85,11 +94,11 @@ internal sealed class LocalEvidenceWorkflow
         if (!Path.IsPathFullyQualified(gitDirectory))
             throw new ArgumentException("Local evidence requires an absolute worktree Git directory.");
         return await LocalEvidenceOutput.RunAsync(repository, operation, gitDirectory,
-            (scratch, managedRun) => RunFreshAsync(request, repository, scratch, managedRun, cancellationToken),
+            (scratch, managedRun) => RunManagedOrFreshAsync(request, repository, scratch, managedRun, cancellationToken),
             explicitOutput, cancellationToken);
     }
 
-    private async Task<LocalEvidenceOutput.RunOutcome> RunFreshAsync(LocalEvidenceRequest request, string repository,
+    private async Task<LocalEvidenceOutput.RunOutcome> RunManagedOrFreshAsync(LocalEvidenceRequest request, string repository,
         string output, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
     {
         var policy = ValidationInputs.OptionalPath(request.Policy, "--policy")
@@ -145,6 +154,26 @@ internal sealed class LocalEvidenceWorkflow
             token => RequireUnchangedAsync(git, repository, changes, policy, policyDigest, token));
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(verifySource, managedRun);
         await execution.VerifySourceAsync(cancellationToken);
+        var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(request.Dotnet) : null;
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, request.Base, changes.ComparisonCommit,
+            plan.PlanDigest, policyDigest, request.Scope, dotnet, plan.Profile.Producers.Any(producer => producer.Id == "package-checks"));
+        string? initialInputDigest = null;
+        var packageProjects = PackageProjectSnapshot.NotSelected;
+        if (managedRun.Reuse is { } reuse)
+        {
+            var result = await reuse.BeginAsync(CaptureInputsAsync, request.Fresh, execution.VerifySourceAsync, cancellationToken);
+            if (result.Decision == LocalEvidenceReuse.Decision.Reused)
+                return LocalEvidenceOutput.RunOutcome.Reused;
+
+            RepositoryEvidenceOutputMessages.AnnounceReuseMiss(result.Decision, result.Inputs);
+            initialInputDigest = result.Inputs.Digest;
+            packageProjects = result.Inputs.PackageProjects;
+        }
+        else if (inputs.IncludesPackageChecks)
+        {
+            packageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, cancellationToken);
+        }
+
         var proof = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName);
         var run = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, resolvedPolicy, paths)
         {
@@ -153,9 +182,8 @@ internal sealed class LocalEvidenceWorkflow
             Scope = request.Scope,
             FullCoverage = request.FullCoverage,
         };
-        if (plan.Profile.Producers.Count > 0)
+        if (dotnet is not null)
         {
-            var dotnet = DotnetHost.Resolve(request.Dotnet);
             run = run with { Dotnet = dotnet, Repository = repository, DiffBase = changes.BaseCommit };
             // Both the repository-wide gate and scoped routes score the same pinned local patch.
             if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
@@ -192,8 +220,32 @@ internal sealed class LocalEvidenceWorkflow
             }
         }
         var manifest = await _workflow(run, cancellationToken, execution);
-        await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution, cancellationToken);
-        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest);
+        var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution,
+            cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);
+        return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, reusableInputDigest);
+
+        Task<LocalEvidenceInputFingerprint.Snapshot> CaptureInputsAsync(CancellationToken token) =>
+            LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token, _probeCommand);
+
+        async Task<string?> VerifyFinalInputsAsync(CancellationToken token)
+        {
+            var currentPackageProjects = PackageProjectSnapshot.NotSelected;
+            string? verifiedDigest = null;
+            if (initialInputDigest is not null)
+            {
+                var current = await CaptureInputsAsync(token);
+                currentPackageProjects = current.PackageProjects;
+                if (initialInputDigest == current.Digest)
+                    verifiedDigest = current.Digest;
+            }
+            else if (packageProjects.IsCaptured)
+            {
+                currentPackageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, token);
+            }
+
+            packageProjects.Verify(currentPackageProjects);
+            return verifiedDigest;
+        }
     }
 
     private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, RepositoryChangeSet original,
