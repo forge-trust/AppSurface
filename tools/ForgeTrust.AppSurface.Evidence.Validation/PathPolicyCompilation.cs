@@ -692,7 +692,11 @@ internal static partial class PathPolicyCompilation
         return selections;
     }
 
-    private static void ExpandReferencingProjects(IEnumerable<ProjectInventory> inventories,
+    /// <summary>Adds all direct and transitive consumers of the given absolute project paths to the set in place.</summary>
+    /// <param name="inventories">The evaluated graph for the current discovery or restored build.</param>
+    /// <param name="expanded">Initial paths and the resulting closure, compared with <see cref="PathComparer"/>.</param>
+    /// <param name="cancellationToken">Cancels traversal between projects.</param>
+    internal static void ExpandReferencingProjects(IEnumerable<ProjectInventory> inventories,
         HashSet<string> expanded, CancellationToken cancellationToken)
     {
         if (expanded.Count == 0)
@@ -795,7 +799,11 @@ internal static partial class PathPolicyCompilation
         return values.EnumerateArray().Select(item => item.GetProperty("Identity").GetString() ?? string.Empty).ToArray();
     }
 
-    private static bool IsContainedBy(string root, string path)
+    /// <summary>Checks lexical containment of a resolved SDK path without following symbolic links.</summary>
+    /// <param name="root">Absolute directory used for the boundary check.</param>
+    /// <param name="path">Absolute path of a compiler input, output or target definition.</param>
+    /// <returns>True for the root or a descendant. Siblings and paths on other volumes are outside.</returns>
+    internal static bool IsContainedBy(string root, string path)
     {
         var relative = Path.GetRelativePath(root, Path.GetFullPath(path));
         return !Path.IsPathRooted(relative) && relative != ".."

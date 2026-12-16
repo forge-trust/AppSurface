@@ -45,13 +45,12 @@ internal static partial class PathPolicyRules
         ArgumentNullException.ThrowIfNull(model);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var root = model.SyntaxTree.GetRoot(cancellationToken);
         var framework = FrameworkSymbols.Create(model.Compilation);
         var findings = new Dictionary<FindingKey, PathPolicyFinding>();
 
-        var flow = new PathPolicyFlowScanner(model, framework, findings, cancellationToken);
-        ScanDirectPathCalls(root, model, framework, findings, flow, cancellationToken);
-        flow.Scan();
+        var flowRoots = ScanDirectCallsAndCollectFlowRoots(model, framework, findings, cancellationToken);
+        if (flowRoots.Count > 0)
+            new PathPolicyFlowScanner(model, framework, findings, cancellationToken).Scan(flowRoots);
 
         return findings.Values
             .OrderBy(finding => finding.Source.SpanStart)
@@ -60,14 +59,16 @@ internal static partial class PathPolicyRules
             .ToArray();
     }
 
-    private static void ScanDirectPathCalls(
-        SyntaxNode root,
+    /// <summary>Reports direct path calls and selects bodies for flow analysis in one traversal of the syntax tree.</summary>
+    /// <returns>Distinct candidate graph roots enclosing filesystem calls or two-argument GetFullPath calls.</returns>
+    private static IReadOnlySet<SyntaxNode> ScanDirectCallsAndCollectFlowRoots(
         SemanticModel model,
         FrameworkSymbols framework,
         Dictionary<FindingKey, PathPolicyFinding> findings,
-        PathPolicyFlowScanner flow,
         CancellationToken cancellationToken)
     {
+        var root = model.SyntaxTree.GetRoot(cancellationToken);
+        var flowRoots = new HashSet<SyntaxNode>();
         foreach (var syntax in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -105,14 +106,29 @@ internal static partial class PathPolicyRules
             if (flowUse == FrameworkSymbols.FlowUseKind.None)
                 continue;
 
-            // Keep the entire enclosing body so upstream assignments and guards remain visible.
-            flow.Include(syntax);
+            AddEnclosingFlowRoots(syntax, flowRoots);
             if (flowUse != FrameworkSymbols.FlowUseKind.TwoArgumentGetFullPath)
                 continue;
 
             var child = FindArgument(invocation, 0);
             if (IsStaticallyRelative(child.Value.Syntax, model))
                 AddFinding(findings, CreateFullPathFinding(invocation, child));
+        }
+
+        return flowRoots;
+    }
+
+    // Local functions and lambdas need the enclosing graph to retain assignments and guards.
+    // Top-level statements share a single graph rooted at the compilation unit.
+    private static void AddEnclosingFlowRoots(InvocationExpressionSyntax invocation, HashSet<SyntaxNode> roots)
+    {
+        foreach (var node in invocation.Ancestors())
+        {
+            if (node is GlobalStatementSyntax)
+                roots.Add(node.Parent!);
+            else if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or EqualsValueClauseSyntax
+                     or ArrowExpressionClauseSyntax)
+                roots.Add(node);
         }
     }
 

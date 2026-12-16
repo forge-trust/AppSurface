@@ -20,26 +20,11 @@ internal static partial class PathPolicyRules
         private const string InterpolationRule = "HandBuiltPath.Interpolation";
         private const string ConcatenationRule = "HandBuiltPath.Concatenation";
 
-        private readonly HashSet<SyntaxNode> _roots = [];
-
-        /// <summary>Includes all possible graph roots enclosing a bound filesystem use or two-argument GetFullPath.</summary>
-        /// <remarks>A local function or lambda needs the containing graph. Top-level statements share the compilation unit.</remarks>
-        internal void Include(InvocationExpressionSyntax invocation)
-        {
-            foreach (var node in invocation.Ancestors())
-            {
-                if (node is GlobalStatementSyntax)
-                    _roots.Add(node.Parent!);
-                else if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or EqualsValueClauseSyntax
-                         or ArrowExpressionClauseSyntax)
-                    _roots.Add(node);
-            }
-        }
-
         /// <summary>Scans each selected graph once, including nested functions and exception routes.</summary>
-        internal void Scan()
+        /// <param name="roots">Distinct candidate declarations from the direct scan of this semantic model, in any order.</param>
+        internal void Scan(IReadOnlySet<SyntaxNode> roots)
         {
-            foreach (var declaration in _roots.OrderBy(node => node.SpanStart))
+            foreach (var declaration in roots.OrderBy(node => node.SpanStart))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (declaration is not CompilationUnitSyntax

@@ -16,17 +16,19 @@ internal static partial class PathPolicyCompilation
     {
         // Debug and Release can be building concurrently on the same runner.
         var nodes = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
-        foreach (var group in SelectCompatibleBatches(workspace, selections, inventories, cancellationToken))
+        foreach (var (settings, group) in SelectCompatibleBatches(workspace, selections, inventories, cancellationToken))
         {
-            var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace.ScratchRoot, group, cancellationToken)
+            var dependencies = FindDependencies(group, inventories, cancellationToken).Where(inventories.ContainsKey).ToArray();
+            var request = new PathPolicyBatchRequest(settings, dependencies);
+            var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace.ScratchRoot, group, request, cancellationToken)
                 .ConfigureAwait(false);
-            var arguments = group.Key.CaptureArguments(driver);
+            var arguments = settings.CaptureArguments(driver);
             arguments.AddRange(["-nologo", "-v:q", $"-m:{nodes}", "-p:CustomAfterMicrosoftCommonTargets=" + targets]);
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
             start.Environment["PathPolicyValidator"] = typeof(PathPolicyCompilation).Assembly.Location;
 
             // MSBuild appends the absolute project path to compiler errors.
-            var stage = new SdkStage(StageName("batch", group.First().Owner.ToString()), CompilationTimeout,
+            var stage = new SdkStage(StageName("batch", group[0].Owner.ToString()), CompilationTimeout,
                 "SDK compiler-context acquisition", workspace.Configuration,
                 ResolveOwner: detail => group.FirstOrDefault(item => detail.Contains(item.ProjectPath, StringComparison.Ordinal))
                     ?.Owner.ToString());
@@ -36,7 +38,7 @@ internal static partial class PathPolicyCompilation
     }
 
     /// <summary>Groups compatible owners, leaving singletons and custom dependency graphs to individual capture.</summary>
-    private static IEnumerable<IGrouping<PathPolicyBuildSettings, ProjectSelection>> SelectCompatibleBatches(
+    private static IEnumerable<(PathPolicyBuildSettings Settings, ProjectSelection[] Projects)> SelectCompatibleBatches(
         CompilerWorkspace workspace, IReadOnlyList<ProjectSelection> selections,
         IReadOnlyDictionary<string, ProjectInventory> inventories, CancellationToken cancellationToken)
     {
@@ -46,31 +48,71 @@ internal static partial class PathPolicyCompilation
                 || PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, item.ProjectPath)) is not null)
             .Select(item => item.ProjectPath).ToHashSet(PathComparer);
         ExpandReferencingProjects(inventories.Values, individual, cancellationToken);
-        return selections.Where(item => !individual.Contains(item.ProjectPath))
+        var groups = selections.Where(item => !individual.Contains(item.ProjectPath))
             .GroupBy(item => PathPolicyBuildSettings.ForCapture(item.ProjectPath, item.Owner.EntryPath,
-                workspace.Configuration, item.TargetFramework))
-            .Where(group => group.Count() > 1);
+                workspace.Configuration, item.TargetFramework));
+        foreach (var group in groups)
+        {
+            // A reference can drop TargetFramework before early imports. Running the same project as
+            // an explicit owner in that build could overwrite the assembly consumed by its callers.
+            var remaining = group.ToArray();
+            while (remaining.Length > 1)
+            {
+                var dependencies = FindDependencies(remaining, inventories, cancellationToken);
+                var roots = remaining.Where(item => !dependencies.Contains(item.ProjectPath)).ToArray();
+                if (roots.Length == 0)
+                    break; // Leave cycles to the SDK's individual build diagnostics.
+                if (roots.Length > 1)
+                    yield return (group.Key, roots);
+                remaining = remaining.Where(item => dependencies.Contains(item.ProjectPath)).ToArray();
+            }
+        }
     }
 
-    /// <summary>Writes a traversal driver and capture import using the same escaped project list for both.</summary>
+    // Walk through unselected projects too. A selected dependency can be several references away.
+    private static HashSet<string> FindDependencies(IEnumerable<ProjectSelection> selections,
+        IReadOnlyDictionary<string, ProjectInventory> inventories, CancellationToken cancellationToken)
+    {
+        var dependencies = new HashSet<string>(PathComparer);
+        var pending = new Queue<string>(selections.Select(item => item.ProjectPath));
+        while (pending.TryDequeue(out var path))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!inventories.TryGetValue(path, out var inventory))
+                continue;
+            foreach (var reference in inventory.Contexts.SelectMany(context => context.ProjectReferences))
+                if (dependencies.Add(reference))
+                    pending.Enqueue(reference);
+        }
+        return dependencies;
+    }
+
+    /// <summary>Writes a traversal driver for independent owners and a capture import that preserves native reference negotiation.</summary>
     /// <returns>The fresh response directory and the absolute paths of both generated files.</returns>
     private static async Task<(string Directory, string Driver, string Targets)> WriteBatchBuildFilesAsync(
-        string scratchRoot, IGrouping<PathPolicyBuildSettings, ProjectSelection> group, CancellationToken cancellationToken)
+        string scratchRoot, IEnumerable<ProjectSelection> group, PathPolicyBatchRequest request, CancellationToken cancellationToken)
     {
         // The caller can reuse scratch for a warm build. Never consume a prior capture.
         var directory = Directory.CreateDirectory(PathUtils.PathUnder(scratchRoot, Guid.NewGuid().ToString("N"))).FullName;
         var driver = PathUtils.PathUnder(directory, "build.proj");
         var targets = PathUtils.PathUnder(directory, "capture.targets");
+        await File.WriteAllTextAsync(PathPolicyBatchRequest.InputFile(directory), JsonSerializer.Serialize(request), cancellationToken);
         var projects = group.Select(item => EscapeItem(item.ProjectPath)).ToArray();
         var traversal = new XElement("Project",
             new XElement("Import", new XAttribute("Project", "$(MSBuildToolsPath)/NuGet.targets")),
+            new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyBatchFilterTask).FullName!),
+                new XAttribute("AssemblyFile", "$(PathPolicyValidator)")),
             new XElement("ItemGroup", projects.Select(project => new XElement("RestoreGraphProjectInputItems",
                 new XAttribute("Include", project)))),
             new XElement("Target", new XAttribute("Name", "Build"),
-                new XElement("MSBuild", new XAttribute("Projects", "@(RestoreGraphProjectInputItems)"),
+                new XElement(nameof(PathPolicyBatchFilterTask), new XAttribute("Projects", "@(RestoreGraphProjectInputItems)"),
+                    new XAttribute("Directory", "$(MSBuildThisFileDirectory)"),
+                    new XElement("Output", new XAttribute("TaskParameter", nameof(PathPolicyBatchFilterTask.CompatibleProjects)),
+                        new XAttribute("ItemName", "_PathPolicyProjects"))),
+                new XElement("MSBuild", new XAttribute("Projects", "@(_PathPolicyProjects)"),
                     new XAttribute("Targets", "PathPolicyCapture"), new XAttribute("BuildInParallel", "true"))));
         await File.WriteAllTextAsync(driver, traversal.ToString(), cancellationToken);
-        var captureTargets = XElement.Parse("""
+        await File.WriteAllTextAsync(targets, """
             <Project>
               <UsingTask TaskName="ForgeTrust.AppSurface.Evidence.Validation.PathPolicyCaptureTask"
                          AssemblyFile="$(PathPolicyValidator)" />
@@ -80,28 +122,24 @@ internal static partial class PathPolicyCompilation
                     Generated="$(CompilerGeneratedFilesOutputPath)" Packages="$(NuGetPackageRoot)" />
               </Target>
             </Project>
-            """);
-        // MSBuild normally drops the global TargetFramework on single-target references.
-        // Keep it for owners in this batch so a shared dependency has just one build identity.
-        captureTargets.Add(new XElement("ItemGroup",
-            new XElement("ProjectReference",
-                new XAttribute("Update", string.Join(';', projects)),
-                new XElement("SetTargetFramework", new XAttribute("Condition", "'%(ProjectReference.SetTargetFramework)' == ''"),
-                    "TargetFramework=" + group.Key.TargetFramework))));
-        await File.WriteAllTextAsync(targets, captureTargets.ToString(), cancellationToken);
+            """, cancellationToken);
         return (directory, driver, targets);
     }
 
-    /// <summary>Loads responses from one completed build. Missing compiler arguments trigger individual recapture.</summary>
+    /// <summary>Loads responses for owners that remained compatible after restore. Empty arguments request individual recapture.</summary>
     private static async Task ReadBatchCapturesAsync(CompilerWorkspace workspace, string directory,
         IEnumerable<ProjectSelection> group, Dictionary<(string Project, string Framework), LoadedProjectContext> loaded,
         CancellationToken cancellationToken)
     {
+        var excluded = JsonSerializer.Deserialize<string[]>(
+            await File.ReadAllTextAsync(PathPolicyBatchRequest.ExclusionsFile(directory), cancellationToken))!.ToHashSet(PathComparer);
         // Share metadata only while reading this completed build. A later build may
         // overwrite a reference at the same path, and aliases must stay owner-specific.
         var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
         foreach (var selection in group)
         {
+            if (excluded.Contains(selection.ProjectPath))
+                continue;
             var file = CaptureFile(directory, selection.ProjectPath, selection.TargetFramework);
             if (!File.Exists(file))
                 throw new InvalidOperationException($"SDK returned no compiler response for '{selection.Owner}'.");
